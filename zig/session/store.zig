@@ -235,7 +235,7 @@ test "SessionStore create append reload and list" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp_buf: [128]u8 = undefined;
-    const tmp_home = try std.fmt.bufPrint(&tmp_buf, "/tmp/zig_agent_store_test_{d}", .{std.Io.Clock.real.now(io).toMilliseconds()});
+    const tmp_home = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_store_test_{d}", .{std.Io.Clock.real.now(io).toMilliseconds()});
     defer std.Io.Dir.cwd().deleteTree(io, tmp_home) catch {};
 
     var store = try SessionStore.init(alloc, io, tmp_home);
@@ -267,7 +267,7 @@ test "SessionStore clearEvents truncates events and resets event_count" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp_buf: [128]u8 = undefined;
-    const tmp_home = try std.fmt.bufPrint(&tmp_buf, "/tmp/zig_agent_clear_test_{d}", .{std.Io.Clock.real.now(io).toMilliseconds()});
+    const tmp_home = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_clear_test_{d}", .{std.Io.Clock.real.now(io).toMilliseconds()});
     defer std.Io.Dir.cwd().deleteTree(io, tmp_home) catch {};
 
     var store = try SessionStore.init(alloc, io, tmp_home);

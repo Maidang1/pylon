@@ -5,10 +5,10 @@ import { join, resolve } from "node:path"
 import { DaemonClient } from "../src/client/daemon-client"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
-const AGENTD_BIN = resolve(REPO_ROOT, "zig/zig-out/bin/agentd")
+const PYLOND_BIN = resolve(REPO_ROOT, "zig/zig-out/bin/pylond")
 const PYTHON_SCRIPT = resolve(REPO_ROOT, "python/ptc_worker/runtime.py")
 
-describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
+describe("pylon daemon + Python PTC + Host SDK E2E", () => {
   let tmpRoot = ""
   let homeDir = ""
   let workspaceDir = ""
@@ -16,17 +16,17 @@ describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
   let daemonProc: ReturnType<typeof Bun.spawn> | null = null
 
   beforeAll(async () => {
-    tmpRoot = mkdtempSync(join(tmpdir(), "zig-agent-e2e-"))
+    tmpRoot = mkdtempSync(join(tmpdir(), "pylon-e2e-"))
     homeDir = join(tmpRoot, "home")
     workspaceDir = join(tmpRoot, "workspace")
-    sockPath = join(tmpRoot, "agentd.sock")
+    sockPath = join(tmpRoot, "pylond.sock")
     mkdirSync(homeDir, { recursive: true })
     mkdirSync(workspaceDir, { recursive: true })
     writeFileSync(join(workspaceDir, "sample.txt"), "hello world\nsecond line\n", "utf8")
 
     daemonProc = Bun.spawn(
       [
-        AGENTD_BIN,
+        PYLOND_BIN,
         "--socket",
         sockPath,
         "--home",
@@ -108,20 +108,20 @@ describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
     const approvalP = client.waitForEvent((e) => e.type === "approval.request")
     const doneP = client.waitForEvent((e) => e.type === "ptc.exec_end")
 
-    client.submitPrompt(`!res = edit.replace("sample.txt", "hello world", "hello zig-agent")\nprint(res)`)
+    client.submitPrompt(`!res = edit.replace("sample.txt", "hello world", "hello pylon")\nprint(res)`)
 
     const req = await approvalP
     expect(req.payload.kind).toBe("edit.replace")
     expect(req.payload.path).toBe("sample.txt")
     expect(String(req.payload.diff)).toContain("-hello world")
-    expect(String(req.payload.diff)).toContain("+hello zig-agent")
+    expect(String(req.payload.diff)).toContain("+hello pylon")
 
     client.resolveApproval(String(req.payload.call_id), "allow")
     const done = await doneP
     expect(done.payload.ok).toBe(true)
 
     const updated = readFileSync(join(workspaceDir, "sample.txt"), "utf8")
-    expect(updated).toContain("hello zig-agent")
+    expect(updated).toContain("hello pylon")
 
     client.close()
   })
@@ -233,10 +233,10 @@ describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
     client.close()
   })
 
-  test("6. DaemonClient auto-restarts stale agentd when daemonBin is newer than pid file", async () => {
-    const staleRoot = mkdtempSync(join(tmpdir(), "zig-agent-stale-"))
+  test("6. DaemonClient auto-restarts stale pylond when daemonBin is newer than pid file", async () => {
+    const staleRoot = mkdtempSync(join(tmpdir(), "pylon-stale-"))
     const staleHome = join(staleRoot, "home")
-    const staleSock = join(staleRoot, "agentd.sock")
+    const staleSock = join(staleRoot, "pylond.sock")
     const pidPath = `${staleSock}.pid`
     mkdirSync(staleHome, { recursive: true })
 
@@ -250,7 +250,7 @@ describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
         socketPath: staleSock,
         homeDir: staleHome,
         workspace: REPO_ROOT,
-        daemonBin: AGENTD_BIN,
+        daemonBin: PYLOND_BIN,
         autoSpawn: true,
       })
       await c1.connect()
@@ -259,7 +259,7 @@ describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
       c1.close()
       c1 = null
 
-      // Backdate pid file mtime so AGENTD_BIN appears newer than running daemon
+      // Backdate pid file mtime so PYLOND_BIN appears newer than running daemon
       const past = new Date(Date.now() - 3600_000)
       utimesSync(pidPath, past, past)
 
@@ -267,7 +267,7 @@ describe("zig-agent daemon + Python PTC + Host SDK E2E", () => {
         socketPath: staleSock,
         homeDir: staleHome,
         workspace: REPO_ROOT,
-        daemonBin: AGENTD_BIN,
+        daemonBin: PYLOND_BIN,
         autoSpawn: true,
       })
       await c2.connect()

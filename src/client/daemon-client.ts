@@ -33,12 +33,12 @@ export class DaemonClient {
   private waiters: Array<(ev: DaemonEnvelope) => boolean> = []
 
   constructor(opts: DaemonClientOptions = {}) {
-    const home = opts.homeDir ?? process.env.ZIG_AGENT_HOME ?? join(homedir(), ".zig-agent")
+    const home = opts.homeDir ?? process.env.PYLON_HOME ?? join(homedir(), ".pylon")
     this.homeDir = home
-    this.socketPath = opts.socketPath ?? process.env.ZIG_AGENT_SOCK ?? join(home, "agentd.sock")
+    this.socketPath = opts.socketPath ?? process.env.PYLON_SOCK ?? join(home, "pylond.sock")
     this.workspace = opts.workspace ?? process.cwd()
     this.daemonBin =
-      opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/agentd")
+      opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
     this.autoSpawn = opts.autoSpawn ?? true
     this.onEvent = opts.onEvent
     this.onStateChange = opts.onStateChange
@@ -125,15 +125,15 @@ export class DaemonClient {
       } catch {
         if (attempt === 0 && this.autoSpawn && !this.spawnedDaemon) {
           this.spawnedDaemon = true
-          this.spawnAgentd()
+          this.spawnPylond()
         }
         await Bun.sleep(100)
       }
     }
-    throw new Error(`Failed to connect to zig-agentd at ${this.socketPath}`)
+    throw new Error(`Failed to connect to pylond at ${this.socketPath}`)
   }
 
-  private spawnAgentd(): void {
+  private spawnPylond(): void {
     try {
       const proc = Bun.spawn(
         [

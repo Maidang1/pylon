@@ -15,7 +15,7 @@ pub const DeltaCallbackC = *const fn (
 
 /// 返回库版本号
 export fn agent_version() callconv(.c) [*:0]const u8 {
-    return "zig-agent-ffi 1.0";
+    return "pylon-ffi 1.0";
 }
 
 /// 运行时更新 Responses API 配置（仅更新非空字段）；返回 0 表示成功

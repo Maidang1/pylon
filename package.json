@@ -1,5 +1,5 @@
 {
-  "name": "zig-agent",
+  "name": "pylon",
   "module": "src/index.tsx",
   "type": "module",
   "private": true,

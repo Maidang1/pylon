@@ -17,7 +17,7 @@ export function SessionsModal({ visible, sessions, onAttach }: SessionsModalProp
       border
       borderStyle="rounded"
       borderColor={TUI_COLORS.green}
-      title="Daemon Sessions (/sessions) · ~/.zig-agent/agentd.sock"
+      title="Daemon Sessions (/sessions) · ~/.pylon/pylond.sock"
       bottomTitle="[Enter] attach · [c] new session · [Esc] close"
       bottomTitleAlignment="right"
       marginLeft={1}

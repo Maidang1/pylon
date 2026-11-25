@@ -16,14 +16,14 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(cwd);
 
     const env_home = init.environ_map.get("HOME") orelse "/tmp";
-    const env_agent_home = init.environ_map.get("ZIG_AGENT_HOME");
+    const env_agent_home = init.environ_map.get("PYLON_HOME");
     var home_dir: []const u8 = if (env_agent_home) |h|
         try alloc.dupe(u8, h)
     else
-        try std.fmt.allocPrint(alloc, "{s}/.zig-agent", .{env_home});
+        try std.fmt.allocPrint(alloc, "{s}/.pylon", .{env_home});
     defer alloc.free(home_dir);
 
-    var socket_path: []const u8 = try std.fmt.allocPrint(alloc, "{s}/agentd.sock", .{home_dir});
+    var socket_path: []const u8 = try std.fmt.allocPrint(alloc, "{s}/pylond.sock", .{home_dir});
     defer alloc.free(socket_path);
 
     var workspace: []const u8 = try alloc.dupe(u8, cwd);

@@ -38,13 +38,13 @@ export const SLASH_COMMANDS: PaletteOption[] = [
   { cmd: "/config", desc: "Configure OpenAI Base URL, API Key & Model in TUI" },
   { cmd: "/vars", desc: "Toggle Python 3.12 persistent namespace inspector" },
   { cmd: "/tasks", desc: "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
-  { cmd: "/sessions", desc: "List zig-agentd sessions (attach / create)" },
+  { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
   { cmd: "/refine", desc: "Propose Continual Harness Skills / Memory diffs" },
   { cmd: "/compact", desc: "Compact earlier conversation (preserves Python vars)" },
   { cmd: "/clear", desc: "Clear current session conversation history (preserves Python vars)" },
   { cmd: "/rlm", desc: "Open RLM Subagent tree & drill-down view" },
   { cmd: "/reset", desc: "Create and attach a fresh session" },
-  { cmd: "/detach", desc: "Detach TUI (keeps zig-agentd & Python kernel alive)" },
+  { cmd: "/detach", desc: "Detach TUI (keeps pylond & Python kernel alive)" },
 ]
 
 const MODELS = ["gpt-5.2-codex", "claude-sonnet-4", "o3-mini"] as const
@@ -703,7 +703,7 @@ export function App() {
         {
           id: `cfg-${Date.now()}`,
           kind: "system",
-          text: `Saved API config (~/.zig-agent/config.json): model=${String(p.model ?? modelName)} · base_url=${String(p.base_url ?? configSnap.base_url)} · api_key=${p.has_api_key ? String(p.api_key_masked ?? "set") : "NOT SET"}`,
+          text: `Saved API config (~/.pylon/config.json): model=${String(p.model ?? modelName)} · base_url=${String(p.base_url ?? configSnap.base_url)} · api_key=${p.has_api_key ? String(p.api_key_masked ?? "set") : "NOT SET"}`,
           tone: p.has_api_key ? "success" : "warn",
         },
       ])
@@ -713,7 +713,7 @@ export function App() {
         {
           id: `cfg-err-${Date.now()}`,
           kind: "system",
-          text: "Failed to confirm /config with zig-agentd (daemon may be stale or disconnected). Restart zig-agentd and retry.",
+          text: "Failed to confirm /config with pylond (daemon may be stale or disconnected). Restart pylond and retry.",
           tone: "error",
         },
       ])
@@ -732,13 +732,13 @@ export function App() {
         flexShrink={0}
       >
         <text fg={TUI_COLORS.accent}>
-          {`◆ zig-agent v0.1.0 · [${modelName}] · ${process.cwd()}`}
+          {`◆ pylon v0.1.0 · [${modelName}] · ${process.cwd()}`}
         </text>
         <text fg={connState === "connected" ? TUI_COLORS.green : TUI_COLORS.amber}>
           {connState === "connected"
-            ? "● daemon:agentd.sock"
+            ? "● daemon:pylond.sock"
             : connState === "reconnecting"
-              ? "⟳ reconnecting agentd.sock..."
+              ? "⟳ reconnecting pylond.sock..."
               : "○ disconnected"}
         </text>
       </box>

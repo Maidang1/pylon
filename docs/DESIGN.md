@@ -1,4 +1,4 @@
-# zig-agent 核心设计文档
+# pylon 核心设计文档
 
 > **定位**：基于 **OpenTUI (`@opentui/react`) + Zig (`0.16.0`)** 构建的终端编程 Agent，融合 **Claude Code 风格的 TUI 交互体验** 与 **Prime-Agent 持久化 PTC-First（Programmatic Tool Calling）架构**。
 
@@ -13,8 +13,8 @@
 2. **Claude Code 级 TUI 体验**：
    - 使用 `@opentui/react@0.9.9`（Bun TSX）直接映射到原生终端渲染原语：`<box>`、`<scrollbox>`、`<code>`、`<diff>`、`<markdown>`、`<textarea>`、`<select>`。
    - 所有破坏性或写操作（`edit.*`、`sh.run`）在宿主侧挂起，TUI 内联渲染 `<diff view="unified" | "split">` 并支持 `y`（单次允许）/ `a`（本会话自动允许）/ `n`（拒绝并附带反馈）。
-3. **Daemon 持久化（`zig-agentd`）**：
-   - 核心引擎、LLM 流式客户端、Session 状态机与 Python REPL 内核全部托管在独立守护进程 `zig-agentd` 中（监听 `~/.zig-agent/agentd.sock`）。
+3. **Daemon 持久化（`pylond`）**：
+   - 核心引擎、LLM 流式客户端、Session 状态机与 Python REPL 内核全部托管在独立守护进程 `pylond` 中（监听 `~/.pylon/pylond.sock`）。
    - TUI 作为轻量客户端随时 attach / detach，终端关闭不中断后台任务与 Python 变量状态；所有状态变更持久化到 `events.jsonl`。
 4. **RLM 并行子 Agent 树**：
    - 在 Python REPL 内通过 `await rlm(...)` 发起并行或递归子任务，由 Zig 调度并发配额与独立上下文，TUI 支持树形监控与下钻查看子会话。
@@ -26,12 +26,12 @@
 ## 2. 目录结构规划
 
 ```text
-zig-agent/
+pylon/
 ├── docs/
 │   └── DESIGN.md                 # 本文档：核心架构、协议与交互规范
 ├── zig/                          # Zig 0.16 核心引擎与守护进程
-│   ├── build.zig                 # 产出 zig-out/bin/agentd (及测试套件)
-│   ├── main.zig                  # agentd 入口：守护化、PID 锁、信号管理
+│   ├── build.zig                 # 产出 zig-out/bin/pylond (及测试套件)
+│   ├── main.zig                  # pylond 入口：守护化、PID 锁、信号管理
 │   ├── protocol/                 # TUI <-> Daemon NDJSON 帧协议 & Python RPC 协议定义
 │   ├── daemon/                   # Unix Socket 多客户端 Server、Session 订阅广播
 │   ├── llm/
@@ -46,7 +46,7 @@ zig-agent/
 │       ├── runtime.py            # Top-level await 执行器、stdout/stderr 实时流式捕获与防爆截断
 │       └── sdk/                  # 预导入模块：fs.py, edit.py, search.py, sh.py, rlm.py, harness.py
 └── src/                          # OpenTUI (@opentui/react) 客户端
-    ├── index.tsx                 # 应用根入口（自动检测/拉起 agentd 并 attach 会话）
+    ├── index.tsx                 # 应用根入口（自动检测/拉起 pylond 并 attach 会话）
     ├── client/                   # Unix Socket 异步重连客户端与本地状态 Store
     └── components/               # Claude Code 风格 UI 组件库
         ├── Timeline.tsx          # 消息流：Thinking 折叠块、Markdown 回复、PTC 代码与输出单元
@@ -65,10 +65,10 @@ zig-agent/
 |  OpenTUI Client (Bun + @opentui/react@0.9.9)                      |
 |  Timeline | DiffApprovalModal | SubagentPanel | PromptBox | Status|
 +---------------------------------+---------------------------------+
-                                  | Unix Socket (~/.zig-agent/agentd.sock)
+                                  | Unix Socket (~/.pylon/pylond.sock)
                                   | NDJSON Streaming Protocol
 +---------------------------------v---------------------------------+
-|  zig-agentd (Zig 0.16.0 Daemon)                                   |
+|  pylond (Zig 0.16.0 Daemon)                                       |
 |  - Daemon Server & Multi-client Session Broadcast                 |
 |  - Session State Machine & events.jsonl Persistence               |
 |  - LLM Client (responses.zig + sse.zig)                           |
@@ -85,16 +85,16 @@ zig-agent/
 ```
 
 ### 3.1 进程生命周期与断线重连
-1. 启动 `zig-agent` 时，Bun 客户端先探测 `~/.zig-agent/agentd.sock`（及 PID 锁 `~/.zig-agent/agentd.pid`）。
-2. 若 `agentd` 未运行，客户端在后台拉起 `zig-out/bin/agentd --daemon` 并等待 socket 就绪。
-3. 客户端发送 `attach` 请求（指定 `session_id` 或 `latest`）；`agentd` 先回放该会话 `events.jsonl` 中的历史快照，再持续推送增量事件流。
-4. 任意时刻退出 TUI（`Ctrl+C` 两次或 `/detach`），`agentd` 与 Python REPL 内核继续保活；重新打开 TUI 即可恢复完整对话与 Python 内存态。
+1. 启动 `pylon` 时，Bun 客户端先探测 `~/.pylon/pylond.sock`（及 PID 锁 `~/.pylon/pylond.sock.pid`）。
+2. 若 `pylond` 未运行，客户端在后台拉起 `zig-out/bin/pylond` 并等待 socket 就绪。
+3. 客户端发送 `attach` 请求（指定 `session_id` 或 `latest`）；`pylond` 先回放该会话 `events.jsonl` 中的历史快照，再持续推送增量事件流。
+4. 任意时刻退出 TUI（`Ctrl+C` 两次或 `/detach`），`pylond` 与 Python REPL 内核继续保活；重新打开 TUI 即可恢复完整对话与 Python 内存态。
 
 ---
 
 ## 4. 核心协议设计（NDJSON）
 
-### 4.1 TUI <-> `zig-agentd` 协议
+### 4.1 TUI <-> `pylond` 协议
 每条消息为单行 JSON，包含 `type`、`session_id`、`seq` 与 `payload`：
 
 | 方向 | `type` | 说明 |
@@ -110,7 +110,7 @@ zig-agent/
 | Daemon → TUI | `vars.snapshot` | 响应 `/vars`，返回当前 Python 命名空间变量摘要（名称、类型、大小/预览） |
 | Daemon → TUI | `harness.refine_proposal` | 响应 `/refine`，返回 `Skills` / `Memory` 的变更 diff 提案 |
 
-### 4.2 `zig-agentd` <-> `ptc_worker` 双向 RPC
+### 4.2 `pylond` <-> `ptc_worker` 双向 RPC
 * **下行（Zig → Python）**：`exec`（执行一段含 top-level `await` 的 Python 代码）、`inspect_vars`（导出当前用户命名空间摘要）、`interrupt`（发送 `KeyboardInterrupt`）、`shutdown`。
 * **上行（Python → Zig）**：
   - `stream`：实时 `stdout` / `stderr` 切片（超过单轮预算如 16KB 时在 Python 侧自动折叠提示并存入临时变量，避免撑爆上下文）。
@@ -135,7 +135,7 @@ zig-agent/
 
 ## 6. 持久化与 Continual Harness
 
-### 6.1 会话与事件存储（`~/.zig-agent/sessions/<id>/`）
+### 6.1 会话与事件存储（`~/.pylon/sessions/<id>/`）
 * `meta.json`：会话标题、工作目录、创建时间、当前权限模式、绑定 Python 内核 PID。
 * `events.jsonl`：Append-only 事件日志，记录每轮 Prompt、Reasoning、PTC Code、Host Call、审批决策、RLM 子树摘要与 Token 统计，支持崩溃恢复与任意客户端重放。
 

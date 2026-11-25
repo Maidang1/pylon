@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
-    // 2. 新增核心守护进程可执行文件：产物在 zig-out/bin/agentd
+    // 2. 新增核心守护进程可执行文件：产物在 zig-out/bin/pylond
     const daemon_mod = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     const daemon_exe = b.addExecutable(.{
-        .name = "agentd",
+        .name = "pylond",
         .root_module = daemon_mod,
     });
     b.installArtifact(daemon_exe);

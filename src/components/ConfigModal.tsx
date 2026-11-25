@@ -34,7 +34,7 @@ export function ConfigModal({
       border
       borderStyle="rounded"
       borderColor={TUI_COLORS.accent}
-      title="API Config (/config) · ~/.zig-agent/config.json"
+      title="API Config (/config) · ~/.pylon/config.json"
       bottomTitle="[Tab / ↑↓] 切换字段 · [Enter] 保存并热生效 · [Esc] 取消"
       bottomTitleAlignment="right"
       marginLeft={1}

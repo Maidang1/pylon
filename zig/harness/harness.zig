@@ -56,7 +56,7 @@ pub const HarnessManager = struct {
         self.* = undefined;
     }
 
-    /// Discovers skills under `<workspace>/.zig-agent/skills/*/SKILL.md`.
+    /// Discovers skills under `<workspace>/.pylon/skills/*/SKILL.md`.
     pub fn discoverSkills(self: *HarnessManager) !std.ArrayList(SkillInfo) {
         var out: std.ArrayList(SkillInfo) = .empty;
         errdefer {
@@ -64,7 +64,7 @@ pub const HarnessManager = struct {
             out.deinit(self.allocator);
         }
 
-        const skills_root = try std.fmt.allocPrint(self.allocator, "{s}/.zig-agent/skills", .{self.workspace});
+        const skills_root = try std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills", .{self.workspace});
         defer self.allocator.free(skills_root);
 
         var dir = std.Io.Dir.cwd().openDir(self.io, skills_root, .{ .iterate = true }) catch return out;
@@ -120,7 +120,7 @@ pub const HarnessManager = struct {
             list.deinit(self.allocator);
         }
 
-        const skill_target = try std.fmt.allocPrint(self.allocator, "{s}/.zig-agent/skills/ptc-session-patterns/SKILL.md", .{self.workspace});
+        const skill_target = try std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills/ptc-session-patterns/SKILL.md", .{self.workspace});
         const skill_content = try std.fmt.allocPrint(
             self.allocator,
             "# PTC Session Patterns\n\n- Keep intermediate scans in persistent Python REPL variables instead of re-reading files.\n- Observed session events: {d}.\n",
@@ -144,7 +144,7 @@ pub const HarnessManager = struct {
         const mem_target = try std.fmt.allocPrint(self.allocator, "{s}/memory.md", .{self.home_dir});
         const mem_content = try self.allocator.dupe(
             u8,
-            "# zig-agent Memory\n\n- default_diff_view: unified\n- always_keep_stdout_tail_lines: 20\n",
+            "# pylon Memory\n\n- default_diff_view: unified\n- always_keep_stdout_tail_lines: 20\n",
         );
         try list.append(self.allocator, .{
             .id = try self.allocator.dupe(u8, "ref-memory-prefs"),
@@ -202,8 +202,8 @@ test "HarnessManager discovers applied skill" {
     var tmp_ws_buf: [128]u8 = undefined;
     var tmp_hm_buf: [128]u8 = undefined;
     const ts = std.Io.Clock.real.now(io).toMilliseconds();
-    const tmp_ws = try std.fmt.bufPrint(&tmp_ws_buf, "/tmp/zig_agent_ws_{d}", .{ts});
-    const tmp_hm = try std.fmt.bufPrint(&tmp_hm_buf, "/tmp/zig_agent_hm_{d}", .{ts});
+    const tmp_ws = try std.fmt.bufPrint(&tmp_ws_buf, "/tmp/pylon_ws_{d}", .{ts});
+    const tmp_hm = try std.fmt.bufPrint(&tmp_hm_buf, "/tmp/pylon_hm_{d}", .{ts});
     defer std.Io.Dir.cwd().deleteTree(io, tmp_ws) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_hm) catch {};
 

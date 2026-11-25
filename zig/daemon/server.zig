@@ -604,7 +604,7 @@ pub const DaemonServer = struct {
 
         var action = client.runTurn(
             prompt,
-            "You are zig-agent, a persistent Python PTC-first coding assistant. Prefer using python_repl with preloaded fs, edit, search, sh, rlm, harness.",
+            "You are pylon, a persistent Python PTC-first coding assistant. Prefer using python_repl with preloaded fs, edit, search, sh, rlm, harness.",
             null,
             &resp_id,
             .{
