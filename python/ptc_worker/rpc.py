@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import sys
+import threading
+import uuid
+from typing import Any, Callable, Optional
+
+
+class HostCallError(RuntimeError):
+    """Raised when a host-bridged SDK call fails or is rejected by user policy."""
+
+
+class RpcTransport:
+    """Thread-safe NDJSON transport over saved protocol stdin/stdout."""
+
+    def __init__(
+        self,
+        proto_in=None,
+        proto_out=None,
+    ) -> None:
+        self._in = proto_in or sys.stdin
+        self._out = proto_out or sys.stdout
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: dict[str, concurrent.futures.Future[Any]] = {}
+        self._on_command: Optional[Callable[[dict[str, Any]], None]] = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._closed = False
+
+    def start_reader(self, on_command: Callable[[dict[str, Any]], None]) -> None:
+        self._on_command = on_command
+        if self._reader_thread is not None:
+            return
+        self._reader_thread = threading.Thread(
+            target=self._read_loop, name="ptc-rpc-reader", daemon=True
+        )
+        self._reader_thread.start()
+
+    def _read_loop(self) -> None:
+        while not self._closed:
+            line = self._in.readline()
+            if not line:
+                self._fail_all_pending("RPC stdin closed")
+                if self._on_command:
+                    self._on_command({"type": "shutdown", "id": "eof"})
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                self.send({"type": "error", "message": f"Invalid JSON frame: {exc}"})
+                continue
+
+            msg_type = msg.get("type")
+            if msg_type == "host_result":
+                req_id = str(msg.get("id", ""))
+                with self._pending_lock:
+                    fut = self._pending.pop(req_id, None)
+                if fut is not None and not fut.done():
+                    if msg.get("ok", False):
+                        fut.set_result(msg.get("result"))
+                    else:
+                        err_msg = str(msg.get("error", "Host call failed"))
+                        fut.set_exception(HostCallError(err_msg))
+            elif self._on_command is not None:
+                self._on_command(msg)
+
+    def _fail_all_pending(self, reason: str) -> None:
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(HostCallError(reason))
+
+    def send(self, payload: dict[str, Any]) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False)
+        with self._write_lock:
+            self._out.write(encoded + "\n")
+            self._out.flush()
+
+    def submit_host_call(self, tool: str, args: dict[str, Any]) -> concurrent.futures.Future[Any]:
+        req_id = f"hc_{uuid.uuid4().hex[:12]}"
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        with self._pending_lock:
+            self._pending[req_id] = fut
+        self.send(
+            {
+                "type": "host_call",
+                "id": req_id,
+                "tool": tool,
+                "args": args,
+            }
+        )
+        return fut
+
+    def host_call_sync(self, tool: str, args: dict[str, Any], timeout: Optional[float] = None) -> Any:
+        fut = self.submit_host_call(tool, args)
+        return fut.result(timeout=timeout)
+
+    async def host_call_async(self, tool: str, args: dict[str, Any]) -> Any:
+        fut = self.submit_host_call(tool, args)
+        return await asyncio.wrap_future(fut)
+
+    def close(self) -> None:
+        self._closed = True
+        self._fail_all_pending("Transport closed")

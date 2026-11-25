@@ -32,3 +32,11 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # Finder (MacOS) folder config
 .DS_Store
+
+# zig
+.zig-cache/
+zig-out/
+
+# python
+__pycache__/
+*.pyc

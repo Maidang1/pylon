@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import io
+import json
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python"))
+
+from ptc_worker.rpc import RpcTransport
+from ptc_worker.runtime import MAX_STREAM_BYTES, PtcRuntime
+
+
+class MemoryStream:
+    def __init__(self) -> None:
+        self.messages: list[dict] = []
+        self._lock = threading.Lock()
+
+    def write(self, data: str) -> int:
+        for line in data.splitlines():
+            line = line.strip()
+            if line:
+                with self._lock:
+                    self.messages.append(json.loads(line))
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+
+class TestPtcRuntime(unittest.TestCase):
+    def make_runtime(self) -> tuple[PtcRuntime, MemoryStream]:
+        out = MemoryStream()
+        rpc = RpcTransport(proto_in=io.StringIO(""), proto_out=out)
+        rt = PtcRuntime(rpc=rpc)
+        return rt, out
+
+    def test_persistent_variables_and_inspect_vars(self) -> None:
+        rt, _ = self.make_runtime()
+        res1 = rt.execute_turn("t1", "items = [1, 2, 3]\ntotal = sum(items)")
+        self.assertTrue(res1["ok"])
+        res2 = rt.execute_turn("t2", "items.append(4)\nprint(total + items[-1])")
+        self.assertTrue(res2["ok"])
+        names = {v["name"]: v for v in res2["vars"]}
+        self.assertIn("items", names)
+        self.assertIn("total", names)
+        self.assertEqual(names["items"]["size"], "4 items")
+
+    def test_top_level_await(self) -> None:
+        rt, out = self.make_runtime()
+        res = rt.execute_turn(
+            "t_await",
+            "import asyncio\nawait asyncio.sleep(0.01)\nawaited_val = 42\nprint('ok', awaited_val)",
+        )
+        self.assertTrue(res["ok"])
+        stream_text = "".join(m["chunk"] for m in out.messages if m["type"] == "stream")
+        self.assertIn("ok 42", stream_text)
+
+    def test_stdout_truncation_preserves_overflow(self) -> None:
+        rt, out = self.make_runtime()
+        big_len = MAX_STREAM_BYTES + 2048
+        res = rt.execute_turn("t_big", f"print('x' * {big_len})")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["truncated"])
+        self.assertGreater(len(rt.namespace["_last_overflow_output"]), MAX_STREAM_BYTES)
+        stream_text = "".join(m["chunk"] for m in out.messages if m["type"] == "stream")
+        self.assertIn("truncated at 16KB", stream_text)
+
+    def test_traceback_preserves_existing_vars(self) -> None:
+        rt, _ = self.make_runtime()
+        res1 = rt.execute_turn("t1", "sse_handlers = {'a': 1}")
+        self.assertTrue(res1["ok"])
+        res2 = rt.execute_turn("t2", "sse_handlers['missing']")
+        self.assertFalse(res2["ok"])
+        self.assertIn("KeyError", res2["error"])
+        names = {v["name"] for v in res2["vars"]}
+        self.assertIn("sse_handlers", names)
+
+    def test_host_call_roundtrip(self) -> None:
+        out = MemoryStream()
+        rpc = RpcTransport(proto_in=io.StringIO(""), proto_out=out)
+        rt = PtcRuntime(rpc=rpc)
+
+        def responder() -> None:
+            while True:
+                with out._lock:
+                    calls = [m for m in out.messages if m.get("type") == "host_call"]
+                if calls:
+                    req = calls[0]
+                    with rpc._pending_lock:
+                        fut = rpc._pending.pop(req["id"], None)
+                    if fut is not None and not fut.done():
+                        fut.set_result("mocked-file-content")
+                    break
+
+        t = threading.Thread(target=responder, daemon=True)
+        t.start()
+        res = rt.execute_turn("t_host", "content = fs.read('zig/responses.zig')\nprint(content)")
+        self.assertTrue(res["ok"])
+        self.assertEqual(rt.namespace["content"], "mocked-file-content")
+
+
+if __name__ == "__main__":
+    unittest.main()

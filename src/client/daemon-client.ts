@@ -1,0 +1,325 @@
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import type { ApprovalDecision, DaemonEnvelope, PermissionMode } from "./protocol"
+
+export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected"
+
+export interface DaemonClientOptions {
+  socketPath?: string
+  homeDir?: string
+  workspace?: string
+  daemonBin?: string
+  autoSpawn?: boolean
+  onEvent?: (ev: DaemonEnvelope) => void
+  onStateChange?: (state: ConnectionState) => void
+}
+
+export class DaemonClient {
+  readonly socketPath: string
+  readonly homeDir: string
+  readonly workspace: string
+  readonly daemonBin: string
+  private readonly autoSpawn: boolean
+
+  private socket: Bun.Socket<undefined> | null = null
+  private recvBuf = ""
+  private state: ConnectionState = "disconnected"
+  private disposed = false
+  private spawnedDaemon = false
+  private reconnectAttempt = 0
+  private onEvent?: (ev: DaemonEnvelope) => void
+  private onStateChange?: (state: ConnectionState) => void
+  private waiters: Array<(ev: DaemonEnvelope) => boolean> = []
+
+  constructor(opts: DaemonClientOptions = {}) {
+    const home = opts.homeDir ?? process.env.ZIG_AGENT_HOME ?? join(homedir(), ".zig-agent")
+    this.homeDir = home
+    this.socketPath = opts.socketPath ?? process.env.ZIG_AGENT_SOCK ?? join(home, "agentd.sock")
+    this.workspace = opts.workspace ?? process.cwd()
+    this.daemonBin =
+      opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/agentd")
+    this.autoSpawn = opts.autoSpawn ?? true
+    this.onEvent = opts.onEvent
+    this.onStateChange = opts.onStateChange
+  }
+
+  getConnectionState(): ConnectionState {
+    return this.state
+  }
+
+  private setState(next: ConnectionState): void {
+    if (this.state !== next) {
+      this.state = next
+      this.onStateChange?.(next)
+    }
+  }
+
+  private async restartStaleDaemonIfNeeded(): Promise<void> {
+    if (!this.autoSpawn) return
+    let binStat
+    let sockStat
+    try {
+      binStat = statSync(this.daemonBin)
+      sockStat = statSync(this.socketPath)
+    } catch {
+      return
+    }
+
+    const pidPath = `${this.socketPath}.pid`
+    let daemonStartedAtMs = sockStat.mtimeMs
+    try {
+      if (existsSync(pidPath)) {
+        daemonStartedAtMs = statSync(pidPath).mtimeMs
+      }
+    } catch {
+      // Fall back to socket mtime
+    }
+
+    if (binStat.mtimeMs <= daemonStartedAtMs) return
+
+    try {
+      if (existsSync(pidPath)) {
+        const pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+          try {
+            process.kill(pid, "SIGTERM")
+          } catch {
+            // Ignore ESRCH / EPERM
+          }
+          for (let i = 0; i < 10; i++) {
+            try {
+              process.kill(pid, 0)
+              await Bun.sleep(50)
+            } catch {
+              break
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+
+    try {
+      unlinkSync(this.socketPath)
+    } catch {}
+    try {
+      unlinkSync(pidPath)
+    } catch {}
+    this.spawnedDaemon = false
+  }
+
+  async connect(): Promise<void> {
+    if (this.disposed) return
+    this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting")
+    await this.restartStaleDaemonIfNeeded()
+
+    for (let attempt = 0; attempt < 25; attempt++) {
+      if (this.disposed) return
+      try {
+        await this.openUnixSocket()
+        this.reconnectAttempt = 0
+        this.setState("connected")
+        return
+      } catch {
+        if (attempt === 0 && this.autoSpawn && !this.spawnedDaemon) {
+          this.spawnedDaemon = true
+          this.spawnAgentd()
+        }
+        await Bun.sleep(100)
+      }
+    }
+    throw new Error(`Failed to connect to zig-agentd at ${this.socketPath}`)
+  }
+
+  private spawnAgentd(): void {
+    try {
+      const proc = Bun.spawn(
+        [
+          this.daemonBin,
+          "--socket",
+          this.socketPath,
+          "--home",
+          this.homeDir,
+          "--workspace",
+          this.workspace,
+        ],
+        {
+          cwd: this.workspace,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+          detached: true,
+        },
+      )
+      proc.unref()
+    } catch {
+      // Ignore spawn failures; caller connect loop will report timeout if unreachable
+    }
+  }
+
+  private async openUnixSocket(): Promise<void> {
+    this.recvBuf = ""
+    const self = this
+    const sock = await Bun.connect({
+      unix: this.socketPath,
+      socket: {
+        data(_socket, data) {
+          self.handleChunk(Buffer.from(data).toString("utf8"))
+        },
+        close() {
+          self.socket = null
+          if (!self.disposed) {
+            self.scheduleReconnect()
+          }
+        },
+        error() {
+          // Close handler will trigger reconnect
+        },
+      },
+    })
+    this.socket = sock
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed) return
+    this.reconnectAttempt += 1
+    this.spawnedDaemon = false
+    this.setState("reconnecting")
+    setTimeout(() => {
+      if (this.disposed || this.socket) return
+      void this.connect().catch(() => {
+        if (!this.disposed) this.scheduleReconnect()
+      })
+    }, Math.min(1500, 200 * this.reconnectAttempt))
+  }
+
+  private handleChunk(chunk: string): void {
+    this.recvBuf += chunk
+    while (true) {
+      const nl = this.recvBuf.indexOf("\n")
+      if (nl === -1) break
+      const line = this.recvBuf.slice(0, nl).trim()
+      this.recvBuf = this.recvBuf.slice(nl + 1)
+      if (!line) continue
+      try {
+        const parsed = JSON.parse(line) as DaemonEnvelope
+        this.dispatchEvent(parsed)
+      } catch {
+        // Ignore malformed frame
+      }
+    }
+  }
+
+  private dispatchEvent(ev: DaemonEnvelope): void {
+    this.onEvent?.(ev)
+    const remaining: Array<(ev: DaemonEnvelope) => boolean> = []
+    for (const waiter of this.waiters) {
+      const matched = waiter(ev)
+      if (!matched) remaining.push(waiter)
+    }
+    this.waiters = remaining
+  }
+
+  send(type: string, payload: Record<string, unknown> = {}): void {
+    if (!this.socket) {
+      throw new Error("Daemon socket not connected")
+    }
+    const line = JSON.stringify({ type, payload }) + "\n"
+    this.socket.write(line)
+  }
+
+  waitForEvent<T = Record<string, any>>(
+    predicate: (ev: DaemonEnvelope) => boolean,
+    timeoutMs = 5000,
+  ): Promise<DaemonEnvelope<T>> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        this.waiters = this.waiters.filter((w) => w !== handler)
+        rejectPromise(new Error(`Timed out waiting for daemon event after ${timeoutMs}ms`))
+      }, timeoutMs)
+
+      const handler = (ev: DaemonEnvelope): boolean => {
+        if (!predicate(ev)) return false
+        clearTimeout(timer)
+        resolvePromise(ev as DaemonEnvelope<T>)
+        return true
+      }
+      this.waiters.push(handler)
+    })
+  }
+
+  createSession(title: string, sessionId?: string): void {
+    this.send("session.create", sessionId ? { title, session_id: sessionId } : { title })
+  }
+
+  attachSession(sessionId = "latest"): void {
+    this.send("session.attach", { session_id: sessionId })
+  }
+
+  clearSession(sessionId?: string): void {
+    this.send("session.clear", sessionId ? { session_id: sessionId } : {})
+  }
+
+  listSessions(): void {
+    this.send("session.list", {})
+  }
+
+  submitPrompt(text: string): void {
+    this.send("prompt.submit", { text })
+  }
+
+  setMode(mode: PermissionMode): void {
+    this.send("mode.set", { mode })
+  }
+
+  resolveApproval(callId: string, decision: ApprovalDecision, feedback?: string): void {
+    this.send("approval.resolve", { call_id: callId, decision, feedback })
+  }
+
+  requestVars(): void {
+    this.send("vars.request", {})
+  }
+
+  listBgTasks(): void {
+    this.send("bg.list", {})
+  }
+
+  killBgTask(taskId: string): void {
+    this.send("bg.kill", { task_id: taskId })
+  }
+
+  runCompact(): void {
+    this.send("compact.run", {})
+  }
+
+  runRefine(): void {
+    this.send("refine.run", {})
+  }
+
+  applyRefine(target: string, content: string): void {
+    this.send("refine.apply", { target, content })
+  }
+
+  getConfig(): void {
+    this.send("config.get", {})
+  }
+
+  setConfig(cfg: { base_url?: string; api_key?: string; model?: string }): void {
+    this.send("config.set", cfg)
+  }
+
+  interruptStream(): void {
+    this.send("stream.interrupt", {})
+  }
+
+  close(): void {
+    this.disposed = true
+    this.setState("disconnected")
+    this.socket?.end()
+    this.socket = null
+  }
+}
+
+export { dirname }
