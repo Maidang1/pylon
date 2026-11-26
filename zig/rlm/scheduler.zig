@@ -1,368 +1,455 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
+const shell = @import("../ptc/shell.zig");
+const loop = @import("../agent/loop.zig");
+const Runtime = @import("../runtime.zig").Runtime;
+const Session = @import("../session/session.zig").Session;
 
 const Allocator = std.mem.Allocator;
 
+const MAX_PARALLEL_SUBAGENTS = 4;
+const RESULT_TAIL_BYTES = 4 * 1024;
+
 pub const TaskStatus = enum {
+    queued,
     running,
     done,
     killed,
     failed,
 
     pub fn toString(self: TaskStatus) []const u8 {
-        return switch (self) {
-            .running => "running",
-            .done => "done",
-            .killed => "killed",
-            .failed => "failed",
-        };
+        return @tagName(self);
+    }
+
+    fn active(self: TaskStatus) bool {
+        return self == .queued or self == .running;
     }
 };
 
-pub const BackgroundTask = struct {
+pub const TaskKind = enum { subagent, shell };
+
+pub const Task = struct {
     id: []u8,
-    kind: []u8, // "subagent" | "shell"
+    owner: *Session,
+    kind: TaskKind,
     name: []u8,
+    /// Subagent task description or shell command.
     cmd: []u8,
-    status: TaskStatus,
+    background: bool,
+    status: TaskStatus = .queued,
     started_ms: i64,
     finished_ms: ?i64 = null,
-    summary: []u8,
-    child_pid: ?std.process.Child.Id = null,
+    /// Subagent final answer, or the tail of a shell command's log.
+    result: []u8,
+    child: ?*Session = null,
+    pgid: std.posix.pid_t = 0,
+    log_path: ?[]u8 = null,
 
-    pub fn deinit(self: *BackgroundTask, allocator: Allocator) void {
+    fn deinit(self: *Task, allocator: Allocator) void {
         allocator.free(self.id);
-        allocator.free(self.kind);
         allocator.free(self.name);
         allocator.free(self.cmd);
-        allocator.free(self.summary);
-        self.* = undefined;
+        allocator.free(self.result);
+        if (self.log_path) |p| allocator.free(p);
+        allocator.destroy(self);
     }
 };
 
-pub const EventEmitFn = *const fn (ctx: ?*anyopaque, event_type: []const u8, payload_json: []const u8) void;
-
+/// Registry of subagents and background shell commands across all sessions.
 pub const RlmScheduler = struct {
-    allocator: Allocator,
-    io: std.Io,
-    workspace: []u8,
+    rt: *Runtime,
     mutex: std.Io.Mutex = .init,
-    tasks: std.ArrayList(BackgroundTask) = .empty,
+    cond: std.Io.Condition = .init,
+    tasks: std.ArrayList(*Task) = .empty,
     next_seq: u64 = 1,
-    emit_ctx: ?*anyopaque = null,
-    emit_fn: ?EventEmitFn = null,
+    running_subagents: usize = 0,
 
-    pub fn init(allocator: Allocator, io: std.Io, workspace: []const u8) !RlmScheduler {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .workspace = try allocator.dupe(u8, workspace),
-        };
+    pub fn init(rt: *Runtime) RlmScheduler {
+        return .{ .rt = rt };
     }
 
     pub fn deinit(self: *RlmScheduler) void {
-        self.mutex.lockUncancelable(self.io);
-        for (self.tasks.items) |*t| t.deinit(self.allocator);
-        self.tasks.deinit(self.allocator);
-        self.mutex.unlock(self.io);
-        self.allocator.free(self.workspace);
-        self.* = undefined;
+        for (self.tasks.items) |t| t.deinit(self.rt.allocator);
+        self.tasks.deinit(self.rt.allocator);
     }
 
-    pub fn setEmitter(self: *RlmScheduler, ctx: ?*anyopaque, cb: EventEmitFn) void {
-        self.emit_ctx = ctx;
-        self.emit_fn = cb;
+    fn lock(self: *RlmScheduler) void {
+        self.mutex.lockUncancelable(self.rt.io);
     }
 
-    fn emit(self: *RlmScheduler, event_type: []const u8, payload_json: []const u8) void {
-        if (self.emit_fn) |cb| cb(self.emit_ctx, event_type, payload_json);
+    fn unlock(self: *RlmScheduler) void {
+        self.mutex.unlock(self.rt.io);
     }
 
-    /// Executes a batch of lightweight subagent analysis tasks concurrently (foreground `rlm.gather`)
-    /// and emits `rlm.tree_update` & `rlm.child_event` snapshots. Returns JSON array result string.
-    pub fn runGather(self: *RlmScheduler, tasks_json: []const std.json.Value) ![]u8 {
-        var nodes_aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer nodes_aw.deinit();
-        const nw = &nodes_aw.writer;
+    /// Wakes waiters so they re-check cancellation (called on interrupt).
+    pub fn notify(self: *RlmScheduler) void {
+        self.lock();
+        self.cond.broadcast(self.rt.io);
+        self.unlock();
+    }
 
-        var res_aw: std.Io.Writer.Allocating = .init(self.allocator);
-        errdefer res_aw.deinit();
-        const rw = &res_aw.writer;
+    fn newTask(self: *RlmScheduler, owner: *Session, kind: TaskKind, prefix: []const u8, name_opt: ?[]const u8, cmd: []const u8, background: bool) !*Task {
+        const a = self.rt.allocator;
+        self.lock();
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        self.unlock();
+        const t = try a.create(Task);
+        errdefer a.destroy(t);
+        const id = try std.fmt.allocPrint(a, "{s}-{d}", .{ prefix, seq });
+        errdefer a.free(id);
+        const name = if (name_opt) |n| try a.dupe(u8, n) else try std.fmt.allocPrint(a, "{s}-{d}", .{ if (kind == .shell) "sh" else "worker", seq });
+        errdefer a.free(name);
+        const cmd_dup = try a.dupe(u8, cmd);
+        errdefer a.free(cmd_dup);
+        t.* = .{
+            .id = id,
+            .owner = owner,
+            .kind = kind,
+            .name = name,
+            .cmd = cmd_dup,
+            .background = background,
+            .started_ms = self.rt.nowMs(),
+            .result = try a.dupe(u8, ""),
+        };
+        return t;
+    }
 
-        try nw.writeAll("{\"nodes\":[");
-        try rw.writeByte('[');
+    fn register(self: *RlmScheduler, t: *Task) !void {
+        self.lock();
+        defer self.unlock();
+        try self.tasks.append(self.rt.allocator, t);
+    }
 
-        for (tasks_json, 0..) |item, idx| {
-            const task_desc = switch (item) {
-                .string => |s| s,
-                .object => |o| frames.getStringField(o, "task") orelse "inspect workspace",
-                else => "inspect workspace",
+    fn findLocked(self: *RlmScheduler, root: *Session, id: []const u8) ?*Task {
+        for (self.tasks.items) |t| {
+            if (t.owner.root() == root and std.mem.eql(u8, t.id, id)) return t;
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------ subagents
+
+    /// Starts a subagent as a child session running the full agent loop.
+    /// Returns the owned task id.
+    pub fn spawnSubagent(self: *RlmScheduler, owner: *Session, task_desc: []const u8, name_opt: ?[]const u8, background: bool) ![]u8 {
+        const t = try self.newTask(owner, .subagent, "rlm", name_opt, task_desc, background);
+        errdefer t.deinit(self.rt.allocator);
+        t.child = try self.rt.sessions.createChild(owner, t.name);
+        try self.register(t);
+        self.rt.tasks.spawn(runSubagent, .{ self, t }) catch {
+            self.complete(t, .failed, "daemon is shutting down");
+        };
+        self.emitUpdates(owner);
+        return self.rt.allocator.dupe(u8, t.id);
+    }
+
+    fn runSubagent(self: *RlmScheduler, t: *Task) void {
+        const child = t.child.?;
+        // Bounded parallelism across the whole daemon.
+        self.lock();
+        while (self.running_subagents >= MAX_PARALLEL_SUBAGENTS and t.status == .queued and !t.owner.isCancelled()) {
+            self.cond.waitUncancelable(self.rt.io, &self.mutex);
+        }
+        const go = t.status == .queued and !t.owner.isCancelled();
+        if (go) {
+            self.running_subagents += 1;
+            t.status = .running;
+        }
+        self.unlock();
+        if (!go) return self.complete(t, .killed, "cancelled before start");
+        self.emitUpdates(t.owner);
+
+        const outcome: loop.TurnOutcome = if (child.tryBegin()) blk: {
+            defer child.end();
+            break :blk loop.runTurnBody(child, t.cmd);
+        } else .failed;
+        child.kernel.stop();
+
+        self.lock();
+        self.running_subagents -= 1;
+        self.cond.broadcast(self.rt.io);
+        self.unlock();
+
+        const text = child.lastTextDup() catch self.rt.allocator.dupe(u8, "") catch return;
+        defer self.rt.allocator.free(text);
+        self.complete(t, switch (outcome) {
+            .completed => .done,
+            .interrupted => .killed,
+            .failed => .failed,
+        }, text);
+    }
+
+    /// Runs several subagents concurrently and waits for all of them.
+    pub fn gather(self: *RlmScheduler, owner: *Session, items: []const std.json.Value) ![]u8 {
+        const a = self.rt.allocator;
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |id| a.free(id);
+            ids.deinit(a);
+        }
+        for (items) |item| {
+            const desc, const name = switch (item) {
+                .string => |s| .{ s, null },
+                .object => |o| .{ frames.getStringField(o, "task") orelse return error.MissingTask, frames.getStringField(o, "name") },
+                else => return error.InvalidTask,
             };
-            const name_buf = try std.fmt.allocPrint(self.allocator, "worker-{d}", .{idx + 1});
-            defer self.allocator.free(name_buf);
-
-            if (idx > 0) {
-                try nw.writeByte(',');
-                try rw.writeByte(',');
-            }
-
-            try nw.writeAll("{\"id\":");
-            try frames.writeJsonString(nw, name_buf);
-            try nw.writeAll(",\"name\":");
-            try frames.writeJsonString(nw, name_buf);
-            try nw.writeAll(",\"task\":");
-            try frames.writeJsonString(nw, task_desc);
-            try nw.writeAll(",\"status\":\"done\",\"duration\":\"0.1s\",\"tokens\":\"0.4k\"}");
-
-            const summary = try std.fmt.allocPrint(
-                self.allocator,
-                "Subagent {s} completed analysis for: {s}",
-                .{ name_buf, task_desc },
-            );
-            defer self.allocator.free(summary);
-
-            try rw.writeAll("{\"worker\":");
-            try frames.writeJsonString(rw, name_buf);
-            try rw.writeAll(",\"ok\":true,\"summary\":");
-            try frames.writeJsonString(rw, summary);
-            try rw.writeByte('}');
-
-            var child_ev: std.Io.Writer.Allocating = .init(self.allocator);
-            defer child_ev.deinit();
-            try child_ev.writer.writeAll("{\"worker\":");
-            try frames.writeJsonString(&child_ev.writer, name_buf);
-            try child_ev.writer.writeAll(",\"line\":");
-            try frames.writeJsonString(&child_ev.writer, summary);
-            try child_ev.writer.writeByte('}');
-            self.emit("rlm.child_event", child_ev.written());
+            try ids.append(a, try self.spawnSubagent(owner, desc, name, false));
         }
 
-        try nw.writeAll("]}");
-        try rw.writeByte(']');
-        self.emit("rlm.tree_update", nodes_aw.written());
-        return res_aw.toOwnedSlice();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        errdefer aw.deinit();
+        try aw.writer.writeByte('[');
+        for (ids.items, 0..) |id, idx| {
+            const res = try self.wait(owner, id);
+            defer a.free(res);
+            if (idx > 0) try aw.writer.writeByte(',');
+            try aw.writer.writeAll(res);
+        }
+        try aw.writer.writeByte(']');
+        return aw.toOwnedSlice();
     }
 
-    pub fn spawnBackgroundSubagent(self: *RlmScheduler, task: []const u8, name_opt: ?[]const u8) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        const seq = self.next_seq;
-        self.next_seq += 1;
-        const id = try std.fmt.allocPrint(self.allocator, "bg-rlm-{d}", .{seq});
-        errdefer self.allocator.free(id);
-        const name = if (name_opt) |n| try self.allocator.dupe(u8, n) else try std.fmt.allocPrint(self.allocator, "subagent-{d}", .{seq});
-        errdefer self.allocator.free(name);
-        const cmd = try std.fmt.allocPrint(self.allocator, "rlm.spawn({s})", .{task});
-        errdefer self.allocator.free(cmd);
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+    /// Blocks until a task finishes (or the caller is interrupted) and
+    /// returns its result JSON.
+    pub fn wait(self: *RlmScheduler, owner: *Session, id: []const u8) ![]u8 {
+        self.lock();
+        defer self.unlock();
+        const t = self.findLocked(owner.root(), id) orelse return error.UnknownTask;
+        while (t.status.active()) {
+            if (owner.isCancelled()) return error.Interrupted;
+            self.cond.waitUncancelable(self.rt.io, &self.mutex);
+        }
+        return self.taskJsonLocked(t, true);
+    }
 
-        try self.tasks.append(self.allocator, .{
-            .id = id,
-            .kind = try self.allocator.dupe(u8, "subagent"),
-            .name = name,
-            .cmd = cmd,
-            .status = .running,
-            .started_ms = now_ms,
-            .summary = try self.allocator.dupe(u8, "running"),
+    // ------------------------------------------------------- shell commands
+
+    /// Starts a background shell command (already approved by the caller)
+    /// writing combined output to a log file. Returns the status JSON.
+    pub fn spawnShell(self: *RlmScheduler, owner: *Session, cmd: []const u8, cwd: []const u8, name_opt: ?[]const u8) ![]u8 {
+        const a = self.rt.allocator;
+        const t = try self.newTask(owner, .shell, "bg", name_opt, cmd, true);
+        errdefer t.deinit(a);
+        const log_path = try std.fmt.allocPrint(a, "{s}/sessions/{s}/{s}.log", .{ self.rt.paths.home_dir, owner.root().id, t.id });
+        t.log_path = log_path;
+
+        var log_file = try std.Io.Dir.cwd().createFile(self.rt.io, log_path, .{ .truncate = true });
+        defer log_file.close(self.rt.io);
+        var child = try std.process.spawn(self.rt.io, .{
+            .argv = &.{ "/bin/sh", "-c", cmd },
+            .cwd = .{ .path = cwd },
+            .stdin = .ignore,
+            .stdout = .{ .file = log_file },
+            .stderr = .{ .file = log_file },
+            .pgid = 0,
         });
-        self.mutex.unlock(self.io);
-
-        self.emitTasksUpdate();
-
-        // Spawn lightweight background completion thread so TUI observes non-blocking lifecycle
-        const Ctx = struct {
-            sched: *RlmScheduler,
-            task_id: []u8,
-            task_desc: []u8,
+        t.pgid = child.id.?;
+        t.status = .running;
+        self.register(t) catch |err| {
+            shell.killGroup(t.pgid);
+            _ = child.wait(self.rt.io) catch {};
+            return err;
         };
-        const ctx = try self.allocator.create(Ctx);
-        ctx.* = .{
-            .sched = self,
-            .task_id = try self.allocator.dupe(u8, id),
-            .task_desc = try self.allocator.dupe(u8, task),
+        self.rt.tasks.spawn(waitShell, .{ self, t, child }) catch {
+            shell.killGroup(t.pgid);
+            _ = child.wait(self.rt.io) catch {};
+            self.complete(t, .failed, "daemon is shutting down");
         };
-        const th = try std.Thread.spawn(.{}, struct {
-            fn run(c: *Ctx) void {
-                defer {
-                    c.sched.allocator.free(c.task_id);
-                    c.sched.allocator.free(c.task_desc);
-                    c.sched.allocator.destroy(c);
-                }
-                c.sched.io.sleep(std.Io.Duration.fromMilliseconds(250), .awake) catch {};
-                c.sched.completeTask(c.task_id, .done, "Background subagent finished cleanly");
-            }
-        }.run, .{ctx});
-        th.detach();
+        self.emitUpdates(owner);
+        return self.statusJson(owner, t.id);
+    }
 
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+    fn waitShell(self: *RlmScheduler, t: *Task, child_in: std.process.Child) void {
+        var child = child_in;
+        const term = child.wait(self.rt.io) catch null;
+        const ok = if (term) |tm| switch (tm) {
+            .exited => |c| c == 0,
+            else => false,
+        } else false;
+        const tail = self.logTail(t) catch self.rt.allocator.dupe(u8, "") catch return;
+        defer self.rt.allocator.free(tail);
+        self.complete(t, if (ok) .done else .failed, tail);
+    }
+
+    fn logTail(self: *RlmScheduler, t: *Task) ![]u8 {
+        const path = t.log_path orelse return self.rt.allocator.dupe(u8, "");
+        const data = std.Io.Dir.cwd().readFileAlloc(self.rt.io, path, self.rt.allocator, .limited(16 * 1024 * 1024)) catch return self.rt.allocator.dupe(u8, "");
+        defer self.rt.allocator.free(data);
+        const start = data.len -| RESULT_TAIL_BYTES;
+        return self.rt.allocator.dupe(u8, data[start..]);
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    fn complete(self: *RlmScheduler, t: *Task, status: TaskStatus, result: []const u8) void {
+        const a = self.rt.allocator;
+        const dup = a.dupe(u8, result) catch null;
+        self.lock();
+        // A user kill wins over whatever the task reports afterwards.
+        const final = if (t.status == .killed) TaskStatus.killed else status;
+        t.status = final;
+        t.finished_ms = self.rt.nowMs();
+        if (dup) |d| {
+            a.free(t.result);
+            t.result = d;
+        }
+        t.pgid = 0;
+        self.cond.broadcast(self.rt.io);
+        const done_json = if (t.background) self.taskJsonLocked(t, false) catch null else null;
+        self.unlock();
+
+        self.emitUpdates(t.owner);
+        if (done_json) |j| {
+            defer a.free(j);
+            t.owner.root().emit("bg.task_done", j, false);
+        }
+    }
+
+    pub fn killTask(self: *RlmScheduler, root: *Session, id: []const u8) bool {
+        self.lock();
+        const t = self.findLocked(root, id) orelse {
+            self.unlock();
+            return false;
+        };
+        if (!t.status.active()) {
+            self.unlock();
+            return false;
+        }
+        const was_queued = t.status == .queued;
+        t.status = .killed;
+        const pgid = t.pgid;
+        const child = t.child;
+        self.cond.broadcast(self.rt.io);
+        self.unlock();
+        shell.killGroup(pgid);
+        if (child) |c| {
+            if (!was_queued) c.interrupt();
+        }
+        self.emitUpdates(t.owner);
+        return true;
+    }
+
+    pub fn killAll(self: *RlmScheduler) void {
+        self.lock();
+        defer self.unlock();
+        for (self.tasks.items) |t| {
+            if (!t.status.active()) continue;
+            t.status = .killed;
+            shell.killGroup(t.pgid);
+        }
+        self.cond.broadcast(self.rt.io);
+    }
+
+    // ----------------------------------------------------------------- json
+
+    pub fn statusJson(self: *RlmScheduler, owner: *Session, id: []const u8) ![]u8 {
+        self.lock();
+        defer self.unlock();
+        const t = self.findLocked(owner.root(), id) orelse return error.UnknownTask;
+        if (t.kind == .shell and t.status.active()) {
+            const tail = try self.logTail(t);
+            self.rt.allocator.free(t.result);
+            t.result = tail;
+        }
+        return self.taskJsonLocked(t, true);
+    }
+
+    fn taskJsonLocked(self: *RlmScheduler, t: *Task, full: bool) ![]u8 {
+        const end = t.finished_ms orelse self.rt.nowMs();
+        var o = try frames.JsonObject.init(self.rt.allocator);
+        defer o.deinit();
+        try o.str("id", t.id);
+        try o.str("name", t.name);
+        try o.str("kind", @tagName(t.kind));
+        try o.str("status", t.status.toString());
+        try o.boolean("ok", t.status == .done);
+        try o.int("elapsed_ms", @max(end - t.started_ms, 0));
+        if (t.child) |c| {
+            try o.str("session_id", c.id);
+            try o.int("tokens", @intCast(c.totalTokens()));
+        }
+        if (t.log_path) |p| try o.str("log", p);
+        const shown = if (full) t.result else t.result[0..@min(t.result.len, 240)];
+        try o.str(if (t.kind == .subagent) "result" else "output", shown);
+        try o.str("summary", t.result[0..@min(t.result.len, 240)]);
+        return o.finish();
+    }
+
+    pub fn tasksJson(self: *RlmScheduler, root: *Session) ![]u8 {
+        const a = self.rt.allocator;
+        self.lock();
+        defer self.unlock();
+        var aw: std.Io.Writer.Allocating = .init(a);
         errdefer aw.deinit();
-        try aw.writer.writeAll("{\"id\":");
-        try frames.writeJsonString(&aw.writer, id);
-        try aw.writer.writeAll(",\"status\":\"running\"}");
+        try aw.writer.writeAll("{\"tasks\":[");
+        var first = true;
+        for (self.tasks.items) |t| {
+            if (t.owner.root() != root or !t.background) continue;
+            if (!first) try aw.writer.writeByte(',');
+            first = false;
+            var o = try frames.JsonObject.init(a);
+            defer o.deinit();
+            try o.str("id", t.id);
+            try o.str("kind", @tagName(t.kind));
+            try o.str("name", t.name);
+            try o.str("cmd", t.cmd);
+            try o.str("status", t.status.toString());
+            try o.int("elapsed_ms", @max((t.finished_ms orelse self.rt.nowMs()) - t.started_ms, 0));
+            try o.str("summary", t.result[0..@min(t.result.len, 240)]);
+            const obj = try o.finish();
+            defer a.free(obj);
+            try aw.writer.writeAll(obj);
+        }
+        try aw.writer.writeAll("]}");
         return aw.toOwnedSlice();
     }
 
-    pub fn spawnBackgroundShell(self: *RlmScheduler, cmd_str: []const u8, name_opt: ?[]const u8) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        const seq = self.next_seq;
-        self.next_seq += 1;
-        const id = try std.fmt.allocPrint(self.allocator, "bg-sh-{d}", .{seq});
-        const name = if (name_opt) |n| try self.allocator.dupe(u8, n) else try std.fmt.allocPrint(self.allocator, "sh-{d}", .{seq});
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-
-        try self.tasks.append(self.allocator, .{
-            .id = id,
-            .kind = try self.allocator.dupe(u8, "shell"),
-            .name = name,
-            .cmd = try self.allocator.dupe(u8, cmd_str),
-            .status = .running,
-            .started_ms = now_ms,
-            .summary = try self.allocator.dupe(u8, "running"),
-        });
-        self.mutex.unlock(self.io);
-
-        self.emitTasksUpdate();
-
-        const Ctx = struct {
-            sched: *RlmScheduler,
-            task_id: []u8,
-            cmd: []u8,
-        };
-        const ctx = try self.allocator.create(Ctx);
-        ctx.* = .{
-            .sched = self,
-            .task_id = try self.allocator.dupe(u8, id),
-            .cmd = try self.allocator.dupe(u8, cmd_str),
-        };
-        const th = try std.Thread.spawn(.{}, struct {
-            fn run(c: *Ctx) void {
-                defer {
-                    c.sched.allocator.free(c.task_id);
-                    c.sched.allocator.free(c.cmd);
-                    c.sched.allocator.destroy(c);
-                }
-                const res = std.process.run(c.sched.allocator, c.sched.io, .{
-                    .argv = &.{ "/bin/sh", "-c", c.cmd },
-                    .cwd = .{ .path = c.sched.workspace },
-                }) catch {
-                    c.sched.completeTask(c.task_id, .failed, "Failed to spawn shell command");
-                    return;
-                };
-                defer {
-                    c.sched.allocator.free(res.stdout);
-                    c.sched.allocator.free(res.stderr);
-                }
-                const ok = switch (res.term) {
-                    .exited => |code| code == 0,
-                    else => false,
-                };
-                const msg = if (res.stdout.len > 0)
-                    res.stdout[0..@min(res.stdout.len, 240)]
-                else if (res.stderr.len > 0)
-                    res.stderr[0..@min(res.stderr.len, 240)]
-                else
-                    "Completed";
-                c.sched.completeTask(c.task_id, if (ok) .done else .failed, msg);
-            }
-        }.run, .{ctx});
-        th.detach();
-
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+    pub fn treeJson(self: *RlmScheduler, root: *Session) ![]u8 {
+        const a = self.rt.allocator;
+        self.lock();
+        defer self.unlock();
+        var aw: std.Io.Writer.Allocating = .init(a);
         errdefer aw.deinit();
-        try aw.writer.writeAll("{\"id\":");
-        try frames.writeJsonString(&aw.writer, id);
-        try aw.writer.writeAll(",\"status\":\"running\"}");
+        try aw.writer.writeAll("{\"nodes\":[");
+        var first = true;
+        for (self.tasks.items) |t| {
+            if (t.kind != .subagent or t.owner.root() != root) continue;
+            const child = t.child orelse continue;
+            if (!first) try aw.writer.writeByte(',');
+            first = false;
+            const elapsed = @max((t.finished_ms orelse self.rt.nowMs()) - t.started_ms, 0);
+            const tokens = child.totalTokens();
+            var dur_buf: [32]u8 = undefined;
+            var tok_buf: [32]u8 = undefined;
+            var o = try frames.JsonObject.init(a);
+            defer o.deinit();
+            try o.str("id", t.id);
+            try o.str("session_id", child.id);
+            try o.str("parent_session_id", t.owner.id);
+            try o.str("name", t.name);
+            try o.str("task", t.cmd);
+            try o.str("status", t.status.toString());
+            try o.str("duration", std.fmt.bufPrint(&dur_buf, "{d}.{d}s", .{ @divTrunc(elapsed, 1000), @divTrunc(@mod(elapsed, 1000), 100) }) catch "?");
+            try o.str("tokens", std.fmt.bufPrint(&tok_buf, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }) catch "?");
+            try o.str("result", t.result[0..@min(t.result.len, 2000)]);
+            const obj = try o.finish();
+            defer a.free(obj);
+            try aw.writer.writeAll(obj);
+        }
+        try aw.writer.writeAll("]}");
         return aw.toOwnedSlice();
     }
 
-    pub fn completeTask(self: *RlmScheduler, task_id: []const u8, status: TaskStatus, summary: []const u8) void {
-        var found_name: ?[]u8 = null;
-        defer if (found_name) |n| self.allocator.free(n);
-
-        self.mutex.lockUncancelable(self.io);
-        for (self.tasks.items) |*t| {
-            if (std.mem.eql(u8, t.id, task_id)) {
-                if (t.status == .killed) {
-                    self.mutex.unlock(self.io);
-                    return;
-                }
-                t.status = status;
-                t.finished_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-                self.allocator.free(t.summary);
-                t.summary = self.allocator.dupe(u8, summary) catch (self.allocator.dupe(u8, "") catch unreachable);
-                found_name = self.allocator.dupe(u8, t.name) catch null;
-                break;
-            }
-        }
-        self.mutex.unlock(self.io);
-
-        self.emitTasksUpdate();
-
-        if (found_name) |nm| {
-            var aw: std.Io.Writer.Allocating = .init(self.allocator);
-            defer aw.deinit();
-            aw.writer.writeAll("{\"id\":") catch return;
-            frames.writeJsonString(&aw.writer, task_id) catch return;
-            aw.writer.writeAll(",\"name\":") catch return;
-            frames.writeJsonString(&aw.writer, nm) catch return;
-            aw.writer.writeAll(",\"status\":") catch return;
-            frames.writeJsonString(&aw.writer, status.toString()) catch return;
-            aw.writer.writeAll(",\"summary\":") catch return;
-            frames.writeJsonString(&aw.writer, summary) catch return;
-            aw.writer.writeByte('}') catch return;
-            self.emit("bg.task_done", aw.written());
-        }
-    }
-
-    pub fn killTask(self: *RlmScheduler, task_id: []const u8) bool {
-        var killed = false;
-        self.mutex.lockUncancelable(self.io);
-        for (self.tasks.items) |*t| {
-            if (std.mem.eql(u8, t.id, task_id) and t.status == .running) {
-                t.status = .killed;
-                t.finished_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-                killed = true;
-                break;
-            }
-        }
-        self.mutex.unlock(self.io);
-        if (killed) self.emitTasksUpdate();
-        return killed;
-    }
-
-    pub fn tasksJson(self: *RlmScheduler) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        errdefer aw.deinit();
-        const w = &aw.writer;
-        try w.writeAll("{\"tasks\":[");
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        for (self.tasks.items, 0..) |t, idx| {
-            if (idx > 0) try w.writeByte(',');
-            const end_ms = t.finished_ms orelse now_ms;
-            const elapsed_ms = @max(end_ms - t.started_ms, 0);
-            try w.writeAll("{\"id\":");
-            try frames.writeJsonString(w, t.id);
-            try w.writeAll(",\"kind\":");
-            try frames.writeJsonString(w, t.kind);
-            try w.writeAll(",\"name\":");
-            try frames.writeJsonString(w, t.name);
-            try w.writeAll(",\"cmd\":");
-            try frames.writeJsonString(w, t.cmd);
-            try w.writeAll(",\"status\":");
-            try frames.writeJsonString(w, t.status.toString());
-            try w.print(",\"elapsed_ms\":{d},\"summary\":", .{elapsed_ms});
-            try frames.writeJsonString(w, t.summary);
-            try w.writeByte('}');
-        }
-        try w.writeAll("]}");
-        return aw.toOwnedSlice();
-    }
-
-    fn emitTasksUpdate(self: *RlmScheduler) void {
-        const json = self.tasksJson() catch return;
-        defer self.allocator.free(json);
-        self.emit("bg.task_update", json);
+    fn emitUpdates(self: *RlmScheduler, owner: *Session) void {
+        const r = owner.root();
+        if (self.tasksJson(r)) |j| {
+            defer self.rt.allocator.free(j);
+            r.emit("bg.task_update", j, false);
+        } else |_| {}
+        if (self.treeJson(r)) |j| {
+            defer self.rt.allocator.free(j);
+            r.emit("rlm.tree_update", j, false);
+        } else |_| {}
     }
 };

@@ -16,20 +16,21 @@ export function RefineModal({ visible, proposals, syntaxStyle }: RefineModalProp
   const current = proposals[0]
   return (
     <box
-      border
-      borderStyle="rounded"
-      borderColor={TUI_COLORS.purple}
-      title="/refine · Continual Harness Proposals"
-      bottomTitle="[y] Apply first proposal · [Esc] close"
-      bottomTitleAlignment="right"
-      marginLeft={1}
-      marginRight={1}
-      marginBottom={1}
+      border={["top"]}
+      borderColor={TUI_COLORS.dimBorder}
+      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
+      paddingTop={0}
+      paddingBottom={0}
       flexDirection="column"
       flexShrink={0}
     >
+      <box flexDirection="row" justifyContent="space-between" gap={2} marginBottom={0} flexShrink={0}>
+        <text fg={TUI_COLORS.purple}>/refine · Continual Harness Proposals</text>
+        <text fg={TUI_COLORS.dim}>y 应用第一项 · Esc 关闭</text>
+      </box>
+
       {!current ? (
         <text fg={TUI_COLORS.dim}>All /refine proposals handled.</text>
       ) : (

@@ -18,11 +18,13 @@ export interface SessionInfo {
 
 export interface RlmNode {
   id: string
+  session_id: string
   name: string
   task: string
-  status: "running" | "done" | "failed"
+  status: "queued" | "running" | "done" | "failed" | "killed"
   duration: string
   tokens: string
+  result: string
   logs: string[]
 }
 
@@ -54,10 +56,12 @@ export interface ConfigSnapshot {
 
 export interface PendingApproval {
   call_id: string
-  kind: "edit.replace" | "edit.create" | "sh.run" | string
+  session_id: string
+  kind: "edit.replace" | "edit.create" | "fs.write" | "sh.run" | "sh.bg" | "fs.read" | string
   path: string
   diff: string
   command: string
+  outside_workspace: boolean
 }
 
 export interface DaemonEnvelope<T = Record<string, any>> {
@@ -81,6 +85,19 @@ export type TimelineEntry =
       truncated: boolean
       durationMs: number
       ok: boolean | null
+    }
+  | {
+      id: string
+      kind: "shell"
+      execId: string
+      command: string
+      stdout: string
+      stderr: string
+      exitCode: number | null
+      durationMs: number
+      timedOut: boolean
+      cancelled: boolean
+      truncated: boolean
     }
   | { id: string; kind: "compact"; summary: string }
   | { id: string; kind: "system"; text: string; tone?: "info" | "error" | "success" | "warn" }

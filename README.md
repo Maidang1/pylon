@@ -14,6 +14,17 @@ To run:
 bun dev
 ```
 
+To build the daemon (Zig 0.16) and run all tests:
+
+```bash
+bun run build:zig
+bun run test:zig   # Zig unit tests
+bun run test:py    # Python kernel tests
+bun test           # end-to-end (mock Responses API) + UI tests
+```
+
+Architecture: see [docs/DESIGN.md](docs/DESIGN.md).
+
 To typecheck:
 
 ```bash

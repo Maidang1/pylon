@@ -1,239 +1,505 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { DaemonClient } from "../src/client/daemon-client"
+import type { DaemonEnvelope } from "../src/client/protocol"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const PYLOND_BIN = resolve(REPO_ROOT, "zig/zig-out/bin/pylond")
 const PYTHON_SCRIPT = resolve(REPO_ROOT, "python/ptc_worker/runtime.py")
+const T = 30_000
 
-describe("pylon daemon + Python PTC + Host SDK E2E", () => {
+// ---------------------------------------------------------------------------
+// Scripted mock of the OpenAI Responses streaming API.
+// ---------------------------------------------------------------------------
+
+type Item = Record<string, any>
+const requests: Array<{ instructions: string; input: Item[]; tools: boolean }> = []
+let callSeq = 0
+
+function sse(events: unknown[], delayMs = 0): Response {
+  const enc = new TextEncoder()
+  const stream = new ReadableStream({
+    async start(ctrl) {
+      try {
+        for (const ev of events) {
+          ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`))
+          if (delayMs) await Bun.sleep(delayMs)
+        }
+        ctrl.close()
+      } catch {
+        // Client went away (interrupt).
+      }
+    },
+  })
+  return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+}
+
+const completed = { type: "response.completed", response: { usage: { input_tokens: 11, output_tokens: 7 } } }
+
+function textEvents(text: string): unknown[] {
+  const parts = text.match(/.{1,16}/gs) ?? [""]
+  return [...parts.map((delta) => ({ type: "response.output_text.delta", delta })), completed]
+}
+
+function callEvents(codes: string[]): unknown[] {
+  const events: unknown[] = []
+  for (const code of codes) {
+    const callId = `call_${++callSeq}`
+    const item = { type: "function_call", id: `fc_${callSeq}`, call_id: callId, name: "python_repl", arguments: "" }
+    const args = JSON.stringify({ code })
+    events.push({ type: "response.output_item.added", item })
+    events.push({ type: "response.function_call_arguments.delta", item_id: item.id, delta: args.slice(0, 5) })
+    events.push({ type: "response.function_call_arguments.delta", item_id: item.id, delta: args.slice(5) })
+    events.push({ type: "response.output_item.done", item: { ...item, arguments: args } })
+  }
+  events.push(completed)
+  return events
+}
+
+function respond(body: any): Response {
+  const input: Item[] = body.input ?? []
+  requests.push({ instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
+  const last = input[input.length - 1] ?? {}
+  if (!Array.isArray(body.tools)) {
+    if (String(body.instructions).includes("compress")) return sse(textEvents(`SUMMARY of ${input.length - 1} items`))
+    return sse(
+      textEvents(
+        JSON.stringify({
+          proposals: [{ kind: "skill", name: "e2e-skill", reason: "seen in e2e", content: "# E2E Skill\nAlways run the tests.\n" }],
+        }),
+      ),
+    )
+  }
+  if (last.type === "function_call_output") {
+    const outputs = input.filter((i) => i.type === "function_call_output").slice(-2)
+    return sse(textEvents(`DONE: ${outputs.map((o) => String(o.output).replace(/\n/g, " | ")).join(" || ")}`))
+  }
+  const content = String(last.content ?? "")
+  if (content.startsWith("RUN:")) return sse(callEvents([content.slice(4).trim()]))
+  if (content.startsWith("PAR:")) return sse(callEvents(["par_a = 1\nprint('A')", "par_b = 2\nprint('B')"]))
+  if (content === "SLOW") return sse(Array.from({ length: 100 }, () => ({ type: "response.output_text.delta", delta: "." })), 100)
+  if (content.startsWith("SUBTASK:")) return sse(textEvents(`child-result: ${content}`))
+  return sse(textEvents(`echo: ${content} | history=${input.length}`))
+}
+
+// ---------------------------------------------------------------------------
+
+describe("pylond agent daemon E2E", () => {
   let tmpRoot = ""
   let homeDir = ""
   let workspaceDir = ""
   let sockPath = ""
   let daemonProc: ReturnType<typeof Bun.spawn> | null = null
+  let mock: ReturnType<typeof Bun.serve> | null = null
+
+  function newClient(onEvent?: (ev: DaemonEnvelope) => void): DaemonClient {
+    return new DaemonClient({ socketPath: sockPath, homeDir, workspace: workspaceDir, autoSpawn: false, onEvent })
+  }
+
+  async function freshSession(id: string, onEvent?: (ev: DaemonEnvelope) => void): Promise<DaemonClient> {
+    const c = newClient(onEvent)
+    await c.connect()
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === id)
+    c.createSession(`E2E ${id}`, id)
+    await snap
+    return c
+  }
+
+  async function execOnce(c: DaemonClient, code: string): Promise<DaemonEnvelope> {
+    const done = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!${code}`)
+    return done
+  }
+
+  async function waitIdle(c: DaemonClient): Promise<void> {
+    await c.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+  }
 
   beforeAll(async () => {
+    mock = Bun.serve({ port: 0, fetch: async (req) => respond(await req.json()) })
     tmpRoot = mkdtempSync(join(tmpdir(), "pylon-e2e-"))
     homeDir = join(tmpRoot, "home")
     workspaceDir = join(tmpRoot, "workspace")
     sockPath = join(tmpRoot, "pylond.sock")
     mkdirSync(homeDir, { recursive: true })
     mkdirSync(workspaceDir, { recursive: true })
-    writeFileSync(join(workspaceDir, "sample.txt"), "hello world\nsecond line\n", "utf8")
+    writeFileSync(join(workspaceDir, "sample.txt"), "l1\nl2\nl3\nhello world\nl5\n", "utf8")
+    writeFileSync(join(workspaceDir, "AGENTS.md"), "Use tabs. E2E-AGENTS-MARKER\n", "utf8")
 
     daemonProc = Bun.spawn(
-      [
-        PYLOND_BIN,
-        "--socket",
-        sockPath,
-        "--home",
-        homeDir,
-        "--workspace",
-        workspaceDir,
-        "--python-script",
-        PYTHON_SCRIPT,
-      ],
-      {
-        cwd: REPO_ROOT,
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "pipe",
-      },
+      [PYLOND_BIN, "--socket", sockPath, "--home", homeDir, "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
+      { cwd: REPO_ROOT, stdin: "ignore", stdout: "ignore", stderr: "inherit" },
     )
-
-    // Wait briefly until Unix socket accepts connection
-    const probe = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-    })
+    const probe = newClient()
     await probe.connect()
+    const cfg = probe.waitForEvent((e) => e.type === "config.snapshot")
+    probe.setConfig({ base_url: `http://127.0.0.1:${mock.port}/v1`, api_key: "sk-test-1234567890abcd", model: "mock-model" })
+    await cfg
     probe.close()
   })
 
-  afterAll(() => {
+  afterAll(async () => {
     daemonProc?.kill()
+    await daemonProc?.exited
+    mock?.stop(true)
     if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true })
   })
 
-  test("1. persistent Python PTC variables across turns and /vars inspection", async () => {
-    const client = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-    })
-    await client.connect()
+  test("persistent Python variables, REPL echo and /vars", async () => {
+    const c = await freshSession("sess-vars")
+    expect((await execOnce(c, "counter = 41\ndata = [1, 2, 3]")).payload.ok).toBe(true)
+    const r = await execOnce(c, "counter += 1\ncounter + sum(data)")
+    expect(r.payload.ok).toBe(true)
+    expect(r.payload.stdout).toBe("48\n")
 
-    const snapP = client.waitForEvent((e) => e.type === "session.snapshot")
-    client.createSession("E2E PTC Session", "sess-e2e-1")
-    const snap = await snapP
-    expect(snap.payload.session_id).toBe("sess-e2e-1")
+    const varsP = c.waitForEvent((e) => e.type === "vars.snapshot")
+    c.requestVars()
+    const names = ((await varsP).payload.vars as Array<{ name: string }>).map((v) => v.name)
+    expect(names).toEqual(expect.arrayContaining(["counter", "data"]))
+    c.close()
+  }, T)
 
-    const exec1P = client.waitForEvent((e) => e.type === "ptc.exec_end")
-    client.submitPrompt("!counter = 41\ndata = [1, 2, 3]")
-    const exec1 = await exec1P
-    expect(exec1.payload.ok).toBe(true)
+  test("agent loop feeds tool output back to the model and keeps multi-turn history", async () => {
+    const c = await freshSession("sess-loop")
+    const before = requests.length
+    const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("RUN: x = 6 * 7\nprint('x is', x)")
+    expect(String((await answer).payload.text)).toContain("x is 42")
+    await waitIdle(c)
 
-    const exec2P = client.waitForEvent((e) => e.type === "ptc.exec_end")
-    client.submitPrompt("!counter += 1\nprint('SUM:', counter + sum(data))")
-    const exec2 = await exec2P
-    expect(exec2.payload.ok).toBe(true)
+    // Second request carried the call and its output, paired by call_id.
+    const second = requests[before + 1]!
+    const call = second.input.find((i) => i.type === "function_call")!
+    const output = second.input.find((i) => i.type === "function_call_output")!
+    expect(output.call_id).toBe(call.call_id)
+    expect(second.instructions).toContain("E2E-AGENTS-MARKER")
 
-    const varsP = client.waitForEvent((e) => e.type === "vars.snapshot")
-    client.requestVars()
-    const varsEv = await varsP
-    const varNames = (varsEv.payload.vars as Array<{ name: string }>).map((v) => v.name)
-    expect(varNames).toContain("counter")
-    expect(varNames).toContain("data")
+    const echo = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("remember?")
+    // user, call, output, assistant, user → the model sees the whole conversation.
+    expect(String((await echo).payload.text)).toContain("history=5")
+    await waitIdle(c)
+    c.close()
+  }, T)
 
-    client.close()
-  })
+  test("parallel function calls are executed separately", async () => {
+    const c = await freshSession("sess-par")
+    const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("PAR:")
+    const text = String((await answer).payload.text)
+    expect(text).toContain("A")
+    expect(text).toContain("B")
+    await waitIdle(c)
+    const r = await execOnce(c, "par_a + par_b")
+    expect(r.payload.stdout).toBe("3\n")
+    c.close()
+  }, T)
 
-  test("2. host-bridged edit.replace triggers approval.request and writes on allow", async () => {
-    const client = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-    })
-    await client.connect()
-    client.attachSession("sess-e2e-1")
-    await client.waitForEvent((e) => e.type === "session.snapshot")
+  test("interrupt aborts a streaming model response", async () => {
+    const c = await freshSession("sess-int")
+    const firstDelta = c.waitForEvent((e) => e.type === "llm.text_delta", 10_000)
+    const notice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("Interrupted"), 5_000)
+    const started = Date.now()
+    c.submitPrompt("SLOW")
+    await firstDelta
+    c.interruptStream()
+    await notice
+    await waitIdle(c)
+    expect(Date.now() - started).toBeLessThan(5_000)
+    c.close()
+  }, T)
 
-    const approvalP = client.waitForEvent((e) => e.type === "approval.request")
-    const doneP = client.waitForEvent((e) => e.type === "ptc.exec_end")
-
-    client.submitPrompt(`!res = edit.replace("sample.txt", "hello world", "hello pylon")\nprint(res)`)
-
+  test("edit approval shows a real diff, rejection feedback reaches Python", async () => {
+    const c = await freshSession("sess-edit")
+    const approvalP = c.waitForEvent((e) => e.type === "approval.request")
+    const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!edit.replace("sample.txt", "hello world", "hello pylon")`)
     const req = await approvalP
     expect(req.payload.kind).toBe("edit.replace")
-    expect(req.payload.path).toBe("sample.txt")
-    expect(String(req.payload.diff)).toContain("-hello world")
-    expect(String(req.payload.diff)).toContain("+hello pylon")
+    expect(String(req.payload.diff)).toContain("@@ -1,5 +1,5 @@\n l1\n l2\n l3\n-hello world\n+hello pylon\n l5")
+    c.resolveApproval(String(req.payload.call_id), "allow")
+    expect((await doneP).payload.ok).toBe(true)
+    expect(readFileSync(join(workspaceDir, "sample.txt"), "utf8")).toContain("hello pylon")
 
-    client.resolveApproval(String(req.payload.call_id), "allow")
-    const done = await doneP
-    expect(done.payload.ok).toBe(true)
+    const ambiguous = await execOnce(c, `edit.replace("sample.txt", "l", "L")`)
+    expect(String(ambiguous.payload.error)).toContain("matches")
 
-    const updated = readFileSync(join(workspaceDir, "sample.txt"), "utf8")
-    expect(updated).toContain("hello pylon")
-
-    client.close()
-  })
-
-  test("3. reconnect replays persisted events.jsonl and /refine applies skills", async () => {
-    const client = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-    })
-    await client.connect()
-
-    const replayed: string[] = []
-    const orig = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-      onEvent: (ev) => replayed.push(ev.type),
-    })
-    await orig.connect()
-    const snapP = orig.waitForEvent((e) => e.type === "session.snapshot")
-    orig.attachSession("sess-e2e-1")
-    await snapP
-    expect(replayed).toContain("user.message")
-    expect(replayed).toContain("ptc.exec_end")
-
-    const refineP = orig.waitForEvent((e) => e.type === "harness.refine_proposal")
-    orig.runRefine()
-    const refEv = await refineP
-    const proposals = refEv.payload.proposals as Array<{ target: string; new_content: string }>
-    expect(proposals.length).toBeGreaterThan(0)
-
-    const skillUpP = orig.waitForEvent((e) => e.type === "harness.skills_update")
-    orig.applyRefine(proposals[0]!.target, proposals[0]!.new_content)
-    const skillUp = await skillUpP
-    expect(skillUp.payload.skills_count).toBeGreaterThanOrEqual(1)
-
-    orig.close()
-    client.close()
-  })
-
-  test("4. sh.run reject feedback and rlm.gather + background rlm.spawn lifecycle", async () => {
-    const client = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-    })
-    await client.connect()
-    client.attachSession("sess-e2e-1")
-    await client.waitForEvent((e) => e.type === "session.snapshot")
-
-    // Verify sh.run rejection raises HostCallError in Python without losing state
-    const shReqP = client.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
-    const shDoneP = client.waitForEvent((e) => e.type === "ptc.exec_end")
-    client.submitPrompt(`!sh.run("echo should_not_run")`)
-    const shReq = await shReqP
-    client.resolveApproval(String(shReq.payload.call_id), "reject", "Denied by E2E policy")
+    const shReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+    const shDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!sh.run("echo should_not_run")`)
+    c.resolveApproval(String((await shReqP).payload.call_id), "reject", "Denied by E2E policy")
     const shDone = await shDoneP
     expect(shDone.payload.ok).toBe(false)
-    expect(String(shDone.payload.error)).toContain("HostCallError")
+    expect(String(shDone.payload.error)).toContain("Rejected by user: Denied by E2E policy")
+    c.close()
+  }, T)
 
-    // Verify foreground rlm.gather emits tree_update + background rlm.spawn emits bg.task_done
-    const treeP = client.waitForEvent((e) => e.type === "rlm.tree_update")
-    const bgDoneP = client.waitForEvent((e) => e.type === "bg.task_done")
-    const rlmExecP = client.waitForEvent((e) => e.type === "ptc.exec_end")
-    client.submitPrompt(
-      `!res_g = await rlm.gather(["scan zig", "scan src"])\nbg_h = await rlm.spawn("audit background", name="bg-audit", background=True)\nprint(len(res_g), bg_h["id"])`,
+  test("policy: plan mode blocks writes, sh.bg needs approval, paths outside workspace always ask", async () => {
+    const c = await freshSession("sess-policy")
+    c.setMode("plan")
+    await c.waitForEvent((e) => e.type === "mode.changed")
+    const blocked = await execOnce(c, `edit.create("plan.txt", "x")`)
+    expect(String(blocked.payload.error)).toContain("Blocked by permission mode 'plan'")
+    expect(existsSync(join(workspaceDir, "plan.txt"))).toBe(false)
+
+    c.setMode("auto_edit")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto_edit")
+    expect((await execOnce(c, `edit.create("auto.txt", "ok")`)).payload.ok).toBe(true)
+
+    const outsideP = c.waitForEvent((e) => e.type === "approval.request")
+    const outsideDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!fs.write("../escape.txt", "x")`)
+    const outside = await outsideP
+    expect(outside.payload.outside_workspace).toBe(true)
+    c.resolveApproval(String(outside.payload.call_id), "reject", "no")
+    await outsideDone
+    expect(existsSync(join(tmpRoot, "escape.txt"))).toBe(false)
+
+    const bgP = c.waitForEvent((e) => e.type === "approval.request")
+    const bgDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!sh.bg("echo bg-out", name="bg-echo")`)
+    const bg = await bgP
+    expect(bg.payload.kind).toBe("sh.bg")
+    const finished = c.waitForEvent((e) => e.type === "bg.task_done", 10_000)
+    c.resolveApproval(String(bg.payload.call_id), "always")
+    await bgDone
+    const done = await finished
+    expect(done.payload.name).toBe("bg-echo")
+    expect(String(done.payload.output)).toContain("bg-out")
+    // "always" covered exactly this command.
+    expect((await execOnce(c, `sh.bg("echo bg-out", name="again")`)).payload.ok).toBe(true)
+    c.close()
+  }, T)
+
+  test("shell commands are killed on interrupt", async () => {
+    const c = await freshSession("sess-shkill")
+    const reqP = c.waitForEvent((e) => e.type === "approval.request")
+    const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!sh.run("sleep 30")`)
+    c.resolveApproval(String((await reqP).payload.call_id), "allow")
+    await Bun.sleep(500)
+    const started = Date.now()
+    c.interruptStream()
+    const done = await doneP
+    expect(done.payload.ok).toBe(false)
+    expect(Date.now() - started).toBeLessThan(3_000)
+    c.close()
+  }, T)
+
+  test("RLM subagents run real agent loops in child sessions", async () => {
+    const c = await freshSession("sess-rlm")
+    const tree = c.waitForEvent(
+      (e) => e.type === "rlm.tree_update" && (e.payload.nodes as any[]).length === 2 && (e.payload.nodes as any[]).every((n) => n.status === "done"),
+      20_000,
     )
-    const treeEv = await treeP
-    expect((treeEv.payload.nodes as unknown[]).length).toBe(2)
-    const rlmExec = await rlmExecP
-    expect(rlmExec.payload.ok).toBe(true)
-    const bgDone = await bgDoneP
-    expect(bgDone.payload.name).toBe("bg-audit")
-    expect(bgDone.payload.status).toBe("done")
+    const r = await execOnce(c, `res = await rlm.gather(["SUBTASK: alpha", {"task": "SUBTASK: beta", "name": "beta"}])\n[x["result"] for x in res]`)
+    expect(r.payload.ok).toBe(true)
+    expect(String(r.payload.stdout)).toContain("child-result: SUBTASK: alpha")
+    expect(String(r.payload.stdout)).toContain("child-result: SUBTASK: beta")
+    const nodes = (await tree).payload.nodes as any[]
+    expect(nodes.map((n) => n.name)).toContain("beta")
+    expect(nodes[0].session_id).toMatch(/^sess-rlm-sub/)
 
-    client.close()
-  })
+    const bgDone = c.waitForEvent((e) => e.type === "bg.task_done", 20_000)
+    const spawn = await execOnce(c, `h = await rlm.spawn("SUBTASK: audit", name="bg-audit")\nh["status"]`)
+    expect(spawn.payload.ok).toBe(true)
+    const done = await bgDone
+    expect(done.payload.name).toBe("bg-audit")
+    expect(done.payload.status).toBe("done")
+    expect(String(done.payload.result)).toContain("child-result")
+    c.close()
+  }, T)
 
-  test("5. /config sets API key/base_url/model live and persists config.json", async () => {
-    const client = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
+  test("sessions are isolated: separate kernels and event streams", async () => {
+    const seenByB: string[] = []
+    const a = await freshSession("sess-iso-a")
+    const b = await freshSession("sess-iso-b", (ev) => {
+      if (ev.session_id) seenByB.push(ev.session_id)
     })
-    await client.connect()
+    await execOnce(a, "only_in_a = 1")
+    const r = await execOnce(b, "'only_in_a' in globals()")
+    expect(r.payload.stdout).toBe("False\n")
+    expect(seenByB.every((sid) => sid === "sess-iso-b")).toBe(true)
 
-    const cfgP = client.waitForEvent((e) => e.type === "config.snapshot")
-    client.setConfig({
-      base_url: "https://example.invalid/v1",
-      api_key: "sk-test-1234567890abcd",
-      model: "gpt-4.1-mini",
+    const errP = a.waitForEvent((e) => e.type === "error")
+    a.createSession("bad", "../escape")
+    expect(String((await errP).payload.message)).toContain("Invalid session id")
+    a.close()
+    b.close()
+  }, T)
+
+  test("kernel crash is reported and the kernel restarts; stray fd writes don't break the protocol", async () => {
+    const c = await freshSession("sess-crash")
+    await execOnce(c, "before = 1")
+    const crash = await execOnce(c, "import os\nos._exit(3)")
+    expect(crash.payload.ok).toBe(false)
+    expect(String(crash.payload.error)).toContain("kernel")
+
+    const restarted = c.waitForEvent((e) => e.type === "ptc.kernel_started" && e.payload.restarted === true, 20_000)
+    const after = await execOnce(c, "import os, subprocess\nos.write(1, b'garbage-not-json\\n')\nsubprocess.run(['echo', 'child-out'])\n'before' in globals()")
+    await restarted
+    expect(after.payload.ok).toBe(true)
+    expect(String(after.payload.stdout)).toContain("False")
+    c.close()
+  }, T)
+
+  test("pending approvals are re-sent on attach and never replayed from the log", async () => {
+    const c = await freshSession("sess-pending")
+    const reqP = c.waitForEvent((e) => e.type === "approval.request")
+    const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!edit.create("pending.txt", "p")`)
+    const req = await reqP
+
+    const types: string[] = []
+    const late = newClient((ev) => types.push(ev.type))
+    await late.connect()
+    const resent = late.waitForEvent((e) => e.type === "approval.request")
+    late.attachSession("sess-pending")
+    expect((await resent).payload.call_id).toBe(req.payload.call_id)
+    late.resolveApproval(String(req.payload.call_id), "allow")
+    expect((await doneP).payload.ok).toBe(true)
+    late.close()
+
+    const replayed: string[] = []
+    const r = newClient((ev) => replayed.push(ev.type))
+    await r.connect()
+    const snap = r.waitForEvent((e) => e.type === "session.snapshot")
+    r.attachSession("sess-pending")
+    await snap
+    expect(replayed[0]).toBe("session.attached")
+    expect(replayed).toContain("ptc.exec_end")
+    expect(replayed).not.toContain("approval.request")
+    r.close()
+    c.close()
+  }, T)
+
+  test("/compact replaces history with a model summary", async () => {
+    const c = await freshSession("sess-compact")
+    const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("hello")
+    await first
+    await waitIdle(c)
+    const summary = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
+    c.runCompact()
+    expect(String((await summary).payload.summary)).toContain("SUMMARY of 2 items")
+    await waitIdle(c)
+    const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("after")
+    expect(String((await next).payload.text)).toContain("history=2")
+    const history = readFileSync(join(homeDir, "sessions", "sess-compact", "history.jsonl"), "utf8")
+    expect(history).toContain("Summary of the earlier conversation")
+    c.close()
+  }, T)
+
+  test("/refine proposals come from the model and are applied by id only", async () => {
+    const c = await freshSession("sess-refine")
+    const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("learn from me")
+    await first
+    await waitIdle(c)
+
+    const propP = c.waitForEvent((e) => e.type === "harness.refine_proposal", 20_000)
+    c.runRefine()
+    const proposals = (await propP).payload.proposals as Array<{ id: string; target: string; diff: string }>
+    expect(proposals[0]!.target).toBe(join(workspaceDir, ".pylon/skills/e2e-skill/SKILL.md"))
+    expect(proposals[0]!.diff).toContain("+# E2E Skill")
+
+    const errP = c.waitForEvent((e) => e.type === "error")
+    c.send("refine.apply", { id: "ref-999", target: "/tmp/evil", content: "x" })
+    expect(String((await errP).payload.message)).toContain("Unknown")
+
+    const upd = c.waitForEvent((e) => e.type === "harness.skills_update")
+    c.applyRefine(proposals[0]!.id)
+    expect((await upd).payload.skills_count).toBe(1)
+    expect(readFileSync(proposals[0]!.target, "utf8")).toContain("Always run the tests")
+    c.close()
+  }, T)
+
+  test("/clear empties events and history but keeps Python variables", async () => {
+    const c = await freshSession("sess-clear")
+    await execOnce(c, "clear_test_var = 99")
+    const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("one")
+    await first
+    await waitIdle(c)
+
+    const cleared = c.waitForEvent((e) => e.type === "session.cleared")
+    c.clearSession()
+    await cleared
+    expect(readFileSync(join(homeDir, "sessions", "sess-clear", "events.jsonl"), "utf8")).toBe("")
+    expect(readFileSync(join(homeDir, "sessions", "sess-clear", "history.jsonl"), "utf8")).toBe("")
+
+    const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("two")
+    expect(String((await next).payload.text)).toContain("history=1")
+    await waitIdle(c)
+    expect((await execOnce(c, "clear_test_var")).payload.stdout).toBe("99\n")
+    c.close()
+  }, T)
+
+  test("/config persists with owner-only permissions", async () => {
+    const c = newClient()
+    await c.connect()
+    const cfgP = c.waitForEvent((e) => e.type === "config.snapshot")
+    c.getConfig()
+    const cfg = await cfgP
+    expect(cfg.payload.api_key_masked).toBe("sk-...abcd")
+    expect(cfg.payload.model).toBe("mock-model")
+    const path = join(homeDir, "config.json")
+    expect(JSON.parse(readFileSync(path, "utf8")).api_key).toBe("sk-test-1234567890abcd")
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    expect(statSync(sockPath).mode & 0o777).toBe(0o600)
+    c.close()
+  }, T)
+
+  test("a second daemon refuses to take over a live socket", async () => {
+    const second = Bun.spawn([PYLOND_BIN, "--socket", sockPath, "--home", homeDir, "--workspace", workspaceDir], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
     })
-    const cfgEv = await cfgP
-    expect(cfgEv.payload.base_url).toBe("https://example.invalid/v1")
-    expect(cfgEv.payload.model).toBe("gpt-4.1-mini")
-    expect(cfgEv.payload.has_api_key).toBe(true)
-    expect(cfgEv.payload.api_key_masked).toBe("sk-...abcd")
+    expect(await second.exited).not.toBe(0)
+    const c = newClient()
+    await c.connect()
+    const list = c.waitForEvent((e) => e.type === "session.list_result")
+    c.listSessions()
+    expect(((await list).payload.sessions as unknown[]).length).toBeGreaterThan(0)
+    c.close()
+  }, T)
 
-    const diskCfg = JSON.parse(readFileSync(join(homeDir, "config.json"), "utf8"))
-    expect(diskCfg.base_url).toBe("https://example.invalid/v1")
-    expect(diskCfg.api_key).toBe("sk-test-1234567890abcd")
-    expect(diskCfg.model).toBe("gpt-4.1-mini")
+  test("SIGTERM shuts down cleanly while a kernel and a pending approval are live", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pylon-term-"))
+    const sock = join(root, "pylond.sock")
+    const proc = Bun.spawn(
+      [PYLOND_BIN, "--socket", sock, "--home", join(root, "home"), "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
+      { stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+    )
+    try {
+      const c = new DaemonClient({ socketPath: sock, autoSpawn: false })
+      await c.connect()
+      const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+      c.createSession("term", "sess-term")
+      await snap
+      await execOnce(c, "alive = True")
+      const reqP = c.waitForEvent((e) => e.type === "approval.request")
+      c.submitPrompt(`!edit.create("never.txt", "x")`)
+      await reqP
+      const started = Date.now()
+      proc.kill("SIGTERM")
+      expect(await proc.exited).toBe(0)
+      expect(Date.now() - started).toBeLessThan(5_000)
+      expect(existsSync(sock)).toBe(false)
+      expect(existsSync(join(workspaceDir, "never.txt"))).toBe(false)
+      c.close()
+    } finally {
+      proc.kill("SIGKILL")
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, T)
 
-    client.close()
-  })
-
-  test("6. DaemonClient auto-restarts stale pylond when daemonBin is newer than pid file", async () => {
+  test("DaemonClient auto-restarts stale pylond when daemonBin is newer than pid file", async () => {
     const staleRoot = mkdtempSync(join(tmpdir(), "pylon-stale-"))
     const staleHome = join(staleRoot, "home")
     const staleSock = join(staleRoot, "pylond.sock")
@@ -244,45 +510,22 @@ describe("pylon daemon + Python PTC + Host SDK E2E", () => {
     let newPid: number | null = null
     let c1: DaemonClient | null = null
     let c2: DaemonClient | null = null
-
+    const opts = { socketPath: staleSock, homeDir: staleHome, workspace: REPO_ROOT, daemonBin: PYLOND_BIN, autoSpawn: true }
     try {
-      c1 = new DaemonClient({
-        socketPath: staleSock,
-        homeDir: staleHome,
-        workspace: REPO_ROOT,
-        daemonBin: PYLOND_BIN,
-        autoSpawn: true,
-      })
+      c1 = new DaemonClient(opts)
       await c1.connect()
       oldPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
       expect(Number.isInteger(oldPid) && oldPid > 1).toBe(true)
       c1.close()
       c1 = null
 
-      // Backdate pid file mtime so PYLOND_BIN appears newer than running daemon
       const past = new Date(Date.now() - 3600_000)
       utimesSync(pidPath, past, past)
 
-      c2 = new DaemonClient({
-        socketPath: staleSock,
-        homeDir: staleHome,
-        workspace: REPO_ROOT,
-        daemonBin: PYLOND_BIN,
-        autoSpawn: true,
-      })
+      c2 = new DaemonClient(opts)
       await c2.connect()
       newPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
-      expect(Number.isInteger(newPid) && newPid > 1).toBe(true)
       expect(newPid).not.toBe(oldPid)
-
-      const cfgP = c2.waitForEvent((e) => e.type === "config.snapshot")
-      c2.setConfig({
-        base_url: "https://example.invalid/v1",
-        api_key: "sk-stale-restart-123456",
-        model: "gpt-5.2-codex",
-      })
-      const cfgEv = await cfgP
-      expect(cfgEv.payload.has_api_key).toBe(true)
     } finally {
       c1?.close()
       c2?.close()
@@ -295,70 +538,85 @@ describe("pylon daemon + Python PTC + Host SDK E2E", () => {
       }
       rmSync(staleRoot, { recursive: true, force: true })
     }
-  })
+  }, T)
 
-  test("7. /clear truncates persisted events.jsonl, broadcasts session.cleared, and preserves Python vars", async () => {
-    const client = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
+  test("shell.exec runs without approval even in plan mode, streams output, triggers LLM response, and replays", async () => {
+    const c = await freshSession("sess-shell-mode")
+    c.setMode("plan")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+
+    const deltas: Array<{ stream: string; chunk: string }> = []
+    const cEvents = newClient((ev) => {
+      if (ev.type === "shell.output_delta") {
+        deltas.push({ stream: String(ev.payload.stream), chunk: String(ev.payload.chunk) })
+      }
     })
-    await client.connect()
+    await cEvents.connect()
+    const attached = cEvents.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-shell-mode")
+    cEvents.attachSession("sess-shell-mode")
+    await attached
 
-    const snapP = client.waitForEvent((e) => e.type === "session.snapshot")
-    client.createSession("Clear Test Session", "sess-e2e-clear")
-    await snapP
+    const before = requests.length
+    const startP = cEvents.waitForEvent((e) => e.type === "shell.exec_start", 10_000)
+    const endP = cEvents.waitForEvent((e) => e.type === "shell.exec_end", 10_000)
+    const answerP = cEvents.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    cEvents.execShell("echo hello-shell; echo err-shell >&2; exit 2")
 
-    const execP = client.waitForEvent((e) => e.type === "ptc.exec_end")
-    client.submitPrompt("!clear_test_var = 99\nprint(clear_test_var)")
-    const execEv = await execP
-    expect(execEv.payload.ok).toBe(true)
+    const startEv = await startP
+    const endEv = await endP
+    const answerEv = await answerP
+    await waitIdle(cEvents)
 
-    const observer = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-    })
-    await observer.connect()
-    const obsSnapP = observer.waitForEvent((e) => e.type === "session.snapshot")
-    observer.attachSession("sess-e2e-clear")
-    await obsSnapP
+    expect(startEv.payload.command).toBe("echo hello-shell; echo err-shell >&2; exit 2")
+    expect(endEv.payload.exit_code).toBe(2)
+    expect(String(endEv.payload.stdout)).toContain("hello-shell")
+    expect(String(endEv.payload.stderr)).toContain("err-shell")
+    expect(deltas.some((d) => d.stream === "stdout" && d.chunk.includes("hello-shell"))).toBe(true)
+    expect(deltas.some((d) => d.stream === "stderr" && d.chunk.includes("err-shell"))).toBe(true)
 
-    const clearedClientP = client.waitForEvent((e) => e.type === "session.cleared")
-    const clearedObserverP = observer.waitForEvent((e) => e.type === "session.cleared")
-    client.clearSession()
-    const [clearedClientEv, clearedObserverEv] = await Promise.all([clearedClientP, clearedObserverP])
-    expect(clearedClientEv.session_id).toBe("sess-e2e-clear")
-    expect(clearedObserverEv.session_id).toBe("sess-e2e-clear")
+    // Shell output automatically triggers an LLM call with the command & output in history
+    const req = requests[before]!
+    expect(req).toBeDefined()
+    const shellHist = req.input.find((i) => String(i.content ?? "").includes("[User ran shell command]"))
+    expect(shellHist).toBeDefined()
+    expect(String(shellHist?.content ?? "")).toContain("hello-shell")
+    expect(String(shellHist?.content ?? "")).toContain("err-shell")
+    expect(String(shellHist?.content ?? "")).toContain("exit_code: 2")
+    expect(String(answerEv.payload.text)).toContain("[User ran shell command]")
+    expect(String(answerEv.payload.text)).toContain("hello-shell")
 
-    const eventsDisk = readFileSync(join(homeDir, "sessions", "sess-e2e-clear", "events.jsonl"), "utf8")
-    expect(eventsDisk).toBe("")
+    // Replaying session restores shell.exec_start, shell.exec_end, and llm.text_done
+    const replayed: string[] = []
+    const r = newClient((ev) => replayed.push(ev.type))
+    await r.connect()
+    const snap = r.waitForEvent((e) => e.type === "session.snapshot")
+    r.attachSession("sess-shell-mode")
+    await snap
+    expect(replayed).toContain("shell.exec_start")
+    expect(replayed).toContain("shell.exec_end")
+    expect(replayed).toContain("llm.text_done")
+    expect(replayed).not.toContain("shell.output_delta")
 
-    const replayedTypes: string[] = []
-    const reconnector = new DaemonClient({
-      socketPath: sockPath,
-      homeDir,
-      workspace: workspaceDir,
-      autoSpawn: false,
-      onEvent: (ev) => replayedTypes.push(ev.type),
-    })
-    await reconnector.connect()
-    const reconSnapP = reconnector.waitForEvent((e) => e.type === "session.snapshot")
-    reconnector.attachSession("sess-e2e-clear")
-    await reconSnapP
-    expect(replayedTypes).not.toContain("user.message")
-    expect(replayedTypes).not.toContain("ptc.exec_end")
+    r.close()
+    cEvents.close()
+    c.close()
+  }, T)
 
-    const varsP = reconnector.waitForEvent((e) => e.type === "vars.snapshot")
-    reconnector.requestVars()
-    const varsEv = await varsP
-    const varNames = (varsEv.payload.vars as Array<{ name: string }>).map((v) => v.name)
-    expect(varNames).toContain("clear_test_var")
-
-    reconnector.close()
-    observer.close()
-    client.close()
-  })
+  test("shell.exec cancels cleanly on interruptStream() without calling LLM", async () => {
+    const c = await freshSession("sess-shell-cancel")
+    const before = requests.length
+    const startP = c.waitForEvent((e) => e.type === "shell.exec_start", 10_000)
+    const endP = c.waitForEvent((e) => e.type === "shell.exec_end", 10_000)
+    const started = Date.now()
+    c.execShell("sleep 30")
+    await startP
+    await Bun.sleep(250)
+    c.interruptStream()
+    const endEv = await endP
+    await waitIdle(c)
+    expect(endEv.payload.cancelled).toBe(true)
+    expect(Date.now() - started).toBeLessThan(3_000)
+    expect(requests.length).toBe(before)
+    c.close()
+  }, T)
 })

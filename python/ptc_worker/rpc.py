@@ -8,13 +8,18 @@ import threading
 import uuid
 from typing import Any, Callable, Optional
 
+# Sync host calls wake up this often so a pending KeyboardInterrupt (from the
+# daemon's SIGINT) is delivered promptly even on platforms where lock waits are
+# not interrupted by signals.
+_WAIT_SLICE_S = 0.2
+
 
 class HostCallError(RuntimeError):
     """Raised when a host-bridged SDK call fails or is rejected by user policy."""
 
 
 class RpcTransport:
-    """Thread-safe NDJSON transport over saved protocol stdin/stdout."""
+    """Thread-safe NDJSON transport over the protocol pipes."""
 
     def __init__(
         self,
@@ -84,28 +89,48 @@ class RpcTransport:
             self._out.write(encoded + "\n")
             self._out.flush()
 
-    def submit_host_call(self, tool: str, args: dict[str, Any]) -> concurrent.futures.Future[Any]:
+    def submit_host_call(self, tool: str, args: dict[str, Any]) -> tuple[str, concurrent.futures.Future[Any]]:
         req_id = f"hc_{uuid.uuid4().hex[:12]}"
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
         with self._pending_lock:
             self._pending[req_id] = fut
-        self.send(
-            {
-                "type": "host_call",
-                "id": req_id,
-                "tool": tool,
-                "args": args,
-            }
-        )
-        return fut
+        self.send({"type": "host_call", "id": req_id, "tool": tool, "args": args})
+        return req_id, fut
+
+    def cancel_host_call(self, req_id: str) -> None:
+        """Abandons a pending call and asks the host to stop it (kills its process group)."""
+        with self._pending_lock:
+            self._pending.pop(req_id, None)
+        try:
+            self.send({"type": "host_cancel", "id": req_id})
+        except Exception:
+            pass
 
     def host_call_sync(self, tool: str, args: dict[str, Any], timeout: Optional[float] = None) -> Any:
-        fut = self.submit_host_call(tool, args)
-        return fut.result(timeout=timeout)
+        req_id, fut = self.submit_host_call(tool, args)
+        waited = 0.0
+        try:
+            while True:
+                try:
+                    return fut.result(timeout=_WAIT_SLICE_S)
+                except concurrent.futures.TimeoutError:
+                    waited += _WAIT_SLICE_S
+                    if timeout is not None and waited >= timeout:
+                        raise HostCallError(f"{tool} timed out after {timeout}s") from None
+        except BaseException:
+            # KeyboardInterrupt (user interrupt) or timeout: stop the host side too.
+            if not fut.done():
+                self.cancel_host_call(req_id)
+            raise
 
     async def host_call_async(self, tool: str, args: dict[str, Any]) -> Any:
-        fut = self.submit_host_call(tool, args)
-        return await asyncio.wrap_future(fut)
+        req_id, fut = self.submit_host_call(tool, args)
+        try:
+            return await asyncio.wrap_future(fut)
+        except asyncio.CancelledError:
+            if not fut.done():
+                self.cancel_host_call(req_id)
+            raise
 
     def close(self) -> None:
         self._closed = True

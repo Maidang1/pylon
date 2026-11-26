@@ -1,11 +1,36 @@
 const std = @import("std");
+const Runtime = @import("runtime.zig").Runtime;
 const DaemonServer = @import("daemon/server.zig").DaemonServer;
 
 comptime {
     _ = @import("protocol/frames.zig");
+    _ = @import("util/tasks.zig");
+    _ = @import("llm/sse.zig");
+    _ = @import("llm/responses.zig");
+    _ = @import("policy/policy.zig");
     _ = @import("session/store.zig");
     _ = @import("harness/harness.zig");
-    _ = @import("ptc/bridge.zig");
+    _ = @import("ptc/diff.zig");
+    _ = @import("ptc/shell.zig");
+    _ = @import("ptc/tools.zig");
+    _ = @import("agent/loop.zig");
+}
+
+var signal_target: std.atomic.Value(?*DaemonServer) = .init(null);
+
+fn onSignal(_: std.posix.SIG) callconv(.c) void {
+    if (signal_target.load(.acquire)) |srv| srv.requestStop();
+}
+
+fn installSignalHandlers() void {
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.TERM, &act, null);
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.HUP, &act, null);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -16,75 +41,80 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(cwd);
 
     const env_home = init.environ_map.get("HOME") orelse "/tmp";
-    const env_agent_home = init.environ_map.get("PYLON_HOME");
-    var home_dir: []const u8 = if (env_agent_home) |h|
+    var home_dir: []const u8 = if (init.environ_map.get("PYLON_HOME")) |h|
         try alloc.dupe(u8, h)
     else
         try std.fmt.allocPrint(alloc, "{s}/.pylon", .{env_home});
     defer alloc.free(home_dir);
-
-    var socket_path: []const u8 = try std.fmt.allocPrint(alloc, "{s}/pylond.sock", .{home_dir});
-    defer alloc.free(socket_path);
-
+    var socket_path: ?[]const u8 = null;
+    defer if (socket_path) |p| alloc.free(p);
     var workspace: []const u8 = try alloc.dupe(u8, cwd);
     defer alloc.free(workspace);
+    var python_script: ?[]const u8 = null;
+    defer if (python_script) |p| alloc.free(p);
 
-    var python_script: []const u8 = try std.fmt.allocPrint(alloc, "{s}/python/ptc_worker/runtime.py", .{cwd});
-    defer alloc.free(python_script);
-
-    // Parse CLI flags: --socket, --home, --workspace, --python-script
+    // CLI flags: --socket, --home, --workspace, --python-script
     var args_it = init.minimal.args.iterate();
-    _ = args_it.next(); // skip argv[0]
+    _ = args_it.next();
     while (args_it.next()) |arg| {
+        const value = args_it.next() orelse break;
+        const dup = try alloc.dupe(u8, value);
         if (std.mem.eql(u8, arg, "--socket")) {
-            if (args_it.next()) |v| {
-                alloc.free(socket_path);
-                socket_path = try alloc.dupe(u8, v);
-            }
+            if (socket_path) |p| alloc.free(p);
+            socket_path = dup;
         } else if (std.mem.eql(u8, arg, "--home")) {
-            if (args_it.next()) |v| {
-                alloc.free(home_dir);
-                home_dir = try alloc.dupe(u8, v);
-            }
+            alloc.free(home_dir);
+            home_dir = dup;
         } else if (std.mem.eql(u8, arg, "--workspace")) {
-            if (args_it.next()) |v| {
-                alloc.free(workspace);
-                workspace = try alloc.dupe(u8, v);
-            }
+            alloc.free(workspace);
+            workspace = dup;
         } else if (std.mem.eql(u8, arg, "--python-script")) {
-            if (args_it.next()) |v| {
-                alloc.free(python_script);
-                python_script = try alloc.dupe(u8, v);
-            }
+            if (python_script) |p| alloc.free(p);
+            python_script = dup;
+        } else {
+            alloc.free(dup);
+            std.log.err("unknown flag: {s}", .{arg});
+            return error.InvalidArguments;
         }
     }
+    if (socket_path == null) socket_path = try std.fmt.allocPrint(alloc, "{s}/pylond.sock", .{home_dir});
+    if (python_script == null) python_script = try findPythonScript(alloc, io, cwd, workspace);
 
-    // Fallback check if launched from zig/ subdirectory
-    const script_exists = blk: {
-        var f = std.Io.Dir.cwd().openFile(io, python_script, .{}) catch break :blk false;
-        f.close(io);
-        break :blk true;
-    };
-    if (!script_exists) {
-        const alt = try std.fmt.allocPrint(alloc, "{s}/python/ptc_worker/runtime.py", .{workspace});
-        alloc.free(python_script);
-        python_script = alt;
-    }
-
-    const base_url = init.environ_map.get("OPENAI_BASE_URL") orelse "https://api.openai.com/v1";
-    const api_key = init.environ_map.get("OPENAI_API_KEY") orelse "";
-    const model = init.environ_map.get("OPENAI_MODEL") orelse "gpt-5.2-codex";
-
-    const srv = try DaemonServer.init(alloc, io, .{
-        .socket_path = socket_path,
+    const rt = try alloc.create(Runtime);
+    defer alloc.destroy(rt);
+    try rt.init(alloc, io, .{
         .home_dir = home_dir,
         .workspace = workspace,
-        .python_script = python_script,
-        .base_url = base_url,
-        .api_key = api_key,
-        .model = model,
+        .python_script = python_script.?,
+    }, .{
+        .base_url = init.environ_map.get("OPENAI_BASE_URL") orelse "https://api.openai.com/v1",
+        .api_key = init.environ_map.get("OPENAI_API_KEY") orelse "",
+        .model = init.environ_map.get("OPENAI_MODEL") orelse "gpt-5.2-codex",
     });
-    defer srv.deinit();
 
-    try srv.listenAndServe();
+    const srv = try DaemonServer.init(alloc, rt, socket_path.?);
+    signal_target.store(srv, .release);
+    installSignalHandlers();
+
+    const served = srv.listenAndServe();
+    // Orderly shutdown: stop accepting, drop clients, stop sessions and
+    // kernels, join every worker thread, then free.
+    signal_target.store(null, .release);
+    srv.requestStop();
+    srv.closeAllClients();
+    rt.deinit();
+    srv.deinit();
+    served catch |err| {
+        if (err == error.AlreadyRunning) std.log.err("another pylond is already listening on {s}", .{socket_path.?});
+        return err;
+    };
+}
+
+/// Locates python/ptc_worker/runtime.py next to the cwd or the workspace.
+fn findPythonScript(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, workspace: []const u8) ![]const u8 {
+    for ([_][]const u8{ cwd, workspace }) |base| {
+        const candidate = try std.fmt.allocPrint(alloc, "{s}/python/ptc_worker/runtime.py", .{base});
+        if (std.Io.Dir.cwd().statFile(io, candidate, .{})) |_| return candidate else |_| alloc.free(candidate);
+    }
+    return std.fmt.allocPrint(alloc, "{s}/python/ptc_worker/runtime.py", .{cwd});
 }

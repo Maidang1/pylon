@@ -31,25 +31,26 @@ export function ConfigModal({
 
   return (
     <box
-      border
-      borderStyle="rounded"
-      borderColor={TUI_COLORS.accent}
-      title="API Config (/config) · ~/.pylon/config.json"
-      bottomTitle="[Tab / ↑↓] 切换字段 · [Enter] 保存并热生效 · [Esc] 取消"
-      bottomTitleAlignment="right"
-      marginLeft={1}
-      marginRight={1}
-      marginBottom={1}
+      border={["top"]}
+      borderColor={TUI_COLORS.dimBorder}
+      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
+      paddingTop={0}
+      paddingBottom={0}
       flexDirection="column"
       flexShrink={0}
     >
+      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
+        <text fg={TUI_COLORS.accent}>API Config (/config) · ~/.pylon/config.json</text>
+        <text fg={TUI_COLORS.dim}>Tab / ↑↓ 切换 · Enter 保存 · Esc 取消</text>
+      </box>
+
       <text fg={TUI_COLORS.dim} flexShrink={0}>
         {`当前状态: ${config.has_api_key ? `已配置 Key (${config.api_key_masked})` : "未配置 API Key"} · 留空字段保持原值`}
       </text>
 
-      <box flexDirection="row" gap={1} marginTop={1} height={1} flexShrink={0}>
+      <box flexDirection="row" gap={1} marginTop={0} height={1} flexShrink={0}>
         <text fg={activeField === 0 ? TUI_COLORS.accent : TUI_COLORS.dim} width={11} flexShrink={0}>
           {activeField === 0 ? "❯ Base URL:" : "  Base URL:"}
         </text>

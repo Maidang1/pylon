@@ -1,0 +1,483 @@
+const std = @import("std");
+const frames = @import("../protocol/frames.zig");
+const policy = @import("../policy/policy.zig");
+const diff = @import("diff.zig");
+const shell = @import("shell.zig");
+const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
+const Session = @import("../session/session.zig").Session;
+
+const Allocator = std.mem.Allocator;
+
+pub const MAX_RLM_DEPTH = 2;
+const MAX_READ_BYTES = 4 * 1024 * 1024;
+const MAX_GLOB_RESULTS = 500;
+const MAX_SEARCH_MATCHES = 200;
+
+pub const Outcome = union(enum) {
+    /// Owned JSON value returned to Python.
+    ok: []u8,
+    /// Owned error message (raised as HostCallError in Python).
+    err: []u8,
+
+    pub fn deinit(self: *Outcome, allocator: Allocator) void {
+        switch (self.*) {
+            .ok, .err => |s| allocator.free(s),
+        }
+    }
+};
+
+const Ctx = struct {
+    s: *Session,
+    a: Allocator,
+    io: std.Io,
+    token: *shell.CancelToken,
+    args: std.json.ObjectMap,
+
+    fn str(c: Ctx, key: []const u8) ?[]const u8 {
+        return frames.getStringField(c.args, key);
+    }
+
+    fn need(c: Ctx, key: []const u8) ![]const u8 {
+        return c.str(key) orelse error.MissingArgument;
+    }
+
+    fn int(c: Ctx, key: []const u8) ?i64 {
+        return frames.getIntField(c.args, key);
+    }
+
+    fn flag(c: Ctx, key: []const u8) ?bool {
+        return frames.getBoolField(c.args, key);
+    }
+
+    fn workspace(c: Ctx) []const u8 {
+        return c.s.rt.paths.workspace;
+    }
+
+    fn resolve(c: Ctx, rel: []const u8) !policy.ResolvedPath {
+        return policy.resolvePath(c.a, c.io, c.workspace(), rel);
+    }
+
+    fn displayPath(c: Ctx, full: []const u8) []const u8 {
+        const ws = std.mem.trimEnd(u8, c.workspace(), "/");
+        if (std.mem.startsWith(u8, full, ws) and full.len > ws.len and full[ws.len] == '/') return full[ws.len + 1 ..];
+        return full;
+    }
+
+    /// Returns an owned rejection message, or null when allowed.
+    fn gate(c: Ctx, req: @import("../session/session.zig").ApprovalRequest) !?[]u8 {
+        return switch (try c.s.requestApproval(req)) {
+            .allowed => null,
+            .rejected => |msg| msg,
+        };
+    }
+
+    fn jsonString(c: Ctx, s: []const u8) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(c.a);
+        errdefer aw.deinit();
+        try frames.writeJsonString(&aw.writer, s);
+        return aw.toOwnedSlice();
+    }
+};
+
+/// Executes one SDK host call on behalf of `s`'s kernel. Every side effect
+/// passes through the session's policy gate.
+pub fn dispatch(s: *Session, token: *shell.CancelToken, tool: []const u8, args: std.json.ObjectMap) Outcome {
+    const c = Ctx{ .s = s, .a = s.allocator, .io = s.rt.io, .token = token, .args = args };
+    return run(c, tool) catch |err| switch (err) {
+        error.Interrupted => .{ .err = c.a.dupe(u8, "Interrupted by user") catch &.{} },
+        else => .{ .err = std.fmt.allocPrint(c.a, "{s} failed: {s}", .{ tool, @errorName(err) }) catch &.{} },
+    };
+}
+
+fn fail(c: Ctx, comptime fmt: []const u8, fmt_args: anytype) Outcome {
+    return .{ .err = std.fmt.allocPrint(c.a, fmt, fmt_args) catch &.{} };
+}
+
+fn run(c: Ctx, tool: []const u8) !Outcome {
+    const eql = std.mem.eql;
+    if (eql(u8, tool, "fs.read")) return fsRead(c);
+    if (eql(u8, tool, "fs.list")) return fsList(c);
+    if (eql(u8, tool, "fs.exists")) return fsExists(c);
+    if (eql(u8, tool, "fs.write")) return writeFile(c, "fs.write");
+    if (eql(u8, tool, "edit.create")) return writeFile(c, "edit.create");
+    if (eql(u8, tool, "edit.replace")) return editReplace(c);
+    if (eql(u8, tool, "search.glob")) return searchGlob(c);
+    if (eql(u8, tool, "search.rg")) return searchRg(c);
+    if (eql(u8, tool, "sh.run")) return shRun(c);
+    if (eql(u8, tool, "sh.bg")) return shBg(c);
+    if (eql(u8, tool, "sh.bg_status")) return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, try c.need("id")) };
+    if (eql(u8, tool, "rlm.gather")) return rlmGather(c);
+    if (eql(u8, tool, "rlm.spawn")) return rlmSpawn(c);
+    if (eql(u8, tool, "rlm.wait")) return .{ .ok = try c.s.rt.scheduler.wait(c.s, try c.need("id")) };
+    if (eql(u8, tool, "harness.list_skills")) return harnessListSkills(c);
+    if (eql(u8, tool, "harness.load_skill")) {
+        const body = c.s.rt.harness.loadSkill(try c.need("name")) catch |err| return fail(c, "load_skill: {s}", .{@errorName(err)});
+        defer c.a.free(body);
+        return .{ .ok = try c.jsonString(body) };
+    }
+    if (eql(u8, tool, "harness.read_memory")) {
+        const mem = try c.s.rt.harness.readMemory();
+        defer c.a.free(mem);
+        return .{ .ok = try c.jsonString(mem) };
+    }
+    return fail(c, "Unknown host tool: {s}", .{tool});
+}
+
+// ------------------------------------------------------------------- fs
+
+fn gateRead(c: Ctx, kind: []const u8, rp: *const policy.ResolvedPath) !?Outcome {
+    if (try c.gate(.{ .effect = .read, .inside = rp.inside, .kind = kind, .path = rp.full })) |msg| return .{ .err = msg };
+    return null;
+}
+
+fn fsRead(c: Ctx) !Outcome {
+    var rp = try c.resolve(try c.need("path"));
+    defer rp.deinit(c.a);
+    if (try gateRead(c, "fs.read", &rp)) |o| return o;
+    const content = std.Io.Dir.cwd().readFileAlloc(c.io, rp.full, c.a, .limited(MAX_READ_BYTES)) catch |err| switch (err) {
+        error.StreamTooLong => return fail(c, "{s} is larger than {d} bytes; read a line range or use sh.run", .{ c.displayPath(rp.full), MAX_READ_BYTES }),
+        else => return fail(c, "fs.read {s}: {s}", .{ c.displayPath(rp.full), @errorName(err) }),
+    };
+    defer c.a.free(content);
+
+    const start = c.int("start_line");
+    const end = c.int("end_line");
+    if (start == null and end == null) return .{ .ok = try c.jsonString(content) };
+    // 1-based, inclusive line range.
+    const first: usize = @intCast(@max(start orelse 1, 1));
+    const last: usize = if (end) |e| @intCast(@max(e, 0)) else std.math.maxInt(usize);
+    var line_no: usize = 1;
+    var begin: ?usize = null;
+    var stop: usize = content.len;
+    var i: usize = 0;
+    while (i <= content.len) : (i += 1) {
+        if (line_no == first and begin == null) begin = i;
+        if (i == content.len) break;
+        if (content[i] == '\n') {
+            if (line_no == last) {
+                stop = i + 1;
+                break;
+            }
+            line_no += 1;
+        }
+    }
+    const b = begin orelse content.len;
+    return .{ .ok = try c.jsonString(content[b..@max(b, stop)]) };
+}
+
+fn fsList(c: Ctx) !Outcome {
+    var rp = try c.resolve(c.str("path") orelse ".");
+    defer rp.deinit(c.a);
+    if (try gateRead(c, "fs.list", &rp)) |o| return o;
+    var dir = std.Io.Dir.cwd().openDir(c.io, rp.full, .{ .iterate = true }) catch |err|
+        return fail(c, "fs.list {s}: {s}", .{ c.displayPath(rp.full), @errorName(err) });
+    defer dir.close(c.io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| c.a.free(n);
+        names.deinit(c.a);
+    }
+    var it = dir.iterate();
+    while (try it.next(c.io)) |entry| {
+        const suffix: []const u8 = if (entry.kind == .directory) "/" else "";
+        try names.append(c.a, try std.fmt.allocPrint(c.a, "{s}{s}", .{ entry.name, suffix }));
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lt(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return .{ .ok = try jsonStringArray(c.a, names.items) };
+}
+
+fn fsExists(c: Ctx) !Outcome {
+    var rp = try c.resolve(try c.need("path"));
+    defer rp.deinit(c.a);
+    if (try gateRead(c, "fs.exists", &rp)) |o| return o;
+    const exists = if (std.Io.Dir.cwd().statFile(c.io, rp.full, .{})) |_| true else |_| false;
+    return .{ .ok = try c.a.dupe(u8, if (exists) "true" else "false") };
+}
+
+fn readExisting(c: Ctx, full: []const u8) !?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(c.io, full, c.a, .limited(MAX_READ_BYTES)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
+}
+
+fn permissionsOf(c: Ctx, full: []const u8) std.Io.File.Permissions {
+    const st = std.Io.Dir.cwd().statFile(c.io, full, .{}) catch return .default_file;
+    return st.permissions;
+}
+
+fn writeFile(c: Ctx, kind: []const u8) !Outcome {
+    const content = try c.need("content");
+    var rp = try c.resolve(try c.need("path"));
+    defer rp.deinit(c.a);
+    const current = try readExisting(c, rp.full);
+    defer if (current) |cur| c.a.free(cur);
+
+    const d = try diff.unifiedDiff(c.a, c.displayPath(rp.full), current orelse "", content);
+    defer c.a.free(d);
+    if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = kind, .path = c.displayPath(rp.full), .diff = d })) |msg| return .{ .err = msg };
+    if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{c.displayPath(rp.full)});
+
+    try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
+    return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"bytes\":{d},\"created\":{s}}}", .{ content.len, if (current == null) "true" else "false" }) };
+}
+
+/// True if the file no longer matches what the approval diff was built from.
+fn changedSince(c: Ctx, full: []const u8, before: ?[]const u8) !bool {
+    const now = try readExisting(c, full);
+    defer if (now) |n| c.a.free(n);
+    if (before == null and now == null) return false;
+    if (before == null or now == null) return true;
+    return !std.mem.eql(u8, before.?, now.?);
+}
+
+fn editReplace(c: Ctx) !Outcome {
+    const old = try c.need("old");
+    const new = try c.need("new");
+    const replace_all = c.flag("replace_all") orelse false;
+    if (old.len == 0) return fail(c, "edit.replace: `old` must not be empty", .{});
+    var rp = try c.resolve(try c.need("path"));
+    defer rp.deinit(c.a);
+    const display = c.displayPath(rp.full);
+
+    const current = (try readExisting(c, rp.full)) orelse return fail(c, "edit.replace: {s} does not exist", .{display});
+    defer c.a.free(current);
+    const count = std.mem.count(u8, current, old);
+    if (count == 0) return fail(c, "edit.replace: `old` text not found in {s}", .{display});
+    if (count > 1 and !replace_all) return fail(c, "edit.replace: `old` matches {d} times in {s}; include more context or pass replace_all=True", .{ count, display });
+
+    const updated = if (replace_all)
+        try std.mem.replaceOwned(u8, c.a, current, old, new)
+    else blk: {
+        const idx = std.mem.indexOf(u8, current, old).?;
+        break :blk try std.mem.concat(c.a, u8, &.{ current[0..idx], new, current[idx + old.len ..] });
+    };
+    defer c.a.free(updated);
+
+    const d = try diff.unifiedDiff(c.a, display, current, updated);
+    defer c.a.free(d);
+    if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = "edit.replace", .path = display, .diff = d })) |msg| return .{ .err = msg };
+    if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{display});
+
+    try atomicWriteFile(c.a, c.io, rp.full, updated, permissionsOf(c, rp.full));
+    return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"replaced\":{d}}}", .{if (replace_all) count else 1}) };
+}
+
+// --------------------------------------------------------------- search
+
+fn searchGlob(c: Ctx) !Outcome {
+    const pattern = std.mem.trimStart(u8, c.str("pattern") orelse "*", "./");
+    var root = try std.Io.Dir.cwd().openDir(c.io, c.workspace(), .{ .iterate = true });
+    defer root.close(c.io);
+    var walker = try root.walkSelectively(c.a);
+    defer walker.deinit();
+
+    var out: std.ArrayList([]u8) = .empty;
+    defer {
+        for (out.items) |p| c.a.free(p);
+        out.deinit(c.a);
+    }
+    while (try walker.next(c.io)) |entry| {
+        if (c.token.isCancelled()) return error.Interrupted;
+        if (entry.kind == .directory) {
+            if (isSkippedDir(entry.basename) and !std.mem.startsWith(u8, pattern, entry.path)) continue;
+            walker.enter(c.io, entry) catch continue;
+        }
+        if (globMatch(pattern, entry.path)) {
+            try out.append(c.a, try c.a.dupe(u8, entry.path));
+            if (out.items.len >= MAX_GLOB_RESULTS) break;
+        }
+    }
+    std.mem.sort([]u8, out.items, {}, struct {
+        fn lt(_: void, x: []u8, y: []u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return .{ .ok = try jsonStringArray(c.a, out.items) };
+}
+
+fn isSkippedDir(name: []const u8) bool {
+    const skipped = [_][]const u8{ ".git", "node_modules", ".zig-cache", "zig-out", "__pycache__", ".venv" };
+    for (skipped) |s| if (std.mem.eql(u8, name, s)) return true;
+    return false;
+}
+
+/// Glob matching on '/'-separated paths: `**` spans directories, `*` and `?`
+/// stay within one path segment.
+pub fn globMatch(pat: []const u8, str: []const u8) bool {
+    if (pat.len == 0) return str.len == 0;
+    if (std.mem.startsWith(u8, pat, "**")) {
+        var rest = pat[2..];
+        if (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+        if (globMatch(rest, str)) return true;
+        var i: usize = 0;
+        while (i < str.len) : (i += 1) {
+            if (str[i] == '/' and globMatch(rest, str[i + 1 ..])) return true;
+        }
+        return rest.len == 0;
+    }
+    switch (pat[0]) {
+        '*' => {
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                if (globMatch(pat[1..], str[i..])) return true;
+                if (i >= str.len or str[i] == '/') return false;
+            }
+        },
+        '?' => return str.len > 0 and str[0] != '/' and globMatch(pat[1..], str[1..]),
+        else => return str.len > 0 and str[0] == pat[0] and globMatch(pat[1..], str[1..]),
+    }
+}
+
+fn searchRg(c: Ctx) !Outcome {
+    const query = try c.need("query");
+    var rp = try c.resolve(c.str("path") orelse ".");
+    defer rp.deinit(c.a);
+    if (try gateRead(c, "search.rg", &rp)) |o| return o;
+
+    // `-e` + `--` keep queries/paths starting with '-' from being read as flags.
+    const rg_argv = [_][]const u8{ "rg", "-n", "--no-heading", "--color=never", "-m", "50", "-e", query, "--", rp.full };
+    const grep_argv = [_][]const u8{ "grep", "-rnI", "-m", "50", "-e", query, "--", rp.full };
+    var res = shell.run(c.a, c.io, .{ .argv = &rg_argv, .cwd = c.workspace(), .timeout_ms = 30_000, .token = c.token }) catch |err| switch (err) {
+        error.FileNotFound => try shell.run(c.a, c.io, .{ .argv = &grep_argv, .cwd = c.workspace(), .timeout_ms = 30_000, .token = c.token }),
+        else => return err,
+    };
+    defer res.deinit(c.a);
+    if (res.cancelled) return error.Interrupted;
+    // Exit code 1 means "no matches" for both tools.
+    if (res.exit_code > 1) return fail(c, "search.rg: {s}", .{std.mem.trim(u8, res.stderr, " \r\n")});
+
+    var aw: std.Io.Writer.Allocating = .init(c.a);
+    errdefer aw.deinit();
+    try aw.writer.writeByte('[');
+    var it = std.mem.splitScalar(u8, res.stdout, '\n');
+    var n: usize = 0;
+    while (it.next()) |line| {
+        const tr = std.mem.trimEnd(u8, line, "\r");
+        if (tr.len == 0) continue;
+        if (n >= MAX_SEARCH_MATCHES) break;
+        if (n > 0) try aw.writer.writeByte(',');
+        n += 1;
+        try aw.writer.writeAll("{\"match\":");
+        const shown = if (std.mem.startsWith(u8, tr, rp.full)) c.displayPath(tr) else tr;
+        try frames.writeJsonString(&aw.writer, shown[0..@min(shown.len, 2000)]);
+        try aw.writer.writeByte('}');
+    }
+    try aw.writer.writeByte(']');
+    return .{ .ok = try aw.toOwnedSlice() };
+}
+
+// ---------------------------------------------------------------- shell
+
+fn resolveCwd(c: Ctx) !policy.ResolvedPath {
+    return c.resolve(c.str("cwd") orelse ".");
+}
+
+fn shRun(c: Ctx) !Outcome {
+    const cmd = try c.need("cmd");
+    var cwd = try resolveCwd(c);
+    defer cwd.deinit(c.a);
+    if (try c.gate(.{ .effect = .exec, .inside = cwd.inside, .kind = "sh.run", .path = c.displayPath(cwd.full), .command = cmd })) |msg| return .{ .err = msg };
+
+    const timeout_s: u64 = @intCast(std.math.clamp(c.int("timeout") orelse 120, 1, 1800));
+    var res = try shell.run(c.a, c.io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .cwd = cwd.full,
+        .timeout_ms = timeout_s * 1000,
+        .token = c.token,
+    });
+    defer res.deinit(c.a);
+    if (res.cancelled) return error.Interrupted;
+
+    var o = try frames.JsonObject.init(c.a);
+    defer o.deinit();
+    try o.int("exit_code", res.exit_code);
+    try o.str("stdout", res.stdout);
+    try o.str("stderr", res.stderr);
+    try o.boolean("timed_out", res.timed_out);
+    try o.boolean("truncated", res.truncated);
+    return .{ .ok = try o.finish() };
+}
+
+fn shBg(c: Ctx) !Outcome {
+    const cmd = try c.need("cmd");
+    var cwd = try resolveCwd(c);
+    defer cwd.deinit(c.a);
+    if (try c.gate(.{ .effect = .exec, .inside = cwd.inside, .kind = "sh.bg", .path = c.displayPath(cwd.full), .command = cmd })) |msg| return .{ .err = msg };
+    return .{ .ok = try c.s.rt.scheduler.spawnShell(c.s, cmd, cwd.full, c.str("name")) };
+}
+
+// ------------------------------------------------------------------ rlm
+
+fn rlmAllowed(c: Ctx) ?Outcome {
+    if (c.s.depth >= MAX_RLM_DEPTH) return fail(c, "rlm: maximum subagent depth ({d}) reached", .{MAX_RLM_DEPTH});
+    return null;
+}
+
+fn rlmGather(c: Ctx) !Outcome {
+    if (rlmAllowed(c)) |o| return o;
+    const tasks = c.args.get("tasks") orelse return error.MissingArgument;
+    if (tasks != .array) return fail(c, "rlm.gather: `tasks` must be a list", .{});
+    return .{ .ok = try c.s.rt.scheduler.gather(c.s, tasks.array.items) };
+}
+
+fn rlmSpawn(c: Ctx) !Outcome {
+    if (rlmAllowed(c)) |o| return o;
+    const task = try c.need("task");
+    const background = c.flag("background") orelse true;
+    const id = try c.s.rt.scheduler.spawnSubagent(c.s, task, c.str("name"), background);
+    defer c.a.free(id);
+    if (!background) return .{ .ok = try c.s.rt.scheduler.wait(c.s, id) };
+    return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, id) };
+}
+
+// -------------------------------------------------------------- harness
+
+fn harnessListSkills(c: Ctx) !Outcome {
+    var skills = try c.s.rt.harness.discoverSkills();
+    defer {
+        for (skills.items) |*sk| sk.deinit(c.a);
+        skills.deinit(c.a);
+    }
+    var aw: std.Io.Writer.Allocating = .init(c.a);
+    errdefer aw.deinit();
+    try aw.writer.writeByte('[');
+    for (skills.items, 0..) |sk, idx| {
+        if (idx > 0) try aw.writer.writeByte(',');
+        var o = try frames.JsonObject.init(c.a);
+        defer o.deinit();
+        try o.str("name", sk.name);
+        try o.str("description", sk.description);
+        const obj = try o.finish();
+        defer c.a.free(obj);
+        try aw.writer.writeAll(obj);
+    }
+    try aw.writer.writeByte(']');
+    return .{ .ok = try aw.toOwnedSlice() };
+}
+
+fn jsonStringArray(a: Allocator, items: []const []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    try aw.writer.writeByte('[');
+    for (items, 0..) |it, idx| {
+        if (idx > 0) try aw.writer.writeByte(',');
+        try frames.writeJsonString(&aw.writer, it);
+    }
+    try aw.writer.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
+test "globMatch semantics" {
+    try std.testing.expect(globMatch("**/*.zig", "zig/ptc/tools.zig"));
+    try std.testing.expect(globMatch("**/*.zig", "main.zig"));
+    try std.testing.expect(globMatch("zig/*.zig", "zig/main.zig"));
+    try std.testing.expect(!globMatch("zig/*.zig", "zig/ptc/tools.zig"));
+    try std.testing.expect(globMatch("src/**", "src/a/b.ts"));
+    try std.testing.expect(globMatch("?.txt", "a.txt"));
+    try std.testing.expect(!globMatch("*.txt", "dir/a.txt"));
+}

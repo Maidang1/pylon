@@ -14,12 +14,10 @@ export function BackgroundTasksPanel({ visible, tasks, toast, onKill }: Backgrou
     <box flexDirection="column" flexShrink={0}>
       {toast ? (
         <box
-          border
-          borderStyle="rounded"
-          borderColor={TUI_COLORS.green}
-          marginLeft={1}
-          marginRight={1}
-          marginBottom={1}
+          backgroundColor={TUI_COLORS.greenBg}
+          marginLeft={0}
+          marginRight={0}
+          marginBottom={0}
           paddingLeft={1}
           paddingRight={1}
         >
@@ -29,23 +27,28 @@ export function BackgroundTasksPanel({ visible, tasks, toast, onKill }: Backgrou
 
       {visible ? (
         <box
-          border
-          borderStyle="rounded"
-          borderColor={TUI_COLORS.cyan}
-          title="Background Tasks & Subagents (Ctrl+B)"
-          bottomTitle="[k] kill selected · [Esc] close"
-          bottomTitleAlignment="right"
-          marginLeft={1}
-          marginRight={1}
-          marginBottom={1}
+          backgroundColor={TUI_COLORS.panel}
+          marginLeft={0}
+          marginRight={0}
+          marginBottom={0}
           paddingLeft={1}
           paddingRight={1}
+          paddingTop={0}
+          paddingBottom={0}
           flexDirection="column"
         >
+          <box flexDirection="row" justifyContent="space-between" gap={2} marginBottom={0}>
+            <text fg={TUI_COLORS.cyan}>后台任务 (Ctrl+B)</text>
+            <text fg={TUI_COLORS.dim}>k 终止 · Esc 关闭</text>
+          </box>
+
           {tasks.length === 0 ? (
             <text fg={TUI_COLORS.dim}>No background tasks running.</text>
           ) : (
             <select
+              ref={(el) => {
+                if (el) el.focusable = false
+              }}
               options={tasks.map((t) => ({
                 name: `${t.status === "running" ? "●" : "✓"} ${t.name} [${t.status}]`,
                 description: `${t.cmd} · ${(t.elapsed_ms / 1000).toFixed(1)}s`,

@@ -84,6 +84,77 @@ pub fn formatEnvelope(
     return out.toOwnedSlice();
 }
 
+/// Incremental builder for a flat JSON object: `{"k":v,...}`.
+pub const JsonObject = struct {
+    aw: std.Io.Writer.Allocating,
+    first: bool = true,
+
+    pub fn init(allocator: Allocator) !JsonObject {
+        var self: JsonObject = .{ .aw = .init(allocator) };
+        errdefer self.aw.deinit();
+        try self.aw.writer.writeByte('{');
+        return self;
+    }
+
+    pub fn deinit(self: *JsonObject) void {
+        self.aw.deinit();
+    }
+
+    fn key(self: *JsonObject, k: []const u8) !void {
+        if (!self.first) try self.aw.writer.writeByte(',');
+        self.first = false;
+        try writeJsonString(&self.aw.writer, k);
+        try self.aw.writer.writeByte(':');
+    }
+
+    pub fn str(self: *JsonObject, k: []const u8, v: []const u8) !void {
+        try self.key(k);
+        try writeJsonString(&self.aw.writer, v);
+    }
+
+    pub fn optStr(self: *JsonObject, k: []const u8, v: ?[]const u8) !void {
+        if (v) |s| return self.str(k, s);
+        try self.key(k);
+        try self.aw.writer.writeAll("null");
+    }
+
+    pub fn int(self: *JsonObject, k: []const u8, v: i64) !void {
+        try self.key(k);
+        try self.aw.writer.print("{d}", .{v});
+    }
+
+    pub fn boolean(self: *JsonObject, k: []const u8, v: bool) !void {
+        try self.key(k);
+        try self.aw.writer.writeAll(if (v) "true" else "false");
+    }
+
+    /// `json` must already be a valid JSON value.
+    pub fn raw(self: *JsonObject, k: []const u8, json: []const u8) !void {
+        try self.key(k);
+        try self.aw.writer.writeAll(json);
+    }
+
+    /// Finishes the object and returns the owned bytes.
+    pub fn finish(self: *JsonObject) ![]u8 {
+        try self.aw.writer.writeByte('}');
+        return self.aw.toOwnedSlice();
+    }
+};
+
+/// Serializes any std.json.Value (used to re-emit parsed model items).
+pub fn stringifyValue(allocator: Allocator, value: std.json.Value) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, value, .{});
+}
+
+/// Session ids become directory names, so only a conservative charset is allowed.
+pub fn isValidSessionId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
+    }
+    return true;
+}
+
 pub fn getStringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const val = obj.get(key) orelse return null;
     return switch (val) {
@@ -106,6 +177,34 @@ pub fn getBoolField(obj: std.json.ObjectMap, key: []const u8) ?bool {
         .bool => |b| b,
         else => null,
     };
+}
+
+pub fn getObjectField(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .object => |o| o,
+        else => null,
+    };
+}
+
+test "isValidSessionId rejects path traversal" {
+    try std.testing.expect(isValidSessionId("sess-abc_1"));
+    try std.testing.expect(!isValidSessionId("../etc"));
+    try std.testing.expect(!isValidSessionId("a/b"));
+    try std.testing.expect(!isValidSessionId(""));
+}
+
+test "JsonObject builds escaped object" {
+    const alloc = std.testing.allocator;
+    var o = try JsonObject.init(alloc);
+    defer o.deinit();
+    try o.str("a", "x\"y");
+    try o.int("n", 3);
+    try o.boolean("ok", true);
+    try o.raw("arr", "[1]");
+    const out = try o.finish();
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("{\"a\":\"x\\\"y\",\"n\":3,\"ok\":true,\"arr\":[1]}", out);
 }
 
 test "writeJsonString and formatEnvelope escape special chars" {

@@ -14,20 +14,21 @@ export function SessionsModal({ visible, sessions, onAttach }: SessionsModalProp
 
   return (
     <box
-      border
-      borderStyle="rounded"
-      borderColor={TUI_COLORS.green}
-      title="Daemon Sessions (/sessions) · ~/.pylon/pylond.sock"
-      bottomTitle="[Enter] attach · [c] new session · [Esc] close"
-      bottomTitleAlignment="right"
-      marginLeft={1}
-      marginRight={1}
-      marginBottom={1}
+      border={["top"]}
+      borderColor={TUI_COLORS.dimBorder}
+      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
+      paddingTop={0}
+      paddingBottom={0}
       flexDirection="column"
       flexShrink={0}
     >
+      <box flexDirection="row" justifyContent="space-between" gap={2} marginBottom={0} flexShrink={0}>
+        <text fg={TUI_COLORS.green}>Daemon Sessions (/sessions)</text>
+        <text fg={TUI_COLORS.dim}>Enter 切换 · c 新建 · Esc 关闭</text>
+      </box>
+
       {sessions.length === 0 ? (
         <text fg={TUI_COLORS.dim}>No persisted sessions found.</text>
       ) : (

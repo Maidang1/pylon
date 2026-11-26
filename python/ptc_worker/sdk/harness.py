@@ -15,6 +15,3 @@ class HarnessSDK:
 
     def read_memory(self) -> str:
         return self._rpc.host_call_sync("harness.read_memory", {})
-
-    def propose_refine(self) -> list[dict[str, Any]]:
-        return self._rpc.host_call_sync("harness.propose_refine", {})

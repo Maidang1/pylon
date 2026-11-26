@@ -31,6 +31,7 @@ export interface PromptBoxProps {
   focused: boolean
   streaming: boolean
   spinnerChar: string
+  shellMode?: boolean
   pasteChips: Array<{ id: number; lines: number; bytes: number }>
   paletteMode: "slash" | "file" | null
   paletteOptions: PaletteOption[]
@@ -45,6 +46,7 @@ export function PromptBox({
   focused,
   streaming,
   spinnerChar,
+  shellMode = false,
   pasteChips,
   paletteMode,
   paletteOptions,
@@ -53,37 +55,38 @@ export function PromptBox({
   onSubmitText,
   onSelectPalette,
 }: PromptBoxProps) {
+  const showPalette = !shellMode && paletteMode !== null && paletteOptions.length > 0
   return (
-    <box flexDirection="column" marginLeft={1} marginRight={1} flexShrink={0}>
+    <box flexDirection="column" flexShrink={0}>
       {streaming ? (
         <box
-          border
-          borderStyle="rounded"
-          borderColor={TUI_COLORS.cyan}
+          flexDirection="row"
+          justifyContent="space-between"
           paddingLeft={1}
           paddingRight={1}
-          marginBottom={0}
           flexShrink={0}
         >
-          <text fg={TUI_COLORS.cyan}>
-            {`${spinnerChar} Running PTC / Agent turn...   [Esc] Interrupt`}
-          </text>
+          <text fg={TUI_COLORS.amber}>{`${spinnerChar} Working...`}</text>
+          <text fg={TUI_COLORS.dim}>esc to interrupt</text>
         </box>
       ) : null}
 
-      {paletteMode && paletteOptions.length > 0 ? (
+      {showPalette ? (
         <box
-          border
-          borderStyle="rounded"
-          borderColor={TUI_COLORS.accent}
-          title={paletteMode === "slash" ? "Commands <select>" : "Workspace Files (@path)"}
-          bottomTitle="↑/↓ · Enter"
-          bottomTitleAlignment="right"
+          backgroundColor={TUI_COLORS.panel}
           paddingLeft={1}
           paddingRight={1}
+          flexDirection="column"
           flexShrink={0}
         >
+          <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
+            <text fg={TUI_COLORS.accent}>{paletteMode === "slash" ? "/ 命令" : "@ 文件"}</text>
+            <text fg={TUI_COLORS.dim}>↑/↓ 选择 · Tab 补全 · Esc 关闭</text>
+          </box>
           <select
+            ref={(el) => {
+              if (el) el.focusable = false
+            }}
             selectedIndex={paletteIndex}
             options={paletteOptions.map((o) => ({
               name: o.cmd,
@@ -101,16 +104,17 @@ export function PromptBox({
       ) : null}
 
       <box
-        border
-        borderStyle="rounded"
-        borderColor={focused ? TUI_COLORS.accent : TUI_COLORS.border}
-        title="Prompt"
-        bottomTitle="Enter 发送 · Shift+Enter / Ctrl+J 换行"
-        bottomTitleAlignment="right"
+        border={["top", "bottom"]}
+        borderColor={shellMode ? TUI_COLORS.pink : TUI_COLORS.dimBorder}
         paddingLeft={1}
         paddingRight={1}
         flexDirection="column"
         flexShrink={0}
+        onMouseDown={(event) => {
+          if (!focused || event.button !== 0) return
+          const ta = textareaRef.current
+          if (ta && !ta.isDestroyed && !ta.focused) ta.focus()
+        }}
       >
         {pasteChips.length > 0 ? (
           <text fg={TUI_COLORS.cyan}>
@@ -119,7 +123,12 @@ export function PromptBox({
         ) : null}
 
         <box flexDirection="row" gap={1}>
-          <text fg={TUI_COLORS.accent} flexShrink={0}>{">"}</text>
+          <text
+            fg={shellMode ? (focused ? TUI_COLORS.pink : TUI_COLORS.dim) : focused ? TUI_COLORS.fgBright : TUI_COLORS.dim}
+            flexShrink={0}
+          >
+            {shellMode ? "!" : "❯"}
+          </text>
           <textarea
             ref={textareaRef}
             focused={focused}
@@ -129,12 +138,16 @@ export function PromptBox({
             minWidth={0}
             wrapMode="word"
             keyBindings={PROMPT_KEY_BINDINGS}
-            placeholder="输入任务、!python_code 直接执行、@ 引用文件、或 / 命令菜单..."
+            placeholder={
+              shellMode
+                ? "输入 shell 命令 (Esc / Backspace 退出)..."
+                : "输入任务，/ 命令，@ 文件，! Shell..."
+            }
             onContentChange={() => {
               onContentChange(textareaRef.current?.plainText ?? "")
             }}
             onSubmit={() => {
-              const selectedOpt = paletteMode ? paletteOptions[paletteIndex] : undefined
+              const selectedOpt = !shellMode && paletteMode ? paletteOptions[paletteIndex] : undefined
               if (selectedOpt) {
                 onSelectPalette(selectedOpt.cmd)
                 return

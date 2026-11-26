@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import signal
 import sys
 import threading
 import unittest
@@ -68,6 +70,7 @@ class TestPtcRuntime(unittest.TestCase):
         self.assertGreater(len(rt.namespace["_last_overflow_output"]), MAX_STREAM_BYTES)
         stream_text = "".join(m["chunk"] for m in out.messages if m["type"] == "stream")
         self.assertIn("truncated at 16KB", stream_text)
+        self.assertLessEqual(len(res["stdout"]), MAX_STREAM_BYTES)
 
     def test_traceback_preserves_existing_vars(self) -> None:
         rt, _ = self.make_runtime()
@@ -101,6 +104,68 @@ class TestPtcRuntime(unittest.TestCase):
         res = rt.execute_turn("t_host", "content = fs.read('zig/responses.zig')\nprint(content)")
         self.assertTrue(res["ok"])
         self.assertEqual(rt.namespace["content"], "mocked-file-content")
+
+    def test_last_expression_is_echoed_and_stdout_returned(self) -> None:
+        rt, _ = self.make_runtime()
+        res = rt.execute_turn("t_echo", "x = 20\nprint('side')\nx * 2 + 2")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stdout"], "side\n42\n")
+        self.assertEqual(rt.namespace["_"], 42)
+        res2 = rt.execute_turn("t_none", "None")
+        self.assertEqual(res2["stdout"], "")
+
+    def test_traceback_not_duplicated_into_stderr(self) -> None:
+        rt, _ = self.make_runtime()
+        res = rt.execute_turn("t_err", "import sys\nprint('warn', file=sys.stderr)\n1/0")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["stderr"], "warn\n")
+        self.assertIn("ZeroDivisionError", res["error"])
+        self.assertIn('File "<ptc>"', res["error"])
+        self.assertNotIn("runtime.py", res["error"])
+
+    def test_inspect_vars_never_calls_user_repr(self) -> None:
+        rt, _ = self.make_runtime()
+        res = rt.execute_turn(
+            "t_repr",
+            "calls = []\nclass Bomb:\n    def __repr__(self):\n        calls.append(1)\n        raise RuntimeError('boom')\n    def __len__(self):\n        calls.append(1)\n        return 1\nb = Bomb()",
+        )
+        self.assertTrue(res["ok"])
+        names = {v["name"]: v for v in res["vars"]}
+        self.assertIn("Bomb object", names["b"]["preview"])
+        self.assertEqual(rt.namespace["calls"], [])
+
+    def test_sigint_interrupts_cpu_bound_cell_and_keeps_state(self) -> None:
+        rt, _ = self.make_runtime()
+        rt.install_signal_handler()
+        try:
+            rt.execute_turn("t_pre", "kept = 7")
+            timer = threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT))
+            timer.start()
+            res = rt.execute_turn("t_loop", "n = 0\nwhile True:\n    n += 1")
+            timer.join()
+            self.assertFalse(res["ok"])
+            self.assertIn("interrupted", res["error"])
+            self.assertEqual(rt.namespace["kept"], 7)
+            res2 = rt.execute_turn("t_after", "kept + 1")
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["stdout"], "8\n")
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def test_sigint_cancels_pending_sync_host_call(self) -> None:
+        rt, out = self.make_runtime()
+        rt.install_signal_handler()
+        try:
+            timer = threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT))
+            timer.start()
+            res = rt.execute_turn("t_wait", "sh.run('sleep 100')")
+            timer.join()
+            self.assertFalse(res["ok"])
+            call = next(m for m in out.messages if m.get("type") == "host_call")
+            cancels = [m for m in out.messages if m.get("type") == "host_cancel"]
+            self.assertEqual([c["id"] for c in cancels], [call["id"]])
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 if __name__ == "__main__":

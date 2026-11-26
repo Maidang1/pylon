@@ -1,20 +1,21 @@
 /** @jsxImportSource @opentui/react */
 import type { TextareaRenderable } from "@opentui/core"
-import { usePaste, useRenderer } from "@opentui/react"
+import { useKeyboard, usePaste, useRenderer } from "@opentui/react"
 import { testRender } from "@opentui/react/test-utils"
 import { describe, expect, test } from "bun:test"
 import { act, useMemo, useState } from "react"
 import type { TimelineEntry } from "../src/client/protocol"
 import { ConfigModal } from "../src/components/ConfigModal"
+import { DiffApprovalModal } from "../src/components/DiffApprovalModal"
 import { HelpOverlay } from "../src/components/HelpOverlay"
 import { PromptBox } from "../src/components/PromptBox"
 import { StatusBar } from "../src/components/StatusBar"
 import { createTuiSyntaxStyle } from "../src/components/theme"
-import { Timeline } from "../src/components/Timeline"
+import { type PtcViewMode, Timeline } from "../src/components/Timeline"
 import { SLASH_COMMANDS } from "../src/index"
 
 describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
-  test("1. ConfigModal preserves API Key field and PromptBox borders stay intact with long timeline", async () => {
+  test("1. ConfigModal preserves API Key field and PromptBox layout stays intact with long timeline", async () => {
     const textareaRef: { current: TextareaRenderable | null } = { current: null }
     const entries: TimelineEntry[] = Array.from({ length: 12 }, (_, i) => ({
       id: `u-${i}`,
@@ -27,14 +28,11 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
       return (
         <box flexDirection="column" height="100%">
-          <box flexDirection="row" justifyContent="space-between" paddingLeft={1} paddingRight={1} height={1} flexShrink={0}>
-            <text>header</text>
-          </box>
           <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0}>
             <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} minWidth={0}>
               <Timeline
                 entries={entries}
-                collapsedPtc={false}
+                ptcViewMode="summary"
                 thinkingExpanded={false}
                 syntaxStyle={syntaxStyle}
               />
@@ -71,12 +69,15 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             onSelectPalette={() => {}}
           />
           <StatusBar
-            sessionId="sess-default"
+            modelName="gpt-5.2-codex"
+            projectName="zig-agent"
+            connState="connected"
             varsCount={0}
             bgRunningCount={0}
             skillsCount={0}
             mode="ask"
             ctxPercent={32}
+            width={100}
           />
         </box>
       )
@@ -96,16 +97,12 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(frame).toContain("API Key :")
       expect(frame).toContain("Model   :")
       expect(frame).toContain("sk-...")
-      expect(frame).toContain("Prompt")
+      expect(frame).toContain("❯ q")
 
-      const promptBottomLine = lines.find((l) => l.includes("Enter 发送"))
-      expect(promptBottomLine).toBeDefined()
-      expect(promptBottomLine).toContain("╰")
-      expect(promptBottomLine).toContain("╯")
-      expect(promptBottomLine).not.toContain("qqq")
-
-      const statusLine = lines.find((l) => l.includes("sess-default"))
+      const statusLine = lines.find((l) => l.includes("◆ gpt-5.2-codex") && l.includes("zig-agent"))
       expect(statusLine).toBeDefined()
+      expect(statusLine).toContain("● Ask")
+      expect(statusLine).toContain("32%")
       expect(statusLine).not.toContain("qqq")
     } finally {
       setup.renderer.destroy()
@@ -133,12 +130,15 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             onSelectPalette={() => {}}
           />
           <StatusBar
-            sessionId="sess-default"
+            modelName="gpt-5.2-codex"
+            projectName="zig-agent"
+            connState="connected"
             varsCount={0}
             bgRunningCount={0}
             skillsCount={0}
             mode="ask"
             ctxPercent={10}
+            width={100}
           />
         </box>
       )
@@ -160,12 +160,13 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
 
       const asciiFrame = setup.captureCharFrame()
       const asciiLines = asciiFrame.split("\n")
-      expect(asciiFrame).toContain("│ > q")
-      const bottomLine = asciiLines.find((l) => l.includes("Enter 发送"))
-      expect(bottomLine).toContain("╰")
-      expect(bottomLine).toContain("╯")
-      const statusLine = asciiLines.find((l) => l.includes("sess-default"))
-      expect(statusLine).toContain("Mode: Ask")
+      expect(asciiFrame).toContain("❯ q")
+      // Claude Code style: top and bottom hairlines without side walls
+      expect(asciiLines.some((l) => l.startsWith("───"))).toBe(true)
+      expect(asciiFrame).not.toContain("│ ❯")
+      const statusLine = asciiLines.find((l) => l.includes("◆ gpt-5.2-codex") && l.includes("zig-agent"))
+      expect(statusLine).toBeDefined()
+      expect(statusLine).toContain("● Ask")
       expect(statusLine).not.toContain("qqq")
 
       // Long CJK wrapping
@@ -336,7 +337,7 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
           <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0}>
             <Timeline
               entries={entries}
-              collapsedPtc={false}
+              ptcViewMode="summary"
               thinkingExpanded={false}
               syntaxStyle={syntaxStyle}
             />
@@ -376,6 +377,774 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       const afterFrame = setup.captureCharFrame()
       expect(afterFrame).toContain("Ready.")
       expect(afterFrame).not.toContain("Hello before clear")
+    } finally {
+      setup.renderer.destroy()
+    }
+  })
+
+  test("5. Timeline displays ● Python steps by default, previews single-step stdout, and cycles code/summary", async () => {
+    let setModeFn: (m: PtcViewMode | undefined) => void = () => {}
+
+    const entries: TimelineEntry[] = [
+      { id: "u-1", kind: "user", text: "分析仓库" },
+      { id: "th-1", kind: "thinking", text: "Checking README and source files" },
+      {
+        id: "ptc-1",
+        kind: "ptc",
+        execId: "exec-1a216585b7c-1",
+        code: 'readme = fs.read("README.md")\nprint(len(readme))',
+        stdout: "2400",
+        error: "",
+        truncated: false,
+        durationMs: 4,
+        ok: true,
+      },
+      {
+        id: "ptc-2",
+        kind: "ptc",
+        execId: "exec-1a216586cd1-2",
+        code: 'files = search.glob("src/**/*.tsx")\nprint(len(files))',
+        stdout: "12",
+        error: "",
+        truncated: false,
+        durationMs: 34,
+        ok: true,
+      },
+      {
+        id: "ptc-3",
+        kind: "ptc",
+        execId: "exec-1a216587afa-3",
+        code: 'sh.run("python3 -m unittest")',
+        stdout: "",
+        error: "AssertionError: failed at rpc.py:118",
+        truncated: false,
+        durationMs: 180,
+        ok: false,
+      },
+    ]
+
+    function PtcHarness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      const [mode, setMode] = useState<PtcViewMode | undefined>(undefined)
+      setModeFn = setMode
+      return (
+        <box flexDirection="column" height="100%">
+          <Timeline
+            entries={entries}
+            ptcViewMode={mode}
+            thinkingExpanded={false}
+            syntaxStyle={syntaxStyle}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<PtcHarness />, { width: 110, height: 24 })
+    try {
+      await setup.renderOnce()
+      const stepsFrame = setup.captureCharFrame()
+      expect(stepsFrame).toContain("● Python (3 steps · 218ms)")
+      expect(stepsFrame).toContain('fs.read("README.md")')
+      expect(stepsFrame).toContain('search.glob("src/**/*.tsx")')
+      expect(stepsFrame).toContain("AssertionError: failed at rpc.py:118")
+      expect(stepsFrame).not.toContain("exec-1a216585b7c-1")
+
+      act(() => setModeFn("code"))
+      await setup.renderOnce()
+      const codeFrame = setup.captureCharFrame()
+      expect(codeFrame).toContain('readme = fs.read("README.md")')
+      expect(codeFrame).toContain("out ▸ 2400")
+      expect(codeFrame).toContain("(ctrl+o to fold)")
+
+      act(() => setModeFn("summary"))
+      await setup.renderOnce()
+      const summaryFrame = setup.captureCharFrame()
+      expect(summaryFrame).toContain("Python · Thought, read 1 file, searched 1 time, ran 1 command")
+      expect(summaryFrame).toContain("(ctrl+o to expand)")
+      expect(summaryFrame).toContain("AssertionError: failed at rpc.py:118")
+      expect(summaryFrame).not.toContain("exec-1a216585b7c-1")
+    } finally {
+      setup.renderer.destroy()
+    }
+
+    function SinglePtcHarness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <box flexDirection="column" height="100%">
+          <Timeline
+            entries={[
+              {
+                id: "ptc-single",
+                kind: "ptc",
+                execId: "exec-single",
+                code: "x = 42\nprint(x)",
+                stdout: "42\n",
+                error: "",
+                truncated: false,
+                durationMs: 2,
+                ok: true,
+              },
+            ]}
+            thinkingExpanded={false}
+            syntaxStyle={syntaxStyle}
+          />
+        </box>
+      )
+    }
+
+    const setupSingle = await testRender(<SinglePtcHarness />, { width: 100, height: 12 })
+    try {
+      await setupSingle.renderOnce()
+      const singleFrame = setupSingle.captureCharFrame()
+      expect(singleFrame).toContain("● Python (1 step · 2ms)")
+      expect(singleFrame).toContain("x = 42")
+      expect(singleFrame).toContain("⎿ 42")
+    } finally {
+      setupSingle.renderer.destroy()
+    }
+  })
+
+  test("6. StatusBar consolidates model/project/daemon and applies progressive disclosure", async () => {
+    const setupIdle = await testRender(
+      <StatusBar
+        modelName="bytedance/gpt-6.1-sol"
+        projectName="zig-agent"
+        connState="connected"
+        varsCount={3}
+        bgRunningCount={0}
+        skillsCount={0}
+        mode="ask"
+        ctxPercent={14}
+        width={110}
+      />,
+      { width: 110, height: 3 },
+    )
+    try {
+      await setupIdle.renderOnce()
+      const idleFrame = setupIdle.captureCharFrame()
+      expect(idleFrame).toContain("◆ gpt-6.1-sol")
+      expect(idleFrame).not.toContain("bytedance/")
+      expect(idleFrame).toContain("14%")
+      expect(idleFrame).toContain("py 3v")
+      expect(idleFrame).toContain("zig-agent")
+      expect(idleFrame).toContain("● Ask")
+      expect(idleFrame).not.toContain("bg")
+      expect(idleFrame).not.toContain("skills")
+    } finally {
+      setupIdle.renderer.destroy()
+    }
+
+    const setupActive = await testRender(
+      <StatusBar
+        modelName="gpt-6.1-sol"
+        projectName="zig-agent"
+        connState="reconnecting"
+        varsCount={5}
+        bgRunningCount={2}
+        skillsCount={3}
+        mode="auto_edit"
+        ctxPercent={38}
+        width={110}
+      />,
+      { width: 110, height: 3 },
+    )
+    try {
+      await setupActive.renderOnce()
+      const activeFrame = setupActive.captureCharFrame()
+      expect(activeFrame).toContain("● Auto-Edit")
+      expect(activeFrame).toContain("⟳ 重连中")
+      expect(activeFrame).toContain("⟳ 2 bg")
+      expect(activeFrame).toContain("✦ 3 skills")
+    } finally {
+      setupActive.renderer.destroy()
+    }
+  })
+
+  test("7. DiffApprovalModal renders Claude Code-style numbered options, split diff, shell prompt, and inline reject reason", async () => {
+    const editItem = {
+      call_id: "c1",
+      session_id: "s1",
+      kind: "edit.replace",
+      path: "python/ptc_worker/rpc.py",
+      diff: "@@ -115,2 +115,2 @@\n-    raise TimeoutError()\n+    raise HostCallCancelled()",
+      command: "",
+      outside_workspace: false,
+    }
+
+    function EditHarness({
+      selectedChoice = 0,
+      diffView = "unified",
+      rejectMode = false,
+      rejectReason = "",
+    }: {
+      selectedChoice?: 0 | 1 | 2
+      diffView?: "unified" | "split"
+      rejectMode?: boolean
+      rejectReason?: string
+    }) {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <DiffApprovalModal
+          queue={[editItem]}
+          diffView={diffView}
+          selectedChoice={selectedChoice}
+          rejectMode={rejectMode}
+          rejectReason={rejectReason}
+          syntaxStyle={syntaxStyle}
+        />
+      )
+    }
+
+    const setupEdit = await testRender(<EditHarness selectedChoice={1} diffView="split" />, {
+      width: 100,
+      height: 20,
+    })
+    try {
+      await setupEdit.renderOnce()
+      const frame = setupEdit.captureCharFrame()
+      expect(frame).toContain("Edit file")
+      expect(frame).toContain("python/ptc_worker/rpc.py")
+      expect(frame).toContain("1. 允许本次修改")
+      expect(frame).toContain("❯ 2.")
+      expect(frame).toContain("本会话自动允许编辑工作区文件")
+      expect(frame).toContain("3.")
+      expect(frame).toContain("切换单栏")
+    } finally {
+      setupEdit.renderer.destroy()
+    }
+
+    const setupReject = await testRender(
+      <EditHarness rejectMode rejectReason="请保留兼容性" />,
+      { width: 100, height: 20 },
+    )
+    try {
+      await setupReject.renderOnce()
+      const frame = setupReject.captureCharFrame()
+      expect(frame).toContain("❯ 3. 告诉 pylon 怎么改: 请保留兼容性")
+      expect(frame).toContain("Enter 发送理由")
+    } finally {
+      setupReject.renderer.destroy()
+    }
+
+    function ShellHarness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <DiffApprovalModal
+          queue={[
+            {
+              call_id: "c2",
+              session_id: "s1",
+              kind: "sh.run",
+              path: ".",
+              diff: "",
+              command: "bun run test:zig",
+              outside_workspace: false,
+            },
+          ]}
+          diffView="unified"
+          selectedChoice={0}
+          rejectMode={false}
+          rejectReason=""
+          syntaxStyle={syntaxStyle}
+        />
+      )
+    }
+
+    const setupShell = await testRender(<ShellHarness />, { width: 100, height: 18 })
+    try {
+      await setupShell.renderOnce()
+      const frame = setupShell.captureCharFrame()
+      expect(frame).toContain("Bash command")
+      expect(frame).toContain("$ bun run test:zig")
+      expect(frame).toContain("❯ 1.")
+      expect(frame).toContain("允许运行一次")
+      expect(frame).toContain("2.")
+      expect(frame).toContain("始终允许此精确命令")
+    } finally {
+      setupShell.renderer.destroy()
+    }
+  })
+
+  test("8. Timeline renders Claude Code startup banner, ● bullet hanging indent, tight lists, and PromptBox top/bottom hairlines", async () => {
+    const textareaRef: { current: TextareaRenderable | null } = { current: null }
+    const md = [
+      "pylon 是一个自研终端编程 Agent：",
+      "",
+      "**核心特点**",
+      "",
+      "- zig/ - daemon",
+      "- python/ - REPL",
+      "- src/ - OpenTUI",
+    ].join("\n")
+
+    function ClaudeHarness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <box flexDirection="column" height="100%">
+          <Timeline
+            entries={[{ id: "a-cc", kind: "assistant", text: md }]}
+            ptcViewMode="summary"
+            thinkingExpanded={false}
+            modelName="bytedance/gpt-6.1-sol"
+            cwd="/tmp/zig-agent"
+            syntaxStyle={syntaxStyle}
+          />
+          <PromptBox
+            textareaRef={textareaRef}
+            focused
+            streaming={false}
+            spinnerChar="⠋"
+            pasteChips={[]}
+            paletteMode={null}
+            paletteOptions={[]}
+            paletteIndex={0}
+            onContentChange={() => {}}
+            onSubmitText={() => {}}
+            onSelectPalette={() => {}}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<ClaudeHarness />, { width: 90, height: 22 })
+    try {
+      await setup.renderOnce()
+      const frame = setup.captureCharFrame()
+      const lines = frame.split("\n").map((l) => l.trimEnd())
+
+      expect(frame).toContain("◆ pylon v0.1.0")
+      expect(frame).toContain("gpt-6.1-sol · Zig + Python 3.12 · PTC-First")
+      expect(frame).toContain("/tmp/zig-agent")
+
+      const bulletLine = lines.find((l) => l.startsWith("● pylon 是一个自研终端编程 Agent"))
+      expect(bulletLine).toBeDefined()
+
+      const headingLine = lines.find((l) => l.includes("核心特点"))
+      expect(headingLine?.startsWith("  核心特点")).toBe(true)
+
+      const list1Idx = lines.findIndex((l) => l.includes("zig/ - daemon"))
+      const list2Idx = lines.findIndex((l) => l.includes("python/ - REPL"))
+      const list3Idx = lines.findIndex((l) => l.includes("src/ - OpenTUI"))
+      expect(list1Idx).toBeGreaterThan(0)
+      expect(list2Idx).toBe(list1Idx + 1)
+      expect(list3Idx).toBe(list2Idx + 1)
+
+      const ruleLines = lines.filter((l) => l.startsWith("───"))
+      expect(ruleLines.length).toBeGreaterThanOrEqual(2)
+      expect(frame).not.toContain("│ ❯")
+    } finally {
+      setup.renderer.destroy()
+    }
+  })
+
+  test("9. Shell mode: ! enters shell mode on empty prompt, suppresses slash palette, exits on Backspace/Esc, and submits command", async () => {
+    const textareaRef: { current: TextareaRenderable | null } = { current: null }
+    const submittedShellCmds: string[] = []
+    let latestShellMode = false
+
+    function ShellModeHarness() {
+      const [shellMode, setShellMode] = useState(false)
+      const [paletteMode, setPaletteMode] = useState<"slash" | "file" | null>(null)
+      const [paletteQuery, setPaletteQuery] = useState("")
+      latestShellMode = shellMode
+
+      const paletteOptions =
+        paletteMode === "slash" ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(paletteQuery)) : []
+
+      useKeyboard((key) => {
+        const curVal = textareaRef.current?.plainText ?? ""
+        if (key.name === "escape" && shellMode) {
+          key.preventDefault()
+          setShellMode(false)
+          return
+        }
+        if (!shellMode && !paletteMode && curVal.length === 0 && key.sequence === "!" && !key.ctrl && !key.meta) {
+          key.preventDefault()
+          setShellMode(true)
+          return
+        }
+        if (shellMode && curVal.length === 0 && key.name === "backspace") {
+          key.preventDefault()
+          setShellMode(false)
+          return
+        }
+      })
+
+      return (
+        <box flexDirection="column" height="100%">
+          <box flexGrow={1} flexBasis={0} minHeight={0} />
+          <PromptBox
+            textareaRef={textareaRef}
+            focused
+            streaming={false}
+            spinnerChar="⠋"
+            shellMode={shellMode}
+            pasteChips={[]}
+            paletteMode={paletteMode}
+            paletteOptions={paletteOptions}
+            paletteIndex={0}
+            onContentChange={(val) => {
+              if (shellMode) {
+                if (paletteMode !== null) setPaletteMode(null)
+                return
+              }
+              if (!val.includes("\n") && !/\s/.test(val) && val.startsWith("/")) {
+                setPaletteMode("slash")
+                setPaletteQuery(val.trim())
+              } else if (paletteMode !== null) {
+                setPaletteMode(null)
+              }
+            }}
+            onSubmitText={(raw) => {
+              if (shellMode) {
+                const cmd = raw.trim()
+                textareaRef.current?.clear()
+                setPaletteMode(null)
+                if (!cmd) return
+                setShellMode(false)
+                submittedShellCmds.push(cmd)
+              }
+            }}
+            onSelectPalette={() => {}}
+          />
+          <StatusBar
+            modelName="gpt-5.2-codex"
+            projectName="zig-agent"
+            connState="connected"
+            varsCount={0}
+            bgRunningCount={0}
+            skillsCount={0}
+            mode="ask"
+            ctxPercent={5}
+            width={100}
+            shellMode={shellMode}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<ShellModeHarness />, { width: 100, height: 18 })
+    try {
+      await setup.renderOnce()
+      const initFrame = setup.captureCharFrame()
+      expect(initFrame).toContain("❯ ")
+      expect(initFrame).not.toContain("! for shell mode")
+
+      // Typing ! when empty enters shell mode and does NOT insert ! into textarea
+      await act(async () => {
+        await setup.mockInput.typeText("!")
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(true)
+      expect(textareaRef.current?.plainText).toBe("")
+      const shellFrame = setup.captureCharFrame()
+      expect(shellFrame).toContain("! ")
+      expect(shellFrame).toContain("! for shell mode")
+      expect(shellFrame).toContain("esc / backspace to exit")
+
+      // Typing /clear inside shell mode does NOT open slash palette
+      await act(async () => {
+        await setup.mockInput.typeText("/tmp")
+      })
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).not.toContain("/ 命令")
+
+      // Backspace when non-empty only deletes chars, keeps shell mode
+      act(() => {
+        textareaRef.current?.clear()
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(true)
+
+      // Backspace when empty exits shell mode
+      await act(async () => {
+        setup.mockInput.pressBackspace()
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(false)
+      expect(setup.captureCharFrame()).not.toContain("! for shell mode")
+
+      // Typing ! mid-text does NOT enter shell mode
+      await act(async () => {
+        await setup.mockInput.typeText("hello!")
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(false)
+      expect(textareaRef.current?.plainText).toBe("hello!")
+
+      // Clear, enter shell mode via !, and exit via Esc
+      act(() => {
+        textareaRef.current?.clear()
+      })
+      await setup.renderOnce()
+      await act(async () => {
+        await setup.mockInput.typeText("!")
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(true)
+      await act(async () => {
+        setup.mockInput.pressEscape()
+        await Bun.sleep(60)
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(false)
+
+      // Enter shell mode and submit command
+      await act(async () => {
+        await setup.mockInput.typeText("!")
+      })
+      await setup.renderOnce()
+      await act(async () => {
+        await setup.mockInput.typeText("ls -la")
+      })
+      await setup.renderOnce()
+      await act(async () => {
+        setup.mockInput.pressEnter()
+      })
+      await setup.renderOnce()
+      expect(latestShellMode).toBe(false)
+      expect(submittedShellCmds).toEqual(["ls -la"])
+    } finally {
+      setup.renderer.destroy()
+    }
+  })
+
+  test("10. Timeline renders shell entries for running, success, error, cancelled, and Ctrl+O expanded output", async () => {
+    let setModeFn: (m: PtcViewMode) => void = () => {}
+    const longLines = Array.from({ length: 14 }, (_, i) => `line-${i + 1}`).join("\n")
+
+    const entries: TimelineEntry[] = [
+      {
+        id: "sh-run",
+        kind: "shell",
+        execId: "sh-1",
+        command: "npm test",
+        stdout: "running test 1\n",
+        stderr: "",
+        exitCode: null,
+        durationMs: 0,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+      },
+      {
+        id: "sh-ok",
+        kind: "shell",
+        execId: "sh-2",
+        command: "seq 1 14",
+        stdout: longLines,
+        stderr: "",
+        exitCode: 0,
+        durationMs: 12,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+      },
+      {
+        id: "sh-err",
+        kind: "shell",
+        execId: "sh-3",
+        command: "false-cmd",
+        stdout: "",
+        stderr: "permission denied",
+        exitCode: 1,
+        durationMs: 5,
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+      },
+      {
+        id: "sh-cancel",
+        kind: "shell",
+        execId: "sh-4",
+        command: "sleep 30",
+        stdout: "",
+        stderr: "",
+        exitCode: -9,
+        durationMs: 250,
+        timedOut: false,
+        cancelled: true,
+        truncated: false,
+      },
+    ]
+
+    function ShellTimelineHarness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      const [mode, setMode] = useState<PtcViewMode>("steps")
+      setModeFn = setMode
+      return (
+        <box flexDirection="column" height="100%">
+          <Timeline
+            entries={entries}
+            ptcViewMode={mode}
+            thinkingExpanded={false}
+            syntaxStyle={syntaxStyle}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<ShellTimelineHarness />, { width: 100, height: 34 })
+    try {
+      await setup.renderOnce()
+      const frame = setup.captureCharFrame()
+      expect(frame).toContain("! npm test")
+      expect(frame).toContain("running")
+      expect(frame).toContain("! seq 1 14")
+      expect(frame).toContain("12ms")
+      expect(frame).toContain("… (+4 lines, ctrl+o to expand)")
+      expect(frame).not.toContain("line-14")
+      expect(frame).toContain("! false-cmd")
+      expect(frame).toContain("exit 1 · 5ms")
+      expect(frame).toContain("permission denied")
+      expect(frame).toContain("! sleep 30")
+      expect(frame).toContain("✕ interrupted")
+      expect(frame).toContain("⎿ (no output)")
+
+      act(() => setModeFn("code"))
+      await setup.renderOnce()
+      const expanded = setup.captureCharFrame()
+      expect(expanded).toContain("line-14")
+      expect(expanded).not.toContain("ctrl+o to expand")
+    } finally {
+      setup.renderer.destroy()
+    }
+  })
+
+  test("11. Clicking anywhere in the app keeps or restores focus on the prompt textarea without breaking scroll", async () => {
+    const textareaRef: { current: TextareaRenderable | null } = { current: null }
+    const entries: TimelineEntry[] = Array.from({ length: 18 }, (_, i) => ({
+      id: `msg-${i}`,
+      kind: "user",
+      text: `Timeline message ${i}`,
+    }))
+
+    function FocusHarness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      const focusPrompt = () => {
+        const ta = textareaRef.current
+        if (ta && !ta.isDestroyed && !ta.focused) ta.focus()
+      }
+
+      return (
+        <box
+          flexDirection="column"
+          height="100%"
+          onMouseDown={(event) => {
+            if (event.button !== 0) return
+            if (event.target === textareaRef.current) return
+            focusPrompt()
+          }}
+        >
+          <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0}>
+            <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} minWidth={0}>
+              <Timeline
+                entries={entries}
+                ptcViewMode="summary"
+                thinkingExpanded={false}
+                syntaxStyle={syntaxStyle}
+              />
+            </box>
+          </box>
+          <PromptBox
+            textareaRef={textareaRef}
+            focused
+            streaming={false}
+            spinnerChar="⠋"
+            pasteChips={[]}
+            paletteMode={null}
+            paletteOptions={[]}
+            paletteIndex={0}
+            onContentChange={() => {}}
+            onSubmitText={() => {}}
+            onSelectPalette={() => {}}
+          />
+          <StatusBar
+            modelName="gpt-5.2-codex"
+            projectName="zig-agent"
+            connState="connected"
+            varsCount={0}
+            bgRunningCount={0}
+            skillsCount={0}
+            mode="ask"
+            ctxPercent={10}
+            width={100}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<FocusHarness />, { width: 100, height: 24 })
+    try {
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(true)
+
+      // Clicking inside Timeline must NOT steal focus from textarea
+      await act(async () => {
+        await setup.mockMouse.click(10, 3)
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(true)
+
+      // Typing still lands in textarea after clicking Timeline
+      await act(async () => {
+        await setup.mockInput.typeText("abc")
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.plainText).toBe("abc")
+
+      // Explicitly blur textarea, then click inside Timeline -> focus restores
+      act(() => {
+        textareaRef.current?.blur()
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(false)
+
+      await act(async () => {
+        await setup.mockMouse.click(10, 3)
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(true)
+
+      // Blur again, then click StatusBar row (y=23) -> focus restores
+      act(() => {
+        textareaRef.current?.blur()
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(false)
+
+      await act(async () => {
+        await setup.mockMouse.click(10, 23)
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(true)
+
+      // Blur again, then click PromptBox prompt glyph area (x=1, y=21) -> focus restores
+      act(() => {
+        textareaRef.current?.blur()
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(false)
+
+      await act(async () => {
+        await setup.mockMouse.click(1, 21)
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(true)
+
+      // Mouse-wheel scroll on Timeline keeps textarea focused
+      await act(async () => {
+        await setup.mockMouse.scroll(10, 3, "up")
+      })
+      await setup.renderOnce()
+      expect(textareaRef.current?.focused).toBe(true)
     } finally {
       setup.renderer.destroy()
     }

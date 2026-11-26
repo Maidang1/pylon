@@ -7,6 +7,7 @@ import {
   useRenderer,
   useTerminalDimensions,
 } from "@opentui/react"
+import { basename } from "node:path"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { DaemonClient, type ConnectionState } from "./client/daemon-client"
 import type {
@@ -23,7 +24,11 @@ import type {
 } from "./client/protocol"
 import { BackgroundTasksPanel } from "./components/BackgroundTasksPanel"
 import { ConfigModal } from "./components/ConfigModal"
-import { DiffApprovalModal } from "./components/DiffApprovalModal"
+import {
+  DiffApprovalModal,
+  getApprovalOptionCount,
+  isShellApproval,
+} from "./components/DiffApprovalModal"
 import { HelpOverlay } from "./components/HelpOverlay"
 import { type PaletteOption, PromptBox } from "./components/PromptBox"
 import { RefineModal } from "./components/RefineModal"
@@ -31,7 +36,7 @@ import { SessionsModal } from "./components/SessionsModal"
 import { StatusBar } from "./components/StatusBar"
 import { SubagentPanel } from "./components/SubagentPanel"
 import { createTuiSyntaxStyle, TUI_COLORS } from "./components/theme"
-import { Timeline } from "./components/Timeline"
+import { type PtcViewMode, Timeline } from "./components/Timeline"
 import { VarsDrawer } from "./components/VarsDrawer"
 
 export const SLASH_COMMANDS: PaletteOption[] = [
@@ -57,12 +62,15 @@ export function App() {
 
   const textareaRef = useRef<TextareaRenderable | null>(null)
   const clientRef = useRef<DaemonClient | null>(null)
+  // Session to re-attach to after a reconnect (null until the first attach).
+  const attachedRef = useRef<string | null>(null)
 
   const [connState, setConnState] = useState<ConnectionState>("connecting")
   const [sessionId, setSessionId] = useState("sess-default")
   const [mode, setMode] = useState<PermissionMode>("ask")
   const [modelName, setModelName] = useState<string>(MODELS[0])
   const [skillsCount, setSkillsCount] = useState(0)
+  const [ctxPercent, setCtxPercent] = useState(0)
   const [streaming, setStreaming] = useState(false)
   const [spinnerIdx, setSpinnerIdx] = useState(0)
 
@@ -75,7 +83,7 @@ export function App() {
   const [approvals, setApprovals] = useState<PendingApproval[]>([])
   const [proposals, setProposals] = useState<RefineProposal[]>([])
 
-  const [collapsedPtc, setCollapsedPtc] = useState(false)
+  const [ptcViewMode, setPtcViewMode] = useState<PtcViewMode>("steps")
   const [thinkingExpanded, setThinkingExpanded] = useState(false)
   const [showVars, setShowVars] = useState(false)
   const [showBgPanel, setShowBgPanel] = useState(false)
@@ -98,10 +106,12 @@ export function App() {
   const [cfgModel, setCfgModel] = useState("")
 
   const [diffView, setDiffView] = useState<"unified" | "split">("unified")
+  const [approvalChoice, setApprovalChoice] = useState<0 | 1 | 2>(0)
   const [rejectMode, setRejectMode] = useState(false)
   const [rejectReason, setRejectReason] = useState("")
 
   const [pasteChips, setPasteChips] = useState<Array<{ id: number; lines: number; bytes: number; text: string }>>([])
+  const [shellMode, setShellMode] = useState(false)
   const [paletteMode, setPaletteMode] = useState<"slash" | "file" | null>(null)
   const [paletteQuery, setPaletteQuery] = useState("")
   const [paletteIndex, setPaletteIndex] = useState(0)
@@ -114,14 +124,68 @@ export function App() {
     return () => clearInterval(timer)
   }, [streaming])
 
+  function updateCtx(p: Record<string, any>) {
+    const used = Number(p.history_bytes)
+    const limit = Number(p.compact_threshold)
+    if (Number.isFinite(used) && limit > 0) setCtxPercent(Math.min(100, Math.round((used / limit) * 100)))
+  }
+
   function handleDaemonEvent(ev: DaemonEnvelope) {
     const p = ev.payload ?? {}
     switch (ev.type) {
+      case "session.attached": {
+        // A (re)attach replays the whole session: start from a clean slate.
+        if (typeof p.session_id === "string") {
+          attachedRef.current = p.session_id
+          setSessionId(p.session_id)
+        }
+        setEntries([])
+        setApprovals([])
+        setRlmNodes([])
+        setSelectedRlmId(null)
+        break
+      }
       case "session.snapshot": {
         if (typeof p.session_id === "string") setSessionId(p.session_id)
         if (typeof p.mode === "string") setMode(p.mode as PermissionMode)
         if (typeof p.model === "string") setModelName(p.model)
         if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
+        if (typeof p.busy === "boolean") setStreaming(p.busy)
+        updateCtx(p)
+        break
+      }
+      case "llm.usage": {
+        updateCtx(p)
+        break
+      }
+      case "llm.reasoning_done": {
+        // Deltas are not persisted; on replay this is the only reasoning event.
+        const txt = String(p.text ?? "")
+        if (!txt) break
+        setEntries((prev) => {
+          const last = prev[prev.length - 1]
+          if (last?.kind === "thinking") return [...prev.slice(0, -1), { ...last, text: txt }]
+          return [...prev, { id: `th-${ev.seq}-${Date.now()}`, kind: "thinking", text: txt }]
+        })
+        break
+      }
+      case "system.notice": {
+        const text = String(p.text ?? "")
+        if (text) setEntries((prev) => [...prev, { id: `ntc-${ev.seq}-${Date.now()}`, kind: "system", text, tone: "info" }])
+        break
+      }
+      case "ptc.kernel_started": {
+        if (p.restarted) {
+          setEntries((prev) => [
+            ...prev,
+            {
+              id: `kern-${ev.seq}-${Date.now()}`,
+              kind: "system",
+              text: "Python kernel restarted — variables from before the restart are gone.",
+              tone: "warn",
+            },
+          ])
+        }
         break
       }
       case "user.message": {
@@ -203,31 +267,135 @@ export function App() {
         const durationMs = Number(p.duration_ms ?? 0)
         const truncated = Boolean(p.truncated)
         const error = String(p.error ?? "")
+        const finalOut = String(p.stdout ?? "") + String(p.stderr ?? "")
         if (Array.isArray(p.vars)) setVars(p.vars as PyVarInfo[])
+        setEntries((prev) => {
+          const idx = prev.findIndex((e) => e.kind === "ptc" && e.execId === execId)
+          if (idx >= 0) {
+            return prev.map((e, i) =>
+              i === idx && e.kind === "ptc"
+                ? { ...e, ok, durationMs, truncated, error, stdout: e.stdout || finalOut }
+                : e,
+            )
+          }
+          return [
+            ...prev,
+            {
+              id: `ptc-${execId || ev.seq}-${Date.now()}`,
+              kind: "ptc",
+              execId: execId || `exec-${ev.seq}`,
+              code: String(p.code ?? ""),
+              stdout: finalOut,
+              error,
+              truncated,
+              durationMs,
+              ok,
+            },
+          ]
+        })
+        break
+      }
+      case "shell.exec_start": {
+        const execId = String(p.id ?? `sh-${ev.seq}`)
+        const command = String(p.command ?? "")
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `shell-${execId}`,
+            kind: "shell",
+            execId,
+            command,
+            stdout: "",
+            stderr: "",
+            exitCode: null,
+            durationMs: 0,
+            timedOut: false,
+            cancelled: false,
+            truncated: false,
+          },
+        ])
+        break
+      }
+      case "shell.output_delta": {
+        const execId = String(p.id ?? "")
+        const stream = p.stream === "stderr" ? "stderr" : "stdout"
+        const chunk = String(p.chunk ?? "")
+        if (!chunk) break
         setEntries((prev) =>
           prev.map((e) =>
-            e.kind === "ptc" && e.execId === execId
-              ? { ...e, ok, durationMs, truncated, error }
+            e.kind === "shell" && e.execId === execId
+              ? stream === "stderr"
+                ? { ...e, stderr: e.stderr + chunk }
+                : { ...e, stdout: e.stdout + chunk }
               : e,
           ),
         )
         break
       }
+      case "shell.exec_end": {
+        const execId = String(p.id ?? "")
+        const command = String(p.command ?? "")
+        const exitCode = Number(p.exit_code ?? 0)
+        const durationMs = Number(p.duration_ms ?? 0)
+        const timedOut = Boolean(p.timed_out)
+        const cancelled = Boolean(p.cancelled)
+        const truncated = Boolean(p.truncated)
+        const stdout = typeof p.stdout === "string" ? p.stdout : undefined
+        const stderr = typeof p.stderr === "string" ? p.stderr : undefined
+        setEntries((prev) => {
+          const idx = prev.findIndex((e) => e.kind === "shell" && e.execId === execId)
+          if (idx >= 0) {
+            return prev.map((e, i) =>
+              i === idx && e.kind === "shell"
+                ? {
+                    ...e,
+                    command: e.command || command,
+                    stdout: stdout !== undefined ? stdout : e.stdout,
+                    stderr: stderr !== undefined ? stderr : e.stderr,
+                    exitCode,
+                    durationMs,
+                    timedOut,
+                    cancelled,
+                    truncated,
+                  }
+                : e,
+            )
+          }
+          return [
+            ...prev,
+            {
+              id: `shell-${execId || ev.seq}-${Date.now()}`,
+              kind: "shell",
+              execId: execId || `sh-${ev.seq}`,
+              command,
+              stdout: stdout ?? "",
+              stderr: stderr ?? "",
+              exitCode,
+              durationMs,
+              timedOut,
+              cancelled,
+              truncated,
+            },
+          ]
+        })
+        break
+      }
       case "approval.request": {
         const item: PendingApproval = {
           call_id: String(p.call_id ?? ""),
+          session_id: String(p.session_id ?? ev.session_id ?? ""),
           kind: String(p.kind ?? "edit.replace"),
           path: String(p.path ?? ""),
           diff: String(p.diff ?? ""),
           command: String(p.command ?? ""),
+          outside_workspace: Boolean(p.outside_workspace),
         }
-        setApprovals((prev) => [...prev, item])
+        setApprovals((prev) => (prev.some((a) => a.call_id === item.call_id) ? prev : [...prev, item]))
         break
       }
       case "approval.resolved": {
         const callId = String(p.call_id ?? "")
         setApprovals((prev) => prev.filter((a) => a.call_id !== callId))
-        if (p.decision === "always") setMode("auto_edit")
         break
       }
       case "vars.snapshot": {
@@ -240,25 +408,27 @@ export function App() {
       }
       case "rlm.tree_update": {
         if (Array.isArray(p.nodes)) {
-          setRlmNodes(
+          setRlmNodes((prev) =>
             p.nodes.map((n: any) => ({
               id: String(n.id),
+              session_id: String(n.session_id ?? ""),
               name: String(n.name),
               task: String(n.task),
-              status: (n.status ?? "done") as RlmNode["status"],
-              duration: String(n.duration ?? "0.1s"),
-              tokens: String(n.tokens ?? "0.4k"),
-              logs: [],
+              status: (n.status ?? "running") as RlmNode["status"],
+              duration: String(n.duration ?? ""),
+              tokens: String(n.tokens ?? ""),
+              result: String(n.result ?? ""),
+              logs: prev.find((old) => old.id === String(n.id))?.logs ?? [],
             })),
           )
         }
         break
       }
       case "rlm.child_event": {
-        const worker = String(p.worker ?? "")
+        const sid = String(p.session_id ?? "")
         const line = String(p.line ?? "")
         setRlmNodes((prev) =>
-          prev.map((n) => (n.name === worker ? { ...n, logs: [...n.logs, line] } : n)),
+          prev.map((n) => (n.session_id === sid ? { ...n, logs: [...n.logs.slice(-199), line] } : n)),
         )
         break
       }
@@ -281,6 +451,12 @@ export function App() {
       }
       case "harness.skills_update": {
         if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
+        if (typeof p.applied === "string") {
+          setEntries((prev) => [
+            ...prev,
+            { id: `ref-${ev.seq}-${Date.now()}`, kind: "system", text: `Applied harness proposal → ${p.applied}`, tone: "success" },
+          ])
+        }
         break
       }
       case "config.snapshot": {
@@ -336,7 +512,7 @@ export function App() {
       onStateChange: (next) => {
         setConnState(next)
         if (next === "connected") {
-          client.attachSession("latest")
+          client.attachSession(attachedRef.current ?? "latest")
           client.requestVars()
           client.listBgTasks()
           client.getConfig()
@@ -360,10 +536,31 @@ export function App() {
     }
   }, [])
 
-  const promptFocused = !showSessions && !showRefine && !showRlm && !showConfig && !rejectMode
+  const activeApprovalCallId = approvals[0]?.call_id ?? null
+  useEffect(() => {
+    setApprovalChoice(0)
+  }, [activeApprovalCallId])
+
+  const promptFocused =
+    approvals.length === 0 && !showSessions && !showRefine && !showRlm && !showConfig && !rejectMode
+
+  function focusPromptIfActive() {
+    if (!promptFocused) return
+    const ta = textareaRef.current
+    if (!ta || ta.isDestroyed || ta.focused) return
+    ta.focus()
+  }
+
+  useEffect(() => {
+    const onFocus = () => focusPromptIfActive()
+    renderer.on("focus", onFocus)
+    return () => {
+      renderer.off("focus", onFocus)
+    }
+  }, [renderer, promptFocused])
 
   usePaste((event) => {
-    if (!promptFocused) return
+    if (!promptFocused || shellMode) return
     const pastedText = Buffer.from(event.bytes).toString("utf8")
     const lineCount = pastedText.split("\n").length
     if (lineCount > 4) {
@@ -439,7 +636,6 @@ export function App() {
       return
     }
     if (cmd === "/reset") {
-      setEntries([])
       client?.createSession("New PTC Session")
       return
     }
@@ -450,6 +646,10 @@ export function App() {
   }
 
   function handlePromptContentChange(val: string) {
+    if (shellMode) {
+      if (paletteMode !== null) setPaletteMode(null)
+      return
+    }
     if (!val.includes("\n") && !/\s/.test(val) && val.startsWith("/")) {
       setPaletteMode("slash")
       setPaletteQuery(val.trim())
@@ -464,6 +664,16 @@ export function App() {
   }
 
   function submitText(raw: string) {
+    if (shellMode) {
+      const cmd = raw.trim()
+      textareaRef.current?.clear()
+      setPaletteMode(null)
+      if (!cmd) return
+      setShellMode(false)
+      clientRef.current?.execShell(cmd)
+      return
+    }
+
     const text = raw.trim()
     textareaRef.current?.clear()
     setPaletteMode(null)
@@ -533,7 +743,7 @@ export function App() {
 
     // 2. Global Ctrl shortcuts
     if (key.ctrl && key.name === "o") {
-      setCollapsedPtc((v) => !v)
+      setPtcViewMode((m) => (m === "steps" ? "code" : m === "code" ? "summary" : "steps"))
       return
     }
     if (key.ctrl && key.name === "t") {
@@ -555,10 +765,16 @@ export function App() {
       return
     }
 
-    // 4. Escape closes overlays / interrupts stream
+    // 4. Escape closes overlays / interrupts stream / rejects approval
     if (key.name === "escape") {
       if (streaming) {
         clientRef.current?.interruptStream()
+        return
+      }
+      if (activeApproval) {
+        key.preventDefault()
+        setRejectMode(true)
+        setRejectReason("")
         return
       }
       if (showHelp) return setShowHelp(false)
@@ -570,22 +786,63 @@ export function App() {
       if (showVars) return setShowVars(false)
       if (bgToast) return setBgToast(null)
       if (paletteMode) return setPaletteMode(null)
+      if (shellMode) {
+        key.preventDefault()
+        setShellMode(false)
+        return
+      }
       return
     }
 
-    // 5. Approval modal hotkeys
+    // 5. Claude Code-style Approval modal navigation & hotkeys
     if (activeApproval) {
-      if (activeApproval.kind === "sh.run") {
-        if (key.name === "r") {
+      const optCount = getApprovalOptionCount(activeApproval)
+      const isShell = isShellApproval(activeApproval.kind)
+      const isRead = !isShell && activeApproval.diff.length === 0
+
+      const runChoice = (idx: number) => {
+        if (idx === 0) {
           clientRef.current?.resolveApproval(activeApproval.call_id, "allow")
           return
         }
-        if (key.name === "x") {
-          clientRef.current?.resolveApproval(activeApproval.call_id, "reject", "Skipped shell command")
+        if (optCount === 3 && idx === 1) {
+          clientRef.current?.resolveApproval(activeApproval.call_id, "always")
           return
         }
-      } else {
-        if (key.name === "y") {
+        setRejectMode(true)
+        setRejectReason("")
+      }
+
+      if (key.name === "up") {
+        key.preventDefault()
+        setApprovalChoice((c) => ((c - 1 + optCount) % optCount) as 0 | 1 | 2)
+        return
+      }
+      if (key.name === "down") {
+        key.preventDefault()
+        setApprovalChoice((c) => ((c + 1) % optCount) as 0 | 1 | 2)
+        return
+      }
+      if (key.name === "return" || key.name === "enter") {
+        key.preventDefault()
+        runChoice(approvalChoice)
+        return
+      }
+      if (key.sequence === "1" || key.sequence === "2" || (key.sequence === "3" && optCount === 3)) {
+        key.preventDefault()
+        const idx = (Number(key.sequence) - 1) as 0 | 1 | 2
+        setApprovalChoice(idx)
+        runChoice(idx)
+        return
+      }
+
+      if (!isShell && !isRead && key.name === "v") {
+        setDiffView((v) => (v === "unified" ? "split" : "unified"))
+        return
+      }
+
+      if (isShell) {
+        if (key.name === "r") {
           clientRef.current?.resolveApproval(activeApproval.call_id, "allow")
           return
         }
@@ -593,13 +850,27 @@ export function App() {
           clientRef.current?.resolveApproval(activeApproval.call_id, "always")
           return
         }
+        if (key.name === "x") {
+          clientRef.current?.resolveApproval(activeApproval.call_id, "reject", "Skipped shell command")
+          return
+        }
         if (key.name === "n") {
           setRejectMode(true)
           setRejectReason("")
           return
         }
-        if (key.name === "v") {
-          setDiffView((v) => (v === "unified" ? "split" : "unified"))
+      } else {
+        if (key.name === "y") {
+          clientRef.current?.resolveApproval(activeApproval.call_id, "allow")
+          return
+        }
+        if (key.name === "a" && activeApproval.diff.length > 0) {
+          clientRef.current?.resolveApproval(activeApproval.call_id, "always")
+          return
+        }
+        if (key.name === "n") {
+          setRejectMode(true)
+          setRejectReason("")
           return
         }
       }
@@ -609,7 +880,7 @@ export function App() {
     if (showRefine && proposals[0]) {
       if (key.name === "y") {
         const p = proposals[0]
-        clientRef.current?.applyRefine(p.target, p.new_content)
+        clientRef.current?.applyRefine(p.id)
         setProposals((prev) => prev.slice(1))
         if (proposals.length <= 1) setShowRefine(false)
         return
@@ -650,7 +921,19 @@ export function App() {
       return
     }
 
-    if (promptFocused && key.sequence === "?" && curVal.length === 0) {
+    if (promptFocused && !shellMode && !paletteMode && curVal.length === 0 && key.sequence === "!" && !key.ctrl && !key.meta) {
+      key.preventDefault()
+      setShellMode(true)
+      return
+    }
+
+    if (promptFocused && shellMode && curVal.length === 0 && key.name === "backspace") {
+      key.preventDefault()
+      setShellMode(false)
+      return
+    }
+
+    if (promptFocused && !shellMode && key.sequence === "?" && curVal.length === 0) {
       key.preventDefault()
       setShowHelp((v) => !v)
     }
@@ -661,7 +944,8 @@ export function App() {
       ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(paletteQuery))
       : paletteMode === "file"
         ? [
-            { cmd: "@zig/responses.zig", desc: "SSE event collector" },
+            { cmd: "@zig/llm/responses.zig", desc: "Responses API streaming client" },
+            { cmd: "@zig/agent/loop.zig", desc: "Agent loop (model ↔ python_repl)" },
             { cmd: "@zig/daemon/server.zig", desc: "Unix socket daemon" },
             { cmd: "@python/ptc_worker/runtime.py", desc: "Persistent Python REPL" },
             { cmd: "@docs/DESIGN.md", desc: "Core design specification" },
@@ -669,7 +953,6 @@ export function App() {
         : []
 
   const bgRunningCount = bgTasks.filter((t) => t.status === "running").length
-  const ctxPercent = Math.min(98, Math.max(4, entries.length * 4))
 
   async function saveConfigFromModal() {
     const client = clientRef.current
@@ -720,29 +1003,18 @@ export function App() {
     }
   }
 
-  return (
-    <box flexDirection="column" height="100%">
-      {/* Single-row terminal header */}
-      <box
-        flexDirection="row"
-        justifyContent="space-between"
-        paddingLeft={1}
-        paddingRight={1}
-        height={1}
-        flexShrink={0}
-      >
-        <text fg={TUI_COLORS.accent}>
-          {`◆ pylon v0.1.0 · [${modelName}] · ${process.cwd()}`}
-        </text>
-        <text fg={connState === "connected" ? TUI_COLORS.green : TUI_COLORS.amber}>
-          {connState === "connected"
-            ? "● daemon:pylond.sock"
-            : connState === "reconnecting"
-              ? "⟳ reconnecting pylond.sock..."
-              : "○ disconnected"}
-        </text>
-      </box>
+  const projectName = basename(process.cwd()) || process.cwd()
 
+  return (
+    <box
+      flexDirection="column"
+      height="100%"
+      onMouseDown={(event) => {
+        if (event.button !== 0) return
+        if (event.target === textareaRef.current) return
+        focusPromptIfActive()
+      }}
+    >
       {/* Main Content Area + Optional /vars Split */}
       <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0}>
         <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} minWidth={0}>
@@ -758,8 +1030,11 @@ export function App() {
           ) : (
             <Timeline
               entries={entries}
-              collapsedPtc={collapsedPtc}
+              ptcViewMode={ptcViewMode}
               thinkingExpanded={thinkingExpanded}
+              spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
+              modelName={modelName}
+              cwd={process.cwd()}
               syntaxStyle={syntaxStyle}
             />
           )}
@@ -776,7 +1051,6 @@ export function App() {
         visible={showSessions}
         sessions={sessions}
         onAttach={(sid) => {
-          setEntries([])
           clientRef.current?.attachSession(sid)
           setShowSessions(false)
         }}
@@ -790,7 +1064,7 @@ export function App() {
         visible={showRefine}
         proposals={proposals}
         syntaxStyle={syntaxStyle}
-        onApply={(p) => clientRef.current?.applyRefine(p.target, p.new_content)}
+        onApply={(p) => clientRef.current?.applyRefine(p.id)}
       />
 
       <ConfigModal
@@ -809,6 +1083,7 @@ export function App() {
       <DiffApprovalModal
         queue={approvals}
         diffView={diffView}
+        selectedChoice={approvalChoice}
         rejectMode={rejectMode}
         rejectReason={rejectReason}
         syntaxStyle={syntaxStyle}
@@ -823,38 +1098,46 @@ export function App() {
 
       <HelpOverlay visible={showHelp} />
 
-      <PromptBox
-        textareaRef={textareaRef}
-        focused={promptFocused}
-        streaming={streaming}
-        spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
-        pasteChips={pasteChips}
-        paletteMode={paletteMode}
-        paletteOptions={paletteOptions}
-        paletteIndex={paletteIndex}
-        onContentChange={handlePromptContentChange}
-        onSubmitText={submitText}
-        onSelectPalette={(cmd) => {
-          if (paletteMode === "slash") {
-            textareaRef.current?.clear()
-            setPaletteMode(null)
-            runSlashCommand(cmd)
-          } else {
-            const cur = textareaRef.current?.plainText ?? ""
-            const nextText = cur.replace(/@\S*$/, cmd + " ")
-            textareaRef.current?.setText(nextText)
-            setPaletteMode(null)
-          }
-        }}
-      />
+      {approvals.length === 0 ? (
+        <PromptBox
+          textareaRef={textareaRef}
+          focused={promptFocused}
+          streaming={streaming}
+          spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
+          shellMode={shellMode}
+          pasteChips={pasteChips}
+          paletteMode={paletteMode}
+          paletteOptions={paletteOptions}
+          paletteIndex={paletteIndex}
+          onContentChange={handlePromptContentChange}
+          onSubmitText={submitText}
+          onSelectPalette={(cmd) => {
+            if (paletteMode === "slash") {
+              textareaRef.current?.clear()
+              setPaletteMode(null)
+              runSlashCommand(cmd)
+            } else {
+              const cur = textareaRef.current?.plainText ?? ""
+              const nextText = cur.replace(/@\S*$/, cmd + " ")
+              textareaRef.current?.setText(nextText)
+              setPaletteMode(null)
+            }
+          }}
+        />
+      ) : null}
 
       <StatusBar
         sessionId={sessionId}
+        modelName={modelName}
+        projectName={projectName}
+        connState={connState}
         varsCount={vars.length}
         bgRunningCount={bgRunningCount}
         skillsCount={skillsCount}
         mode={mode}
         ctxPercent={ctxPercent}
+        width={width}
+        shellMode={shellMode}
       />
     </box>
   )

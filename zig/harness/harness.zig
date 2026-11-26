@@ -1,5 +1,7 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
+const diff = @import("../ptc/diff.zig");
+const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 
 const Allocator = std.mem.Allocator;
 
@@ -16,9 +18,24 @@ pub const SkillInfo = struct {
     }
 };
 
+pub const ProposalKind = enum {
+    skill,
+    memory,
+
+    pub fn toString(self: ProposalKind) []const u8 {
+        return switch (self) {
+            .skill => "Skill",
+            .memory => "Memory",
+        };
+    }
+};
+
+/// A harness change suggested by /refine. The target path is always derived
+/// by the daemon (never taken from a client).
 pub const RefineProposal = struct {
     id: []u8,
-    kind: []u8,
+    kind: ProposalKind,
+    /// Absolute path the content is written to.
     target: []u8,
     reason: []u8,
     diff: []u8,
@@ -26,7 +43,6 @@ pub const RefineProposal = struct {
 
     pub fn deinit(self: *RefineProposal, allocator: Allocator) void {
         allocator.free(self.id);
-        allocator.free(self.kind);
         allocator.free(self.target);
         allocator.free(self.reason);
         allocator.free(self.diff);
@@ -35,6 +51,31 @@ pub const RefineProposal = struct {
     }
 };
 
+const BASE_INSTRUCTIONS =
+    \\You are pylon, a PTC-first coding agent working in the user's workspace.
+    \\You act through one tool, `python_repl`: a persistent async Python 3.12 REPL.
+    \\Variables persist between calls, so keep intermediate results in variables instead of re-reading files.
+    \\Preloaded host SDK (all paths are relative to the workspace root):
+    \\- fs.read(path, start_line=None, end_line=None) -> str; fs.list(path='.') -> list[str]; fs.exists(path) -> bool; fs.write(path, content)
+    \\- edit.replace(path, old, new, replace_all=False) (old must match exactly once unless replace_all); edit.create(path, content)
+    \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}]
+    \\- sh.run(cmd, cwd=None, timeout=120) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None) -> {'id'}; sh.bg_status(id)
+    \\- harness.list_skills(); harness.load_skill(name) -> str; harness.read_memory() -> str
+    \\
+;
+
+const RLM_INSTRUCTIONS =
+    \\- await rlm.gather([task, ...]) runs subagents in parallel and returns [{'name','ok','result',...}]
+    \\- await rlm.spawn(task, name=None, background=True) -> {'id'}; await rlm.wait(id) -> result
+    \\
+;
+
+const TAIL_INSTRUCTIONS =
+    \\Writes and shell commands may require user approval; a rejection raises HostCallError carrying the user's reason — adapt instead of retrying blindly.
+    \\Print what you need to see: only stdout/stderr and the trailing expression value are returned to you.
+    \\When the task is done, answer the user directly without calling the tool.
+;
+
 pub const HarnessManager = struct {
     allocator: Allocator,
     io: std.Io,
@@ -42,18 +83,28 @@ pub const HarnessManager = struct {
     home_dir: []u8,
 
     pub fn init(allocator: Allocator, io: std.Io, workspace: []const u8, home_dir: []const u8) !HarnessManager {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .workspace = try allocator.dupe(u8, workspace),
-            .home_dir = try allocator.dupe(u8, home_dir),
-        };
+        const ws = try allocator.dupe(u8, workspace);
+        errdefer allocator.free(ws);
+        return .{ .allocator = allocator, .io = io, .workspace = ws, .home_dir = try allocator.dupe(u8, home_dir) };
     }
 
     pub fn deinit(self: *HarnessManager) void {
         self.allocator.free(self.workspace);
         self.allocator.free(self.home_dir);
         self.* = undefined;
+    }
+
+    pub fn skillsRoot(self: *HarnessManager) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills", .{self.workspace});
+    }
+
+    pub fn skillPath(self: *HarnessManager, name: []const u8) ![]u8 {
+        if (!frames.isValidSessionId(name)) return error.InvalidSkillName;
+        return std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills/{s}/SKILL.md", .{ self.workspace, name });
+    }
+
+    pub fn memoryPath(self: *HarnessManager) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/memory.md", .{self.home_dir});
     }
 
     /// Discovers skills under `<workspace>/.pylon/skills/*/SKILL.md`.
@@ -63,25 +114,21 @@ pub const HarnessManager = struct {
             for (out.items) |*s| s.deinit(self.allocator);
             out.deinit(self.allocator);
         }
-
-        const skills_root = try std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills", .{self.workspace});
+        const skills_root = try self.skillsRoot();
         defer self.allocator.free(skills_root);
-
         var dir = std.Io.Dir.cwd().openDir(self.io, skills_root, .{ .iterate = true }) catch return out;
         defer dir.close(self.io);
 
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
-            if (entry.kind != .directory) continue;
-            const skill_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}/SKILL.md", .{ skills_root, entry.name });
+            if (entry.kind != .directory or !frames.isValidSessionId(entry.name)) continue;
+            const skill_path = try self.skillPath(entry.name);
             errdefer self.allocator.free(skill_path);
-
             const content = std.Io.Dir.cwd().readFileAlloc(self.io, skill_path, self.allocator, .limited(64 * 1024)) catch {
                 self.allocator.free(skill_path);
                 continue;
             };
             defer self.allocator.free(content);
-
             const first_line = blk: {
                 var line_it = std.mem.splitScalar(u8, content, '\n');
                 while (line_it.next()) |line| {
@@ -90,14 +137,36 @@ pub const HarnessManager = struct {
                 }
                 break :blk entry.name;
             };
-
             try out.append(self.allocator, .{
                 .name = try self.allocator.dupe(u8, entry.name),
                 .path = skill_path,
-                .description = try self.allocator.dupe(u8, first_line),
+                .description = try self.allocator.dupe(u8, first_line[0..@min(first_line.len, 200)]),
             });
         }
+        std.mem.sort(SkillInfo, out.items, {}, struct {
+            fn lt(_: void, a: SkillInfo, b: SkillInfo) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lt);
         return out;
+    }
+
+    pub fn skillsCount(self: *HarnessManager) usize {
+        var skills = self.discoverSkills() catch return 0;
+        defer {
+            for (skills.items) |*s| s.deinit(self.allocator);
+            skills.deinit(self.allocator);
+        }
+        return skills.items.len;
+    }
+
+    pub fn loadSkill(self: *HarnessManager, name: []const u8) ![]u8 {
+        const path = try self.skillPath(name);
+        defer self.allocator.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(256 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => error.SkillNotFound,
+            else => err,
+        };
     }
 
     pub fn readAgentsMd(self: *HarnessManager) ?[]u8 {
@@ -106,124 +175,127 @@ pub const HarnessManager = struct {
         return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 * 1024)) catch null;
     }
 
-    pub fn readMemory(self: *HarnessManager) []u8 {
-        const path = std.fmt.allocPrint(self.allocator, "{s}/memory.md", .{self.home_dir}) catch return self.allocator.dupe(u8, "") catch unreachable;
+    pub fn readMemory(self: *HarnessManager) ![]u8 {
+        const path = try self.memoryPath();
         defer self.allocator.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 * 1024)) catch
-            (self.allocator.dupe(u8, "") catch unreachable);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => self.allocator.dupe(u8, ""),
+            else => err,
+        };
     }
 
-    pub fn buildRefineProposals(self: *HarnessManager, event_count: u64) !std.ArrayList(RefineProposal) {
-        var list: std.ArrayList(RefineProposal) = .empty;
-        errdefer {
-            for (list.items) |*p| p.deinit(self.allocator);
-            list.deinit(self.allocator);
+    /// System prompt for one model call: base SDK guide + AGENTS.md + memory +
+    /// the skill index (skill bodies are loaded on demand).
+    pub fn buildInstructions(self: *HarnessManager, allow_rlm: bool) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer aw.deinit();
+        const w = &aw.writer;
+        try w.writeAll(BASE_INSTRUCTIONS);
+        if (allow_rlm) try w.writeAll(RLM_INSTRUCTIONS) else try w.writeAll("- rlm is unavailable at this subagent depth.\n");
+        try w.writeAll(TAIL_INSTRUCTIONS);
+        try w.print("\nWorkspace root: {s}\n", .{self.workspace});
+
+        if (self.readAgentsMd()) |agents| {
+            defer self.allocator.free(agents);
+            try w.print("\n## Project instructions (AGENTS.md)\n{s}\n", .{agents});
         }
-
-        const skill_target = try std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills/ptc-session-patterns/SKILL.md", .{self.workspace});
-        const skill_content = try std.fmt.allocPrint(
-            self.allocator,
-            "# PTC Session Patterns\n\n- Keep intermediate scans in persistent Python REPL variables instead of re-reading files.\n- Observed session events: {d}.\n",
-            .{event_count},
-        );
-        const skill_diff = try std.fmt.allocPrint(
-            self.allocator,
-            " # PTC Session Patterns\n+- Keep intermediate scans in persistent Python REPL variables instead of re-reading files.\n+- Observed session events: {d}.",
-            .{event_count},
-        );
-
-        try list.append(self.allocator, .{
-            .id = try self.allocator.dupe(u8, "ref-ptc-patterns"),
-            .kind = try self.allocator.dupe(u8, "Skill"),
-            .target = skill_target,
-            .reason = try self.allocator.dupe(u8, "Distill persistent PTC REPL & Zig verification practices into a reusable project Skill."),
-            .diff = skill_diff,
-            .new_content = skill_content,
-        });
-
-        const mem_target = try std.fmt.allocPrint(self.allocator, "{s}/memory.md", .{self.home_dir});
-        const mem_content = try self.allocator.dupe(
-            u8,
-            "# pylon Memory\n\n- default_diff_view: unified\n- always_keep_stdout_tail_lines: 20\n",
-        );
-        try list.append(self.allocator, .{
-            .id = try self.allocator.dupe(u8, "ref-memory-prefs"),
-            .kind = try self.allocator.dupe(u8, "Memory"),
-            .target = mem_target,
-            .reason = try self.allocator.dupe(u8, "Persist user TUI diff & output truncation preferences across sessions."),
-            .diff = try self.allocator.dupe(u8, " ## TUI Preferences\n+- default_diff_view: unified\n+- always_keep_stdout_tail_lines: 20"),
-            .new_content = mem_content,
-        });
-
-        return list;
+        const memory = self.readMemory() catch try self.allocator.dupe(u8, "");
+        defer self.allocator.free(memory);
+        if (std.mem.trim(u8, memory, " \r\n\t").len > 0) {
+            try w.print("\n## User memory\n{s}\n", .{memory});
+        }
+        var skills = self.discoverSkills() catch std.ArrayList(SkillInfo).empty;
+        defer {
+            for (skills.items) |*s| s.deinit(self.allocator);
+            skills.deinit(self.allocator);
+        }
+        if (skills.items.len > 0) {
+            try w.writeAll("\n## Skills (load with harness.load_skill(name) when relevant)\n");
+            for (skills.items) |s| try w.print("- {s}: {s}\n", .{ s.name, s.description });
+        }
+        return aw.toOwnedSlice();
     }
 
-    pub fn applyProposalContent(self: *HarnessManager, target_path: []const u8, content: []const u8) !void {
-        if (std.fs.path.dirname(target_path)) |parent| {
-            try std.Io.Dir.cwd().createDirPath(self.io, parent);
-        }
-        var file = try std.Io.Dir.cwd().createFile(self.io, target_path, .{ .truncate = true });
-        defer file.close(self.io);
-        var buf: [4096]u8 = undefined;
-        var fw = file.writer(self.io, &buf);
-        try fw.interface.writeAll(content);
-        try fw.interface.flush();
+    /// Turns a model-suggested change into a proposal with a daemon-chosen
+    /// target path and a diff against the current file.
+    pub fn makeProposal(self: *HarnessManager, id: []const u8, kind: ProposalKind, name: []const u8, reason: []const u8, content: []const u8) !RefineProposal {
+        const target = switch (kind) {
+            .skill => try self.skillPath(name),
+            .memory => try self.memoryPath(),
+        };
+        errdefer self.allocator.free(target);
+        const current = std.Io.Dir.cwd().readFileAlloc(self.io, target, self.allocator, .limited(256 * 1024)) catch try self.allocator.dupe(u8, "");
+        defer self.allocator.free(current);
+        const display = if (std.mem.startsWith(u8, target, self.workspace)) std.mem.trimStart(u8, target[self.workspace.len..], "/") else target;
+        const d = try diff.unifiedDiff(self.allocator, display, current, content);
+        errdefer self.allocator.free(d);
+        const id_dup = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_dup);
+        const reason_dup = try self.allocator.dupe(u8, reason);
+        errdefer self.allocator.free(reason_dup);
+        return .{
+            .id = id_dup,
+            .kind = kind,
+            .target = target,
+            .reason = reason_dup,
+            .diff = d,
+            .new_content = try self.allocator.dupe(u8, content),
+        };
+    }
+
+    pub fn applyProposal(self: *HarnessManager, p: *const RefineProposal) !void {
+        try atomicWriteFile(self.allocator, self.io, p.target, p.new_content, .default_file);
     }
 
     pub fn proposalsToJson(self: *HarnessManager, proposals: []const RefineProposal) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer aw.deinit();
-        const w = &aw.writer;
-        try w.writeAll("{\"proposals\":[");
+        try aw.writer.writeAll("{\"proposals\":[");
         for (proposals, 0..) |p, idx| {
-            if (idx > 0) try w.writeByte(',');
-            try w.writeAll("{\"id\":");
-            try frames.writeJsonString(w, p.id);
-            try w.writeAll(",\"kind\":");
-            try frames.writeJsonString(w, p.kind);
-            try w.writeAll(",\"target\":");
-            try frames.writeJsonString(w, p.target);
-            try w.writeAll(",\"reason\":");
-            try frames.writeJsonString(w, p.reason);
-            try w.writeAll(",\"diff\":");
-            try frames.writeJsonString(w, p.diff);
-            try w.writeAll(",\"new_content\":");
-            try frames.writeJsonString(w, p.new_content);
-            try w.writeByte('}');
+            if (idx > 0) try aw.writer.writeByte(',');
+            var o = try frames.JsonObject.init(self.allocator);
+            defer o.deinit();
+            try o.str("id", p.id);
+            try o.str("kind", p.kind.toString());
+            try o.str("target", p.target);
+            try o.str("reason", p.reason);
+            try o.str("diff", p.diff);
+            try o.str("new_content", p.new_content);
+            const obj = try o.finish();
+            defer self.allocator.free(obj);
+            try aw.writer.writeAll(obj);
         }
-        try w.writeAll("]}");
+        try aw.writer.writeAll("]}");
         return aw.toOwnedSlice();
     }
 };
 
-test "HarnessManager discovers applied skill" {
+test "HarnessManager applies a skill proposal and injects it into instructions" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    var tmp_ws_buf: [128]u8 = undefined;
-    var tmp_hm_buf: [128]u8 = undefined;
-    const ts = std.Io.Clock.real.now(io).toMilliseconds();
-    const tmp_ws = try std.fmt.bufPrint(&tmp_ws_buf, "/tmp/pylon_ws_{d}", .{ts});
-    const tmp_hm = try std.fmt.bufPrint(&tmp_hm_buf, "/tmp/pylon_hm_{d}", .{ts});
+    var ws_buf: [128]u8 = undefined;
+    var hm_buf: [128]u8 = undefined;
+    const ts = std.Io.Clock.real.now(io).toNanoseconds();
+    const tmp_ws = try std.fmt.bufPrint(&ws_buf, "/tmp/pylon_ws_{d}", .{ts});
+    const tmp_hm = try std.fmt.bufPrint(&hm_buf, "/tmp/pylon_hm_{d}", .{ts});
     defer std.Io.Dir.cwd().deleteTree(io, tmp_ws) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_hm) catch {};
 
     var hm = try HarnessManager.init(alloc, io, tmp_ws, tmp_hm);
     defer hm.deinit();
 
-    var proposals = try hm.buildRefineProposals(5);
-    defer {
-        for (proposals.items) |*p| p.deinit(alloc);
-        proposals.deinit(alloc);
-    }
-    try std.testing.expectEqual(@as(usize, 2), proposals.items.len);
+    var p = try hm.makeProposal("ref-1", .skill, "zig-tips", "observed", "# Zig tips\nUse zig build test.\n");
+    defer p.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, p.diff, "+# Zig tips") != null);
+    try hm.applyProposal(&p);
+    try std.testing.expectEqual(@as(usize, 1), hm.skillsCount());
 
-    try hm.applyProposalContent(proposals.items[0].target, proposals.items[0].new_content);
+    const skill = try hm.loadSkill("zig-tips");
+    defer alloc.free(skill);
+    try std.testing.expect(std.mem.startsWith(u8, skill, "# Zig tips"));
+    try std.testing.expectError(error.InvalidSkillName, hm.loadSkill("../x"));
 
-    var skills = try hm.discoverSkills();
-    defer {
-        for (skills.items) |*s| s.deinit(alloc);
-        skills.deinit(alloc);
-    }
-    try std.testing.expectEqual(@as(usize, 1), skills.items.len);
-    try std.testing.expectEqualStrings("ptc-session-patterns", skills.items[0].name);
+    const instr = try hm.buildInstructions(true);
+    defer alloc.free(instr);
+    try std.testing.expect(std.mem.indexOf(u8, instr, "- zig-tips: Zig tips") != null);
 }

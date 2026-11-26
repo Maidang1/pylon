@@ -270,6 +270,10 @@ export class DaemonClient {
     this.send("prompt.submit", { text })
   }
 
+  execShell(command: string): void {
+    this.send("shell.exec", { command })
+  }
+
   setMode(mode: PermissionMode): void {
     this.send("mode.set", { mode })
   }
@@ -298,8 +302,8 @@ export class DaemonClient {
     this.send("refine.run", {})
   }
 
-  applyRefine(target: string, content: string): void {
-    this.send("refine.apply", { target, content })
+  applyRefine(proposalId: string): void {
+    this.send("refine.apply", { id: proposalId })
   }
 
   getConfig(): void {
