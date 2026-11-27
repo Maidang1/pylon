@@ -1,0 +1,863 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pylon 架构图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: three process lanes (TUI · Zig daemon · Python kernel) drawn as one clickable map, then flows, recipes and reference tables. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --ts: #2d68d2;      --ts-tint: #e7effc;
+  --zig: #b8680f;     --zig-tint: #fbf0e1;
+  --py: #12806a;      --py-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --ts: #6c9ffb; --ts-tint: #18243a; --zig: #ef9f43; --zig-tint: #2a2115; --py: #3cc3a2; --py-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --ts: #6c9ffb; --ts-tint: #18243a; --zig: #ef9f43; --zig-tint: #2a2115; --py: #3cc3a2; --py-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 700; }
+h3 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--ts); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 70ch; }
+section { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+/* cross-page nav */
+.nav { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; }
+.nav a, .nav span { font-family: var(--f-mono); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--muted); background: var(--surface); }
+.nav a:hover { border-color: var(--muted); color: var(--ink); }
+.nav span[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+/* header */
+header { display: flex; flex-direction: column; gap: 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.sw.ts { border-color: var(--ts); background: var(--ts-tint); }
+.sw.zig { border-color: var(--zig); background: var(--zig-tint); }
+.sw.py { border-color: var(--py); background: var(--py-tint); }
+.sw.ext { border-color: var(--ext); background: var(--ext-tint); }
+.principles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.principles div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.principles b { font-weight: 600; }
+.principles span { color: var(--muted); }
+
+/* flow chips */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  font: inherit; font-size: 14px; cursor: pointer; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+}
+.chip:hover { border-color: var(--muted); }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.chip:focus-visible, .node:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+
+/* diagram */
+.diagram-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+.diagram-box svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.hint { font-size: 13px; color: var(--muted); }
+
+svg text { font-family: var(--f-body); fill: var(--ink); }
+.lane-label { font-family: var(--f-mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 600; }
+.lane.ts rect { fill: var(--ts-tint); stroke: var(--ts); }
+.lane.zig rect { fill: var(--zig-tint); stroke: var(--zig); }
+.lane.py rect { fill: var(--py-tint); stroke: var(--py); }
+.lane rect { stroke-opacity: 0.35; stroke-width: 1; }
+.lane.ts .lane-label { fill: var(--ts); }
+.lane.zig .lane-label { fill: var(--zig); }
+.lane.py .lane-label { fill: var(--py); }
+
+.node { cursor: pointer; transition: opacity .2s; }
+.node .box { fill: var(--surface); stroke-width: 1.5; }
+.node.ts .box { stroke: var(--ts); }
+.node.zig .box { stroke: var(--zig); }
+.node.py .box { stroke: var(--py); }
+.node.ext .box { stroke: var(--ext); fill: var(--ext-tint); stroke-dasharray: 5 3; }
+.node .t { font-family: var(--f-mono); font-size: 12.5px; font-weight: 600; }
+.node .s { font-size: 11px; fill: var(--muted); }
+.node:hover .box { stroke-width: 2.5; }
+.node.selected .box { stroke-width: 3; }
+.node .box.grp { fill: transparent; stroke-opacity: 0; }
+.node.selected .box.grp, .node:hover .box.grp { stroke-opacity: 1; }
+.node .chipbox { fill: var(--py-tint); stroke: var(--py); stroke-width: 1; }
+.node .chiptxt { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; fill: var(--py); }
+.badge circle { fill: var(--hl); }
+.badge text { fill: var(--on-hl); font-family: var(--f-mono); font-size: 10px; font-weight: 600; }
+.badge rect { fill: var(--hl); }
+
+.edge { fill: none; stroke: var(--muted); stroke-opacity: 0.55; stroke-width: 1.5; transition: opacity .2s, stroke .2s; }
+.edge.dash { stroke-dasharray: 4 4; }
+.edge-label { font-family: var(--f-mono); font-size: 10px; fill: var(--muted); }
+svg.has-flow .node:not(.on) { opacity: 0.28; }
+svg.has-flow .edge { opacity: 0.18; }
+svg.has-flow .edge.on { opacity: 1; stroke: var(--hl); stroke-width: 2.5; stroke-opacity: 1; }
+
+/* below diagram */
+.split { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel h3 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.panel .path { font-family: var(--f-mono); font-size: 12px; color: var(--muted); font-weight: 400; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 6px 6px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+.steps li:hover { background: var(--sunk); }
+.steps li::before { counter-increment: s; content: counter(s); font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--on-hl); background: var(--hl); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px; }
+.steps .who { font-family: var(--f-mono); font-size: 11.5px; color: var(--muted); display: block; }
+.kv { display: flex; flex-direction: column; gap: 6px; }
+.kv .lbl { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+.kv ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.kv code { white-space: normal; word-break: break-all; }
+.ext-tip { border-left: 3px solid var(--hl); padding: 8px 12px; background: var(--sunk); border-radius: 0 6px 6px 0; font-size: 14px; }
+
+/* decision table */
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; background: var(--sunk); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--f-mono); white-space: nowrap; }
+.cost { display: inline-block; font-family: var(--f-mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.cost.zero { color: var(--py); border-color: var(--py); }
+.cost.mid { color: var(--zig); border-color: var(--zig); }
+.cost.high { color: var(--hl); border-color: var(--hl); }
+.jump { font-size: 13px; white-space: nowrap; }
+
+/* recipes */
+.recipes { display: flex; flex-direction: column; gap: 16px; }
+details.recipe { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+details.recipe > summary { cursor: pointer; list-style: none; padding: 16px 20px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+details.recipe > summary::-webkit-details-marker { display: none; }
+details.recipe > summary::before { content: "▸"; color: var(--muted); transition: transform .15s; display: inline-block; }
+details.recipe[open] > summary::before { transform: rotate(90deg); }
+details.recipe > summary .tag { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.recipe-body { padding: 0 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+.check { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.check li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 10px; font-size: 14px; }
+.check input { margin: 3px 0 0; accent-color: var(--hl); width: 16px; height: 16px; }
+.check label { cursor: pointer; }
+.check .f { font-family: var(--f-mono); font-size: 12px; color: var(--muted); display: block; word-break: break-all; }
+.layer-ts { color: var(--ts); } .layer-zig { color: var(--zig); } .layer-py { color: var(--py); }
+pre { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-family: var(--f-mono); font-size: 12.5px; line-height: 1.55; }
+pre .c { color: var(--muted); }
+pre .k { color: var(--zig); }
+.codegrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.codegrid > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.codegrid .cap { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+
+.refgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+.refgrid > div { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+footer { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+
+<nav class="nav" aria-label="架构图">
+  <span aria-current="page">pylon</span>
+  <a href="architecture-claude-code.html">Claude Code</a>
+  <a href="architecture-codex.html">Codex</a>
+  <a href="architecture-prime-agent.html">Prime Agent</a>
+  <a href="agent-modules.html">功能模块对比</a>
+  <a href="persistence-comparison.html">持久化对比</a>
+</nav>
+
+<header>
+  <div class="eyebrow">pylon · commit 00512e8 · 2026-11-25</div>
+  <h1>pylon 架构图</h1>
+  <p class="lede">一个 PTC-First 的终端编程 Agent：OpenTUI 客户端通过 Unix socket 连到 Zig 守护进程 <code>pylond</code>，模型唯一的工具是 <code>python_repl</code>，Python 里的 SDK 调用再回到 Zig 宿主执行并统一过权限门。点击图中任一模块查看职责与扩展点，选择上方的数据流可以看到一次请求经过哪些模块。</p>
+  <div class="legend">
+    <span><i class="sw ts"></i>TypeScript · OpenTUI 客户端 <code>src/</code></span>
+    <span><i class="sw zig"></i>Zig 0.16 · 守护进程 <code>zig/</code></span>
+    <span><i class="sw py"></i>Python 3.12 · PTC 内核 <code>python/</code></span>
+    <span><i class="sw ext"></i>外部：LLM 服务 / 文件系统</span>
+  </div>
+  <div class="principles">
+    <div><b>只有一个模型工具</b><span>新能力 = 新的 Python SDK 函数，而不是新的 function tool。</span></div>
+    <div><b>Host 执行副作用</b><span>Python 只发 <code>host_call</code>，读写文件、跑命令都在 Zig 里做。</span></div>
+    <div><b>统一权限门</b><span>所有副作用都走 <code>Policy.check(effect, inside, cmd)</code> 与审批队列。</span></div>
+    <div><b>事件即 UI</b><span>daemon 只 emit 事件，TUI 是事件的投影，可随时 detach / attach。</span></div>
+  </div>
+</header>
+
+<section id="map">
+  <div class="sec-head">
+    <div class="eyebrow">01 · 系统总览</div>
+    <h2>三个进程，一张图</h2>
+  </div>
+  <div class="chips" role="group" aria-label="数据流">
+    <button class="chip" data-flow="none" type="button">只看结构</button>
+    <button class="chip" data-flow="hostcall" type="button">SDK host call（加能力最常走）</button>
+    <button class="chip" data-flow="turn" type="button">一次对话 turn</button>
+    <button class="chip" data-flow="rlm" type="button">子 Agent（rlm）</button>
+    <button class="chip" data-flow="attach" type="button">Attach 与回放</button>
+    <button class="chip" data-flow="refine" type="button">/refine 自我改进</button>
+  </div>
+  <div class="diagram-box">
+    <svg id="diagram" viewBox="0 0 1200 650" role="img" aria-label="pylon 模块架构图"></svg>
+  </div>
+  <p class="hint">图很宽时可以左右滑动。点击模块或右侧步骤会联动高亮。</p>
+  <div class="split">
+    <div class="panel" id="flow-panel"></div>
+    <div class="panel" id="node-panel"></div>
+  </div>
+</section>
+
+<section id="choose">
+  <div class="sec-head">
+    <div class="eyebrow">02 · 加新能力之前</div>
+    <h2>先选对扩展点</h2>
+    <p class="lede">大多数“让 agent 会做某事”的需求不需要改 Zig。按下表从上往下找第一个能满足的方案。</p>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>你想加的能力</th><th>走哪条路</th><th>改动量</th><th>配方</th></tr></thead>
+      <tbody>
+        <tr><td>让 agent 掌握某个工作流、约定或领域知识（用现有 fs / sh 就能完成）</td><td>写一个 Skill 或改 <code>AGENTS.md</code>；模型按需 <code>harness.load_skill(name)</code></td><td><span class="cost zero">零代码</span></td><td class="jump"><a href="#r-skill">配方 A</a></td></tr>
+        <tr><td>给模型一个新的宿主能力，比如 <code>http.get</code>、<code>git.diff</code>、LSP 查询、浏览器</td><td>新增 Host SDK 函数：Python 包装 → <code>host_call</code> → <code>tools.zig</code> 实现</td><td><span class="cost mid">Py + Zig + 提示词</span></td><td class="jump"><a href="#r-sdk">配方 B</a></td></tr>
+        <tr><td>新能力的副作用不属于 read / write / exec（例如联网），需要单独的审批规则</td><td>在 <code>policy.zig</code> 新增 <code>Effect</code>，并让 TUI 能展示这类审批</td><td><span class="cost mid">Zig + TUI</span></td><td class="jump"><a href="#r-effect">配方 C</a></td></tr>
+        <tr><td>新的后台 / 并行执行形态（长任务、监听、定时）</td><td>在 <code>rlm/scheduler.zig</code> 新增 <code>TaskKind</code>，复用 bg.* 事件与面板</td><td><span class="cost mid">Zig + 少量 TUI</span></td><td class="jump"><a href="#r-task">配方 D</a></td></tr>
+        <tr><td>用户侧的新操作：斜杠命令、快捷键、面板</td><td>新增 daemon 命令（TUI → daemon）与事件（daemon → TUI）</td><td><span class="cost mid">TS + Zig</span></td><td class="jump"><a href="#r-cmd">配方 E</a></td></tr>
+        <tr><td>和 <code>python_repl</code> 并列的第二个模型工具</td><td>不建议：违背 PTC-First。确有需要时改 <code>PTC_TOOL_SCHEMA_JSON</code> 与 <code>executeCall</code></td><td><span class="cost high">架构变更</span></td><td class="jump"><a href="#r-tool">说明</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="recipes">
+  <div class="sec-head">
+    <div class="eyebrow">03 · 扩展配方</div>
+    <h2>逐项改动清单</h2>
+    <p class="lede">每一步都标了文件和行号（基于当前 commit）。勾选框只是本页的进度记号，刷新后保留在你的浏览器里。</p>
+  </div>
+
+  <div class="recipes">
+
+  <details class="recipe" id="r-skill">
+    <summary><h3>A · 写一个 Skill</h3><span class="tag">零代码 · harness/harness.zig 自动发现</span></summary>
+    <div class="recipe-body">
+      <ul class="check" data-recipe="skill">
+        <li><input type="checkbox" id="skill-1"><label for="skill-1">在工作区创建 <code>.pylon/skills/&lt;name&gt;/SKILL.md</code>，第一行必须是 <code># 标题</code>，下面写操作说明。<span class="f">discoverSkills · zig/harness/harness.zig:111</span></label></li>
+        <li><input type="checkbox" id="skill-2"><label for="skill-2">每次模型调用时，技能的名称与描述会追加到 system prompt 的 “Skills” 小节，正文不注入。<span class="f">buildInstructions · zig/harness/harness.zig:189</span></label></li>
+        <li><input type="checkbox" id="skill-3"><label for="skill-3">模型在需要时执行 <code>harness.load_skill("name")</code> 读取全文。<span class="f">harness.load_skill · zig/ptc/tools.zig:113</span></label></li>
+        <li><input type="checkbox" id="skill-4"><label for="skill-4">项目级约定写进工作区根目录的 <code>AGENTS.md</code>；用户级偏好写进 <code>~/.pylon/memory.md</code>。两者都会全文注入。</label></li>
+        <li><input type="checkbox" id="skill-5"><label for="skill-5">也可以在会话里跑 <code>/refine</code>，让模型根据这次对话提出 Skill / Memory 提案，确认后落盘。</label></li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe" id="r-sdk" open>
+    <summary><h3>B · 新增 Host SDK 函数</h3><span class="tag">以 web.fetch(url) 为例 · 跨 Python / Zig / 提示词</span></summary>
+    <div class="recipe-body">
+      <ul class="check" data-recipe="sdk">
+        <li><input type="checkbox" id="sdk-1"><label for="sdk-1"><b class="layer-py">Python</b> 新建 <code>python/ptc_worker/sdk/web.py</code>，同步调用用 <code>host_call_sync</code>，耗时且可并发的用 <code>async</code> + <code>host_call_async</code>（参考 rlm）。<span class="f">python/ptc_worker/rpc.py:109 · :126</span></label></li>
+        <li><input type="checkbox" id="sdk-2"><label for="sdk-2"><b class="layer-py">Python</b> 在 <code>PtcRuntime.__init__</code> 的 <code>namespace</code> 里注册 <code>"web": WebSDK(rpc)</code>，并把 <code>"web"</code> 加进 <code>_reserved_keys</code>，否则会出现在 /vars 面板里。<span class="f">python/ptc_worker/runtime.py:118 · :132</span></label></li>
+        <li><input type="checkbox" id="sdk-3"><label for="sdk-3"><b class="layer-zig">Zig</b> 在 <code>run()</code> 的分发链里加一行 <code>if (eql(u8, tool, "web.fetch")) return webFetch(c);</code><span class="f">zig/ptc/tools.zig:96</span></label></li>
+        <li><input type="checkbox" id="sdk-4"><label for="sdk-4"><b class="layer-zig">Zig</b> 实现 <code>fn webFetch(c: Ctx) !Outcome</code>：用 <code>c.need / c.str / c.int / c.flag</code> 取参数，有副作用就先 <code>c.gate(...)</code>，长操作要尊重 <code>c.token</code> 以便 Esc 中断，返回 <code>.{ .ok = json }</code> 或 <code>fail(c, ...)</code>。<span class="f">Ctx · zig/ptc/tools.zig:29 · 模板 shRun · :380</span></label></li>
+        <li><input type="checkbox" id="sdk-5"><label for="sdk-5"><b class="layer-zig">权限</b> 选一个现有 <code>Effect</code>（read / write / exec）；都不合适就按配方 C 新增。涉及路径的参数一律经 <code>c.resolve()</code> 做 workspace jail。<span class="f">zig/policy/policy.zig:7 · resolvePath :109</span></label></li>
+        <li><input type="checkbox" id="sdk-6"><label for="sdk-6"><b class="layer-zig">提示词</b> 在 <code>BASE_INSTRUCTIONS</code> 加一行签名与返回值说明；同步更新 <code>python_repl</code> 工具描述里的模块列表。模型只知道这里写了的东西。<span class="f">zig/harness/harness.zig:54 · zig/llm/responses.zig:7</span></label></li>
+        <li><input type="checkbox" id="sdk-7"><label for="sdk-7"><b class="layer-ts">TUI</b> 如果会触发审批：把新的 kind 加进 <code>PendingApproval.kind</code>，并确认 <code>DiffApprovalModal</code> 的展示分支（命令型 vs diff 型）合适。<span class="f">src/client/protocol.ts:60 · src/components/DiffApprovalModal.tsx:15</span></label></li>
+        <li><input type="checkbox" id="sdk-8"><label for="sdk-8"><b>测试</b> Zig 单测放 tools.zig 末尾；Python 侧在 <code>python/tests/test_runtime.py</code>；端到端在 <code>tests/e2e_daemon.test.ts</code> 用 mock Responses API 让模型“调用”新函数。<span class="f">bun run test:zig · test:py · bun test</span></label></li>
+        <li><input type="checkbox" id="sdk-9"><label for="sdk-9"><b>文档</b> 更新 <code>docs/DESIGN.md</code> 第 1 节的 SDK 列表和第 6 节的权限表。</label></li>
+      </ul>
+      <div class="codegrid">
+        <div>
+          <span class="cap">python/ptc_worker/sdk/web.py</span>
+<pre><span class="k">from</span> __future__ <span class="k">import</span> annotations
+
+<span class="k">from</span> typing <span class="k">import</span> Any
+
+
+<span class="k">class</span> WebSDK:
+    <span class="k">def</span> __init__(self, rpc: Any) -> None:
+        self._rpc = rpc
+
+    <span class="k">def</span> fetch(self, url: str, timeout: int = 30) -> dict[str, Any]:
+        <span class="c">"""GET a URL; returns {'status', 'body', 'truncated'}."""</span>
+        <span class="k">return</span> self._rpc.host_call_sync(
+            <span class="c">"web.fetch"</span>, {<span class="c">"url"</span>: url, <span class="c">"timeout"</span>: timeout}
+        )</pre>
+        </div>
+        <div>
+          <span class="cap">zig/ptc/tools.zig</span>
+<pre><span class="c">// run(): 分发链里加一行</span>
+<span class="k">if</span> (eql(u8, tool, <span class="c">"web.fetch"</span>)) <span class="k">return</span> webFetch(c);
+
+<span class="k">fn</span> webFetch(c: Ctx) !Outcome {
+    <span class="k">const</span> url = <span class="k">try</span> c.need(<span class="c">"url"</span>);
+    <span class="c">// 权限门：新 effect 见配方 C</span>
+    <span class="k">if</span> (<span class="k">try</span> c.gate(.{ .effect = .net, .inside = <span class="k">false</span>,
+        .kind = <span class="c">"web.fetch"</span>, .command = url })) |msg|
+        <span class="k">return</span> .{ .err = msg };
+    <span class="c">// ... 执行，循环中检查 c.token.isCancelled()</span>
+    <span class="k">var</span> o = <span class="k">try</span> frames.JsonObject.init(c.a);
+    <span class="k">defer</span> o.deinit();
+    <span class="k">try</span> o.int(<span class="c">"status"</span>, status);
+    <span class="k">try</span> o.str(<span class="c">"body"</span>, body);
+    <span class="k">return</span> .{ .ok = <span class="k">try</span> o.finish() };
+}</pre>
+        </div>
+      </div>
+      <div class="kv">
+        <span class="lbl">运行时约束</span>
+        <ul class="rules">
+          <li>每个 host call 在独立线程里跑，单个内核最多 16 个并发（<code>MAX_HOST_CALLS</code>，bridge.zig:9），超出直接报错。</li>
+          <li>用户按 Esc 时 Python 收到 <code>KeyboardInterrupt</code> 并发 <code>host_cancel</code>，宿主侧 <code>c.token</code> 被置位；不检查 token 的实现会让中断卡住。</li>
+          <li><code>.err</code> 在 Python 里变成 <code>HostCallError</code>，模型能看到错误文本，写清楚原因比返回空结果更有用。</li>
+          <li><code>.ok</code> 必须是合法 JSON；返回纯字符串用 <code>c.jsonString(s)</code>。</li>
+          <li>子 Agent 与根会话共享 policy 与审批队列，新函数在子 Agent 里同样受限。</li>
+        </ul>
+      </div>
+    </div>
+  </details>
+
+  <details class="recipe" id="r-effect">
+    <summary><h3>C · 新增权限类别（Effect）</h3><span class="tag">policy/policy.zig</span></summary>
+    <div class="recipe-body">
+      <ul class="check" data-recipe="effect">
+        <li><input type="checkbox" id="eff-1"><label for="eff-1">在 <code>Effect</code> 枚举里加一项，比如 <code>net</code>。<span class="f">zig/policy/policy.zig:7</span></label></li>
+        <li><input type="checkbox" id="eff-2"><label for="eff-2">在 <code>check()</code> 的 switch 里为 ask / auto_edit / plan 三种模式各定一个结论（allow / ask / deny）。Zig 的穷尽 switch 会在漏掉时编译失败。<span class="f">zig/policy/policy.zig:54</span></label></li>
+        <li><input type="checkbox" id="eff-3"><label for="eff-3">在 <code>remember()</code> 里定义用户选 “always” 时放宽到什么范围（现有规则：写文件放宽到整个 workspace，命令只放行完全相同的字符串）。<span class="f">zig/policy/policy.zig:78</span></label></li>
+        <li><input type="checkbox" id="eff-4"><label for="eff-4">审批请求的 JSON 只带 kind / path / diff / command，TUI 用 kind 区分展示方式；新增 kind 要在 <code>DiffApprovalModal</code> 里有对应分支。<span class="f">requestApproval · zig/session/session.zig:419</span></label></li>
+        <li><input type="checkbox" id="eff-5"><label for="eff-5">在 policy.zig 末尾补单测，并更新 DESIGN.md 第 6 节的权限表。</label></li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe" id="r-task">
+    <summary><h3>D · 新增后台任务类型</h3><span class="tag">rlm/scheduler.zig</span></summary>
+    <div class="recipe-body">
+      <ul class="check" data-recipe="task">
+        <li><input type="checkbox" id="task-1"><label for="task-1">在 <code>TaskKind</code> 加一项（现有 subagent、shell）。<span class="f">zig/rlm/scheduler.zig:29</span></label></li>
+        <li><input type="checkbox" id="task-2"><label for="task-2">参照 <code>spawnShell</code> 写启动函数：<code>newTask</code> → <code>register</code> → <code>rt.tasks.spawn(...)</code>，线程必须由 <code>TaskGroup</code> 追踪，关机时才能被 join。<span class="f">spawnShell · zig/rlm/scheduler.zig:230 · TaskGroup.spawn · zig/util/tasks.zig:18</span></label></li>
+        <li><input type="checkbox" id="task-3"><label for="task-3">在 <code>killTask</code> / <code>killAll</code> 里处理新类型的终止，<code>statusJson</code> 输出状态。<span class="f">zig/rlm/scheduler.zig:309 · :333 · :346</span></label></li>
+        <li><input type="checkbox" id="task-4"><label for="task-4">状态变化通过 <code>notify()</code> 发 <code>bg.task_update</code> / <code>bg.task_done</code>，<code>BackgroundTasksPanel</code> 无需改动即可列出（kind 字段是自由字符串）。<span class="f">zig/rlm/scheduler.zig:85 · src/client/protocol.ts:33</span></label></li>
+        <li><input type="checkbox" id="task-5"><label for="task-5">按配方 B 暴露一个 SDK 入口（如 <code>sh.bg</code> 之于 shell）。</label></li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe" id="r-cmd">
+    <summary><h3>E · 新增 daemon 命令与事件</h3><span class="tag">TUI ⇄ daemon 协议</span></summary>
+    <div class="recipe-body">
+      <ul class="check" data-recipe="cmd">
+        <li><input type="checkbox" id="cmd-1"><label for="cmd-1"><b class="layer-ts">TS</b> 在 <code>protocol.ts</code> 定义载荷类型，在 <code>DaemonClient</code> 加一个方法调用 <code>this.send("x.y", payload)</code>。<span class="f">src/client/daemon-client.ts:225</span></label></li>
+        <li><input type="checkbox" id="cmd-2"><label for="cmd-2"><b class="layer-zig">Zig</b> 在 <code>DaemonServer.dispatch()</code> 加分支。除 <code>session.*</code> / <code>config.*</code> 外命令作用于该连接 attach 的会话；耗时操作用 <code>s.tryBegin()</code> 占住会话，再 <code>rt.tasks.spawn</code> 开线程，结束时 <code>s.end()</code>。<span class="f">zig/daemon/server.zig:352 · session.zig:366</span></label></li>
+        <li><input type="checkbox" id="cmd-3"><label for="cmd-3"><b class="layer-zig">Zig</b> 结果用 <code>s.emit(type, json, persist)</code> 发出：<code>persist=true</code> 写入 events.jsonl，重新 attach 时会回放；流式增量和审批类用 <code>false</code>。只回给请求方的直接回复用 <code>self.reply(...)</code>（seq 为 0）。<span class="f">zig/session/session.zig:198</span></label></li>
+        <li><input type="checkbox" id="cmd-4"><label for="cmd-4"><b class="layer-ts">TS</b> 在 <code>handleDaemonEvent</code> 的 switch 加 case 更新状态。<span class="f">src/index.tsx:133</span></label></li>
+        <li><input type="checkbox" id="cmd-5"><label for="cmd-5"><b class="layer-ts">TS</b> 需要斜杠命令就加进 <code>SLASH_COMMANDS</code> 并在 <code>runSlashCommand</code> 里处理。<span class="f">src/index.tsx:42 · :589</span></label></li>
+        <li><input type="checkbox" id="cmd-6"><label for="cmd-6"><b>测试</b> e2e 里直接走 socket 发命令断言事件；UI 布局变化补 <code>tests/ui_layout.test.tsx</code>。</label></li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe" id="r-tool">
+    <summary><h3>为什么不加第二个模型工具</h3><span class="tag">agent/loop.zig · llm/responses.zig</span></summary>
+    <div class="recipe-body">
+      <p class="lede">请求里只声明了 <code>python_repl</code>（responses.zig:7），<code>executeCall</code> 遇到其他名字直接返回 “Unknown tool”（loop.zig:368）。新能力做成 SDK 函数的好处是：模型可以在一次调用里用代码组合多个能力、把中间结果留在变量里，而且所有副作用自动走同一个权限门和中断机制。只有当能力必须在模型侧以结构化工具出现（比如 provider 原生的 web search）时才值得改这两处。</p>
+    </div>
+  </details>
+
+  </div>
+</section>
+
+<section id="protocol">
+  <div class="sec-head">
+    <div class="eyebrow">04 · 协议速查</div>
+    <h2>三条线上跑的帧</h2>
+    <p class="lede">两条链路都是一行一个 JSON。TUI ⇄ daemon 的信封是 <code>{type, session_id, seq, payload}</code>，seq 按会话递增。</p>
+  </div>
+  <div class="refgrid">
+    <div>
+      <h3>TUI → daemon 命令</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>type</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>session.create / attach / list / clear</code></td><td>会话管理，attach 后回放历史事件</td></tr>
+          <tr><td><code>prompt.submit</code></td><td>跑一个 turn；<code>!&lt;python&gt;</code> 前缀绕过模型直接执行</td></tr>
+          <tr><td><code>shell.exec</code></td><td>TUI 里按 <code>!</code> 进入的用户 shell，输出记入 history</td></tr>
+          <tr><td><code>stream.interrupt</code></td><td>中断当前 turn，级联到子 Agent</td></tr>
+          <tr><td><code>approval.resolve</code></td><td>allow / always / reject（可带理由）</td></tr>
+          <tr><td><code>mode.set</code></td><td>ask / auto_edit / plan，按根会话生效</td></tr>
+          <tr><td><code>vars.request · bg.list · bg.kill</code></td><td>变量快照、后台任务</td></tr>
+          <tr><td><code>compact.run · refine.run · refine.apply</code></td><td>压缩、生成提案、应用提案</td></tr>
+          <tr><td><code>config.get · config.set</code></td><td>LLM 配置，广播到所有客户端</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3>daemon → TUI 事件</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>前缀</th><th>事件</th></tr></thead>
+        <tbody>
+          <tr><td><code>session.*</code></td><td>attached · snapshot · list_result · cleared</td></tr>
+          <tr><td><code>llm.*</code></td><td>reasoning_delta/done · text_delta/done · usage</td></tr>
+          <tr><td><code>ptc.*</code></td><td>exec_start · stdout_delta · exec_end · kernel_started</td></tr>
+          <tr><td><code>shell.*</code></td><td>exec_start · output_delta · exec_end</td></tr>
+          <tr><td><code>approval.*</code></td><td>request · resolved（不落盘，不回放）</td></tr>
+          <tr><td><code>rlm.* · bg.*</code></td><td>tree_update · child_event · task_update · task_done</td></tr>
+          <tr><td><code>harness.*</code></td><td>refine_proposal · skills_update</td></tr>
+          <tr><td>其他</td><td>user.message · compact.summary · mode.changed · config.snapshot · daemon.status · system.notice · error</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3>daemon ⇄ Python 内核</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>方向</th><th>帧</th></tr></thead>
+        <tbody>
+          <tr><td>下行</td><td><code>exec</code> · <code>interrupt</code> · <code>inspect_vars</code> · <code>shutdown</code> · <code>host_result</code></td></tr>
+          <tr><td>上行</td><td><code>ready</code> · <code>stream</code> · <code>exec_result</code> · <code>vars_snapshot</code> · <code>host_call</code> · <code>host_cancel</code></td></tr>
+        </tbody>
+      </table></div>
+      <p class="hint">内核启动时把协议管道 dup 到私有 fd，fd 1 重定向到 fd 2，所以用户代码的 print 和子进程输出不会污染协议帧。</p>
+    </div>
+  </div>
+</section>
+
+<section id="limits">
+  <div class="sec-head">
+    <div class="eyebrow">05 · 限额</div>
+    <h2>写新能力时会撞到的常量</h2>
+  </div>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>常量</th><th>值</th><th>位置</th><th>含义</th></tr></thead>
+    <tbody>
+      <tr><td><code>MAX_STEPS</code></td><td class="num">40</td><td class="mono">agent/loop.zig:12</td><td>一个 turn 内模型最多调用多少步</td></tr>
+      <tr><td><code>AUTO_COMPACT_BYTES</code></td><td class="num">400 KB</td><td class="mono">agent/loop.zig:14</td><td>history 超过时先自动压缩</td></tr>
+      <tr><td><code>MAX_HOST_CALLS</code></td><td class="num">16</td><td class="mono">ptc/bridge.zig:9</td><td>每个内核并发 host call 上限</td></tr>
+      <tr><td><code>MAX_RLM_DEPTH</code></td><td class="num">2</td><td class="mono">ptc/tools.zig:11</td><td>子 Agent 深度上限</td></tr>
+      <tr><td><code>MAX_PARALLEL_SUBAGENTS</code></td><td class="num">4</td><td class="mono">rlm/scheduler.zig:10</td><td>全局并行子 Agent 数</td></tr>
+      <tr><td><code>RESULT_TAIL_BYTES</code></td><td class="num">4 KB</td><td class="mono">rlm/scheduler.zig:11</td><td>子 Agent 结果保留的尾部长度</td></tr>
+      <tr><td><code>MAX_READ_BYTES</code></td><td class="num">4 MB</td><td class="mono">ptc/tools.zig:12</td><td>fs.read 单次读取上限</td></tr>
+      <tr><td><code>MAX_GLOB_RESULTS</code> / <code>MAX_SEARCH_MATCHES</code></td><td class="num">500 / 200</td><td class="mono">ptc/tools.zig:13–14</td><td>search.glob / search.rg 结果条数</td></tr>
+      <tr><td><code>MAX_QUEUE_BYTES</code></td><td class="num">64 MB</td><td class="mono">daemon/server.zig:11</td><td>单个客户端积压超过即断开</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="index">
+  <div class="sec-head">
+    <div class="eyebrow">06 · 模块索引</div>
+    <h2>文件、行数与职责</h2>
+  </div>
+  <div class="tbl-wrap"><table id="module-table">
+    <thead><tr><th>文件</th><th>行数</th><th>职责</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<footer>根据仓库源码与 docs/DESIGN.md 整理。代码结构变化后，改动本页底部脚本里的 NODES / FLOWS 数据即可更新图。</footer>
+</div>
+
+<script>
+// ---------------------------------------------------------------- data
+// Grid: daemon columns at x = 318 / 500 / 682 (w 160); rows at y = 96 / 190 / 284 / 378 / 472.
+const C1 = 318, C2 = 500, C3 = 682, W = 160, H = 58;
+const RA = 96, RB = 190, RC = 284, RD = 378, RE = 472;
+const TX = 36, TW = 198, PX = 936, PW = 220;
+
+const NODES = [
+  // TUI
+  { id: "client", layer: "ts", x: TX, y: RA, w: TW, title: "daemon-client.ts", sub: "socket 连接 · 自动重连 · send()", file: "src/client/daemon-client.ts", lines: 329,
+    desc: "连接 ~/.pylon/pylond.sock，按行解析 NDJSON，断线自动重连；每个命令一个便捷方法。",
+    api: ["send(type, payload) · daemon-client.ts:225", "submitPrompt / resolveApproval / runRefine …  · :254–318"],
+    ext: "新命令在这里加一个方法（配方 E）。" },
+  { id: "app", layer: "ts", x: TX, y: RB, w: TW, title: "index.tsx", sub: "App · 事件 reducer · 斜杠命令", file: "src/index.tsx", lines: 1149,
+    desc: "整个 TUI 的状态中心：handleDaemonEvent 把事件折叠成时间线、审批队列、子 Agent 树等状态；处理键盘、斜杠命令与 shell 模式。",
+    api: ["SLASH_COMMANDS · index.tsx:42", "handleDaemonEvent · :133", "runSlashCommand · :589", "submitText · :666"],
+    ext: "新事件在 handleDaemonEvent 加 case；新斜杠命令加进 SLASH_COMMANDS。" },
+  { id: "components", layer: "ts", x: TX, y: RC, w: TW, title: "components/", sub: "Timeline · 审批弹窗 · 面板", file: "src/components/*.tsx", lines: 1526,
+    desc: "Timeline（消息与 PTC 执行块）、DiffApprovalModal、SubagentPanel、BackgroundTasksPanel、VarsDrawer、RefineModal、ConfigModal、SessionsModal、StatusBar、PromptBox。",
+    api: ["DiffApprovalModal.isShellApproval · DiffApprovalModal.tsx:15", "Timeline · Timeline.tsx", "theme.ts · TUI 配色"],
+    ext: "新审批类别要在 DiffApprovalModal 里决定按命令还是按 diff 展示。" },
+  { id: "protocol", layer: "ts", x: TX, y: RD, w: TW, title: "protocol.ts", sub: "帧与载荷的 TS 类型", file: "src/client/protocol.ts", lines: 103,
+    desc: "TUI 侧对协议的类型描述：PermissionMode、PendingApproval、RlmNode、BackgroundTaskInfo、时间线条目等。",
+    api: ["PendingApproval.kind · protocol.ts:60", "BackgroundTaskInfo.kind · :33"],
+    ext: "新增审批 kind 或事件载荷时先改这里的类型。" },
+  { id: "disk", layer: "ext", x: TX, y: RE, w: TW, h: 150, title: "文件系统", sub: "", file: "~/.pylon/ · <workspace>", lines: null,
+    lines2: ["~/.pylon/", "  sessions/<id>/*.jsonl", "  config.json · memory.md", "<workspace>/", "  AGENTS.md", "  .pylon/skills/*/SKILL.md"],
+    desc: "daemon 的全部持久化：会话目录（meta.json、events.jsonl、history.jsonl、bg-N.log）、0600 权限的 config.json、用户 memory.md；工作区里的 AGENTS.md 与项目 Skills。",
+    api: ["sessions/<id>/events.jsonl：UI 事件，用于回放", "sessions/<id>/history.jsonl：模型可见的 input items", "<ws>/.pylon/skills/<name>/SKILL.md"],
+    ext: "加 Skill 只需要在这里放文件（配方 A）。" },
+
+  // daemon
+  { id: "server", layer: "zig", x: C1, y: RA, w: C2 + W - C1, title: "daemon/server.zig", sub: "Unix socket · 每连接读/写线程 · 命令路由 dispatch()", file: "zig/daemon/server.zig", lines: 570,
+    desc: "单实例检查、accept 连接；每个连接一个 reader 线程和一个 writer 线程，发送走有界队列（64MB 上限）。dispatch 把命令路由到会话；publishHook 把会话事件广播给订阅的客户端。",
+    api: ["dispatch(cmd, payload) · server.zig:352", "attach() · :498", "publishHook · :177", "reply / replyError · :196"],
+    ext: "新的 TUI 命令在 dispatch 里加分支（配方 E）。" },
+  { id: "frames", layer: "zig", x: C3, y: RA, w: W, title: "protocol/frames.zig", sub: "NDJSON 信封 · JSON 构建", file: "zig/protocol/frames.zig", lines: 230,
+    desc: "信封格式化、轻量 JSON 构建器、字段读取工具、session id 校验、PermissionMode / ApprovalDecision 枚举。",
+    api: ["formatEnvelope · frames.zig:64", "JsonObject.str/int/boolean/raw/finish · :88", "getStringField / getIntField / getBoolField · :158"],
+    ext: "写 host tool 返回值时用 JsonObject 拼 JSON。" },
+  { id: "store", layer: "zig", x: C1, y: RB, w: W, title: "session/store.zig", sub: "会话文件读写 · 回放", file: "zig/session/store.zig", lines: 369,
+    desc: "会话目录读写：meta.json、追加 events.jsonl / history.jsonl、流式逐行回放、原子重写（compact / clear）。atomicWriteFile 也被 host tool 写文件复用。",
+    api: ["append(id, log, line) · store.zig:141", "forEachLine · :157", "loadLines · :192"],
+    ext: "需要持久化新的会话级数据时在这里加 Log 类型。" },
+  { id: "session", layer: "zig", x: C2, y: RB, w: W, title: "session/session.zig", sub: "history · 内核 · 审批 · 事件", file: "zig/session/session.zig", lines: 557,
+    desc: "一个会话的全部状态：模型 history、专属 Python 内核、取消令牌、事件 seq、审批队列（子 Agent 用根会话的）、refine 提案。同一时刻只允许一个 turn / compact / refine。",
+    api: ["emit(type, json, persist) · session.zig:198", "requestApproval(req) · :419", "tryBegin / end · :366 / :379", "interrupt() · :403", "appendHistory · :264"],
+    ext: "新能力需要审批时通过 c.gate → requestApproval；推送 UI 用 emit。" },
+  { id: "manager", layer: "zig", x: C3, y: RB, w: W, title: "session/manager.zig", sub: "加载 · 创建 · 子会话", file: "zig/session/manager.zig", lines: 213,
+    desc: "会话表：按 id 取会话（必要时从磁盘加载）、创建根会话与子会话、解析 \"latest\"、级联中断。",
+    api: ["get(id) · manager.zig:51", "create · :73", "createChild(parent, title) · :89", "latest() · :111", "interruptChildren · :156"],
+    ext: "很少需要改。" },
+  { id: "harness", layer: "zig", x: C1, y: RC, w: W, title: "harness/harness.zig", sub: "拼提示词 · Skills", file: "zig/harness/harness.zig", lines: 301,
+    desc: "拼 system prompt（BASE 指南 + RLM 段 + AGENTS.md + memory + skills 索引），发现与加载 Skills，生成与应用 /refine 提案。",
+    api: ["BASE_INSTRUCTIONS · harness.zig:54", "buildInstructions(allow_rlm) · :189", "discoverSkills · :111", "makeProposal / applyProposal · :221 / :246"],
+    ext: "每个新 SDK 函数都要在 BASE_INSTRUCTIONS 写一行，模型才知道它存在。" },
+  { id: "loop", layer: "zig", x: C2, y: RC, w: W, title: "agent/loop.zig", sub: "主循环 · 压缩 · refine", file: "zig/agent/loop.zig", lines: 644,
+    desc: "turn 主循环：写 history → 调 LLM → 记录所有 function_call → 逐个在内核执行 → 写回 output，直到模型不再调用工具或达到 40 步。也负责自动 / 手动 compact、/refine、用户 shell。",
+    api: ["runTurnBody · loop.zig:232", "modelStep · :281", "executeCall（只认 python_repl）· :368", "compactHistory · :482", "refineThread · :529"],
+    ext: "改变循环策略（步数、压缩阈值、多工具）才需要动这里。" },
+  { id: "llm", layer: "zig", x: C3, y: RC, w: W, title: "llm/responses.zig", sub: "流式客户端 + sse.zig", file: "zig/llm/responses.zig · sse.zig", lines: 550,
+    desc: "OpenAI Responses API 流式客户端：store:false、parallel_tool_calls:true，按 call_id 收集并行调用，统计 usage，可被取消令牌打断。",
+    api: ["PTC_TOOL_SCHEMA_JSON · responses.zig:7", "stream(…, hooks, cancel) · :128", "FunctionCall / TurnResult · :28 / :41"],
+    ext: "python_repl 的工具描述里列着 SDK 模块名，新增模块时同步。" },
+  { id: "policy", layer: "zig", x: C1, y: RD, w: W, title: "policy/policy.zig", sub: "权限判定 · 路径越狱检查", file: "zig/policy/policy.zig", lines: 175,
+    desc: "按 effect × 是否在 workspace 内 × 模式（ask / auto_edit / plan）给出 allow / ask / deny；记住 “always”；路径先词法解析再对最深已存在祖先 realpath，防符号链接逃逸。",
+    api: ["Effect { read, write, exec } · policy.zig:7", "check(effect, inside, cmd) · :54", "remember · :78", "resolvePath · :109"],
+    ext: "新的副作用类别在这里加 Effect（配方 C）。" },
+  { id: "tools", layer: "zig", x: C2, y: RD, w: W, title: "ptc/tools.zig", sub: "Host tool 实现 · 分发", file: "zig/ptc/tools.zig", lines: 483,
+    desc: "所有 SDK 函数在宿主侧的实现。dispatch 按 tool 名字符串分发；Ctx 封装参数读取、路径解析、权限门、取消令牌。",
+    api: ["Ctx（need / str / int / flag / resolve / gate）· tools.zig:29", "dispatch · :84", "run（分发链）· :96", "模板：fsExists :193 · shRun :380 · rlmSpawn :428"],
+    ext: "加能力的主战场：在 run() 加一行分发，再写一个 fn xxx(c: Ctx) !Outcome（配方 B）。" },
+  { id: "bridge", layer: "zig", x: C3, y: RD, w: W, title: "ptc/bridge.zig", sub: "内核进程管理 · RPC", file: "zig/ptc/bridge.zig", lines: 537,
+    desc: "每会话一个 Python 子进程（独立进程组，惰性启动、崩溃自动重启）。下发 exec，接收 stream / exec_result；收到 host_call 时开线程调 tools.dispatch，结果以 host_result 回传；中断时发 SIGINT 并取消进行中的 host call。",
+    api: ["ensureStarted · bridge.zig:80", "exec(code) · :208", "handleLine · :406", "hostCallThread → tools.dispatch · :485", "MAX_HOST_CALLS = 16 · :9"],
+    ext: "加 SDK 函数不需要改这里。" },
+  { id: "diff", layer: "zig", x: C1, y: RE, w: W, title: "ptc/diff.zig", sub: "生成 unified diff", file: "zig/ptc/diff.zig", lines: 75,
+    desc: "为写文件审批与 refine 提案生成 unified diff。",
+    api: ["unifiedDiff(path, old, new) · diff.zig:20"],
+    ext: "写类能力审批时调用它，让用户看到真实变更。" },
+  { id: "shell", layer: "zig", x: C2, y: RE, w: W, title: "ptc/shell.zig", sub: "进程组 · 超时 · 输出上限", file: "zig/ptc/shell.zig", lines: 216,
+    desc: "可取消的命令执行：独立进程组、超时后整组 kill、输出截断、流式回调。CancelToken 是整个宿主侧的中断原语。",
+    api: ["CancelToken · shell.zig:7", "run(opts) · :74", "killGroup · :31"],
+    ext: "需要起外部进程的新能力直接用 shell.run 并传入 c.token。" },
+  { id: "scheduler", layer: "zig", x: C3, y: RE, w: W, title: "rlm/scheduler.zig", sub: "子 Agent · 后台 shell", file: "zig/rlm/scheduler.zig", lines: 455,
+    desc: "管理后台任务：子 Agent（子会话跑完整 loop，最多 4 个并行）与后台 shell（日志写到 bg-N.log）。负责 gather / wait / kill 与 rlm.tree_update、bg.* 事件。",
+    api: ["TaskKind { subagent, shell } · scheduler.zig:29", "spawnSubagent · :135", "gather · :184", "spawnShell · :230", "killTask · :309"],
+    ext: "新的后台执行形态在这里加 TaskKind（配方 D）。" },
+  { id: "runtime", layer: "zig", x: C1, y: 566, w: C3 + W - C1, h: 44, title: "runtime.zig · util/tasks.zig · main.zig", sub: "", file: "zig/runtime.zig · zig/util/tasks.zig · zig/main.zig", lines: 395,
+    desc: "进程级地基：Runtime 持有配置、路径、SessionManager、Harness、Scheduler、TaskGroup；所有线程经 TaskGroup.spawn 创建以便关机时 join。main 处理参数、信号与有序关机。",
+    api: ["Runtime · runtime.zig:42", "TaskGroup.spawn · tasks.zig:18", "关机顺序：停 accept → 断客户端 → 中断会话 → kill 后台 → 停内核 → join"],
+    ext: "新子系统挂到 Runtime 上；新线程务必用 rt.tasks.spawn。" },
+
+  // external + python
+  { id: "api", layer: "ext", x: PX, y: RC, w: PW, title: "Responses API", sub: "OpenAI 兼容 · SSE 流式", file: "base_url 由 /config 设置", lines: null,
+    desc: "外部 LLM 服务。daemon 自己维护完整 history（不依赖 previous_response_id），所以可以真正压缩上下文。",
+    api: ["config.json：base_url / api_key / model", "e2e 测试用 Bun.serve 模拟"],
+    ext: "换模型或 provider 改 /config 即可。" },
+  { id: "rpc", layer: "py", x: PX, y: RD, w: PW, title: "rpc.py", sub: "NDJSON 传输 · host_call 等待", file: "python/ptc_worker/rpc.py", lines: 137,
+    desc: "线程安全的帧收发。host_call_sync 每 0.2s 醒一次以便及时响应 KeyboardInterrupt；被中断时发 host_cancel。宿主返回错误时抛 HostCallError。",
+    api: ["host_call_sync(tool, args) · rpc.py:109", "host_call_async(tool, args) · :126", "cancel_host_call · :100", "HostCallError · :17"],
+    ext: "SDK 包装只需要调用这两个函数之一。" },
+  { id: "pyruntime", layer: "py", x: PX, y: RE, w: PW, title: "runtime.py", sub: "PtcRuntime · 异步 REPL · 变量快照", file: "python/ptc_worker/runtime.py", lines: 344,
+    desc: "常驻 REPL：支持顶层 await，回显末尾表达式，stdout/stderr 有界捕获并流式回传；变量快照不调用用户 __repr__；SIGINT → KeyboardInterrupt。",
+    api: ["_reserved_keys · runtime.py:118", "namespace（SDK 注册处）· :132", "execute_turn · :223"],
+    ext: "新 SDK 模块在 namespace 注册并加入 _reserved_keys。" },
+  { id: "sdk", layer: "py", x: PX, y: 556, w: PW, h: 60, title: "", sub: "", file: "python/ptc_worker/sdk/*.py", lines: 113, chips: ["fs", "edit", "search", "sh", "rlm", "harness"],
+    desc: "预导入的 Host SDK，全部是薄包装：把参数打包成 host_call 发给宿主。fs / edit / search / sh / harness 是同步调用，rlm 是 async。",
+    api: ["fs.read / write / list / exists", "edit.replace / create", "search.glob / rg", "sh.run / bg / bg_status", "await rlm.gather / spawn / wait", "harness.list_skills / load_skill / read_memory"],
+    ext: "新能力从这里开始：新建 sdk/<name>.py（配方 B）。" },
+];
+
+const EDGES = [
+  { id: "socket", d: `M234 125 H318`, label: "NDJSON", lx: 276, ly: 117 },
+  { id: "client-app", d: `M135 154 V190` },
+  { id: "app-comp", d: `M135 248 V284` },
+  { id: "server-session", d: `M580 154 V190` },
+  { id: "server-manager", d: `M645 154 V172 H762 V190` },
+  { id: "session-store", d: `M500 219 H478` },
+  { id: "session-manager", d: `M660 219 H682` },
+  { id: "session-loop", d: `M580 248 V284` },
+  { id: "loop-harness", d: `M500 313 H478` },
+  { id: "loop-llm", d: `M660 313 H682` },
+  { id: "llm-api", d: `M842 313 H936`, label: "HTTPS · SSE", lx: 889, ly: 305 },
+  { id: "loop-bridge", d: `M630 342 V360 H742 V378` },
+  { id: "bridge-rpc", d: `M842 407 H936`, label: "stdin/stdout", lx: 889, ly: 399 },
+  { id: "bridge-tools", d: `M682 407 H660` },
+  { id: "tools-policy", d: `M500 407 H478` },
+  { id: "tools-shell", d: `M580 436 V472` },
+  { id: "tools-diff", d: `M540 436 V454 H398 V472` },
+  { id: "tools-sched", d: `M620 436 V454 H762 V472` },
+  { id: "sched-manager", d: `M842 501 H896 V219 H842`, dash: true },
+  { id: "store-disk", d: `M318 219 H282 V530 H234` },
+  { id: "harness-disk", d: `M318 313 H266 V570 H234` },
+  { id: "rpc-pyruntime", d: `M1046 436 V472` },
+  { id: "pyruntime-sdk", d: `M1046 530 V556` },
+  { id: "sdk-rpc", d: `M1156 586 H1166 V407 H1156`, dash: true },
+];
+
+const FLOWS = {
+  none: { title: "只看结构", intro: "没有选中数据流。选择上方按钮查看一次请求依次经过哪些模块。", steps: [], edges: [] },
+  hostcall: {
+    title: "SDK host call",
+    intro: "模型写的 Python 调用一个 SDK 函数，宿主执行、过权限门、必要时弹审批，再把结果送回 Python。新增能力基本就是在这条路径上加一个分支。",
+    edges: ["sdk-rpc", "bridge-rpc", "bridge-tools", "tools-policy", "tools-diff", "server-session", "socket", "client-app", "app-comp"],
+    steps: [
+      ["sdk", "模型代码调用 fs.write(path, content)，包装函数执行 rpc.host_call_sync(\"fs.write\", …)"],
+      ["rpc", "发出 host_call {id, tool, args}，每 0.2s 醒一次以便响应 ^C"],
+      ["bridge", "handleLine 收到 host_call，开一个线程（每内核最多 16 个）"],
+      ["tools", "dispatch() → run() 按 tool 名分发到 writeFile()"],
+      ["policy", "resolvePath 做 workspace jail；check(effect, inside, cmd) 得出 allow / ask / deny"],
+      ["diff", "写操作先算出 unified diff，供审批展示"],
+      ["session", "requestApproval：在根会话排队并 emit approval.request"],
+      ["server", "推送给 attach 了根会话的 TUI"],
+      ["components", "DiffApprovalModal 展示 diff，用户选择后回 approval.resolve"],
+      ["tools", "获批后原子写入（临时文件 + rename）；拒绝时返回带理由的错误"],
+      ["bridge", "回 host_result {ok, result | error}"],
+      ["rpc", "future 完成；错误在 Python 里抛 HostCallError"],
+    ],
+  },
+  turn: {
+    title: "一次对话 turn",
+    intro: "用户输入一句话，到模型给出最终回答。中间可能循环多步，每步模型都可以调用 python_repl。",
+    edges: ["client-app", "socket", "server-session", "session-loop", "loop-harness", "loop-llm", "llm-api", "loop-bridge", "bridge-rpc", "rpc-pyruntime", "session-store"],
+    steps: [
+      ["app", "PromptBox 回车 → submitText() → client.submitPrompt()"],
+      ["client", "发送 prompt.submit {text}"],
+      ["server", "dispatch() 找到 attach 的会话，tryBegin 占住会话，开 runTurnThread"],
+      ["loop", "runTurnBody：emit user.message，把 user item 追加到 history"],
+      ["harness", "buildInstructions：BASE 指南 + AGENTS.md + memory + skills 索引"],
+      ["llm", "stream() 发起流式请求，reasoning / text 增量实时推送"],
+      ["api", "返回文本以及零到多个 python_repl 调用"],
+      ["loop", "先把全部 function_call 写进 history，再逐个 executeCall"],
+      ["bridge", "kernel.exec(code)：内核惰性启动，下发 exec 帧"],
+      ["pyruntime", "PtcRuntime 执行代码，stdout 以 ptc.stdout_delta 流回"],
+      ["loop", "function_call_output 写回 history，回到第 6 步，直到本步没有工具调用"],
+      ["session", "emit()：持久事件追加到 events.jsonl，再 publish"],
+      ["store", "events.jsonl / history.jsonl 落盘，供回放与重启恢复"],
+      ["server", "放进每个客户端的有界发送队列，writer 线程写 socket"],
+      ["app", "handleDaemonEvent 更新 Timeline"],
+    ],
+  },
+  rlm: {
+    title: "子 Agent（rlm）",
+    intro: "Python 里 await rlm.gather([...]) 会派生子会话，每个子会话跑完整的 agent loop，最后把回答汇总回来。",
+    edges: ["sdk-rpc", "bridge-rpc", "bridge-tools", "tools-sched", "sched-manager", "session-manager", "session-loop"],
+    steps: [
+      ["sdk", "await rlm.gather([...]) → host_call_async(\"rlm.gather\")"],
+      ["bridge", "host_call 线程转给 tools.dispatch"],
+      ["tools", "rlmGather：检查 depth < MAX_RLM_DEPTH（2）"],
+      ["scheduler", "newTask 排队，全局最多 4 个并行，发 rlm.tree_update"],
+      ["manager", "createChild：子会话 id 形如 <root>-subXXXX"],
+      ["session", "子会话共享根会话的 policy 与审批队列"],
+      ["loop", "子会话用自己的 Python 内核跑完整 agent loop"],
+      ["scheduler", "取最终回答（保留尾部 4KB），停内核，发 bg.task_done"],
+      ["bridge", "host_result 返回 [{name, ok, result}]"],
+      ["components", "SubagentPanel 根据 rlm.tree_update / rlm.child_event 展示子任务树"],
+    ],
+  },
+  attach: {
+    title: "Attach 与回放",
+    intro: "TUI 可以随时退出再接回。回放在会话事件锁内完成，客户端恰好按序收到每个事件一次。",
+    edges: ["socket", "server-manager", "server-session", "session-store", "store-disk", "client-app"],
+    steps: [
+      ["client", "连接 pylond.sock，发 session.attach {session_id: \"latest\"}"],
+      ["server", "dispatch → attach()"],
+      ["manager", "get / latest()：内存里没有就从 meta.json 加载"],
+      ["session", "持事件锁订阅，保证回放和新事件之间不重不漏"],
+      ["store", "流式回放 events.jsonl，跳过 approval.*"],
+      ["disk", "读取 sessions/<id>/events.jsonl 与 history.jsonl"],
+      ["server", "补发 session.snapshot、未决审批、rlm 树、后台任务"],
+      ["app", "handleDaemonEvent 重建界面"],
+    ],
+  },
+  refine: {
+    title: "/refine 自我改进",
+    intro: "模型回顾本次会话，提出 Skill / Memory 变更；用户按提案 id 批准后才落盘。",
+    edges: ["client-app", "socket", "server-session", "session-loop", "loop-llm", "llm-api", "loop-harness", "harness-disk", "app-comp"],
+    steps: [
+      ["app", "/refine → client 发 refine.run"],
+      ["server", "dispatch 开 refineThread"],
+      ["loop", "refine()：拼会话 transcript 与现有 skills 列表"],
+      ["llm", "请模型输出 Skill / Memory 提案"],
+      ["harness", "makeProposal：由 daemon 决定目标路径并生成 diff"],
+      ["session", "storeProposals 暂存，emit harness.refine_proposal"],
+      ["components", "RefineModal 展示；用户选定后发 refine.apply {id}"],
+      ["harness", "applyProposal 落盘，emit harness.skills_update"],
+      ["disk", "写入 .pylon/skills/<name>/SKILL.md 或 ~/.pylon/memory.md"],
+    ],
+  },
+};
+
+// ---------------------------------------------------------------- render
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("diagram");
+const byId = Object.fromEntries(NODES.map((n) => [n.id, n]));
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(parent, x, y, cls, s, anchor) {
+  const t = el("text", { x, y, class: cls }, parent);
+  if (anchor) t.setAttribute("text-anchor", anchor);
+  t.textContent = s;
+  return t;
+}
+
+// lanes
+const lanes = [
+  { cls: "ts", x: 20, y: 56, w: 230, h: 400, label: "OPENTUI 客户端 · BUN" },
+  { cls: "zig", x: 298, y: 56, w: 564, h: 570, label: "PYLOND · ZIG 守护进程" },
+  { cls: "py", x: 920, y: 346, w: 256, h: 286, label: "PYTHON 内核 · 每会话一个" },
+];
+for (const l of lanes) {
+  const g = el("g", { class: `lane ${l.cls}` }, svg);
+  el("rect", { x: l.x, y: l.y, width: l.w, height: l.h, rx: 12 }, g);
+  txt(g, l.x + 14, l.y + 22, "lane-label", l.label);
+}
+
+// edges
+const edgeEls = {};
+for (const e of EDGES) {
+  edgeEls[e.id] = el("path", { d: e.d, class: `edge${e.dash ? " dash" : ""}` }, svg);
+  if (e.label) txt(svg, e.lx, e.ly, "edge-label", e.label, "middle");
+}
+
+// nodes
+const nodeEls = {};
+for (const n of NODES) {
+  const h = n.h || H;
+  const g = el("g", { class: `node ${n.layer}`, tabindex: 0, role: "button", "aria-label": n.title || n.file }, svg);
+  if (n.chips) {
+    el("rect", { x: n.x - 4, y: n.y - 4, width: n.w + 8, height: h + 8, rx: 8, class: "box grp" }, g);
+    n.chips.forEach((c, i) => {
+      const cx = n.x + (i % 3) * 76, cy = n.y + Math.floor(i / 3) * 34;
+      el("rect", { x: cx, y: cy, width: 68, height: 26, rx: 5, class: "chipbox" }, g);
+      txt(g, cx + 34, cy + 17, "chiptxt", c, "middle");
+    });
+  } else {
+    el("rect", { x: n.x, y: n.y, width: n.w, height: h, rx: 8, class: "box" }, g);
+    if (n.lines2) {
+      txt(g, n.x + 12, n.y + 22, "t", n.title);
+      n.lines2.forEach((s, i) => txt(g, n.x + 12, n.y + 42 + i * 18, "s mono", s).setAttribute("xml:space", "preserve"));
+    } else if (n.sub) {
+      txt(g, n.x + 12, n.y + 24, "t", n.title);
+      txt(g, n.x + 12, n.y + 43, "s", n.sub);
+    } else {
+      txt(g, n.x + n.w / 2, n.y + h / 2 + 4, "t", n.title, "middle");
+    }
+  }
+  g.addEventListener("click", () => selectNode(n.id));
+  g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectNode(n.id); } });
+  nodeEls[n.id] = g;
+}
+const badgeLayer = el("g", {}, svg);
+
+// ---------------------------------------------------------------- panels
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let currentFlow = "hostcall";
+let selected = "tools";
+
+function selectNode(id) {
+  selected = id;
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("selected", k === id);
+  const n = byId[id];
+  const p = document.getElementById("node-panel");
+  p.innerHTML = `
+    <div class="eyebrow">模块</div>
+    <h3>${esc(n.title || "sdk/")} <span class="path">${esc(n.file)}${n.lines ? ` · ${n.lines} 行` : ""}</span></h3>
+    <p>${esc(n.desc)}</p>
+    <div class="kv"><span class="lbl">关键入口</span><ul>${n.api.map((a) => `<li><code>${esc(a)}</code></li>`).join("")}</ul></div>
+    <div class="ext-tip"><b>扩展时：</b>${esc(n.ext)}</div>`;
+}
+
+function setFlow(name) {
+  currentFlow = name;
+  const f = FLOWS[name];
+  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.flow === name)));
+  svg.classList.toggle("has-flow", name !== "none");
+  const onNodes = new Set(f.steps.map((s) => s[0]));
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("on", onNodes.has(k));
+  for (const [k, p] of Object.entries(edgeEls)) p.classList.toggle("on", f.edges.includes(k));
+
+  // numbered badges at each node's top-right corner, all steps that visit it
+  badgeLayer.innerHTML = "";
+  const nums = {};
+  f.steps.forEach(([id], i) => (nums[id] = nums[id] || []).push(i + 1));
+  for (const [id, list] of Object.entries(nums)) {
+    const n = byId[id];
+    const label = list.join("·");
+    const w = Math.max(20, 8 + label.length * 6.4);
+    const x = n.x + n.w - w + 6, y = n.y - 9;
+    const g = el("g", { class: "badge" }, badgeLayer);
+    el("rect", { x, y, width: w, height: 18, rx: 9 }, g);
+    txt(g, x + w / 2, y + 12.5, "", label, "middle");
+  }
+
+  const p = document.getElementById("flow-panel");
+  p.innerHTML = `
+    <div class="eyebrow">数据流</div>
+    <h3>${esc(f.title)}</h3>
+    <p class="lede">${esc(f.intro)}</p>
+    ${f.steps.length ? `<ol class="steps">${f.steps.map(([id, t]) => `<li data-node="${id}"><span><span class="who">${esc(byId[id].title || "sdk/")}</span>${esc(t)}</span></li>`).join("")}</ol>` : ""}`;
+  p.querySelectorAll("li[data-node]").forEach((li) => li.addEventListener("click", () => selectNode(li.dataset.node)));
+  try { localStorage.setItem("pylon-arch-flow", name); } catch (_) {}
+}
+
+document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => setFlow(c.dataset.flow)));
+
+// module index table
+const tbody = document.querySelector("#module-table tbody");
+for (const n of NODES.filter((n) => n.lines)) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><code>${esc(n.file)}</code></td><td class="num">${n.lines}</td><td>${esc(n.desc)}</td>`;
+  tbody.appendChild(tr);
+}
+
+// recipe checkboxes: per-viewer progress only
+document.querySelectorAll(".check input").forEach((cb) => {
+  try { cb.checked = localStorage.getItem("pylon-arch-" + cb.id) === "1"; } catch (_) {}
+  cb.addEventListener("change", () => { try { localStorage.setItem("pylon-arch-" + cb.id, cb.checked ? "1" : "0"); } catch (_) {} });
+});
+
+let initialFlow = "hostcall";
+try { const saved = localStorage.getItem("pylon-arch-flow"); if (saved && FLOWS[saved]) initialFlow = saved; } catch (_) {}
+setFlow(initialFlow);
+selectNode(selected);
+</script>

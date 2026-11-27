@@ -134,6 +134,31 @@ class TestPtcRuntime(unittest.TestCase):
         self.assertIn("Bomb object", names["b"]["preview"])
         self.assertEqual(rt.namespace["calls"], [])
 
+    def test_inspect_vars_never_calls_repr_of_container_elements(self) -> None:
+        rt, _ = self.make_runtime()
+        res = rt.execute_turn(
+            "t_repr_nested",
+            "calls = []\nclass Bomb:\n    def __repr__(self):\n        calls.append('repr')\n        return 'B'\n    def __lt__(self, other):\n        calls.append('lt')\n        return True\n    def __hash__(self):\n        return 1\nitems = [Bomb(), 2]\nkeys = {Bomb(): 1, Bomb(): 2}",
+        )
+        self.assertTrue(res["ok"])
+        names = {v["name"]: v for v in res["vars"]}
+        self.assertIn("Bomb object", names["items"]["preview"])
+        self.assertIn("Bomb object", names["keys"]["preview"])
+        self.assertEqual(rt.namespace["calls"], [])
+
+    def test_interrupt_frame_before_exec_skips_the_cell(self) -> None:
+        rt, _ = self.make_runtime()
+        # The daemon's SIGINT is ignored while idle; the follow-up frame must
+        # still cancel the queued cell.
+        rt.enqueue_command({"type": "interrupt", "id": "t_skip"})
+        res = rt.execute_turn("t_skip", "ran = True")
+        self.assertFalse(res["ok"])
+        self.assertIn("interrupted", res["error"])
+        self.assertNotIn("ran", rt.namespace)
+        res2 = rt.execute_turn("t_next", "1 + 1")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["stdout"], "2\n")
+
     def test_sigint_interrupts_cpu_bound_cell_and_keeps_state(self) -> None:
         rt, _ = self.make_runtime()
         rt.install_signal_handler()

@@ -5,6 +5,7 @@ const tools = @import("../ptc/tools.zig");
 const shell = @import("../ptc/shell.zig");
 const harness_mod = @import("../harness/harness.zig");
 const Session = @import("../session/session.zig").Session;
+const rewind = @import("../session/rewind.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,6 +22,7 @@ pub const TurnOutcome = enum { completed, interrupted, failed };
 pub fn runTurnThread(s: *Session, prompt: []u8) void {
     defer s.allocator.free(prompt);
     defer s.end();
+    rewind.beginTurn(s, "prompt", prompt);
     _ = runTurnBody(s, prompt);
 }
 
@@ -28,6 +30,7 @@ pub fn runTurnThread(s: *Session, prompt: []u8) void {
 pub fn runShellThread(s: *Session, command: []u8) void {
     defer s.allocator.free(command);
     defer s.end();
+    rewind.beginTurn(s, "shell", command);
     _ = runShellBody(s, command);
 }
 
@@ -110,16 +113,28 @@ pub fn formatShellHistory(
     if (truncated) try w.writeAll("(output truncated)\n");
     if (stdout.len == 0 and stderr.len == 0) try w.writeAll("(no output)\n");
 
-    var out = try aw.toOwnedSlice();
-    if (out.len > MAX_TOOL_OUTPUT) {
-        const note = "\n...(shell output truncated)\n";
-        const shrunk = try a.alloc(u8, MAX_TOOL_OUTPUT + note.len);
-        @memcpy(shrunk[0..MAX_TOOL_OUTPUT], out[0..MAX_TOOL_OUTPUT]);
-        @memcpy(shrunk[MAX_TOOL_OUTPUT..], note);
-        a.free(out);
-        out = shrunk;
-    }
-    return out;
+    return truncateToolOutput(a, try aw.toOwnedSlice(), "\n...(shell output truncated)\n");
+}
+
+/// Caps model-visible tool output at MAX_TOOL_OUTPUT bytes without splitting a
+/// UTF-8 sequence (a split character would put invalid UTF-8 into history).
+fn truncateToolOutput(a: Allocator, out: []u8, note: []const u8) ![]u8 {
+    if (out.len <= MAX_TOOL_OUTPUT) return out;
+    defer a.free(out);
+    const keep = utf8Floor(out, MAX_TOOL_OUTPUT);
+    const shrunk = try a.alloc(u8, keep + note.len);
+    @memcpy(shrunk[0..keep], out[0..keep]);
+    @memcpy(shrunk[keep..], note);
+    return shrunk;
+}
+
+/// Largest cut point <= `max` that does not fall inside a UTF-8 sequence.
+fn utf8Floor(s: []const u8, max: usize) usize {
+    if (s.len <= max) return s.len;
+    var n = max;
+    // Back off over continuation bytes (at most 3 for valid UTF-8).
+    while (n > 0 and max - n < 3 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
 }
 
 /// Runs a user-submitted shell command directly in the workspace, streaming output
@@ -240,6 +255,7 @@ pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
             return .failed;
         };
         s.allocator.free(res);
+        s.flushNotices();
         return .completed;
     }
 
@@ -256,6 +272,9 @@ pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
 fn runModelLoop(s: *Session) TurnOutcome {
     var step: usize = 0;
     while (step < MAX_STEPS) : (step += 1) {
+        // Between steps every function call has its output, so queued
+        // notices (e.g. a kernel revive) can be added.
+        s.flushNotices();
         if (s.isCancelled()) return interrupted(s);
         if (s.historyBytes() > AUTO_COMPACT_BYTES) {
             compactHistory(s) catch |err| s.emitError("Automatic compaction failed: {s}", .{@errorName(err)});
@@ -393,6 +412,7 @@ pub fn renderExecResult(a: Allocator, result_json: []const u8) ![]u8 {
     const stderr = frames.getStringField(obj, "stderr") orelse "";
     const err_text = frames.getStringField(obj, "error") orelse "";
     const value = frames.getStringField(obj, "value") orelse "";
+    const subprocess = frames.getStringField(obj, "subprocess_output") orelse "";
     const truncated = frames.getBoolField(obj, "truncated") orelse false;
 
     var aw: std.Io.Writer.Allocating = .init(a);
@@ -402,20 +422,12 @@ pub fn renderExecResult(a: Allocator, result_json: []const u8) ![]u8 {
     if (stdout.len > 0) try w.print("stdout:\n{s}\n", .{stdout});
     if (stderr.len > 0) try w.print("stderr:\n{s}\n", .{stderr});
     if (value.len > 0) try w.print("value: {s}\n", .{value});
+    if (subprocess.len > 0) try w.print("subprocess output (child processes writing to the terminal):\n{s}\n", .{subprocess});
     if (err_text.len > 0) try w.print("error:\n{s}\n", .{err_text});
     if (truncated) try w.writeAll("(output truncated; the full text is in the variable `_last_overflow_output`)\n");
-    if (stdout.len == 0 and stderr.len == 0 and value.len == 0 and err_text.len == 0) try w.writeAll("(no output)\n");
+    if (stdout.len == 0 and stderr.len == 0 and value.len == 0 and err_text.len == 0 and subprocess.len == 0) try w.writeAll("(no output)\n");
 
-    var out = try aw.toOwnedSlice();
-    if (out.len > MAX_TOOL_OUTPUT) {
-        const note = "\n...(tool output truncated)\n";
-        const shrunk = try a.alloc(u8, MAX_TOOL_OUTPUT + note.len);
-        @memcpy(shrunk[0..MAX_TOOL_OUTPUT], out[0..MAX_TOOL_OUTPUT]);
-        @memcpy(shrunk[MAX_TOOL_OUTPUT..], note);
-        a.free(out);
-        out = shrunk;
-    }
-    return out;
+    return truncateToolOutput(a, try aw.toOwnedSlice(), "\n...(tool output truncated)\n");
 }
 
 // ------------------------------------------------------------- items
@@ -478,7 +490,8 @@ fn complete(s: *Session, instructions: []const u8, items: []const []const u8) ![
     }
 }
 
-/// Replaces the history with a model-written summary. Caller holds the turn.
+/// Appends a model-written summary as a `compaction` entry; the history then
+/// starts over from it. Caller holds the turn.
 pub fn compactHistory(s: *Session) !void {
     const a = s.allocator;
     const history = s.historyItems();
@@ -492,12 +505,7 @@ pub fn compactHistory(s: *Session) !void {
     defer a.free(summary);
     if (std.mem.trim(u8, summary, " \r\n\t").len == 0) return error.EmptySummary;
 
-    const body = try std.fmt.allocPrint(a, "[Summary of the earlier conversation]\n{s}", .{summary});
-    defer a.free(body);
-    const item = try messageItem(a, "user", body);
-    defer a.free(item);
-    try s.replaceHistory(&.{item});
-    s.emitMessage("compact.summary", "summary", summary, true);
+    try s.appendCompaction(summary);
 }
 
 /// Thread entry for `/compact`; caller holds `s.tryBegin()`.
@@ -641,4 +649,13 @@ test "formatShellHistory captures command, status, streams, and truncation" {
     defer alloc.free(clamped);
     try std.testing.expect(clamped.len <= MAX_TOOL_OUTPUT + 64);
     try std.testing.expect(std.mem.indexOf(u8, clamped, "...(shell output truncated)") != null);
+}
+
+test "utf8Floor never cuts inside a multibyte character" {
+    const s = "ab中文"; // 'a' 'b' then two 3-byte characters
+    try std.testing.expectEqual(@as(usize, 2), utf8Floor(s, 2));
+    try std.testing.expectEqual(@as(usize, 2), utf8Floor(s, 3));
+    try std.testing.expectEqual(@as(usize, 2), utf8Floor(s, 4));
+    try std.testing.expectEqual(@as(usize, 5), utf8Floor(s, 5));
+    try std.testing.expectEqual(s.len, utf8Floor(s, 100));
 }

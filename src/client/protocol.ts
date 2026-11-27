@@ -11,9 +11,30 @@ export interface PyVarInfo {
 export interface SessionInfo {
   id: string
   title: string
+  workspace: string
+  first_prompt: string
   mode: PermissionMode
-  event_count: number
+  turn_count: number
+  created_at_ms: number
+  updated_at_ms: number
   attached: boolean
+}
+
+/** A turn on the current path of the session file (for /rewind). */
+export interface TurnInfo {
+  id: number
+  label: string
+  has_files: boolean
+  has_kernel: boolean
+}
+
+export interface RestoreResult {
+  op: "undo" | "redo"
+  entry_id: number
+  turn_id: number
+  redo_available: boolean
+  files: { restored: string[]; deleted: string[]; note?: string }
+  kernel: { reset: boolean; has_snapshot: boolean }
 }
 
 export interface RlmNode {

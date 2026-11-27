@@ -231,7 +231,9 @@ pub const RlmScheduler = struct {
         const a = self.rt.allocator;
         const t = try self.newTask(owner, .shell, "bg", name_opt, cmd, true);
         errdefer t.deinit(a);
-        const log_path = try std.fmt.allocPrint(a, "{s}/sessions/{s}/{s}.log", .{ self.rt.paths.home_dir, owner.root().id, t.id });
+        const artifact_dir = owner.root().artifact_dir;
+        try std.Io.Dir.cwd().createDirPath(self.rt.io, artifact_dir);
+        const log_path = try std.fmt.allocPrint(a, "{s}/{s}.log", .{ artifact_dir, t.id });
         t.log_path = log_path;
 
         var log_file = try std.Io.Dir.cwd().createFile(self.rt.io, log_path, .{ .truncate = true });
@@ -328,6 +330,35 @@ pub const RlmScheduler = struct {
         }
         self.emitUpdates(t.owner);
         return true;
+    }
+
+    /// Whether a task of `root`'s session tree is still queued or running.
+    pub fn hasActive(self: *RlmScheduler, root: *Session) bool {
+        self.lock();
+        defer self.unlock();
+        for (self.tasks.items) |t| {
+            if (t.owner.root() == root and t.status.active()) return true;
+        }
+        return false;
+    }
+
+    /// Kills every active task of `root`'s session tree.
+    pub fn killTree(self: *RlmScheduler, root: *Session) void {
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |id| self.rt.allocator.free(id);
+            ids.deinit(self.rt.allocator);
+        }
+        {
+            self.lock();
+            defer self.unlock();
+            for (self.tasks.items) |t| {
+                if (t.owner.root() != root or !t.status.active()) continue;
+                const id = self.rt.allocator.dupe(u8, t.id) catch continue;
+                ids.append(self.rt.allocator, id) catch self.rt.allocator.free(id);
+            }
+        }
+        for (ids.items) |id| _ = self.killTask(root, id);
     }
 
     pub fn killAll(self: *RlmScheduler) void {

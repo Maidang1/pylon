@@ -27,7 +27,10 @@ zig/
 ├── session/
 │   ├── session.zig          # Session：history / 内核 / 取消令牌 / seq / 审批队列 / 事件发布
 │   ├── manager.zig          # 加载 / 创建 / 子会话 / "latest" 解析 / 级联中断
-│   └── store.zig            # meta.json、events.jsonl、history.jsonl；流式回放、原子重写
+│   ├── store.zig            # 目录布局、sessions/index.json
+│   ├── journal.zig          # 树形会话文件：解析、路径、追加、尾行修复
+│   ├── rewind.zig           # turn、撤销 / 重做、pending.json 前滚
+│   └── shadow_git.zig       # 工作区文件快照（独立 bare 仓库）
 ├── agent/loop.zig           # Agent loop、自动/手动 compact、/refine
 ├── llm/
 │   ├── responses.zig        # Responses API 流式客户端（按 call_id 收集并行调用、usage、可中断）
@@ -53,7 +56,7 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 ```
 
 * **每个会话一个 Python 内核**，进程组独立（终端 ^C 不会波及；停止时整组 kill）。内核惰性启动，崩溃后下次执行自动重启并发出 `ptc.kernel_started{restarted:true}`；其 stderr 尾部会附在失败结果中。
-* **Python 变量的持久范围**：只在该内核进程存活期间有效（跨 TUI detach / 重连保留）。daemon 重启或内核崩溃后变量丢失，对话历史（`history.jsonl`）仍会恢复。
+* **Python 变量的持久范围**：每轮结束后按变量快照到 `session-artifacts/<id>/kernel-state.dill`；内核崩溃或 daemon 重启后，下次执行时从快照恢复（revive），不可序列化的变量会被跳过并告知模型。`/clear` 新建会话，不继承变量。
 * **协议隔离**：Python 启动时把协议管道 dup 到私有 fd，fd 0 指向 `/dev/null`，fd 1 重定向到 fd 2。用户代码或子进程写 fd 1 不会破坏协议帧，读 stdin 也不会抢走帧。
 * **线程**：每连接一个 reader 线程和一个 writer 线程，每个 turn 一个线程，每个 host call 一个线程（每个内核最多 16 个），全部由 `TaskGroup` 追踪。广播只把帧放入客户端队列，不在锁内做网络 I/O；客户端积压超过 64MB 时断开该客户端。
 * **关机顺序**：停止 accept → 断开客户端 → 中断所有会话（中止 LLM 流、拒绝待审批、取消 host call）→ kill 后台任务 → 停止内核 → join 所有线程 → 释放。
@@ -78,13 +81,14 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 
 ## 5. 协议（NDJSON）
 
-每帧：`{type, session_id, seq, payload}`。`seq` 按会话递增，daemon 重启后从 `events.jsonl` 恢复。直接回复（不属于会话事件流）使用 `seq: 0`。
+每帧：`{type, session_id, seq, payload}`。`seq` 按会话递增，落盘事件的 `seq` 就是它在会话文件中的 entry id，daemon 重启后从会话文件恢复。直接回复（不属于会话事件流）使用 `seq: 0`。
 
 **命令（TUI → Daemon）**：除 `session.*` 与 `config.*` 外，都作用于该连接 attach 的会话（未 attach 时自动 attach `latest`）。
 
 | `type` | 说明 |
 | :--- | :--- |
-| `session.create {title, session_id?}` / `session.attach {session_id\|"latest"}` / `session.list` / `session.clear` | 会话管理；`session_id` 仅允许 `[A-Za-z0-9_-]{1,64}` |
+| `session.create {title, session_id?}` / `session.attach {session_id\|"latest"}` / `session.list {query?, scope?}` | 会话管理；`session_id` 仅允许 `[A-Za-z0-9_-]{1,64}`；`/clear` 即 `session.create` |
+| `session.undo {turn_id?, restore_files?, kill_bg?}` / `session.redo` / `turn.list` | 撤销 / 重做（对话、内核快照、工作区文件一起回退），见 `docs/persistence-design.md` |
 | `prompt.submit {text}` | 运行一个 turn（会话忙时拒绝） |
 | `stream.interrupt` | 中断当前 turn |
 | `approval.resolve {call_id, decision: allow\|always\|reject, feedback?}` | 审批；拒绝理由会作为 `HostCallError` 返回给模型 |
@@ -95,9 +99,9 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 
 **事件（Daemon → TUI）**：`session.attached`（之后紧跟回放）、`session.snapshot`、`user.message`、`llm.reasoning_delta/done`、`llm.text_delta/done`、`llm.usage`、`ptc.exec_start`、`ptc.stdout_delta`、`ptc.exec_end`（含 stdout/stderr 文本）、`ptc.kernel_started`、`approval.request/resolved`、`rlm.tree_update`、`rlm.child_event`、`bg.task_update/done`、`harness.refine_proposal`、`harness.skills_update`、`compact.summary`、`mode.changed`、`daemon.status`、`system.notice`、`error`。
 
-**Attach 语义**：在会话事件锁内完成"订阅 + 回放 `events.jsonl`"，客户端恰好收到每个事件一次且按序。之后补发快照、仍待处理的审批、子 Agent 树和后台任务。审批请求不落盘，因此不会回放出过期弹窗。
+**Attach 语义**：在会话事件锁内完成"订阅 + 回放当前路径上的事件"，客户端恰好收到每个事件一次且按序。之后补发快照、仍待处理的审批、子 Agent 树和后台任务。审批请求不落盘，因此不会回放出过期弹窗。
 
-**Python RPC**：下行 `exec` / `inspect_vars` / `shutdown` / `host_result`；上行 `ready` / `stream` / `exec_result` / `vars_snapshot` / `host_call` / `host_cancel`。
+**Python RPC**：下行 `exec` / `interrupt` / `inspect_vars` / `shutdown` / `host_result`；上行 `ready` / `stream` / `exec_result` / `vars_snapshot` / `host_call` / `host_cancel`。中断时 daemon 先发 SIGINT，再发带 exec id 的 `interrupt` 帧：内核空闲时 SIGINT 会被忽略，该帧保证排队中的 cell 被跳过、信号丢失时重发。子进程写到 fd 2 的输出每个 cell 最多保留 16KB，作为 `exec_result.subprocess_output` 返回给模型。
 
 ---
 
@@ -121,10 +125,10 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 
 * `pylond.sock`（0600）、`pylond.sock.pid`；启动时若 socket 上已有存活的 daemon 则拒绝启动。
 * `config.json`（0600）：`base_url` / `api_key` / `model`。
-* `sessions/<id>/meta.json`：标题、mode、`parent_id`、事件数、创建 / 更新时间。
-* `sessions/<id>/events.jsonl`：UI 事件（不含流式增量与审批请求），用于回放。
-* `sessions/<id>/history.jsonl`：模型可见的 Responses API input items；compact / clear 时原子重写。
-* `sessions/<root>/bg-N.log`：后台 shell 输出。
+* `sessions/<id>.jsonl`：树形、只追加的会话文件（header + UI 事件、模型 items、turn、compaction、undo/redo 等 entry），详见 `docs/persistence-design.md`。
+* `sessions/index.json`：根会话索引，可由会话文件重建。
+* `session-artifacts/<id>/`：内核快照（`kernel-state.*`、`kernel/<entry>.*`）、`pending.json`、RLM 子会话文件（`rlm/<child>.jsonl`）、后台 shell 输出（`bg-N.log`）。
+* `shadow/<ws_hash>.git`：工作区文件快照。
 * `memory.md`：用户级 Memory；`<workspace>/.pylon/skills/<name>/SKILL.md`：项目 Skills。
 
 ---

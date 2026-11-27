@@ -1,0 +1,811 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Claude Code 架构图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: Ink UI and agent runtime in one Node process (controller → context → query loop → tool execution → permissions/hooks) with shell, MCP and hook child processes, drawn as one clickable map, then extension points, mechanisms, protocol and a pylon comparison. Same visual system as docs/architecture.html (pylon); layers are generic: l1 = client, l2 = core, l3 = execution/kernel, ext = external. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --l1: #2d68d2;      --l1-tint: #e7effc;
+  --l2: #b8680f;      --l2-tint: #fbf0e1;
+  --l3: #12806a;      --l3-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 700; }
+h3 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--l1); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 70ch; }
+section { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+/* cross-page nav */
+.nav { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; }
+.nav a, .nav span { font-family: var(--f-mono); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--muted); background: var(--surface); }
+.nav a:hover { border-color: var(--muted); color: var(--ink); }
+.nav span[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+/* header */
+header { display: flex; flex-direction: column; gap: 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.sw.l1 { border-color: var(--l1); background: var(--l1-tint); }
+.sw.l2 { border-color: var(--l2); background: var(--l2-tint); }
+.sw.l3 { border-color: var(--l3); background: var(--l3-tint); }
+.sw.ext { border-color: var(--ext); background: var(--ext-tint); }
+.principles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.principles div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.principles b { font-weight: 600; }
+.principles span { color: var(--muted); }
+.note { font-size: 13px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 12px; }
+
+/* flow chips */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  font: inherit; font-size: 14px; cursor: pointer; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+}
+.chip:hover { border-color: var(--muted); }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.chip:focus-visible, .node:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+
+/* diagram */
+.diagram-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+.diagram-box svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.hint { font-size: 13px; color: var(--muted); }
+
+svg text { font-family: var(--f-body); fill: var(--ink); }
+.lane-label { font-family: var(--f-mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 600; }
+.lane.l1 rect { fill: var(--l1-tint); stroke: var(--l1); }
+.lane.l2 rect { fill: var(--l2-tint); stroke: var(--l2); }
+.lane.l3 rect { fill: var(--l3-tint); stroke: var(--l3); }
+.lane rect { stroke-opacity: 0.35; stroke-width: 1; }
+.lane.l1 .lane-label { fill: var(--l1); }
+.lane.l2 .lane-label { fill: var(--l2); }
+.lane.l3 .lane-label { fill: var(--l3); }
+
+.node { cursor: pointer; transition: opacity .2s; }
+.node .box { fill: var(--surface); stroke-width: 1.5; }
+.node.l1 .box { stroke: var(--l1); }
+.node.l2 .box { stroke: var(--l2); }
+.node.l3 .box { stroke: var(--l3); }
+.node.ext .box { stroke: var(--ext); fill: var(--ext-tint); stroke-dasharray: 5 3; }
+.node .t { font-family: var(--f-mono); font-size: 12.5px; font-weight: 600; }
+.node .s { font-size: 11px; fill: var(--muted); }
+.node:hover .box { stroke-width: 2.5; }
+.node.selected .box { stroke-width: 3; }
+.node .box.grp { fill: transparent; stroke-opacity: 0; }
+.node.selected .box.grp, .node:hover .box.grp { stroke-opacity: 1; }
+.node .chipbox { stroke-width: 1; }
+.node.l2 .chipbox { fill: var(--l2-tint); stroke: var(--l2); }
+.node.l3 .chipbox { fill: var(--l3-tint); stroke: var(--l3); }
+.node .chiptxt { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; }
+.node.l2 .chiptxt { fill: var(--l2); }
+.node.l3 .chiptxt { fill: var(--l3); }
+.badge text { fill: var(--on-hl); font-family: var(--f-mono); font-size: 10px; font-weight: 600; }
+.badge rect { fill: var(--hl); }
+
+.edge { fill: none; stroke: var(--muted); stroke-opacity: 0.55; stroke-width: 1.5; transition: opacity .2s, stroke .2s; }
+.edge.dash { stroke-dasharray: 4 4; }
+.edge-label { font-family: var(--f-mono); font-size: 10px; fill: var(--muted); }
+svg.has-flow .node:not(.on) { opacity: 0.28; }
+svg.has-flow .edge { opacity: 0.18; }
+svg.has-flow .edge.on { opacity: 1; stroke: var(--hl); stroke-width: 2.5; stroke-opacity: 1; }
+
+/* below diagram */
+.split { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel h3 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.panel .path { font-family: var(--f-mono); font-size: 12px; color: var(--muted); font-weight: 400; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 6px 6px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+.steps li:hover { background: var(--sunk); }
+.steps li::before { counter-increment: s; content: counter(s); font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--on-hl); background: var(--hl); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px; }
+.steps .who { font-family: var(--f-mono); font-size: 11.5px; color: var(--muted); display: block; }
+.kv { display: flex; flex-direction: column; gap: 6px; }
+.kv .lbl { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+.kv ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.kv code { white-space: normal; word-break: break-all; }
+.ext-tip { border-left: 3px solid var(--hl); padding: 8px 12px; background: var(--sunk); border-radius: 0 6px 6px 0; font-size: 14px; }
+
+/* tables */
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; background: var(--sunk); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--f-mono); white-space: nowrap; }
+td.dim { font-weight: 600; white-space: nowrap; }
+.cost { display: inline-block; font-family: var(--f-mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.cost.zero { color: var(--l3); border-color: var(--l3); }
+.cost.mid { color: var(--l2); border-color: var(--l2); }
+.cost.high { color: var(--hl); border-color: var(--hl); }
+.jump { font-size: 13px; white-space: nowrap; }
+
+/* mechanisms */
+.recipes { display: flex; flex-direction: column; gap: 16px; }
+details.recipe { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+details.recipe > summary { cursor: pointer; list-style: none; padding: 16px 20px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+details.recipe > summary::-webkit-details-marker { display: none; }
+details.recipe > summary::before { content: "▸"; color: var(--muted); transition: transform .15s; display: inline-block; }
+details.recipe[open] > summary::before { transform: rotate(90deg); }
+details.recipe > summary .tag { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.recipe-body { padding: 0 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+.layer-l1 { color: var(--l1); } .layer-l2 { color: var(--l2); } .layer-l3 { color: var(--l3); }
+pre { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-family: var(--f-mono); font-size: 12.5px; line-height: 1.55; }
+pre .c { color: var(--muted); }
+pre .k { color: var(--l2); }
+.codegrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.codegrid > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.codegrid .cap { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+
+.refgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+.refgrid > div { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+footer { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+<nav class="nav" aria-label="架构图">
+  <a href="architecture.html">pylon</a>
+  <span aria-current="page">Claude Code</span>
+  <a href="architecture-codex.html">Codex</a>
+  <a href="architecture-prime-agent.html">Prime Agent</a>
+  <a href="agent-modules.html">功能模块对比</a>
+  <a href="persistence-comparison.html">持久化对比</a>
+</nav>
+
+<header>
+  <div class="eyebrow">Anthropic · Claude Code · 闭源 · 依据公开文档与可观察行为 · 2026-11</div>
+  <h1>Claude Code 架构图</h1>
+  <p class="lede">Anthropic 的终端编程 Agent，TypeScript 实现，以单个 Node 进程运行：Ink（React）渲染界面，同一进程里的 query 循环调用 Messages API，模型通过一组细粒度工具读写文件、执行命令、派生子 Agent。每次工具调用都要经过 hooks 和权限规则。点击模块查看职责，选择数据流查看路径。</p>
+  <div class="legend">
+    <span><i class="sw l1"></i>TypeScript · Ink（React）终端 UI</span>
+    <span><i class="sw l2"></i>TypeScript · Agent 运行时（与 UI 同一进程）</span>
+    <span><i class="sw l3"></i>本机子进程：shell / MCP server / hook 命令</span>
+    <span><i class="sw ext"></i>外部：Anthropic API / SDK 与 IDE / 文件系统</span>
+  </div>
+  <div class="principles">
+    <div><b>工具即接口</b><span>每个工具自带说明、输入 schema、只读标记与权限检查；模型直接调用 Read、Edit、Bash、Grep、Agent 等。</span></div>
+    <div><b>单进程、文件即状态</b><span>没有常驻 daemon；会话写成 JSONL transcript，<code>--resume</code> / <code>--continue</code> 从文件恢复。</span></div>
+    <div><b>权限 = 规则 + 模式 + hooks</b><span>settings 里的 allow / ask / deny 规则、当前权限模式和 PreToolUse hook 共同决定一次调用能否执行。</span></div>
+    <div><b>上下文是稀缺资源</b><span>子 Agent 用独立上下文，skills 只放描述，MCP 工具可延迟加载，接近上限时自动压缩。</span></div>
+  </div>
+  <p class="note">Claude Code 未开源。图中是按功能划分的逻辑模块，不对应具体源文件，所以没有行数和行号。模块边界与流程依据官方文档（code.claude.com/docs）、配置与磁盘布局，以及实际运行时可以观察到的行为整理；内部实现细节可能与图示不同。</p>
+</header>
+
+<section id="map">
+  <div class="sec-head">
+    <div class="eyebrow">01 · 系统总览</div>
+    <h2>一个进程，外加若干子进程</h2>
+  </div>
+  <div class="chips" role="group" aria-label="数据流">
+    <button class="chip" data-flow="none" type="button">只看结构</button>
+    <button class="chip" data-flow="turn" type="button">一次对话 turn</button>
+    <button class="chip" data-flow="perm" type="button">工具权限与 hooks</button>
+    <button class="chip" data-flow="subagent" type="button">子 Agent（Agent 工具）</button>
+    <button class="chip" data-flow="compact" type="button">上下文压缩</button>
+    <button class="chip" data-flow="mcp" type="button">MCP 工具</button>
+  </div>
+  <div class="diagram-box">
+    <svg id="diagram" viewBox="0 0 1200 650" role="img" aria-label="Claude Code 模块架构图"></svg>
+  </div>
+  <p class="hint">图很宽时可以左右滑动。点击模块或右侧步骤会联动高亮。</p>
+  <div class="split">
+    <div class="panel" id="flow-panel"></div>
+    <div class="panel" id="node-panel"></div>
+  </div>
+</section>
+
+<section id="extend">
+  <div class="sec-head">
+    <div class="eyebrow">02 · 扩展点</div>
+    <h2>想让 Claude Code 多会一件事，改哪里</h2>
+    <p class="lede">闭源意味着不能加内置工具，但几乎所有行为都能通过文件和配置改变。</p>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>需求</th><th>走哪条路</th><th>改动量</th></tr></thead>
+      <tbody>
+        <tr><td>项目约定、常用命令、代码风格</td><td><code>CLAUDE.md</code>：企业托管、<code>~/.claude/CLAUDE.md</code>、项目根、<code>CLAUDE.local.md</code>；子目录里的会在读到相关文件时加载</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>一套可复用的工作流</td><td>Skill：<code>.claude/skills/&lt;name&gt;/SKILL.md</code>，frontmatter 的描述常驻上下文，正文与附带脚本按需加载；也可用 <code>/name</code> 直接调用</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>专门角色（审查、调研、测试）</td><td>子 Agent：<code>.claude/agents/*.md</code>，定义系统提示、可用工具、模型</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>强制规则、审计、自动格式化</td><td>hooks：settings 里按事件配置命令，PreToolUse 可放行 / 拒绝 / 改写，PostToolUse 可反馈</td><td><span class="cost mid">配置 + 脚本</span></td></tr>
+        <tr><td>接入外部系统</td><td>MCP：<code>claude mcp add</code> 或项目 <code>.mcp.json</code>；stdio 或远程 HTTP</td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>免确认 / 必拦截的操作</td><td>权限规则：<code>permissions.allow / ask / deny</code>，如 <code>Bash(npm run test:*)</code>、<code>Read(./secrets/**)</code></td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>把以上打包给团队</td><td>plugin：skills、agents、hooks、MCP 配置一起分发，可经 marketplace 安装</td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>嵌进自己的程序 / 自定义工具</td><td>Claude Agent SDK：同一套循环作为库使用，自定义工具以进程内 MCP server 提供</td><td><span class="cost mid">代码</span></td></tr>
+        <tr><td>新的内置工具</td><td>不可行：源码不开放；用 MCP 或 skill + 脚本替代</td><td><span class="cost high">不可用</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="mechanisms">
+  <div class="sec-head">
+    <div class="eyebrow">03 · 关键机制</div>
+    <h2>值得单独看的四件事</h2>
+  </div>
+  <div class="recipes">
+
+  <details class="recipe" open>
+    <summary><h3>A · query 循环与工具接口</h3><span class="tag">逻辑模块：query 循环 · 工具执行</span></summary>
+    <div class="recipe-body">
+      <p>循环本身很朴素：采样，收集 tool_use，执行，把 tool_result 追加回去，再采样，直到模型不再调用工具。复杂度主要在工具执行这一步：只读工具可以并发，写文件和跑命令串行；Edit 要求先 Read 过并检查文件是否在此期间被改动；大输出会被截断或落盘。</p>
+      <div class="codegrid">
+        <div>
+          <span class="cap">循环骨架（示意）</span>
+<pre><span class="k">while</span> (true) {
+  msg = <span class="k">await</span> stream(system, messages, tools)
+  messages.push(msg)
+  calls = msg.content.filter(tool_use)
+  <span class="k">if</span> (!calls.length) <span class="k">break</span>   <span class="c">// Stop hook 可要求继续</span>
+  results = <span class="k">await</span> runTools(calls) <span class="c">// 只读并发，写入串行</span>
+  messages.push(user(results))
+  <span class="k">if</span> (nearLimit) <span class="k">await</span> compact()
+}</pre>
+        </div>
+        <div>
+          <span class="cap">一个工具对外的形状（示意）</span>
+<pre>{
+  name: <span class="c">"Edit"</span>,
+  description,            <span class="c">// 进 system prompt</span>
+  inputSchema,            <span class="c">// JSON Schema</span>
+  isReadOnly(input),      <span class="c">// 决定能否并发</span>
+  checkPermissions(input),<span class="c">// 交给权限系统</span>
+  call(input, ctx)        <span class="c">// 返回 tool_result</span>
+}</pre>
+        </div>
+      </div>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>B · 权限模式与沙箱</h3><span class="tag">逻辑模块：权限系统 · Bash 工具</span></summary>
+    <div class="recipe-body">
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>模式</th><th>行为</th></tr></thead>
+        <tbody>
+          <tr><td><code>default</code></td><td>读操作直接执行；编辑与命令首次需要确认，可选“以后都允许”写入规则</td></tr>
+          <tr><td><code>acceptEdits</code></td><td>文件编辑自动接受，命令仍按规则确认</td></tr>
+          <tr><td><code>plan</code></td><td>只能读与调研，产出计划后由用户批准再执行</td></tr>
+          <tr><td><code>bypassPermissions</code></td><td>跳过确认，适合隔离环境</td></tr>
+        </tbody>
+      </table></div>
+      <ul class="rules">
+        <li>规则按 deny → ask → allow 的优先级匹配，来源分层：企业托管策略 &gt; 命令行参数 &gt; <code>.claude/settings.local.json</code> &gt; <code>.claude/settings.json</code> &gt; <code>~/.claude/settings.json</code>。</li>
+        <li>Bash 沙箱可选开启：macOS 用 Seatbelt，Linux 用 bubblewrap，限制文件写入范围与网络域名；沙箱内命令可以免确认，越界时再询问。</li>
+        <li>PreToolUse hook 在规则之前运行，可以直接给出 allow / deny / ask，因此团队可以用脚本实现任意策略。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>C · 上下文管理</h3><span class="tag">逻辑模块：上下文组装 · 压缩 · 子 Agent · MCP</span></summary>
+    <div class="recipe-body">
+      <ul class="rules">
+        <li><b>分层记忆</b>：CLAUDE.md 按层级合并，子目录的在需要时才读入。</li>
+        <li><b>渐进披露</b>：skills、子 Agent、MCP 工具都先只放名字和描述，需要时再加载正文或 schema（MCP 工具多时由 ToolSearch 按需加载）。</li>
+        <li><b>隔离</b>：子 Agent 在独立上下文里干活，只把结论交回主对话，搜索和读文件的中间结果不会占用主上下文。</li>
+        <li><b>压缩</b>：接近上限时自动把历史总结成摘要（也可 <code>/compact</code> 并给出侧重点），旧消息仍留在 transcript 文件里。</li>
+        <li><b>缓存</b>：system prompt 与历史前缀使用 prompt caching，长会话的重复前缀不必重算。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>D · hooks 事件</h3><span class="tag">settings.json → hooks</span></summary>
+    <div class="recipe-body">
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>事件</th><th>时机</th><th>能做什么</th></tr></thead>
+        <tbody>
+          <tr><td><code>SessionStart / SessionEnd</code></td><td>会话开始、结束</td><td>注入上下文、清理</td></tr>
+          <tr><td><code>UserPromptSubmit</code></td><td>用户提交输入后</td><td>拦截、追加上下文</td></tr>
+          <tr><td><code>PreToolUse</code></td><td>工具执行前</td><td>allow / deny / ask，改写输入</td></tr>
+          <tr><td><code>PostToolUse</code></td><td>工具执行后</td><td>检查结果、反馈给模型（如跑 lint）</td></tr>
+          <tr><td><code>Stop / SubagentStop</code></td><td>主 Agent / 子 Agent 准备结束</td><td>要求继续（如测试没过）</td></tr>
+          <tr><td><code>PreCompact</code></td><td>压缩前</td><td>备份、补充说明</td></tr>
+          <tr><td><code>Notification</code></td><td>需要用户注意时</td><td>桌面通知等</td></tr>
+        </tbody>
+      </table></div>
+      <p class="hint">hook 命令从 stdin 读到一个 JSON（session_id、transcript_path、事件名、工具名与输入等）。退出码 0 表示放行；2 表示阻止，stderr 会反馈给模型；也可以在 stdout 输出 JSON 给出更细的决定。</p>
+    </div>
+  </details>
+
+  </div>
+</section>
+
+<section id="protocol">
+  <div class="sec-head">
+    <div class="eyebrow">04 · 协议速查</div>
+    <h2>对外的三种格式</h2>
+    <p class="lede">UI 与运行时在同一进程，没有内部线协议。对外可见的是 headless / SDK 的流式 JSON、hooks 的输入输出，以及磁盘上的 transcript。</p>
+  </div>
+  <div class="refgrid">
+    <div>
+      <h3>headless / SDK：stream-json</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>type</th><th>含义</th></tr></thead>
+        <tbody>
+          <tr><td><code>system</code>（subtype init）</td><td>会话 id、模型、可用工具、MCP server 状态</td></tr>
+          <tr><td><code>assistant</code></td><td>模型消息（text / thinking / tool_use 块）</td></tr>
+          <tr><td><code>user</code></td><td>tool_result 或输入消息</td></tr>
+          <tr><td><code>result</code></td><td>结束：是否出错、轮数、耗时、费用、最终文本</td></tr>
+        </tbody>
+      </table></div>
+      <p class="hint"><code>claude -p "…" --output-format stream-json</code>；配合 <code>--input-format stream-json</code> 可持续输入。Agent SDK 在此之上提供权限回调等控制消息。</p>
+    </div>
+    <div>
+      <h3>hooks 输入输出</h3>
+<pre><span class="c">// stdin（PreToolUse）</span>
+{ "session_id": "…", "transcript_path": "…",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": { "command": "rm -rf dist" } }
+
+<span class="c">// stdout（可选，细粒度决定）</span>
+{ "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "…" } }</pre>
+    </div>
+    <div>
+      <h3>磁盘布局</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>路径</th><th>内容</th></tr></thead>
+        <tbody>
+          <tr><td><code>~/.claude/projects/&lt;cwd&gt;/&lt;id&gt;.jsonl</code></td><td>会话 transcript，每行一条消息，带 uuid / parentUuid</td></tr>
+          <tr><td><code>~/.claude/settings.json</code></td><td>用户级设置、权限、hooks</td></tr>
+          <tr><td><code>.claude/settings{,.local}.json</code></td><td>项目共享 / 本地设置</td></tr>
+          <tr><td><code>.claude/{agents,skills,commands}/</code></td><td>项目级子 Agent、skills、命令</td></tr>
+          <tr><td><code>.mcp.json</code></td><td>项目级 MCP server</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </div>
+</section>
+
+<section id="compare">
+  <div class="sec-head">
+    <div class="eyebrow">05 · 对照</div>
+    <h2>与 pylon 的同与不同</h2>
+  </div>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>维度</th><th>Claude Code</th><th>pylon</th></tr></thead>
+    <tbody>
+      <tr><td class="dim">模型工具面</td><td>一组细粒度工具 + MCP 工具，按需加载</td><td>只有 <code>python_repl</code>，能力都是 SDK 函数</td></tr>
+      <tr><td class="dim">多步组合</td><td>每步一次工具调用，并行靠一次返回多个 tool_use</td><td>一段 Python 里组合多个能力，中间结果留在变量里</td></tr>
+      <tr><td class="dim">权限</td><td>规则 + 模式 + hooks，可选 OS 沙箱</td><td><code>Policy.check(effect, inside, cmd)</code> + 审批队列</td></tr>
+      <tr><td class="dim">进程模型</td><td>单进程，关掉终端会话就停；靠 transcript resume</td><td>常驻 <code>pylond</code>，TUI 可 detach / attach</td></tr>
+      <tr><td class="dim">子 Agent</td><td>Agent 工具，独立上下文，可后台运行</td><td><code>rlm.gather</code>，子会话跑完整 loop</td></tr>
+      <tr><td class="dim">扩展</td><td>CLAUDE.md、skills、agents、hooks、MCP、plugins，全部基于文件</td><td>Skill / AGENTS.md 零代码；新能力需改 Python + Zig</td></tr>
+      <tr><td class="dim">记忆演进</td><td>手动维护 CLAUDE.md，或让模型写入记忆文件</td><td><code>/refine</code> 生成提案，确认后落盘</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="index">
+  <div class="sec-head">
+    <div class="eyebrow">06 · 模块索引</div>
+    <h2>逻辑模块与对外表面</h2>
+    <p class="lede">第一列是该模块在用户侧可见的入口（命令、配置或文件），不是源文件。</p>
+  </div>
+  <div class="tbl-wrap"><table id="module-table">
+    <thead><tr><th>对外表面</th><th>行数</th><th>职责</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<footer>依据 Claude Code 官方文档与可观察行为整理，非源码分析。修改本页底部脚本里的 NODES / EDGES / FLOWS 即可更新图。</footer>
+</div>
+
+<script>
+// ---------------------------------------------------------------- data
+// Grid: runtime columns at x = 318 / 500 / 682 (w 160); rows at y = 96 / 190 / 284 / 378 / 472.
+const C1 = 318, C2 = 500, C3 = 682, W = 160, H = 58;
+const RA = 96, RB = 190, RC = 284, RD = 378, RE = 472;
+const TX = 36, TW = 198, PX = 936, PW = 220;
+
+const CONFIG = { storageKey: "claude-code-arch-flow", initialFlow: "turn", initialNode: "orch", apiLabel: "可见入口", tipLabel: "看点：" };
+
+const LANES = [
+  { cls: "l1", x: 20, y: 56, w: 230, h: 400, label: "INK 终端 UI" },
+  { cls: "l2", x: 298, y: 56, w: 564, h: 570, label: "AGENT 运行时 · 与 UI 同一 NODE 进程" },
+  { cls: "l3", x: 920, y: 254, w: 256, h: 378, label: "本机子进程" },
+];
+
+const NODES = [
+  // UI
+  { id: "repl", layer: "l1", x: TX, y: RA, w: TW, title: "REPL 屏幕", sub: "消息列表 · 输入框 · 状态栏", file: "交互模式（claude）", lines: null,
+    desc: "Ink（React for CLI）渲染的主界面：消息与工具调用列表、多行输入框（斜杠命令补全、@ 文件引用、! 进入 bash 模式）、状态栏、todo 列表、后台任务指示。",
+    api: ["/ 斜杠命令 · @ 文件 · ! bash 模式", "Esc 中断 · Esc Esc 回退到之前的消息", "Shift+Tab 切换权限模式"],
+    ext: "UI 与 Agent 循环同进程，状态直接共享，没有序列化开销。" },
+  { id: "dialog", layer: "l1", x: TX, y: RB, w: TW, title: "权限与提问对话框", sub: "审批 · AskUserQuestion · 计划", file: "交互模式中的弹层", lines: null,
+    desc: "工具需要确认时弹出（允许一次、以后都允许、拒绝并说明）；模型用 AskUserQuestion 提问时显示选项；plan 模式结束时展示计划等待批准。",
+    api: ["允许 / 以后都允许（写入 settings 规则）/ 拒绝", "AskUserQuestion：带选项的提问", "ExitPlanMode：计划确认"],
+    ext: "headless 模式下没有对话框，改由规则、hooks 或 SDK 回调决定。" },
+  { id: "entry", layer: "l1", x: TX, y: RC, w: TW, title: "cli 入口", sub: "交互 · -p · --resume · flags", file: "claude [prompt] [flags]", lines: null,
+    desc: "命令行入口：解析参数，加载设置，决定交互模式还是 headless（-p）模式；--continue / --resume 从 transcript 恢复；claude mcp、claude config 等子命令。",
+    api: ["claude -p \"…\" --output-format stream-json", "--continue · --resume <id>", "--permission-mode · --allowedTools · --model"],
+    ext: "headless 模式让 CI 与脚本复用同一套循环。" },
+  { id: "sdk", layer: "ext", x: TX, y: RD, w: TW, title: "Agent SDK · IDE", sub: "stream-json · 控制消息", file: "Claude Agent SDK（TS / Python）", lines: null,
+    desc: "Agent SDK 把同一套 Agent 循环作为库提供：流式消息、权限回调、自定义工具（进程内 MCP server）、hooks、子 Agent 定义。IDE 集成与桌面 / Web 端也基于同样的运行时。",
+    api: ["query({ prompt, options })", "canUseTool 回调 · 进程内 MCP 工具"],
+    ext: "需要定制工具或界面时的正规途径。" },
+  { id: "disk", layer: "ext", x: TX, y: RE, w: TW, h: 150, title: "文件系统", sub: "", file: "~/.claude/ · <repo>", lines: null,
+    lines2: ["~/.claude/", "  settings.json · CLAUDE.md", "  projects/<cwd>/<id>.jsonl", "  agents/ skills/ plugins/", "<repo>/CLAUDE.md", "<repo>/.claude/ .mcp.json"],
+    desc: "用户级与项目级的设置、记忆、子 Agent、skills、命令、插件；按工作目录分组的会话 transcript。",
+    api: ["~/.claude/projects/<cwd>/<id>.jsonl", ".claude/settings.local.json（不入库）"],
+    ext: "几乎所有扩展都是往这里放文件。" },
+
+  // runtime
+  { id: "ctrl", layer: "l2", x: C1, y: RA, w: C2 + W - C1, title: "会话控制器", sub: "输入队列 · 斜杠命令分发 · 中断 · 模式切换", file: "会话状态（进程内）", lines: null,
+    desc: "持有会话状态：消息列表、权限模式、当前模型、后台任务；把用户输入排队（运行中的新输入会在下一步插入），分发斜杠命令，处理中断与 checkpoint 回退。",
+    api: ["运行中输入排队并在下一步送达", "Esc 中断 · /rewind 回退代码与对话", "/model · /permissions · /clear"],
+    ext: "所有入口（交互、headless、SDK）最终都汇到这里。" },
+  { id: "commands", layer: "l2", x: C3, y: RA, w: W, title: "命令 · 插件", sub: "内置 / 自定义 / MCP prompt", file: "/<command> · .claude/commands · plugins", lines: null,
+    desc: "斜杠命令来源：内置命令（/compact、/init、/review 等）、用户与项目自定义命令和 skills、插件提供的命令、MCP server 暴露的 prompt。",
+    api: [".claude/commands/<name>.md", "/plugin：安装与管理插件", "/mcp__<server>__<prompt>"],
+    ext: "自定义命令是 prompt 模板，可带参数与工具白名单。" },
+  { id: "context", layer: "l2", x: C1, y: RB, w: W, title: "上下文组装", sub: "system prompt · CLAUDE.md", file: "CLAUDE.md · /memory · /context", lines: null,
+    desc: "拼装每次请求的上下文：基础系统提示、工具说明、CLAUDE.md 层级、环境信息（工作目录、git 状态、平台、日期）、可用 skills 与子 Agent 的描述、输出风格。",
+    api: ["/memory：编辑记忆文件", "/context：查看上下文占用", "/init：生成 CLAUDE.md"],
+    ext: "skills 与 agents 只放描述，正文按需加载。" },
+  { id: "query", layer: "l2", x: C2, y: RB, w: W, title: "query 循环", sub: "采样 → tool_use → 递归", file: "Agent 主循环", lines: null,
+    desc: "采样，收集 tool_use，交给工具执行，把 tool_result 追加回消息再采样，直到模型不再调用工具；途中检查 token 用量决定是否压缩。子 Agent 也是同一个循环的另一个实例。",
+    api: ["一次返回多个 tool_use 时批量执行", "Stop hook 可以要求继续"],
+    ext: "循环很薄，复杂度在工具执行与上下文管理。" },
+  { id: "apiclient", layer: "l2", x: C3, y: RB, w: W, title: "API 客户端", sub: "流式 · prompt cache · 重试", file: "/model · ANTHROPIC_* 环境变量", lines: null,
+    desc: "调用 Messages API 的流式客户端：extended thinking、prompt caching、重试与限流处理、用量与费用统计；也可经 Amazon Bedrock、Google Vertex AI 等访问。",
+    api: ["/model：切换模型", "/cost · /usage", "CLAUDE_CODE_USE_BEDROCK / _VERTEX"],
+    ext: "缓存命中率直接决定长会话的成本与延迟。" },
+  { id: "compact", layer: "l2", x: C1, y: RC, w: W, title: "上下文压缩", sub: "自动 · /compact", file: "/compact [focus]", lines: null,
+    desc: "接近上下文上限时自动把历史总结为摘要并替换，也可手动 /compact 并指定侧重点；压缩前触发 PreCompact hook。",
+    api: ["/compact 只保留与 X 有关的内容", "PreCompact hook"],
+    ext: "长任务能持续多久主要取决于这里。" },
+  { id: "orch", layer: "l2", x: C2, y: RC, w: W, title: "工具执行", sub: "校验 · 只读并发 · 写入串行", file: "tool_use → tool_result", lines: null,
+    desc: "执行一批 tool_use：校验输入，跑 PreToolUse hook，交权限系统判定，必要时请求用户确认；只读工具并发执行，有副作用的串行；执行后跑 PostToolUse hook，截断过大的结果。",
+    api: ["输入校验失败时把错误作为 tool_result 返回", "并发只读 · 串行写入"],
+    ext: "所有安全相关的检查都集中在这一步。" },
+  { id: "hooks", layer: "l2", x: C3, y: RC, w: W, title: "hooks", sub: "Pre/PostToolUse · Stop …", file: "settings.json → hooks · /hooks", lines: null,
+    desc: "在生命周期事件上运行用户配置的命令：会话开始结束、提交输入、工具前后、停止、子 Agent 停止、压缩前、通知。可以放行、阻止、改写输入或追加上下文。",
+    api: ["matcher：按工具名匹配", "退出码 2 = 阻止并把 stderr 反馈给模型", "stdout JSON：permissionDecision 等"],
+    ext: "把团队规范变成确定性的检查，而不是写在提示里。" },
+  { id: "perms", layer: "l2", x: C1, y: RD, w: W, title: "权限系统", sub: "模式 · allow / ask / deny", file: "permissions.* · /permissions", lines: null,
+    desc: "按权限模式（default、acceptEdits、plan、bypassPermissions）和分层规则判定一次工具调用：deny 优先，其次 ask，再次 allow；工作目录之外的路径需要额外授权（--add-dir）。",
+    api: ["Bash(npm run test:*) · Edit(src/**) · WebFetch(domain:…)", "--allowedTools / --disallowedTools", "/permissions：查看与编辑规则"],
+    ext: "“以后都允许”会把规则写进项目设置。" },
+  { id: "tools", layer: "l2", x: C2, y: RD, w: W, title: "内置工具", sub: "Read · Edit · Grep …", file: "Read Write Edit Glob Grep WebFetch WebSearch TodoWrite …", lines: null,
+    desc: "文件（Read、Write、Edit、NotebookEdit）、搜索（Glob、Grep）、网络（WebFetch、WebSearch）、任务管理（TodoWrite）、技能（Skill）、工具发现（ToolSearch）、提问（AskUserQuestion）等。Edit 要求先读过文件并检测外部改动。",
+    api: ["Read：带行号，支持图片与 PDF", "Edit：精确字符串替换，old_string 必须唯一", "Grep：基于 ripgrep"],
+    ext: "工具描述本身就是提示词的一部分。" },
+  { id: "mcp", layer: "l2", x: C3, y: RD, w: W, title: "MCP 客户端", sub: "stdio / HTTP · 延迟加载", file: "claude mcp · .mcp.json · /mcp", lines: null,
+    desc: "连接 MCP server，把其工具以 mcp__<server>__<tool> 的名字提供给模型，资源可用 @ 引用，prompt 变成斜杠命令；远程 server 支持 OAuth。工具很多时只放名字，由 ToolSearch 按需加载 schema。",
+    api: ["claude mcp add <name> -- <command>", "scope：local / project / user", "/mcp：状态与认证"],
+    ext: "外部能力的主要接入方式。" },
+  { id: "transcript", layer: "l2", x: C1, y: RE, w: W, title: "会话记录", sub: "JSONL · resume · checkpoint", file: "~/.claude/projects/<cwd>/<id>.jsonl", lines: null,
+    desc: "每条消息追加写入 transcript（带 uuid / parentUuid 形成链），子 Agent 的过程作为 sidechain 记录；编辑前保存文件快照以支持 /rewind 回退代码。",
+    api: ["claude --continue / --resume", "/rewind：回退对话或代码"],
+    ext: "没有 daemon，transcript 就是会话的全部持久状态。" },
+  { id: "agent", layer: "l2", x: C2, y: RE, w: W, title: "Agent 工具", sub: "子 Agent · 独立上下文", file: ".claude/agents/*.md · /agents", lines: null,
+    desc: "派生子 Agent：按类型加载定义（系统提示、工具白名单、模型），在全新上下文里运行同一个 query 循环，只把最终报告交回；可并行、可后台运行。",
+    api: ["Agent { description, prompt, subagent_type }", "内置：general-purpose · Explore · Plan", "/agents：管理自定义子 Agent"],
+    ext: "最重要的上下文隔离手段。" },
+  { id: "bash", layer: "l2", x: C3, y: RE, w: W, title: "Bash 工具", sub: "持久 shell · 后台 · 沙箱", file: "Bash 工具", lines: null,
+    desc: "在保持工作目录与环境的 shell 中执行命令，带超时与输出截断；可后台运行并在之后读取输出；可选沙箱限制写入路径与网络。",
+    api: ["timeout · run_in_background", "sandbox：Seatbelt / bubblewrap"],
+    ext: "绝大多数副作用经由这里发生。" },
+  { id: "settings", layer: "l2", x: C1, y: 566, w: C3 + W - C1, h: 44, title: "settings 分层 · managed > CLI > local > project > user", sub: "", file: "managed-settings.json · settings{,.local}.json · ~/.claude/settings.json", lines: null,
+    desc: "设置按优先级合并：企业托管策略最高，其次命令行参数、项目本地、项目共享、用户级。权限规则、hooks、环境变量、模型、MCP 开关等都在这里配置。",
+    api: ["/config", "managed 设置不可被用户覆盖"],
+    ext: "团队规范通过项目 settings 入库共享。" },
+
+  // external + child processes
+  { id: "api", layer: "ext", x: PX, y: RB, w: PW, title: "Anthropic API", sub: "Messages · 流式 · 也可云厂商", file: "api.anthropic.com · Bedrock · Vertex", lines: null,
+    desc: "外部模型服务：Messages API 流式响应，支持工具调用、extended thinking 与 prompt caching。",
+    api: ["订阅登录或 API key", "Bedrock / Vertex AI 等云端接入"],
+    ext: "运行时只依赖这一个外部服务。" },
+  { id: "hookproc", layer: "l3", x: PX, y: RC, w: PW, title: "hook 命令", sub: "用户脚本 · stdin JSON", file: "settings.json 中配置的 command", lines: null,
+    desc: "hooks 配置的任意可执行文件，以子进程运行，从 stdin 读事件 JSON，用退出码与 stdout 返回决定。",
+    api: ["exit 0 放行 · exit 2 阻止", "$CLAUDE_PROJECT_DIR"],
+    ext: "确定性逻辑放这里，不占模型上下文。" },
+  { id: "mcpsrv", layer: "l3", x: PX, y: RD, w: PW, title: "MCP servers", sub: "本地 stdio 进程 / 远程 HTTP", file: "MCP server 进程或远程端点", lines: null,
+    desc: "本地 MCP server 作为子进程启动（stdio），远程 server 通过 HTTP 访问。提供工具、资源与 prompt。",
+    api: ["tools/list · tools/call", "resources · prompts"],
+    ext: "任何语言都能写。" },
+  { id: "shell", layer: "l3", x: PX, y: RE, w: PW, title: "shell 进程", sub: "bash / zsh · 可选沙箱", file: "Bash 工具派生的子进程", lines: null,
+    desc: "实际执行命令的 shell 子进程。开启沙箱时由 Seatbelt（macOS）或 bubblewrap（Linux）限制文件写入与网络。",
+    api: ["工作目录在调用之间保持", "超时后终止"],
+    ext: "沙箱让大部分命令可以免确认。" },
+  { id: "bg", layer: "l3", x: PX, y: 560, w: PW, title: "后台任务", sub: "后台 shell · 后台子 Agent", file: "run_in_background", lines: null,
+    desc: "后台运行的命令与子 Agent：输出写入文件，完成时通知回主会话，模型可以随时读取进度或终止。",
+    api: ["run_in_background: true", "完成时通知"],
+    ext: "长时间运行的构建、服务、监听都放这里。" },
+];
+
+const EDGES = [
+  { id: "repl-ctrl", d: `M234 125 H318`, label: "进程内", lx: 276, ly: 117 },
+  { id: "repl-dialog", d: `M135 154 V190` },
+  { id: "entry-repl", d: `M36 313 H28 V125 H36`, dash: true },
+  { id: "sdk-entry", d: `M135 378 V342` },
+  { id: "ctrl-commands", d: `M660 125 H682` },
+  { id: "ctrl-context", d: `M398 154 V190` },
+  { id: "ctrl-query", d: `M580 154 V190` },
+  { id: "query-context", d: `M500 219 H478` },
+  { id: "query-api", d: `M660 219 H682` },
+  { id: "api-ext", d: `M842 219 H936`, label: "HTTPS · SSE", lx: 889, ly: 211 },
+  { id: "query-orch", d: `M580 248 V284` },
+  { id: "query-compact", d: `M520 248 V266 H398 V284` },
+  { id: "orch-hooks", d: `M660 313 H682` },
+  { id: "hooks-proc", d: `M842 313 H936`, label: "stdin JSON", lx: 889, ly: 305 },
+  { id: "orch-perms", d: `M520 342 V360 H398 V378` },
+  { id: "orch-tools", d: `M580 342 V378` },
+  { id: "orch-mcp", d: `M640 342 V360 H762 V378` },
+  { id: "mcp-srv", d: `M842 407 H936`, label: "stdio/HTTP", lx: 889, ly: 399 },
+  { id: "tools-agent", d: `M580 436 V472` },
+  { id: "tools-bash", d: `M640 436 V454 H762 V472` },
+  { id: "bash-shell", d: `M842 501 H936`, label: "spawn", lx: 889, ly: 493 },
+  { id: "shell-bg", d: `M1046 530 V560` },
+  { id: "agent-transcript", d: `M500 501 H478`, dash: true },
+  { id: "perms-dialog", d: `M318 407 H282 V219 H234` },
+  { id: "context-disk", d: `M318 236 H266 V560 H234` },
+  { id: "transcript-disk", d: `M318 501 H234` },
+  { id: "settings-disk", d: `M318 596 H234` },
+];
+
+const FLOWS = {
+  none: { title: "只看结构", intro: "没有选中数据流。选择上方按钮查看一次请求依次经过哪些模块。", steps: [], edges: [] },
+  turn: {
+    title: "一次对话 turn",
+    intro: "用户输入一句话，到模型给出最终回答。每一轮模型可以一次返回多个工具调用。",
+    edges: ["repl-ctrl", "ctrl-context", "ctrl-query", "query-context", "context-disk", "query-api", "api-ext", "query-orch", "orch-tools", "transcript-disk"],
+    steps: [
+      ["repl", "输入框回车；斜杠命令、! bash 模式、@ 文件引用在这里先处理"],
+      ["ctrl", "加入消息队列；运行中的新输入会在下一步插入，Esc 可中断"],
+      ["hooks", "UserPromptSubmit hook 可以拦截或追加上下文"],
+      ["context", "拼系统提示：基础指令 + 工具说明 + CLAUDE.md + 环境 + skills / agents 描述"],
+      ["query", "带着 messages 与 tools 发起采样"],
+      ["apiclient", "流式调用 Messages API，前缀命中 prompt cache"],
+      ["api", "流回 thinking、text 与 tool_use 块"],
+      ["orch", "执行这一批 tool_use：只读并发，写入串行，每个都过 hooks 与权限"],
+      ["tools", "各工具 call()，结果作为 tool_result"],
+      ["query", "tool_result 追加回消息再次采样；没有 tool_use 时结束"],
+      ["hooks", "Stop hook 可以要求继续（例如测试还没过）"],
+      ["transcript", "每条消息追加写入 transcript"],
+      ["disk", "~/.claude/projects/<cwd>/<id>.jsonl"],
+      ["repl", "Ink 重新渲染消息与工具结果"],
+    ],
+  },
+  perm: {
+    title: "工具权限与 hooks",
+    intro: "以 Bash 为例：一次工具调用在真正执行前要经过输入校验、PreToolUse hook、权限规则与模式，必要时还要用户确认。",
+    edges: ["query-orch", "orch-hooks", "hooks-proc", "orch-perms", "perms-dialog", "orch-tools", "tools-bash", "bash-shell"],
+    steps: [
+      ["orch", "模型请求 Bash {command}，先校验输入"],
+      ["hooks", "匹配到的 PreToolUse hook 运行"],
+      ["hookproc", "hook 读 stdin JSON，用退出码或 permissionDecision 给出 allow / deny / ask"],
+      ["perms", "按 deny → ask → allow 规则匹配，再结合当前模式得出结论"],
+      ["dialog", "需要确认：允许一次 / 以后都允许（写规则）/ 拒绝并告诉 Claude 原因"],
+      ["bash", "在持久 shell 中执行；开启沙箱时限制写入路径与网络"],
+      ["shell", "子进程运行，超时或用户中断时终止"],
+      ["orch", "结果截断后作为 tool_result；PostToolUse hook 可追加反馈"],
+    ],
+  },
+  subagent: {
+    title: "子 Agent（Agent 工具）",
+    intro: "主 Agent 把一项任务交给子 Agent。子 Agent 在全新上下文里运行同一个循环，只把最终报告带回来，中间的搜索与阅读不占主上下文。",
+    edges: ["query-orch", "orch-tools", "tools-agent", "agent-transcript"],
+    steps: [
+      ["orch", "模型调用 Agent {description, prompt, subagent_type}"],
+      ["tools", "Agent 工具接手；一次可以并行派出多个"],
+      ["agent", "加载子 Agent 定义：内置类型或 .claude/agents/*.md（系统提示、工具白名单、模型）"],
+      ["context", "子 Agent 用全新上下文，只带任务 prompt 与自己的系统提示"],
+      ["query", "子 Agent 跑自己的 query 循环，可在后台运行"],
+      ["perms", "子 Agent 的工具调用同样受权限规则与 hooks 约束"],
+      ["transcript", "过程记录为 sidechain，不进入主对话"],
+      ["hooks", "结束时触发 SubagentStop hook"],
+      ["agent", "最终报告作为 tool_result 交回主 Agent"],
+    ],
+  },
+  compact: {
+    title: "上下文压缩",
+    intro: "接近上下文上限时，把历史总结成摘要继续工作。也可以手动 /compact 并指定侧重点。",
+    edges: ["query-compact", "query-api", "api-ext", "query-context", "transcript-disk"],
+    steps: [
+      ["query", "每轮前估算 token，接近上限时触发自动压缩"],
+      ["hooks", "PreCompact hook 运行"],
+      ["compact", "请求模型把对话总结成结构化摘要（目标、进展、关键文件、待办）"],
+      ["apiclient", "摘要本身是一次 API 调用"],
+      ["transcript", "写入压缩边界；旧消息仍在文件里，但不再发送给模型"],
+      ["context", "以摘要 + 重新注入的 CLAUDE.md 等上下文继续"],
+      ["query", "继续原来的任务"],
+    ],
+  },
+  mcp: {
+    title: "MCP 工具",
+    intro: "MCP server 在会话启动时连接。工具名形如 mcp__server__tool，数量多时先只放名字，由 ToolSearch 按需加载。",
+    edges: ["ctrl-query", "query-orch", "orch-mcp", "mcp-srv", "orch-perms", "ctrl-commands"],
+    steps: [
+      ["ctrl", "启动时读取 MCP 配置：用户级、项目 .mcp.json、插件"],
+      ["mcp", "连接各 server：stdio 子进程或远程 HTTP，必要时 OAuth"],
+      ["mcpsrv", "返回工具、资源、prompt 列表"],
+      ["commands", "server 的 prompt 变成 /mcp__server__prompt 命令"],
+      ["context", "工具多时只放名字，模型用 ToolSearch 取完整 schema"],
+      ["orch", "模型调用 mcp__server__tool"],
+      ["perms", "MCP 工具同样按规则判定，例如 mcp__github__*"],
+      ["mcp", "转发 tools/call"],
+      ["mcpsrv", "执行并返回结果"],
+    ],
+  },
+};
+
+// ---------------------------------------------------------------- render
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("diagram");
+const byId = Object.fromEntries(NODES.map((n) => [n.id, n]));
+const nameOf = (n) => n.title || n.file;
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(parent, x, y, cls, s, anchor) {
+  const t = el("text", { x, y, class: cls }, parent);
+  if (anchor) t.setAttribute("text-anchor", anchor);
+  t.textContent = s;
+  return t;
+}
+
+for (const l of LANES) {
+  const g = el("g", { class: `lane ${l.cls}` }, svg);
+  el("rect", { x: l.x, y: l.y, width: l.w, height: l.h, rx: 12 }, g);
+  txt(g, l.x + 14, l.y + 22, "lane-label", l.label);
+}
+
+const edgeEls = {};
+for (const e of EDGES) {
+  edgeEls[e.id] = el("path", { d: e.d, class: `edge${e.dash ? " dash" : ""}` }, svg);
+  if (e.label) txt(svg, e.lx, e.ly, "edge-label", e.label, "middle");
+}
+
+const nodeEls = {};
+for (const n of NODES) {
+  const h = n.h || H;
+  const g = el("g", { class: `node ${n.layer}`, tabindex: 0, role: "button", "aria-label": nameOf(n) }, svg);
+  if (n.chips) {
+    // chip grid: cols per row, chip width cw, column pitch cw + 8, row pitch 34
+    const cols = n.cols || 3, cw = n.cw || 68;
+    el("rect", { x: n.x - 4, y: n.y - 4, width: n.w + 8, height: h + 8, rx: 8, class: "box grp" }, g);
+    n.chips.forEach((c, i) => {
+      const cx = n.x + (i % cols) * (cw + 8), cy = n.y + Math.floor(i / cols) * 34;
+      el("rect", { x: cx, y: cy, width: cw, height: 26, rx: 5, class: "chipbox" }, g);
+      txt(g, cx + cw / 2, cy + 17, "chiptxt", c, "middle");
+    });
+  } else {
+    el("rect", { x: n.x, y: n.y, width: n.w, height: h, rx: 8, class: "box" }, g);
+    if (n.lines2) {
+      txt(g, n.x + 12, n.y + 22, "t", n.title);
+      n.lines2.forEach((s, i) => txt(g, n.x + 12, n.y + 42 + i * 18, "s mono", s).setAttribute("xml:space", "preserve"));
+    } else if (n.sub) {
+      txt(g, n.x + 12, n.y + 24, "t", n.title);
+      txt(g, n.x + 12, n.y + 43, "s", n.sub);
+    } else {
+      txt(g, n.x + n.w / 2, n.y + h / 2 + 4, "t", n.title, "middle");
+    }
+  }
+  g.addEventListener("click", () => selectNode(n.id));
+  g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectNode(n.id); } });
+  nodeEls[n.id] = g;
+}
+const badgeLayer = el("g", {}, svg);
+
+// ---------------------------------------------------------------- panels
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function selectNode(id) {
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("selected", k === id);
+  const n = byId[id];
+  const p = document.getElementById("node-panel");
+  p.innerHTML = `
+    <div class="eyebrow">模块</div>
+    <h3>${esc(nameOf(n))} <span class="path">${esc(n.file)}${n.lines ? ` · 约 ${n.lines.toLocaleString()} 行` : ""}</span></h3>
+    <p>${esc(n.desc)}</p>
+    <div class="kv"><span class="lbl">${esc(CONFIG.apiLabel)}</span><ul>${n.api.map((a) => `<li><code>${esc(a)}</code></li>`).join("")}</ul></div>
+    <div class="ext-tip"><b>${esc(CONFIG.tipLabel)}</b>${esc(n.ext)}</div>`;
+}
+
+function setFlow(name) {
+  const f = FLOWS[name];
+  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.flow === name)));
+  svg.classList.toggle("has-flow", name !== "none");
+  const onNodes = new Set(f.steps.map((s) => s[0]));
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("on", onNodes.has(k));
+  for (const [k, p] of Object.entries(edgeEls)) p.classList.toggle("on", f.edges.includes(k));
+
+  // numbered badges at each node's top-right corner, all steps that visit it
+  badgeLayer.innerHTML = "";
+  const nums = {};
+  f.steps.forEach(([id], i) => (nums[id] = nums[id] || []).push(i + 1));
+  for (const [id, list] of Object.entries(nums)) {
+    const n = byId[id];
+    const label = list.join("·");
+    const w = Math.max(20, 8 + label.length * 6.4);
+    const x = n.x + n.w - w + 6, y = n.y - 9;
+    const g = el("g", { class: "badge" }, badgeLayer);
+    el("rect", { x, y, width: w, height: 18, rx: 9 }, g);
+    txt(g, x + w / 2, y + 12.5, "", label, "middle");
+  }
+
+  const p = document.getElementById("flow-panel");
+  p.innerHTML = `
+    <div class="eyebrow">数据流</div>
+    <h3>${esc(f.title)}</h3>
+    <p class="lede">${esc(f.intro)}</p>
+    ${f.steps.length ? `<ol class="steps">${f.steps.map(([id, t]) => `<li data-node="${id}"><span><span class="who">${esc(nameOf(byId[id]))}</span>${esc(t)}</span></li>`).join("")}</ol>` : ""}`;
+  p.querySelectorAll("li[data-node]").forEach((li) => li.addEventListener("click", () => selectNode(li.dataset.node)));
+  try { localStorage.setItem(CONFIG.storageKey, name); } catch (_) {}
+}
+
+document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => setFlow(c.dataset.flow)));
+
+// module index table
+const tbody = document.querySelector("#module-table tbody");
+for (const n of NODES.filter((n) => n.layer !== "ext")) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><code>${esc(n.file)}</code></td><td class="num">${n.lines ? n.lines.toLocaleString() : "—"}</td><td>${esc(n.desc)}</td>`;
+  tbody.appendChild(tr);
+}
+
+let initialFlow = CONFIG.initialFlow;
+try { const saved = localStorage.getItem(CONFIG.storageKey); if (saved && FLOWS[saved]) initialFlow = saved; } catch (_) {}
+setFlow(initialFlow);
+selectNode(CONFIG.initialNode);
+</script>

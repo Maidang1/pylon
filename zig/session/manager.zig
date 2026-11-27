@@ -2,7 +2,8 @@ const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("session.zig").Session;
-const SessionMeta = @import("store.zig").SessionMeta;
+const store_mod = @import("store.zig");
+const journal_mod = @import("journal.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -58,10 +59,17 @@ pub const SessionManager = struct {
     fn getLocked(self: *SessionManager, id: []const u8, depth: u8) ?*Session {
         if (self.findLocked(id)) |s| return s;
         if (depth > 8) return null;
-        var meta = self.rt.store.readMeta(id) catch return null;
-        defer meta.deinit(self.rt.allocator);
-        const parent: ?*Session = if (meta.parent_id) |pid| self.getLocked(pid, depth + 1) else null;
-        const s = Session.load(self.rt, &meta, parent) catch return null;
+        const a = self.rt.allocator;
+        const path = (self.rt.store.findSessionFile(id) catch return null) orelse return null;
+        defer a.free(path);
+        var header = journal_mod.readHeader(a, self.rt.io, path) catch return null;
+        defer header.deinit(a);
+        var parent: ?*Session = null;
+        if (header.parent_id) |pid| parent = self.getLocked(pid, depth + 1) orelse return null;
+        const s = Session.open(self.rt, path, parent) catch |err| {
+            std.log.warn("cannot open session {s}: {s}", .{ id, @errorName(err) });
+            return null;
+        };
         self.sessions.append(self.rt.allocator, s) catch {
             s.destroy();
             return null;
@@ -69,7 +77,8 @@ pub const SessionManager = struct {
         return s;
     }
 
-    /// Creates a root session. `id` defaults to a timestamp-based id.
+    /// Creates a root session (in memory until its first entry is written).
+    /// `id` defaults to a timestamp-based id.
     pub fn create(self: *SessionManager, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode) !*Session {
         const now = self.rt.nowMs();
         var id_buf: [64]u8 = undefined;
@@ -100,30 +109,29 @@ pub const SessionManager = struct {
             .parent = parent,
             .mode = parent.policy().getMode(),
             .created_at_ms = self.rt.nowMs(),
+            .title_auto = false,
         });
         errdefer s.destroy();
         try self.sessions.append(self.rt.allocator, s);
         return s;
     }
 
-    /// Resolves "latest": the most recently updated root session, creating a
-    /// default one when none exists.
+    /// Resolves "latest": the most recently updated root session of this
+    /// workspace, creating a default one when none exists.
     pub fn latest(self: *SessionManager) !*Session {
+        const a = self.rt.allocator;
         var best_id: ?[]u8 = null;
-        defer if (best_id) |b| self.rt.allocator.free(b);
+        defer if (best_id) |b| a.free(b);
         {
-            var list = try self.rt.store.listSessions();
-            defer {
-                for (list.items) |*m| m.deinit(self.rt.allocator);
-                list.deinit(self.rt.allocator);
-            }
+            var list = try self.rt.store.indexSnapshot();
+            defer store_mod.freeIndexList(a, &list);
             var best_ts: i64 = std.math.minInt(i64);
-            for (list.items) |m| {
-                if (m.parent_id != null) continue;
-                if (m.updated_at_ms > best_ts) {
-                    best_ts = m.updated_at_ms;
-                    if (best_id) |b| self.rt.allocator.free(b);
-                    best_id = try self.rt.allocator.dupe(u8, m.id);
+            for (list.items) |e| {
+                if (!std.mem.eql(u8, e.workspace, self.rt.paths.workspace)) continue;
+                if (e.updated_at_ms > best_ts) {
+                    best_ts = e.updated_at_ms;
+                    if (best_id) |b| a.free(b);
+                    best_id = try a.dupe(u8, e.id);
                 }
             }
         }
@@ -175,35 +183,56 @@ pub const SessionManager = struct {
         return false;
     }
 
-    pub fn listJson(self: *SessionManager, attached: ?*Session) ![]u8 {
+    pub const ListScope = enum { workspace, all };
+
+    /// `{"sessions":[…]}` from the index, newest first. `query` matches title,
+    /// first prompt and workspace (case-insensitive; every word must match).
+    /// The attached session is listed even before its file exists.
+    pub fn listJson(self: *SessionManager, attached: ?*Session, query: []const u8, scope: ListScope) ![]u8 {
         const a = self.rt.allocator;
-        var list = try self.rt.store.listSessions();
-        defer {
-            for (list.items) |*m| m.deinit(a);
-            list.deinit(a);
-        }
-        std.mem.sort(SessionMeta, list.items, {}, struct {
-            fn lt(_: void, x: SessionMeta, y: SessionMeta) bool {
+        var list = try self.rt.store.indexSnapshot();
+        defer store_mod.freeIndexList(a, &list);
+        std.mem.sort(store_mod.IndexEntry, list.items, {}, struct {
+            fn lt(_: void, x: store_mod.IndexEntry, y: store_mod.IndexEntry) bool {
                 return x.updated_at_ms > y.updated_at_ms;
             }
         }.lt);
+        const attached_root: ?*Session = if (attached) |s| s.root() else null;
+
         var aw: std.Io.Writer.Allocating = .init(a);
         errdefer aw.deinit();
         try aw.writer.writeAll("{\"sessions\":[");
         var first = true;
-        for (list.items) |m| {
-            if (m.parent_id != null) continue;
+        if (attached_root) |s| {
+            const listed = for (list.items) |e| {
+                if (std.mem.eql(u8, e.id, s.id)) break true;
+            } else false;
+            if (!listed) {
+                const title = try s.titleDup();
+                defer a.free(title);
+                const e: store_mod.IndexEntry = .{
+                    .id = s.id,
+                    .title = title,
+                    .workspace = @constCast(self.rt.paths.workspace),
+                    .first_prompt = s.first_prompt orelse @constCast(""),
+                    .mode = s.policy().getMode(),
+                    .turn_count = s.turnCount(),
+                    .created_at_ms = s.created_at_ms,
+                    .updated_at_ms = s.updated_at_ms,
+                };
+                const obj = try store_mod.indexEntryJson(a, &e, true);
+                defer a.free(obj);
+                try aw.writer.writeAll(obj);
+                first = false;
+            }
+        }
+        for (list.items) |*e| {
+            if (scope == .workspace and !std.mem.eql(u8, e.workspace, self.rt.paths.workspace)) continue;
+            if (!matchesQuery(e, query)) continue;
             if (!first) try aw.writer.writeByte(',');
             first = false;
-            var o = try frames.JsonObject.init(a);
-            defer o.deinit();
-            try o.str("id", m.id);
-            try o.str("title", m.title);
-            try o.str("mode", m.mode.toString());
-            try o.int("event_count", @intCast(m.event_count));
-            try o.int("updated_at_ms", m.updated_at_ms);
-            try o.boolean("attached", if (attached) |s| std.mem.eql(u8, s.id, m.id) else false);
-            const obj = try o.finish();
+            const is_attached = if (attached_root) |s| std.mem.eql(u8, s.id, e.id) else false;
+            const obj = try store_mod.indexEntryJson(a, e, is_attached);
             defer a.free(obj);
             try aw.writer.writeAll(obj);
         }
@@ -211,3 +240,21 @@ pub const SessionManager = struct {
         return aw.toOwnedSlice();
     }
 };
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn matchesQuery(e: *const store_mod.IndexEntry, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t");
+    while (words.next()) |w| {
+        if (!containsIgnoreCase(e.title, w) and !containsIgnoreCase(e.first_prompt, w) and !containsIgnoreCase(e.workspace, w)) return false;
+    }
+    return true;
+}

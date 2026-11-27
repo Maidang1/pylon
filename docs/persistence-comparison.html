@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Agent 持久化对比</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Same visual system as docs/architecture.html (pylon): comparison of session persistence in Codex / Claude Code / Prime Agent. Truth logs are drawn green (l3), disposable derived structures purple dashed (ext), live state orange (l2), recovery verbs red (--hl). Static page, no script. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --l1: #2d68d2;      --l1-tint: #e7effc;
+  --l2: #b8680f;      --l2-tint: #fbf0e1;
+  --l3: #12806a;      --l3-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;
+  --hl-tint: #fde8df;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --hl-tint: #2a1512; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --hl-tint: #2a1512; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 700; }
+h3 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--l1); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 70ch; }
+section { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+.nav { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; }
+.nav a, .nav span { font-family: var(--f-mono); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--muted); background: var(--surface); }
+.nav a:hover { border-color: var(--muted); color: var(--ink); }
+.nav span[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+header { display: flex; flex-direction: column; gap: 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.sw.l3 { border-color: var(--l3); background: var(--l3-tint); }
+.sw.l2 { border-color: var(--l2); background: var(--l2-tint); }
+.sw.ext { border-color: var(--ext); background: var(--ext-tint); border-style: dashed; }
+.sw.hl { border-color: var(--hl); background: transparent; }
+.principles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.principles div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.principles b { font-weight: 600; }
+.principles span { color: var(--muted); }
+.note { font-size: 13px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 12px; }
+
+.diagram-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; padding: 8px; }
+.diagram-box svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.hint { font-size: 13px; color: var(--muted); }
+
+svg text { font-family: var(--f-body); fill: var(--ink); }
+svg .t { font-family: var(--f-mono); font-size: 12.5px; font-weight: 600; }
+svg .s { font-size: 11px; fill: var(--muted); }
+svg .lab { font-family: var(--f-mono); font-size: 10.5px; fill: var(--muted); }
+svg .verb-lab { font-family: var(--f-mono); font-size: 10.5px; font-weight: 600; fill: var(--hl); }
+svg .head { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; }
+svg .bignum { font-family: var(--f-display); font-size: 30px; font-weight: 700; fill: var(--muted); opacity: 0.5; }
+
+.n-src  rect.box { fill: var(--surface); stroke: var(--l1); stroke-width: 1.5; }
+.n-truth rect.box { fill: var(--l3-tint); stroke: var(--l3); stroke-width: 1.5; }
+.n-live rect.box { fill: var(--l2-tint); stroke: var(--l2); stroke-width: 1.5; }
+.n-derived rect.box { fill: var(--ext-tint); stroke: var(--ext); stroke-width: 1.5; stroke-dasharray: 5 3; }
+rect.panel { stroke-opacity: 0.4; stroke-width: 1; }
+
+.edge { fill: none; stroke: var(--muted); stroke-opacity: 0.55; stroke-width: 1.5; }
+.edge.dash { stroke-dasharray: 4 4; }
+.edge.verb { stroke: var(--hl); stroke-opacity: 1; stroke-width: 2; stroke-dasharray: none; }
+.edge.hi { stroke-opacity: 0.9; }
+
+.split { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel h3 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.panel .path { font-family: var(--f-mono); font-size: 12px; color: var(--muted); font-weight: 400; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 6px 6px; border-radius: 6px; font-size: 14px; }
+.steps li::before { counter-increment: s; content: counter(s); font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--on-hl); background: var(--hl); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px; }
+.steps .who { font-family: var(--f-mono); font-size: 11.5px; color: var(--muted); display: block; }
+
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; background: var(--sunk); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.dim { font-weight: 600; white-space: nowrap; }
+td code { white-space: normal; word-break: break-all; }
+.cost { display: inline-block; font-family: var(--f-mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.cost.zero { color: var(--l3); border-color: var(--l3); }
+.cost.part { color: var(--l2); border-color: var(--l2); }
+.cost.high { color: var(--hl); border-color: var(--hl); }
+.cost.none { color: var(--muted); border-color: var(--muted); }
+
+.recipes { display: flex; flex-direction: column; gap: 16px; }
+details.recipe { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+details.recipe > summary { cursor: pointer; list-style: none; padding: 16px 20px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+details.recipe > summary::-webkit-details-marker { display: none; }
+details.recipe > summary::before { content: "▸"; color: var(--muted); transition: transform .15s; display: inline-block; }
+details.recipe[open] > summary::before { transform: rotate(90deg); }
+details.recipe > summary .tag { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.recipe-body { padding: 0 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+pre { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-family: var(--f-mono); font-size: 12.5px; line-height: 1.55; }
+pre .c { color: var(--muted); }
+pre .k { color: var(--l2); }
+pre .v { color: var(--l3); font-weight: 600; }
+pre .r { color: var(--hl); font-weight: 600; }
+.codegrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.codegrid > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.codegrid .cap { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.ext-tip { border-left: 3px solid var(--hl); padding: 8px 12px; background: var(--sunk); border-radius: 0 6px 6px 0; font-size: 14px; }
+
+footer { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+<nav class="nav" aria-label="架构图">
+  <a href="architecture.html">pylon</a>
+  <a href="architecture-claude-code.html">Claude Code</a>
+  <a href="architecture-codex.html">Codex</a>
+  <a href="architecture-prime-agent.html">Prime Agent</a>
+  <a href="agent-modules.html">功能模块对比</a>
+  <span aria-current="page">持久化对比</span>
+  <a href="persistence-design.html">pylon 持久化设计</a>
+</nav>
+
+<header>
+  <div class="eyebrow">横向对比 · 会话状态持久化 · Codex / Claude Code / Prime Agent · 2026-11</div>
+  <h1>Agent 持久化设计对比图</h1>
+  <p class="lede">三家工具对“会话怎么存”给出了三个不同但同源的答案：真相永远是追加式 JSONL 日志，差别在于各自为“日志存不了的状态”配了什么派生结构——Codex 配了查询索引，Claude Code 配了时间点快照，Prime Agent 配了内核现场快照。本页拆开看每一家的分层与恢复动词。</p>
+  <div class="legend">
+    <span><i class="sw l3"></i>真相源：append-only 日志</span>
+    <span><i class="sw ext"></i>派生物：可丢弃 · 可重建（虚线）</span>
+    <span><i class="sw l2"></i>活状态 / 其第二个真相</span>
+    <span><i class="sw hl"></i>恢复动词（resume / rewind / revive）</span>
+  </div>
+  <div class="principles">
+    <div><b>日志即真相</b><span>写路径 O(1) 追加、崩溃最多丢最后一行、<code>tail</code> / <code>jq</code> 肉眼可调试。</span></div>
+    <div><b>派生物是一次性的</b><span>索引和快照坏了、删了、换格式了，都能从日志重建，不丢任何真相。</span></div>
+    <div><b>两类状态，两种存法</b><span>确定性文本靠重放；活的计算状态（内核变量、文件现状、时间点）重放=重执行，只能快照。</span></div>
+    <div><b>一个恢复动词定义一家</b><span>Codex=resume（重放），Claude Code=rewind（分支），Prime Agent=revive（重放+恢复现场）。</span></div>
+  </div>
+  <p class="note">Codex 与 Claude Code 依据公开文档、磁盘布局与可观察行为整理；Prime Agent 依据源码（v0.10.5 · commit 32f83ed）与其内核协议文档 <code>repl.md</code>。帧与文件内容均为示意，不是字节级规范。</p>
+</header>
+
+<section id="states">
+  <div class="sec-head">
+    <div class="eyebrow">01 · 底图</div>
+    <h2>状态分两类，所有设计都从这里出发</h2>
+    <p class="lede">“谁在什么时候说了什么”可以重放；“跑出来的变量、改过的文件、回得去的过去”不能。三家的差别，就是各自把右边这格处理了多少。</p>
+  </div>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 300" role="img" aria-label="可重放状态与活状态两类划分">
+      <rect class="panel" x="30" y="20" width="540" height="260" rx="12" fill="var(--l3-tint)" stroke="var(--l3)"/>
+      <text class="head" x="60" y="58" fill="var(--l3)">可重放状态 · 确定性文本</text>
+      <text class="t" x="60" y="100">对话消息 · 工具调用与结果 · UI 事件</text>
+      <text class="s" x="60" y="124">内容只取决于“发生过什么”，按序读回即可无损重建</text>
+      <text class="s" x="60" y="212">重放日志即可重建 →</text>
+      <text class="t" x="60" y="244" fill="var(--l3)">append-only JSONL（所有家共用）</text>
+
+      <rect class="panel" x="630" y="20" width="540" height="260" rx="12" fill="var(--l2-tint)" stroke="var(--l2)"/>
+      <text class="head" x="660" y="58" fill="var(--l2)">活状态 · 不可重放</text>
+      <text class="t" x="660" y="100">内核里的变量 · 文件系统现状 · “回到过去”的时间点</text>
+      <text class="s" x="660" y="124">重放 = 重执行（网络、随机数、副作用，结果不可复现）</text>
+      <text class="s" x="660" y="212">只能另行捕获 →</text>
+      <text class="t" x="660" y="244" fill="var(--l2)">快照 / 索引 / 分支指针（各家不同）</text>
+
+      <text class="bignum" x="586" y="160" text-anchor="middle">vs</text>
+    </svg>
+  </div>
+  <p class="hint">PTC 架构（Prime Agent、pylon）多了左图没有的一格：常驻 Python 内核里的变量。Claude Code / Codex 没有常驻内核，那一格不存在，也就不需要对应的设计。</p>
+</section>
+
+<section id="three">
+  <div class="sec-head">
+    <div class="eyebrow">02 · 三家方案</div>
+    <h2>同一个底图，三份答案</h2>
+  </div>
+
+  <h3>Codex · rollout JSONL + SQLite 索引 — 只补查询</h3>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 340" role="img" aria-label="Codex 持久化：rollout 日志与 SQLite 索引">
+      <g class="n-src"><rect class="box" x="30" y="120" width="230" height="90" rx="10"/>
+        <text class="t" x="50" y="152">每条消息 / 每次调用</text>
+        <text class="s" x="50" y="174">写路径热区：永远只在末尾追加</text></g>
+
+      <g class="n-truth"><rect class="box" x="330" y="105" width="330" height="125" rx="10"/>
+        <text class="t" x="350" y="137">rollout-&lt;时间戳&gt;-&lt;uuid&gt;.jsonl</text>
+        <text class="s" x="350" y="160">单文件 = 一次完整轨迹（会话元信息 + 每个 item）</text>
+        <text class="s" x="350" y="180">append-only · 真相源</text>
+        <text class="s" x="350" y="200">一行一个 ResponseItem，重放即重建模型 input</text></g>
+
+      <g class="n-derived"><rect class="box" x="780" y="30" width="330" height="95" rx="10"/>
+        <text class="t" x="800" y="60">SQLite 索引</text>
+        <text class="s" x="800" y="82">只进元数据（时间 / 标题 / cwd）</text>
+        <text class="s" x="800" y="102">可删 · 坏了扫 rollout 即可重建</text></g>
+
+      <g class="n-src"><rect class="box" x="780" y="220" width="330" height="95" rx="10"/>
+        <text class="t" x="800" y="250">resume：顺序重放</text>
+        <text class="s" x="800" y="272">挑中会话 → 逐行读 rollout → 重建 input</text>
+        <text class="s" x="800" y="292">→ 模型接着跑</text></g>
+
+      <path class="edge" d="M 260 165 H 330" marker-end="url(#arr-c)"/>
+      <text class="lab" x="270" y="157">append</text>
+      <path class="edge dash" d="M 660 140 C 700 120, 720 90, 780 78" marker-end="url(#arr-c)"/>
+      <text class="lab" x="680" y="105">喂元数据</text>
+      <path class="edge verb" d="M 660 195 C 700 215, 720 245, 780 258" marker-end="url(#arrh-c)"/>
+      <text class="verb-lab" x="690" y="235">重放</text>
+      <path class="edge dash" d="M 945 125 V 220" marker-end="url(#arr-c)"/>
+      <text class="lab" x="960" y="178">列表 / 搜索挑会话</text>
+
+      <text class="s" x="30" y="320">没有常驻内核 → “活状态”这格不存在；代价：不支持 rewind，索引需要重建机制。</text>
+      <defs>
+        <marker id="arr-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker>
+        <marker id="arrh-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/></marker>
+      </defs>
+    </svg>
+  </div>
+
+  <h3>Claude Code · transcript 树 + checkpoint — 补时间旅行</h3>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 420" role="img" aria-label="Claude Code 持久化：transcript 树与 checkpoint">
+      <g class="n-src"><rect class="box" x="30" y="55" width="240" height="80" rx="10"/>
+        <text class="t" x="50" y="85">每条消息</text>
+        <text class="s" x="50" y="107">带 uuid / parentUuid 指针</text></g>
+
+      <g class="n-truth"><rect class="box" x="340" y="40" width="320" height="110" rx="10"/>
+        <text class="t" x="360" y="70">transcript-&lt;uuid&gt;.jsonl</text>
+        <text class="s" x="360" y="93">append-only · 但每条带指针 → 其实是一棵树</text>
+        <text class="s" x="360" y="113">永不重写：compact 也不动文件</text></g>
+
+      <g class="n-src"><rect class="box" x="30" y="250" width="240" height="80" rx="10"/>
+        <text class="t" x="50" y="280">被编辑的文件</text>
+        <text class="s" x="50" y="302">首次写之前捕获原内容</text></g>
+
+      <g class="n-derived"><rect class="box" x="340" y="235" width="320" height="115" rx="10"/>
+        <text class="t" x="360" y="265">checkpoint（每个 turn）</text>
+        <text class="s" x="360" y="288">对话走到哪个节点</text>
+        <text class="s" x="360" y="308">+ 相关文件当时的原内容</text>
+        <text class="s" x="360" y="328">可裁剪 · 不碰日志一个字节</text></g>
+
+      <path class="edge" d="M 270 95 H 340" marker-end="url(#arr-b)"/>
+      <text class="lab" x="280" y="87">append</text>
+      <path class="edge dash" d="M 500 150 C 500 190, 490 210, 480 235" marker-end="url(#arr-b)"/>
+      <text class="lab" x="515" y="196">每 turn 记录节点</text>
+      <path class="edge" d="M 270 290 H 340" marker-end="url(#arr-b)"/>
+      <text class="lab" x="280" y="282">快照原内容</text>
+
+      <circle cx="790" cy="120" r="24" fill="var(--l3-tint)" stroke="var(--l3)"/><text class="t" x="790" y="125" text-anchor="middle">T1</text>
+      <circle cx="900" cy="120" r="24" fill="var(--l3-tint)" stroke="var(--l3)"/><text class="t" x="900" y="125" text-anchor="middle">T2</text>
+      <circle cx="1010" cy="120" r="24" fill="var(--l3-tint)" stroke="var(--l3)" opacity="0.55"/><text class="t" x="1010" y="125" text-anchor="middle">T3</text>
+      <circle cx="1120" cy="120" r="24" fill="var(--l3-tint)" stroke="var(--l3)" opacity="0.55"/><text class="t" x="1120" y="125" text-anchor="middle">T4</text>
+      <circle cx="1010" cy="280" r="24" fill="var(--hl-tint)" stroke="var(--hl)"/><text class="t" x="1010" y="285" text-anchor="middle">N1</text>
+      <circle cx="1120" cy="280" r="24" fill="var(--hl-tint)" stroke="var(--hl)"/><text class="t" x="1120" y="285" text-anchor="middle">N2</text>
+
+      <path class="edge" d="M 814 120 H 876" marker-end="url(#arr-b)"/>
+      <path class="edge" d="M 924 120 H 986" marker-end="url(#arr-b)" opacity="0.5"/>
+      <path class="edge" d="M 1034 120 H 1096" marker-end="url(#arr-b)" opacity="0.5"/>
+      <path class="edge verb" d="M 917 142 C 950 190, 975 230, 995 258" marker-end="url(#arrh-b)"/>
+      <path class="edge verb" d="M 1034 280 H 1096" marker-end="url(#arrh-b)"/>
+
+      <text class="verb-lab" x="760" y="180">rewind：挪指针回 T2，长新枝</text>
+      <text class="s" x="760" y="200">老分支原样保留 → redo = 再挪回去</text>
+      <text class="s" x="760" y="220">文件同时从 checkpoint 恢复 → 代码与对话原子配对</text>
+
+      <path class="edge verb" d="M 660 292 C 690 292, 720 240, 760 190" marker-end="url(#arrh-b)" fill="none"/>
+      <text class="s" x="30" y="400">左半是“怎么存”，右半是“怎么回去”：rewind / redo / 分支都只是树上挪指针，没有任何已有字节被修改。</text>
+      <defs>
+        <marker id="arr-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker>
+        <marker id="arrh-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/></marker>
+      </defs>
+    </svg>
+  </div>
+
+  <h3>Prime Agent · session JSONL + 内核快照 — 补活的现场</h3>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 360" role="img" aria-label="Prime Agent 持久化：session 日志与 dill 内核快照">
+      <g class="n-src"><rect class="box" x="30" y="55" width="240" height="80" rx="10"/>
+        <text class="t" x="50" y="85">对话 / 事件流</text>
+        <text class="s" x="50" y="107">确定性文本，与其他家同路</text></g>
+
+      <g class="n-truth"><rect class="box" x="340" y="40" width="320" height="110" rx="10"/>
+        <text class="t" x="360" y="70">sessions/&lt;id&gt;/session.jsonl</text>
+        <text class="s" x="360" y="93">append-only · 叙事真相源</text>
+        <text class="s" x="360" y="113">reattach / revive 都靠它重放</text></g>
+
+      <g class="n-live"><rect class="box" x="30" y="230" width="240" height="95" rx="10"/>
+        <text class="t" x="50" y="260">Python 内核命名空间</text>
+        <text class="s" x="50" y="282">df、模型写的函数、模块引用…</text>
+        <text class="s" x="50" y="302">PTC 架构独有的活状态</text></g>
+
+      <g class="n-live"><rect class="box" x="340" y="230" width="320" height="95" rx="10"/>
+        <text class="t" x="360" y="260">artifacts/kernel.dill</text>
+        <text class="s" x="360" y="282">snapshot 帧 · dill 序列化整个命名空间</text>
+        <text class="s" x="360" y="302">第二真相：现场，重放替代不了</text></g>
+
+      <path class="edge" d="M 270 95 H 340" marker-end="url(#arr-p)"/>
+      <text class="lab" x="280" y="87">append</text>
+      <path class="edge verb" d="M 270 277 H 340" marker-end="url(#arrh-p)"/>
+      <text class="verb-lab" x="278" y="268">snapshot</text>
+
+      <g class="n-src"><rect class="box" x="790" y="120" width="370" height="130" rx="10"/>
+        <text class="t" x="810" y="150">revive（worker 崩溃后）</text>
+        <text class="s" x="810" y="173">重放 session.jsonl（叙事：谁说过什么）</text>
+        <text class="s" x="810" y="193">+ restore kernel.dill（现场：变量还在）</text>
+        <text class="s" x="810" y="213">两个真相各自恢复 → 模型无感知继续跑</text></g>
+
+      <path class="edge verb" d="M 660 95 C 700 100, 740 125, 790 140" marker-end="url(#arrh-p)"/>
+      <text class="verb-lab" x="690" y="110">重放</text>
+      <path class="edge verb" d="M 660 277 C 700 260, 740 235, 790 220" marker-end="url(#arrh-p)"/>
+      <text class="verb-lab" x="690" y="258">restore</text>
+
+      <text class="s" x="30" y="348">dill 而非 pickle：REPL 里随手定义的 lambda / 闭包 / 交互函数，pickle 存不了。快照与重放正交互补：日志管叙事，快照管现场。</text>
+      <defs>
+        <marker id="arr-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/></marker>
+        <marker id="arrh-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/></marker>
+      </defs>
+    </svg>
+  </div>
+</section>
+
+<section id="verbs">
+  <div class="sec-head">
+    <div class="eyebrow">03 · 三个恢复动词</div>
+    <h2>机制逐步拆开</h2>
+  </div>
+  <div class="recipes">
+
+  <details class="recipe" open>
+    <summary><h3>A · Codex — resume = 重放</h3><span class="tag">rollout.jsonl · SQLite 索引</span></summary>
+    <div class="recipe-body">
+      <ol class="steps">
+        <li><span><span class="who">列表</span>resume 列表走 SQLite 元数据索引，不解析任何 rollout 文件——冷路径（跨会话列表 / 搜索）与热路径（逐条追加）彻底分流。</span></li>
+        <li><span><span class="who">重放</span>选中会话后顺序读 rollout.jsonl：每行一个 ResponseItem，头部是 session 元信息。</span></li>
+        <li><span><span class="who">重建</span>把重放出的 items 作为 Responses API input 原样发回，模型从断点继续——无需 <code>previous_response_id</code>，历史自己管。</span></li>
+        <li><span><span class="who">兜底</span>SQLite 损坏 / 删除：扫描 rollout 目录重建索引。索引是物化视图，不是第二个真相。</span></li>
+      </ol>
+      <div class="codegrid">
+        <div>
+          <span class="cap">rollout 文件（行内容示意）</span>
+<pre>{<span class="k">"type"</span>: <span class="v">"session_meta"</span>, <span class="k">"id"</span>: <span class="v">"…"</span>, <span class="k">"cwd"</span>: <span class="v">"/repo"</span>, <span class="k">"timestamp"</span>: …}
+{<span class="k">"type"</span>: <span class="v">"message"</span>, <span class="k">"role"</span>: <span class="v">"user"</span>, <span class="k">"content"</span>: <span class="v">"修复这个失败测试"</span>}
+{<span class="k">"type"</span>: <span class="v">"response_item"</span>, <span class="k">"payload"</span>: {<span class="k">"type"</span>: <span class="v">"function_call"</span>, <span class="k">"name"</span>: <span class="v">"shell"</span>, …}}
+{<span class="k">"type"</span>: <span class="v">"response_item"</span>, <span class="k">"payload"</span>: {<span class="k">"type"</span>: <span class="v">"function_call_output"</span>, …}}
+<span class="c">… append-only，永不回头改</span></pre>
+        </div>
+      </div>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>B · Claude Code — rewind = 分支</h3><span class="tag">transcript 树 · checkpoint</span></summary>
+    <div class="recipe-body">
+      <ol class="steps">
+        <li><span><span class="who">树</span>transcript 每条消息带 <code>uuid</code> / <code>parentUuid</code>，文件是追加的，语义是一棵树——这是 rewind 的前提。</span></li>
+        <li><span><span class="who">checkpoint</span>每个 turn 记录两个东西：对话当前节点 + 本 turn 被编辑文件的原内容。两样绑在一起，回退才自洽。</span></li>
+        <li><span><span class="who">rewind</span>回到 T2：不改任何已有字节。文件按 checkpoint 恢复原状，新消息作为 T2 的新分支长出来。</span></li>
+        <li><span><span class="who">redo</span>老分支 T3 / T4 原样保留，redo 只是再挪回去。多时间线 = 指针操作，像 git 的 reflog。</span></li>
+      </ol>
+      <ul class="rules">
+        <li><b>日志永不重写</b>：没有 rewrite 就没有写一半损坏的风险，compact 也不用动文件。</li>
+        <li><b>派生物可裁剪</b>：checkpoint 保留几个、是否压缩，都不影响 transcript 本身。</li>
+        <li><b>代价</b>：checkpoint 里存文件原内容，每个被编辑文件首次写多一份拷贝。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>C · Prime Agent — revive = 重放叙事 + 恢复现场</h3><span class="tag">session.jsonl · kernel.dill · 内核协议 v3</span></summary>
+    <div class="recipe-body">
+      <ol class="steps">
+        <li><span><span class="who">快照</span><code>snapshot</code> 是内核协议一等帧：宿主指定路径，内核用 dill 把整个命名空间写进会话 artifacts。时机由宿主策略决定（turn 边界、关机前）。</span></li>
+        <li><span><span class="who">崩溃</span>worker 意外退出，supervisor 按退避重启；对话在 session.jsonl 里一个字节没丢。</span></li>
+        <li><span><span class="who">revive</span>新内核 <code>ready</code> 后宿主立刻发 <code>restore</code>，命名空间整个还回来——变量不丢，模型无感知。</span></li>
+        <li><span><span class="who">约定</span>每个请求恰好一个 <code>done</code>，这是可靠性锚点：<code>interrupt</code> 不回复，被中断 cell 自己的 <code>done</code> 兜底。</span></li>
+      </ol>
+      <div class="codegrid">
+        <div>
+          <span class="cap">协议帧走一遍（字段示意）</span>
+<pre>{<span class="k">"type"</span>: <span class="v">"execute"</span>, <span class="k">"id"</span>: 100, <span class="k">"code"</span>: <span class="v">"df = pd.read_csv('data.csv')"</span>}
+{<span class="k">"type"</span>: <span class="v">"result"</span>,  <span class="k">"id"</span>: 100, <span class="k">"text"</span>: <span class="v">"(5231, 14)"</span>}
+{<span class="k">"type"</span>: <span class="v">"done"</span>,    <span class="k">"id"</span>: 100, <span class="k">"status"</span>: <span class="v">"ok"</span>}
+<span class="c"># —— turn 边界，宿主请求快照 ——</span>
+{<span class="k">"type"</span>: <span class="r">"snapshot"</span>, <span class="k">"id"</span>: 101, <span class="k">"path"</span>: <span class="v">"…/artifacts/kernel.dill"</span>}
+{<span class="k">"type"</span>: <span class="v">"done"</span>,     <span class="k">"id"</span>: 101, <span class="k">"status"</span>: <span class="v">"ok"</span>}
+<span class="c"># —— worker 崩溃 → 重启 → 新内核 ready ——</span>
+{<span class="k">"type"</span>: <span class="r">"restore"</span>, <span class="k">"id"</span>: 1, <span class="k">"path"</span>: <span class="v">"…/artifacts/kernel.dill"</span>}
+{<span class="k">"type"</span>: <span class="v">"done"</span>,    <span class="k">"id"</span>: 1, <span class="k">"status"</span>: <span class="v">"ok"</span>}
+<span class="c"># df 还在，模型继续跑：</span>
+{<span class="k">"type"</span>: <span class="v">"execute"</span>, <span class="k">"id"</span>: 102, <span class="k">"code"</span>: <span class="v">"df.groupby('region')['revenue'].sum()"</span>}</pre>
+        </div>
+        <div>
+          <span class="cap">会话目录（artifacts = 非日志状态区）</span>
+<pre>~/.prime/agent/sessions/s-7f3a/
+├── session.jsonl     <span class="c"># 叙事：append-only</span>
+└── artifacts/
+    ├── kernel.dill   <span class="c"># 现场：dill 序列化的命名空间</span>
+    ├── goal.json      <span class="c"># /goal 目标与进度</span>
+    ├── tasks/*.json   <span class="c"># heartbeat / 自主模式任务</span>
+    └── rlm/…          <span class="c"># 子 Agent 关联状态</span></pre>
+        </div>
+      </div>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>D · 各家的真实代价</h3><span class="tag">没有免费的持久化</span></summary>
+    <div class="recipe-body">
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>系统</th><th>代价 / 短板</th></tr></thead>
+        <tbody>
+          <tr><td class="dim">Codex</td><td>不支持 rewind；索引需要重建机制；append 无 fsync 时断电可能丢日志尾部。</td></tr>
+          <tr><td class="dim">Claude Code</td><td>每个被编辑文件首次写多一份拷贝；checkpoint 体积与裁剪策略要自己管；树结构让 transcript 无法整体重写（这同时是优点）。</td></tr>
+          <tr><td class="dim">Prime Agent</td><td>dill 存不了 socket / 线程 / CUDA 上下文，恢复后是残废状态；快照是切面，与崩溃点之间有漂移；大数据集快照可达数百 MB；restore = 反序列化任意对象，快照文件必须同配置级保护。</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </details>
+  </div>
+</section>
+
+<section id="table">
+  <div class="sec-head">
+    <div class="eyebrow">04 · 一张表看全</div>
+    <h2>真相源 · 派生物 · 恢复动词</h2>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>维度</th><th>Codex</th><th>Claude Code</th><th>Prime Agent</th></tr></thead>
+      <tbody>
+        <tr><td class="dim">真相源</td><td><code>rollout.jsonl</code>（单文件完整轨迹）</td><td><code>transcript.jsonl</code>（uuid 树）</td><td><code>session.jsonl</code> + <code>kernel.dill</code>（双真相：叙事 + 现场）</td></tr>
+        <tr><td class="dim">派生物</td><td>SQLite 元数据索引</td><td>checkpoint（对话节点 + 文件原状）</td><td>—（快照本身就是真相的一部分）</td></tr>
+        <tr><td class="dim">恢复动词</td><td>resume（重放）</td><td>rewind / redo（分支指针）</td><td>revive（重放 + restore）</td></tr>
+        <tr><td class="dim">覆盖的活状态</td><td>无（无常驻内核）</td><td>时间点 + 文件状态</td><td>内核活状态</td></tr>
+        <tr><td class="dim">跨会话查询</td><td><span class="cost zero">有（索引）</span></td><td><span class="cost none">无专门结构</span></td><td><span class="cost none">无专门结构</span></td></tr>
+        <tr><td class="dim">回退 / 时间旅行</td><td><span class="cost none">不支持</span></td><td><span class="cost zero">一等公民</span></td><td><span class="cost part">快照可回，但无对话树</span></td></tr>
+        <tr><td class="dim">崩溃后丢失</td><td>日志尾部（若未 fsync）</td><td>同左；checkpoint 独立可裁剪</td><td>快照点之后的内核增量</td></tr>
+        <tr><td class="dim">一句话</td><td>日志管“发生过什么”，索引管“快速找到”</td><td>追加只管“往前长”，回退靠“挪指针”</td><td>确定性靠重放，非确定性靠序列化</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="pylon">
+  <div class="sec-head">
+    <div class="eyebrow">05 · 对照 pylon</div>
+    <h2>已有什么、缺什么、怎么补</h2>
+    <p class="lede">pylon 目前只做了第一层（日志即真相），派生层是空的。补齐方向应该遵循同一原则：不改日志格式，往上加可丢弃的派生结构。</p>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>能力</th><th>pylon 现状</th><th>缺口</th><th>补法（参考对象）</th></tr></thead>
+      <tbody>
+        <tr><td class="dim">日志真相源</td><td><code>events.jsonl</code> + <code>history.jsonl</code> 双日志，<code>zig/session/store.zig</code>，追加 + 原子重写</td><td><span class="cost zero">已有</span></td><td>—</td></tr>
+        <tr><td class="dim">跨会话索引</td><td><code>lastSeq</code> 全文件扫描（store.zig:219）；<code>session.list</code> 遍历所有 <code>meta.json</code></td><td><span class="cost part">会话多后变慢</span></td><td>可重建索引：SQLite 或单个 <code>index.json</code>（参考 Codex）</td></tr>
+        <tr><td class="dim">回退 / rewind</td><td>无。compact / clear 是整体重写</td><td><span class="cost high">缺失</span></td><td>turn 锚点 + 重写到前缀 + 归档后缀（已有原子重写可复用）或 checkpoint 分支（参考 Claude Code）；注意 PTC 独有的内核变量错位必须一并处理</td></tr>
+        <tr><td class="dim">内核快照</td><td>DESIGN.md 明言：daemon 重启 / 内核崩溃后变量丢失</td><td><span class="cost high">缺失</span></td><td><code>rpc.py</code> 加 <code>snapshot</code> / <code>restore</code> 下行帧（dill 落盘，协议隔离已同源）+ <code>bridge.zig</code> 在崩溃重启前调用（参考 Prime Agent，约几十行）</td></tr>
+        <tr><td class="dim">文件 checkpoint</td><td>所有写都过 <code>Policy.check</code>（权限门），且已有 <code>ptc/diff.zig</code>——捕获点天然集中</td><td><span class="cost part">未启用</span></td><td>权限门内首次写前快照原内容，rewind 时恢复（参考 Claude Code）</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="split">
+    <div class="panel">
+      <div class="eyebrow">建议的补齐顺序</div>
+      <ol class="steps">
+        <li><span><span class="who">Level 1 · 对话 rewind</span>turn 锚点 + history 重写到前缀 + 后缀归档（供 redo）+ <code>rewind.applied</code> 事件 marker + 内核重启。文件先不动。</span></li>
+        <li><span><span class="who">Level 2 · 内核快照</span><code>snapshot</code> / <code>restore</code> 协议帧 + turn 边界落盘。rewind 从“重启内核”升级为“恢复到 turn N 的快照”，消除变量错位。</span></li>
+        <li><span><span class="who">Level 3 · 文件 checkpoint</span>权限门内首次写前快照，rewind 时与对话、内核三者原子配对回退。</span></li>
+        <li><span><span class="who">Level 4 · 查询索引</span>会话数量上来之后再做，纯优化，随时可重建。</span></li>
+      </ol>
+    </div>
+    <div class="panel">
+      <div class="eyebrow">为什么顺序是这样</div>
+      <ul class="rules">
+        <li>rewind 是用户可感知的能力缺口，优先级最高；但它牵出内核错位问题，所以 Level 2 必须紧随其后，否则 rewind 是自欺欺人的。</li>
+        <li>文件 checkpoint 是三者配对的最后一块，放 Level 3 是因为 pylon 的编辑本来就走审批 + diff 展示，用户对文件状态感知强，错位风险相对低。</li>
+        <li>索引最后做：它只解决慢，不解决缺。</li>
+      </ul>
+      <div class="ext-tip">pylon 的一个结构性红利：因为 <code>history.jsonl</code> 本来就支持原子重写（compact / clear 在用），Claude Code 用树才能做到的事，pylon 用“重写 + 归档”可以等价实现，复杂度低一个量级。</div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <p>依据：Codex 与 Claude Code 按公开文档、磁盘布局（<code>~/.codex/sessions/</code>、<code>~/.claude/projects/</code>）与可观察行为整理；Prime Agent 按源码 PrimeIntellect-ai/prime-agent v0.10.5（commit 32f83ed）与 <code>prime-agent-runtime/src/rlm/repl.md</code>、<code>pa-core/src/kernel/protocol.rs</code>。图中帧字段与文件行内容为示意。pylon 对照基于本仓库 <code>zig/session/store.zig</code>、<code>zig/session/session.zig</code>、<code>python/ptc_worker/rpc.py</code> 与 <code>docs/DESIGN.md</code>。</p>
+</footer>
+</div>
+</html>

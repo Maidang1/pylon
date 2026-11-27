@@ -3,6 +3,8 @@ const frames = @import("../protocol/frames.zig");
 const loop = @import("../agent/loop.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("../session/session.zig").Session;
+const SessionManager = @import("../session/manager.zig").SessionManager;
+const rewind = @import("../session/rewind.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -370,7 +372,8 @@ pub const DaemonServer = struct {
             return self.attach(conn, s);
         }
         if (eql(u8, cmd, "session.list")) {
-            const json = try rt.sessions.listJson(self.attachedSession(conn));
+            const scope: SessionManager.ListScope = if (eql(u8, frames.getStringField(p, "scope") orelse "", "all")) .all else .workspace;
+            const json = try rt.sessions.listJson(self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
             defer self.allocator.free(json);
             return self.reply(conn, null, "session.list_result", json);
         }
@@ -432,16 +435,36 @@ pub const DaemonServer = struct {
         if (eql(u8, cmd, "mode.set")) {
             const mode = frames.PermissionMode.fromString(frames.getStringField(p, "mode") orelse "") orelse return error.InvalidMode;
             const root = s.root();
-            root.policy().setMode(mode);
-            root.saveMeta();
+            root.setMode(mode);
             root.emitMessage("mode.changed", "mode", mode.toString(), true);
             return;
         }
-        if (eql(u8, cmd, "session.clear")) {
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "Cannot clear while a turn is running; interrupt first.", .{});
-            defer s.end();
-            try s.clear();
-            s.emit("session.cleared", "{}", false);
+        if (eql(u8, cmd, "turn.list")) {
+            const json = try rewind.turnsJson(s.root());
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "turn.list_result", json);
+        }
+        if (eql(u8, cmd, "session.undo") or eql(u8, cmd, "session.redo")) {
+            const root = s.root();
+            if (rt.scheduler.hasActive(root)) {
+                if (!(frames.getBoolField(p, "kill_bg") orelse false))
+                    return self.replyError(conn, s.id, "Background tasks are still running; stop them first (or retry with kill_bg).", .{});
+                rt.scheduler.killTree(root);
+            }
+            if (!root.tryBegin()) return self.replyError(conn, s.id, "Cannot undo or redo while a turn is running; interrupt first.", .{});
+            if (eql(u8, cmd, "session.redo")) {
+                rt.tasks.spawn(rewind.redoThread, .{root}) catch |err| {
+                    root.end();
+                    return err;
+                };
+                return;
+            }
+            const turn_id: ?u64 = if (frames.getIntField(p, "turn_id")) |t| (if (t > 0) @as(u64, @intCast(t)) else null) else null;
+            const restore_files = frames.getBoolField(p, "restore_files") orelse true;
+            rt.tasks.spawn(rewind.undoThread, .{ root, turn_id, restore_files }) catch |err| {
+                root.end();
+                return err;
+            };
             return;
         }
         if (eql(u8, cmd, "vars.request")) {
@@ -510,7 +533,7 @@ pub const DaemonServer = struct {
             const json = o.finish() catch return;
             defer self.allocator.free(json);
             self.reply(conn, s.id, "session.attached", json);
-            self.rt.store.forEachLine(s.id, .events, conn, replayLine) catch |err|
+            s.replayLocked(conn, replayLine) catch |err|
                 self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(err)});
         }
         self.sendSnapshot(conn, s);
@@ -525,11 +548,8 @@ pub const DaemonServer = struct {
         } else |_| {}
     }
 
-    /// Approvals are live state, re-sent separately; logs written by older
-    /// versions may still contain them, so they are never replayed.
-    fn replayLine(conn: *ClientConn, line: []const u8) void {
-        if (std.mem.indexOf(u8, line[0..@min(line.len, 64)], "\"type\":\"approval.") != null) return;
-        conn.enqueue(line);
+    fn replayLine(conn: *ClientConn, frame: []const u8) void {
+        conn.enqueue(frame);
     }
 
     const ReplyCtx = struct {
@@ -546,8 +566,10 @@ pub const DaemonServer = struct {
         defer settings.deinit(self.allocator);
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
+        const title = s.titleDup() catch return;
+        defer self.allocator.free(title);
         o.str("session_id", s.id) catch return;
-        o.str("title", s.title) catch return;
+        o.str("title", title) catch return;
         o.optStr("parent_id", if (s.parent) |p| p.id else null) catch return;
         o.str("mode", s.policy().getMode().toString()) catch return;
         o.str("model", settings.model) catch return;
@@ -557,6 +579,8 @@ pub const DaemonServer = struct {
         o.int("total_tokens", @intCast(s.totalTokens())) catch return;
         o.int("history_bytes", @intCast(s.historyBytes())) catch return;
         o.int("compact_threshold", loop.AUTO_COMPACT_BYTES) catch return;
+        o.int("turn_count", @intCast(s.root().turnCount())) catch return;
+        o.boolean("redo_available", s.root().redoAvailable()) catch return;
         const json = o.finish() catch return;
         defer self.allocator.free(json);
         self.reply(conn, s.id, "session.snapshot", json);

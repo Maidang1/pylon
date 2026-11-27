@@ -8,6 +8,15 @@ const Allocator = std.mem.Allocator;
 
 const MAX_HOST_CALLS = 16;
 const STDERR_TAIL_BYTES = 8 * 1024;
+/// Output of child processes (they inherit fd 2) kept per exec, streamed to
+/// the cell and returned to the model as `subprocess_output`.
+const MAX_CHILD_OUTPUT_BYTES = 16 * 1024;
+/// Kernel snapshot limits (same as prime-agent): over-cap variables are skipped.
+const SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
+const SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024;
+const SNAPSHOT_TIMEOUT_MS = 300_000;
+/// A snapshot that keeps crashing the kernel on restore is abandoned.
+const MAX_REVIVE_FAILURES = 2;
 
 const Pending = struct {
     id: []u8,
@@ -45,7 +54,15 @@ pub const PtcBridge = struct {
     next_id: u64 = 1,
     pending_execs: std.ArrayList(Pending) = .empty,
     pending_vars: std.ArrayList(Pending) = .empty,
+    pending_state: std.ArrayList(Pending) = .empty,
+    /// User code ran since the last snapshot.
+    dirty: bool = false,
+    /// A turn-end snapshot was scheduled and has not finished yet.
+    snapshot_pending: bool = false,
+    revive_failures: u8 = 0,
     current_exec: ?[]u8 = null,
+    child_output: std.ArrayList(u8) = .empty,
+    child_output_dropped: bool = false,
     stderr_tail: std.ArrayList(u8) = .empty,
     inflight: std.ArrayList(*InflightCall) = .empty,
 
@@ -59,8 +76,11 @@ pub const PtcBridge = struct {
         self.pending_execs.deinit(self.allocator);
         for (self.pending_vars.items) |p| freePending(self.allocator, p);
         self.pending_vars.deinit(self.allocator);
+        for (self.pending_state.items) |p| freePending(self.allocator, p);
+        self.pending_state.deinit(self.allocator);
         if (self.current_exec) |c| self.allocator.free(c);
         self.stderr_tail.deinit(self.allocator);
+        self.child_output.deinit(self.allocator);
         self.inflight.deinit(self.allocator);
     }
 
@@ -132,13 +152,129 @@ pub const PtcBridge = struct {
         self.state_mutex.unlock(self.io);
         if (!ok) return error.KernelStartFailed;
 
+        // Revive: put the latest snapshot back before any user code runs.
+        var revived: ?[]u8 = null;
+        if (self.session.parent == null) {
+            revived = self.revive() catch |err| {
+                shell.killGroup(pid);
+                self.reapLocked();
+                return err;
+            };
+        }
+        defer if (revived) |r| self.allocator.free(r);
+
         var o = try frames.JsonObject.init(self.allocator);
         defer o.deinit();
         try o.int("pid", pid);
         try o.boolean("restarted", starts > 1);
+        try o.boolean("revived", revived != null);
+        if (revived) |line| try self.reportRevive(&o, line);
         const json = try o.finish();
         defer self.allocator.free(json);
-        self.session.emit("ptc.kernel_started", json, starts > 1);
+        self.session.emit("ptc.kernel_started", json, starts > 1 or revived != null);
+    }
+
+    /// Sends `restore_state` for `kernel-state.dill` and returns the owned
+    /// `restore_result` line; null when there is no snapshot to restore.
+    /// Caller holds start_mutex.
+    fn revive(self: *PtcBridge) !?[]u8 {
+        const a = self.allocator;
+        const s = self.session;
+        const path = try s.kernelFile(a, null, "dill");
+        defer a.free(path);
+        if (!fileExists(self.io, path)) return null;
+        if (self.revive_failures >= MAX_REVIVE_FAILURES) {
+            if (self.revive_failures == MAX_REVIVE_FAILURES) {
+                self.revive_failures += 1;
+                s.queueNotice("[pylon] The Python kernel snapshot crashed the kernel twice while being restored, so it was abandoned: the kernel started empty and earlier variables are gone.");
+            }
+            return null;
+        }
+        const manifest = try s.kernelFile(a, null, "json");
+        defer a.free(manifest);
+        const id = try std.fmt.allocPrint(a, "restore-{d}", .{self.takeId()});
+        defer a.free(id);
+        var o = try frames.JsonObject.init(a);
+        defer o.deinit();
+        try o.str("type", "restore_state");
+        try o.str("id", id);
+        try o.str("path", path);
+        try o.str("manifest_path", manifest);
+        try o.int("max_bytes", SNAPSHOT_MAX_BYTES);
+        try o.int("max_variable_bytes", SNAPSHOT_MAX_VARIABLE_BYTES);
+        const req = try o.finish();
+        defer a.free(req);
+        const line = self.request(&self.pending_state, id, req, SNAPSHOT_TIMEOUT_MS) orelse {
+            self.revive_failures += 1;
+            return error.ReviveFailed;
+        };
+        self.revive_failures = 0;
+        return line;
+    }
+
+    /// Adds `restored` / `skipped` to the kernel_started payload and tells
+    /// the model what came back (invariant: its beliefs match the kernel).
+    fn reportRevive(self: *PtcBridge, o: *frames.JsonObject, line: []const u8) !void {
+        const a = self.allocator;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+
+        var restored: std.Io.Writer.Allocating = .init(a);
+        defer restored.deinit();
+        var skipped: std.Io.Writer.Allocating = .init(a);
+        defer skipped.deinit();
+        var restored_json: std.Io.Writer.Allocating = .init(a);
+        defer restored_json.deinit();
+        var skipped_json: std.Io.Writer.Allocating = .init(a);
+        defer skipped_json.deinit();
+        try restored_json.writer.writeByte('[');
+        try skipped_json.writer.writeByte('[');
+        var n_restored: usize = 0;
+        if (obj.get("restored")) |v| {
+            if (v == .array) {
+                for (v.array.items) |name| {
+                    if (name != .string) continue;
+                    if (n_restored > 0) {
+                        try restored.writer.writeAll(", ");
+                        try restored_json.writer.writeByte(',');
+                    }
+                    n_restored += 1;
+                    try restored.writer.writeAll(name.string);
+                    try frames.writeJsonString(&restored_json.writer, name.string);
+                }
+            }
+        }
+        var n_skipped: usize = 0;
+        inline for (.{ "failed", "unsaved" }) |key| {
+            if (obj.get(key)) |v| {
+                if (v == .array) {
+                    for (v.array.items) |item| {
+                        if (item != .object) continue;
+                        const name = frames.getStringField(item.object, "name") orelse continue;
+                        const reason = frames.getStringField(item.object, "reason") orelse "";
+                        if (n_skipped > 0) {
+                            try skipped.writer.writeAll(", ");
+                            try skipped_json.writer.writeByte(',');
+                        }
+                        n_skipped += 1;
+                        try skipped.writer.print("{s} ({s})", .{ name, reason[0..@min(reason.len, 80)] });
+                        try frames.writeJsonString(&skipped_json.writer, name);
+                    }
+                }
+            }
+        }
+        try restored_json.writer.writeByte(']');
+        try skipped_json.writer.writeByte(']');
+        try o.raw("restored", restored_json.written());
+        try o.raw("skipped", skipped_json.written());
+
+        const notice = try std.fmt.allocPrint(a,
+            "[pylon] The Python kernel was restarted and restored from its latest snapshot. Restored: {s}. Not restored: {s}. Effects of code that ran after that snapshot are lost.",
+            .{ if (restored.written().len > 0) restored.written() else "nothing", if (skipped.written().len > 0) skipped.written() else "nothing" });
+        defer a.free(notice);
+        self.session.queueNotice(notice);
     }
 
     /// Waits for reader threads to finish and reaps the process.
@@ -162,8 +298,18 @@ pub const PtcBridge = struct {
     }
 
     pub fn stop(self: *PtcBridge) void {
+        // Do not lose what ran since the last snapshot (prime-agent's dispose flush).
+        self.waitSnapshot();
+        if (self.session.parent == null and self.isDirty() and self.isAlive()) self.snapshotNow() catch |err|
+            std.log.warn("final kernel snapshot failed for {s}: {s}", .{ self.session.id, @errorName(err) });
+
         self.start_mutex.lockUncancelable(self.io);
         defer self.start_mutex.unlock(self.io);
+        defer {
+            self.state_mutex.lockUncancelable(self.io);
+            self.dirty = false;
+            self.state_mutex.unlock(self.io);
+        }
         if (self.child == null) return;
         self.sendRawLine("{\"type\":\"shutdown\",\"id\":\"shutdown\"}") catch {};
         var waited: u32 = 0;
@@ -180,13 +326,28 @@ pub const PtcBridge = struct {
 
     /// Interrupts running user code (SIGINT → KeyboardInterrupt) and cancels
     /// every in-flight host call (killing their shell process groups).
+    ///
+    /// The kernel ignores SIGINT until a cell is actually executing, so an
+    /// `interrupt` frame naming the exec id follows: it cancels a cell that is
+    /// still queued and re-raises the interrupt if the signal was dropped.
     pub fn interrupt(self: *PtcBridge) void {
+        var exec_id: ?[]u8 = null;
+        defer if (exec_id) |e| self.allocator.free(e);
         self.state_mutex.lockUncancelable(self.io);
         const pid = self.pid;
         const running = self.alive and self.current_exec != null;
+        if (running) exec_id = self.allocator.dupe(u8, self.current_exec.?) catch null;
         for (self.inflight.items) |c| c.token.cancel();
         self.state_mutex.unlock(self.io);
         if (running and pid > 0) std.posix.kill(pid, .INT) catch {};
+        const id = exec_id orelse return;
+        var o = frames.JsonObject.init(self.allocator) catch return;
+        defer o.deinit();
+        o.str("type", "interrupt") catch return;
+        o.str("id", id) catch return;
+        const line = o.finish() catch return;
+        defer self.allocator.free(line);
+        self.sendRawLine(line) catch {};
     }
 
     fn sendRawLine(self: *PtcBridge, json_line: []const u8) !void {
@@ -218,16 +379,174 @@ pub const PtcBridge = struct {
             self.session.emit("ptc.exec_start", json, true);
         }
 
-        const result = self.execInner(id, code) catch |err| blk: {
+        const raw = self.execInner(id, code) catch |err| blk: {
             const tail = self.stderrTailDup() catch try self.allocator.dupe(u8, "");
             defer self.allocator.free(tail);
-            const msg = try std.fmt.allocPrint(self.allocator, "Python kernel unavailable ({s}). Variables from earlier runs are lost; it restarts on the next run.\n{s}", .{ @errorName(err), tail });
+            const msg = try std.fmt.allocPrint(self.allocator, "Python kernel unavailable ({s}). It restarts on the next run and restores the variables of its latest snapshot; anything newer is lost.\n{s}", .{ @errorName(err), tail });
             defer self.allocator.free(msg);
             break :blk try failedResult(self.allocator, id, msg);
         };
+        const result = self.withChildOutput(raw) catch raw;
         errdefer self.allocator.free(result);
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            self.dirty = true;
+        }
         self.session.emit("ptc.exec_end", result, true);
         return result;
+    }
+
+    // ------------------------------------------------------------ snapshots
+
+    pub fn isDirty(self: *PtcBridge) bool {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        return self.dirty;
+    }
+
+    /// Blocks until a scheduled turn-end snapshot has finished.
+    pub fn waitSnapshot(self: *PtcBridge) void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        while (self.snapshot_pending) self.state_cond.waitUncancelable(self.io, &self.state_mutex);
+    }
+
+    /// Turn end: snapshots in the background when user code ran. The kernel's
+    /// command queue is serial, so a following exec runs after the snapshot.
+    pub fn scheduleSnapshot(self: *PtcBridge) void {
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            if (!self.dirty or !self.alive or self.snapshot_pending) return;
+            self.snapshot_pending = true;
+        }
+        self.session.rt.tasks.spawn(snapshotTask, .{self}) catch {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            self.snapshot_pending = false;
+            self.state_cond.broadcast(self.io);
+        };
+    }
+
+    fn snapshotTask(self: *PtcBridge) void {
+        defer {
+            self.state_mutex.lockUncancelable(self.io);
+            self.snapshot_pending = false;
+            self.state_cond.broadcast(self.io);
+            self.state_mutex.unlock(self.io);
+        }
+        self.snapshotNow() catch |err|
+            std.log.warn("kernel snapshot failed for {s}: {s}", .{ self.session.id, @errorName(err) });
+    }
+
+    /// Writes the namespace to `kernel-state.dill` / `.json` (the worker
+    /// stages both files and renames them into place) and clears `dirty`.
+    pub fn snapshotNow(self: *PtcBridge) !void {
+        if (!self.isAlive()) return error.NotRunning;
+        const a = self.allocator;
+        const s = self.session;
+        std.Io.Dir.cwd().createDirPath(self.io, s.artifact_dir) catch {};
+        const path = try s.kernelFile(a, null, "dill");
+        defer a.free(path);
+        const manifest = try s.kernelFile(a, null, "json");
+        defer a.free(manifest);
+        const id = try std.fmt.allocPrint(a, "snap-{d}", .{self.takeId()});
+        defer a.free(id);
+        var o = try frames.JsonObject.init(a);
+        defer o.deinit();
+        try o.str("type", "snapshot_state");
+        try o.str("id", id);
+        try o.str("path", path);
+        try o.str("manifest_path", manifest);
+        try o.int("max_bytes", SNAPSHOT_MAX_BYTES);
+        try o.int("max_variable_bytes", SNAPSHOT_MAX_VARIABLE_BYTES);
+        const req = try o.finish();
+        defer a.free(req);
+        const line = self.request(&self.pending_state, id, req, SNAPSHOT_TIMEOUT_MS) orelse return error.SnapshotFailed;
+        defer a.free(line);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object or !(frames.getBoolField(parsed.value.object, "ok") orelse false)) {
+            std.log.warn("kernel snapshot of {s} failed: {s}", .{ s.id, if (parsed.value == .object) frames.getStringField(parsed.value.object, "error") orelse "" else "" });
+            return error.SnapshotFailed;
+        }
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        self.dirty = false;
+    }
+
+    /// Sends one request and waits for its reply (null on timeout or when
+    /// the kernel dies).
+    fn request(self: *PtcBridge, list: *std.ArrayList(Pending), id: []const u8, req: []const u8, timeout_ms: u64) ?[]u8 {
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            const id_dup = self.allocator.dupe(u8, id) catch return null;
+            list.append(self.allocator, .{ .id = id_dup }) catch {
+                self.allocator.free(id_dup);
+                return null;
+            };
+        }
+        self.sendRawLine(req) catch {
+            self.dropPending(list, id);
+            return null;
+        };
+        return self.waitPendingFor(list, id, timeout_ms);
+    }
+
+    /// Like waitPending, but gives up after `timeout_ms`.
+    fn waitPendingFor(self: *PtcBridge, list: *std.ArrayList(Pending), id: []const u8, timeout_ms: u64) ?[]u8 {
+        var waited: u64 = 0;
+        while (true) {
+            {
+                self.state_mutex.lockUncancelable(self.io);
+                defer self.state_mutex.unlock(self.io);
+                const idx = for (list.items, 0..) |p, i| {
+                    if (std.mem.eql(u8, p.id, id)) break i;
+                } else return null;
+                const p = list.items[idx];
+                if (p.result != null or !self.alive) {
+                    const taken = list.orderedRemove(idx);
+                    self.allocator.free(taken.id);
+                    return taken.result;
+                }
+            }
+            if (waited >= timeout_ms) {
+                self.dropPending(list, id);
+                return null;
+            }
+            self.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            waited += 20;
+        }
+    }
+
+    /// Adds the captured child-process output of the last exec to its
+    /// `exec_result` object as `subprocess_output`. Takes ownership of `raw`.
+    fn withChildOutput(self: *PtcBridge, raw: []u8) ![]u8 {
+        var captured: std.Io.Writer.Allocating = .init(self.allocator);
+        defer captured.deinit();
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            try captured.writer.writeAll(self.child_output.items);
+            if (self.child_output_dropped) try captured.writer.writeAll("...(subprocess output truncated)\n");
+        }
+        if (captured.written().len == 0) return raw;
+        const close = std.mem.lastIndexOfScalar(u8, raw, '}') orelse return raw;
+        const head = std.mem.trimEnd(u8, raw[0..close], " \t\r\n");
+        if (head.len == 0) return raw;
+
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer aw.deinit();
+        try aw.writer.writeAll(head);
+        if (head[head.len - 1] != '{') try aw.writer.writeByte(',');
+        try aw.writer.writeAll("\"subprocess_output\":");
+        try frames.writeJsonString(&aw.writer, captured.written());
+        try aw.writer.writeAll(raw[close..]);
+        const out = try aw.toOwnedSlice();
+        self.allocator.free(raw);
+        return out;
     }
 
     fn takeId(self: *PtcBridge) u64 {
@@ -248,12 +567,21 @@ pub const PtcBridge = struct {
             try self.pending_execs.append(self.allocator, .{ .id = id_dup });
             if (self.current_exec) |c| self.allocator.free(c);
             self.current_exec = self.allocator.dupe(u8, id) catch null;
+            self.child_output.clearRetainingCapacity();
+            self.child_output_dropped = false;
         }
         defer {
             self.state_mutex.lockUncancelable(self.io);
             if (self.current_exec) |c| self.allocator.free(c);
             self.current_exec = null;
             self.state_mutex.unlock(self.io);
+        }
+
+        // Session.interrupt() triggers the cancel flag before interrupting the
+        // kernel: either it saw current_exec above, or the flag is visible here.
+        if (self.session.isCancelled()) {
+            self.dropPending(&self.pending_execs, id);
+            return failedResult(self.allocator, id, "KeyboardInterrupt: execution interrupted by user");
         }
 
         var o = try frames.JsonObject.init(self.allocator);
@@ -266,6 +594,16 @@ pub const PtcBridge = struct {
         self.sendRawLine(req) catch {};
 
         return self.waitPending(&self.pending_execs, id) orelse error.KernelDied;
+    }
+
+    fn dropPending(self: *PtcBridge, list: *std.ArrayList(Pending), id: []const u8) void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        for (list.items, 0..) |p, idx| {
+            if (!std.mem.eql(u8, p.id, id)) continue;
+            freePending(self.allocator, list.orderedRemove(idx));
+            return;
+        }
     }
 
     /// Blocks until a pending entry gets its result or the kernel dies.
@@ -313,14 +651,18 @@ pub const PtcBridge = struct {
     // -------------------------------------------------------------- readers
 
     fn readerExited(self: *PtcBridge, is_stdout: bool) void {
-        self.state_mutex.lockUncancelable(self.io);
-        defer self.state_mutex.unlock(self.io);
-        if (is_stdout) {
-            self.alive = false;
-            for (self.inflight.items) |c| c.token.cancel();
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            if (is_stdout) {
+                self.alive = false;
+                for (self.inflight.items) |c| c.token.cancel();
+            }
+            self.readers_running -= 1;
+            self.state_cond.broadcast(self.io);
         }
-        self.readers_running -= 1;
-        self.state_cond.broadcast(self.io);
+        // Host calls of a dead kernel may be waiting for approval.
+        if (is_stdout) self.session.wakeApprovals();
     }
 
     fn stdoutLoop(self: *PtcBridge, file: std.Io.File) void {
@@ -363,10 +705,13 @@ pub const PtcBridge = struct {
     }
 
     /// Keeps a bounded tail for crash reports and forwards output of child
-    /// processes (which inherit fd 2) to the running exec cell.
+    /// processes (which inherit fd 2) to the running exec cell, capped at
+    /// MAX_CHILD_OUTPUT_BYTES per exec so a chatty subprocess cannot flood clients.
     fn handleStderr(self: *PtcBridge, line: []const u8) void {
         var exec_id: ?[]u8 = null;
         defer if (exec_id) |e| self.allocator.free(e);
+        var forward: std.ArrayList(u8) = .empty;
+        defer forward.deinit(self.allocator);
         {
             self.state_mutex.lockUncancelable(self.io);
             defer self.state_mutex.unlock(self.io);
@@ -376,14 +721,23 @@ pub const PtcBridge = struct {
                 std.mem.copyForwards(u8, self.stderr_tail.items, self.stderr_tail.items[drop..]);
                 self.stderr_tail.shrinkRetainingCapacity(STDERR_TAIL_BYTES);
             }
-            if (self.current_exec) |c| exec_id = self.allocator.dupe(u8, c) catch null;
+            if (self.current_exec) |c| {
+                const part = line[0..@min(line.len, MAX_CHILD_OUTPUT_BYTES -| self.child_output.items.len)];
+                self.child_output.appendSlice(self.allocator, part) catch {};
+                forward.appendSlice(self.allocator, part) catch {};
+                if (part.len < line.len and !self.child_output_dropped) {
+                    self.child_output_dropped = true;
+                    forward.appendSlice(self.allocator, "...(subprocess output truncated)\n") catch {};
+                }
+                if (forward.items.len > 0) exec_id = self.allocator.dupe(u8, c) catch null;
+            }
         }
         const id = exec_id orelse return;
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
         o.str("id", id) catch return;
         o.str("stream", "stderr") catch return;
-        o.str("chunk", line) catch return;
+        o.str("chunk", forward.items) catch return;
         const json = o.finish() catch return;
         defer self.allocator.free(json);
         self.session.emit("ptc.stdout_delta", json, false);
@@ -422,12 +776,18 @@ pub const PtcBridge = struct {
             self.completePending(&self.pending_vars, id, line);
         } else if (std.mem.eql(u8, msg_type, "exec_result")) {
             self.completePending(&self.pending_execs, id, line);
+        } else if (std.mem.eql(u8, msg_type, "snapshot_result") or std.mem.eql(u8, msg_type, "restore_result")) {
+            self.completePending(&self.pending_state, id, line);
         } else if (std.mem.eql(u8, msg_type, "host_cancel")) {
-            self.state_mutex.lockUncancelable(self.io);
-            defer self.state_mutex.unlock(self.io);
-            for (self.inflight.items) |c| {
-                if (std.mem.eql(u8, c.id, id)) c.token.cancel();
+            {
+                self.state_mutex.lockUncancelable(self.io);
+                defer self.state_mutex.unlock(self.io);
+                for (self.inflight.items) |c| {
+                    if (std.mem.eql(u8, c.id, id)) c.token.cancel();
+                }
             }
+            // A cancelled call may be waiting for approval; let it notice.
+            self.session.wakeApprovals();
         } else if (std.mem.eql(u8, msg_type, "host_call")) {
             self.startHostCall(id, line);
         }
@@ -534,4 +894,10 @@ pub fn failedResult(allocator: Allocator, id: []const u8, message: []const u8) !
     try o.str("stdout", "");
     try o.str("error", message);
     return o.finish();
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    f.close(io);
+    return true;
 }

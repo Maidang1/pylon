@@ -1,0 +1,796 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Codex 架构图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: clients (TUI · exec · IDE) → app-server JSON-RPC → codex-core session/turn/tools → sandboxed child processes, drawn as one clickable map, then extension points, mechanisms, protocol and a pylon comparison. Same visual system as docs/architecture.html (pylon); layers are generic: l1 = client, l2 = core, l3 = execution/kernel, ext = external. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --l1: #2d68d2;      --l1-tint: #e7effc;
+  --l2: #b8680f;      --l2-tint: #fbf0e1;
+  --l3: #12806a;      --l3-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 700; }
+h3 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--l1); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 70ch; }
+section { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+/* cross-page nav */
+.nav { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; }
+.nav a, .nav span { font-family: var(--f-mono); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--muted); background: var(--surface); }
+.nav a:hover { border-color: var(--muted); color: var(--ink); }
+.nav span[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+/* header */
+header { display: flex; flex-direction: column; gap: 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.sw.l1 { border-color: var(--l1); background: var(--l1-tint); }
+.sw.l2 { border-color: var(--l2); background: var(--l2-tint); }
+.sw.l3 { border-color: var(--l3); background: var(--l3-tint); }
+.sw.ext { border-color: var(--ext); background: var(--ext-tint); }
+.principles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.principles div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.principles b { font-weight: 600; }
+.principles span { color: var(--muted); }
+.note { font-size: 13px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 12px; }
+
+/* flow chips */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  font: inherit; font-size: 14px; cursor: pointer; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+}
+.chip:hover { border-color: var(--muted); }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.chip:focus-visible, .node:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+
+/* diagram */
+.diagram-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+.diagram-box svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.hint { font-size: 13px; color: var(--muted); }
+
+svg text { font-family: var(--f-body); fill: var(--ink); }
+.lane-label { font-family: var(--f-mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 600; }
+.lane.l1 rect { fill: var(--l1-tint); stroke: var(--l1); }
+.lane.l2 rect { fill: var(--l2-tint); stroke: var(--l2); }
+.lane.l3 rect { fill: var(--l3-tint); stroke: var(--l3); }
+.lane rect { stroke-opacity: 0.35; stroke-width: 1; }
+.lane.l1 .lane-label { fill: var(--l1); }
+.lane.l2 .lane-label { fill: var(--l2); }
+.lane.l3 .lane-label { fill: var(--l3); }
+
+.node { cursor: pointer; transition: opacity .2s; }
+.node .box { fill: var(--surface); stroke-width: 1.5; }
+.node.l1 .box { stroke: var(--l1); }
+.node.l2 .box { stroke: var(--l2); }
+.node.l3 .box { stroke: var(--l3); }
+.node.ext .box { stroke: var(--ext); fill: var(--ext-tint); stroke-dasharray: 5 3; }
+.node .t { font-family: var(--f-mono); font-size: 12.5px; font-weight: 600; }
+.node .s { font-size: 11px; fill: var(--muted); }
+.node:hover .box { stroke-width: 2.5; }
+.node.selected .box { stroke-width: 3; }
+.node .box.grp { fill: transparent; stroke-opacity: 0; }
+.node.selected .box.grp, .node:hover .box.grp { stroke-opacity: 1; }
+.node .chipbox { stroke-width: 1; }
+.node.l2 .chipbox { fill: var(--l2-tint); stroke: var(--l2); }
+.node.l3 .chipbox { fill: var(--l3-tint); stroke: var(--l3); }
+.node .chiptxt { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; }
+.node.l2 .chiptxt { fill: var(--l2); }
+.node.l3 .chiptxt { fill: var(--l3); }
+.badge text { fill: var(--on-hl); font-family: var(--f-mono); font-size: 10px; font-weight: 600; }
+.badge rect { fill: var(--hl); }
+
+.edge { fill: none; stroke: var(--muted); stroke-opacity: 0.55; stroke-width: 1.5; transition: opacity .2s, stroke .2s; }
+.edge.dash { stroke-dasharray: 4 4; }
+.edge-label { font-family: var(--f-mono); font-size: 10px; fill: var(--muted); }
+svg.has-flow .node:not(.on) { opacity: 0.28; }
+svg.has-flow .edge { opacity: 0.18; }
+svg.has-flow .edge.on { opacity: 1; stroke: var(--hl); stroke-width: 2.5; stroke-opacity: 1; }
+
+/* below diagram */
+.split { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel h3 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.panel .path { font-family: var(--f-mono); font-size: 12px; color: var(--muted); font-weight: 400; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 6px 6px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+.steps li:hover { background: var(--sunk); }
+.steps li::before { counter-increment: s; content: counter(s); font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--on-hl); background: var(--hl); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px; }
+.steps .who { font-family: var(--f-mono); font-size: 11.5px; color: var(--muted); display: block; }
+.kv { display: flex; flex-direction: column; gap: 6px; }
+.kv .lbl { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+.kv ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.kv code { white-space: normal; word-break: break-all; }
+.ext-tip { border-left: 3px solid var(--hl); padding: 8px 12px; background: var(--sunk); border-radius: 0 6px 6px 0; font-size: 14px; }
+
+/* tables */
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; background: var(--sunk); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--f-mono); white-space: nowrap; }
+td.dim { font-weight: 600; white-space: nowrap; }
+.cost { display: inline-block; font-family: var(--f-mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.cost.zero { color: var(--l3); border-color: var(--l3); }
+.cost.mid { color: var(--l2); border-color: var(--l2); }
+.cost.high { color: var(--hl); border-color: var(--hl); }
+.jump { font-size: 13px; white-space: nowrap; }
+
+/* mechanisms */
+.recipes { display: flex; flex-direction: column; gap: 16px; }
+details.recipe { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+details.recipe > summary { cursor: pointer; list-style: none; padding: 16px 20px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+details.recipe > summary::-webkit-details-marker { display: none; }
+details.recipe > summary::before { content: "▸"; color: var(--muted); transition: transform .15s; display: inline-block; }
+details.recipe[open] > summary::before { transform: rotate(90deg); }
+details.recipe > summary .tag { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.recipe-body { padding: 0 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+.layer-l1 { color: var(--l1); } .layer-l2 { color: var(--l2); } .layer-l3 { color: var(--l3); }
+pre { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-family: var(--f-mono); font-size: 12.5px; line-height: 1.55; }
+pre .c { color: var(--muted); }
+pre .k { color: var(--l2); }
+.codegrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.codegrid > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.codegrid .cap { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+
+.refgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+.refgrid > div { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+footer { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+<nav class="nav" aria-label="架构图">
+  <a href="architecture.html">pylon</a>
+  <a href="architecture-claude-code.html">Claude Code</a>
+  <span aria-current="page">Codex</span>
+  <a href="architecture-prime-agent.html">Prime Agent</a>
+  <a href="agent-modules.html">功能模块对比</a>
+  <a href="persistence-comparison.html">持久化对比</a>
+</nav>
+
+<header>
+  <div class="eyebrow">openai/codex · codex-rs · commit af71942 · 2026-11-26</div>
+  <h1>Codex 架构图</h1>
+  <p class="lede">OpenAI 的终端编程 Agent，Rust 实现（<code>codex-rs/</code>，一百多个 crate）。TUI、<code>codex exec</code> 和 IDE 插件都是 <code>app-server</code> 的客户端；<code>codex-core</code> 用提交队列驱动会话，模型拿到的是一组结构化工具，命令执行先过 execpolicy 与审批策略，再落到操作系统沙箱里。点击图中模块查看职责，选择上方的数据流看一次请求的路径。</p>
+  <div class="legend">
+    <span><i class="sw l1"></i>Rust · 客户端：TUI（ratatui）/ exec</span>
+    <span><i class="sw l2"></i>Rust · app-server + codex-core（同一进程）</span>
+    <span><i class="sw l3"></i>沙箱子进程 · MCP server 进程</span>
+    <span><i class="sw ext"></i>外部：Responses API / IDE / 文件系统</span>
+  </div>
+  <div class="principles">
+    <div><b>多个结构化工具</b><span>模型直接看到 <code>exec_command</code>、<code>apply_patch</code>、<code>update_plan</code>、<code>spawn_agent</code>、MCP 工具等，而不是单一 REPL。</span></div>
+    <div><b>沙箱优先，审批兜底</b><span>命令默认在 OS 沙箱里跑；只有越界或规则要求时才找人审批，被沙箱拒绝后可升级重试。</span></div>
+    <div><b>一切经由 app-server</b><span>TUI 默认把 app-server 嵌在进程内，IDE 走 stdio / WebSocket，协议都是 thread / turn / item。</span></div>
+    <div><b>rollout 即事实</b><span>每个线程一份 rollout JSONL；resume、fork、压缩后的重放都从这里重建。</span></div>
+  </div>
+  <p class="note">行数为该路径下 <code>.rs</code> 文件总行数（不含 <code>*_tests.rs</code>），只用来估量规模。模块划分来自源码目录，数据流根据源码与 crate README 整理。</p>
+</header>
+
+<section id="map">
+  <div class="sec-head">
+    <div class="eyebrow">01 · 系统总览</div>
+    <h2>客户端、核心、沙箱三层</h2>
+  </div>
+  <div class="chips" role="group" aria-label="数据流">
+    <button class="chip" data-flow="none" type="button">只看结构</button>
+    <button class="chip" data-flow="turn" type="button">一次对话 turn</button>
+    <button class="chip" data-flow="exec" type="button">命令执行与审批</button>
+    <button class="chip" data-flow="mcp" type="button">MCP 工具调用</button>
+    <button class="chip" data-flow="agents" type="button">多 Agent（spawn_agent）</button>
+    <button class="chip" data-flow="resume" type="button">resume 与重建</button>
+  </div>
+  <div class="diagram-box">
+    <svg id="diagram" viewBox="0 0 1200 650" role="img" aria-label="Codex 模块架构图"></svg>
+  </div>
+  <p class="hint">图很宽时可以左右滑动。点击模块或右侧步骤会联动高亮。</p>
+  <div class="split">
+    <div class="panel" id="flow-panel"></div>
+    <div class="panel" id="node-panel"></div>
+  </div>
+</section>
+
+<section id="extend">
+  <div class="sec-head">
+    <div class="eyebrow">02 · 扩展点</div>
+    <h2>想让 Codex 多会一件事，改哪里</h2>
+    <p class="lede">从上往下，越靠上越不需要碰 Rust。</p>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>需求</th><th>走哪条路</th><th>改动量</th></tr></thead>
+      <tbody>
+        <tr><td>项目约定、工作流说明</td><td><code>AGENTS.md</code>（沿目录逐级合并，<code>AGENTS.override.md</code> 优先，受 <code>project_doc_max_bytes</code> 限制）或 Skill（<code>SKILL.md</code>，正文按需加载）</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>接入外部系统（issue、数据库、浏览器）</td><td><code>config.toml</code> 的 <code>[mcp_servers]</code> 声明 MCP server，由 rmcp-client 连接；工具名形如 <code>mcp__server__tool</code></td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>某类命令永远放行 / 永远拦截 / 必须人工确认</td><td>execpolicy 规则（<code>rules/*.rules</code> 前缀规则，<code>requirements.toml</code> 可托管下发 <code>prompt-user</code>）</td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>在工具前后做审计、注入上下文</td><td>hooks（<code>hooks/</code> crate，<code>hook_runtime.rs</code> 执行），按生命周期事件调用外部命令</td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>新的内置工具</td><td><code>core/src/tools/handlers/</code> 加 handler 与 <code>*_spec.rs</code>，在 registry / spec_plan 注册；有副作用的走 <code>ToolOrchestrator</code></td><td><span class="cost mid">Rust</span></td></tr>
+        <tr><td>新的前端（编辑器、Web、自动化）</td><td>实现 app-server JSON-RPC v2 客户端；类型可从 <code>app-server-protocol</code> 导出 TS / JSON Schema</td><td><span class="cost mid">外部进程</span></td></tr>
+        <tr><td>新的沙箱后端或平台</td><td><code>sandboxing/</code> 的 <code>SandboxManager</code> + 平台 crate（<code>linux-sandbox</code>、<code>windows-sandbox-rs</code>）</td><td><span class="cost high">架构变更</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="mechanisms">
+  <div class="sec-head">
+    <div class="eyebrow">03 · 关键机制</div>
+    <h2>值得单独看的四件事</h2>
+  </div>
+  <div class="recipes">
+
+  <details class="recipe" open>
+    <summary><h3>A · 提交队列 / 事件队列</h3><span class="tag">session/submission.rs · session/handlers.rs</span></summary>
+    <div class="recipe-body">
+      <p>核心只有两个方向：外部把 <code>Op</code> 包成 <code>Submission</code> 放进队列，<code>submission_loop</code> 串行取出处理；处理过程中产生的一切都以 <code>EventMsg</code> 发出。app-server 再把 EventMsg 映射成 v2 协议的 <code>item/*</code>、<code>turn/*</code> 通知。</p>
+      <div class="codegrid">
+        <div>
+          <span class="cap">Op（节选，客户端 → core）</span>
+<pre><span class="k">Op</span>::Interrupt
+<span class="k">Op</span>::ExecApproval { id, decision }
+<span class="k">Op</span>::PatchApproval { id, decision }
+<span class="k">Op</span>::UserInputAnswer { id, response }
+<span class="k">Op</span>::ThreadSettings { .. } / TurnSettings { .. }
+<span class="k">Op</span>::InterAgentCommunication { .. }
+<span class="k">Op</span>::RecoverTurn { .. }
+<span class="c">// 用户输入走 SubmissionOp::TurnInput，</span>
+<span class="c">// 附件先由宿主解析完再入队</span></pre>
+        </div>
+        <div>
+          <span class="cap">一个 turn 内的循环（session/turn.rs）</span>
+<pre><span class="k">run_turn</span>()
+  run_pre_sampling_compact()   <span class="c">// 超阈值先压缩</span>
+  build_prompt()               <span class="c">// 指令 + history + tools</span>
+  <span class="k">loop</span> {
+    run_sampling_request()     <span class="c">// Responses 流式</span>
+    ToolRouter 分发 → handlers <span class="c">// 可并行</span>
+    记录 output → 无工具调用则 break
+  }</pre>
+        </div>
+      </div>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>B · 审批策略 × 沙箱模式</h3><span class="tag">tools/orchestrator.rs · exec_policy.rs · sandboxing/</span></summary>
+    <div class="recipe-body">
+      <p>两个独立旋钮：<code>approval_policy</code> 决定什么时候问人，<code>sandbox_mode</code> 决定命令能碰到什么。<code>ToolOrchestrator</code> 负责把两者串起来：先审批（或由 Guardian 自动审），再选沙箱执行，沙箱拒绝时按策略升级重试。</p>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>旋钮</th><th>取值</th><th>含义</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="4"><code>approval_policy</code></td><td><code>untrusted</code></td><td>只有已知安全的只读命令自动放行</td></tr>
+          <tr><td><code>on-request</code></td><td>默认在沙箱里跑，模型主动申请越权时才问</td></tr>
+          <tr><td><code>granular</code></td><td>按类别分别配置（命令、补丁、MCP 等）</td></tr>
+          <tr><td><code>never</code></td><td>从不问人，失败直接返回给模型</td></tr>
+          <tr><td rowspan="3"><code>sandbox_mode</code></td><td><code>read-only</code></td><td>默认；只读文件系统、默认无网络</td></tr>
+          <tr><td><code>workspace-write</code></td><td>可写工作区和临时目录，<code>.git</code> 等元数据仍受保护</td></tr>
+          <tr><td><code>danger-full-access</code></td><td>不加沙箱</td></tr>
+        </tbody>
+      </table></div>
+      <ul class="rules">
+        <li>macOS 用 Seatbelt 配置文件；Linux 用 bubblewrap + seccomp（<code>linux-sandbox/</code>）；Windows 用受限 token 与专用服务（<code>windows-sandbox-rs/</code>）。</li>
+        <li>网络访问经 <code>network-proxy/</code> 按域名策略放行，需要时触发网络审批（<code>tools/network_approval.rs</code>）。</li>
+        <li><code>apply_patch</code> 走同一套 orchestrator：补丁先被解析成文件变更，审批显示 diff，再在沙箱里落盘。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>C · 上下文压缩</h3><span class="tag">compact.rs · compact_remote_v2.rs · tasks/compact.rs</span></summary>
+    <div class="recipe-body">
+      <ul class="rules">
+        <li>采样前检查 token 用量，超过 <code>model_auto_compact_token_limit</code> 先压缩，再继续这个 turn。</li>
+        <li>两种实现：本地让模型写摘要替换 history；远程压缩（<code>compact_remote_v2</code>）由服务端返回压缩后的上下文。</li>
+        <li>压缩结果作为 <code>compacted</code> 条目写进 rollout，resume 时 <code>rollout_reconstruction</code> 从最近的压缩点往后重放。</li>
+        <li>用户也可以手动 <code>/compact</code>（协议上是 <code>thread/compact/start</code>）。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>D · Code mode：与 PTC 最接近的部分</h3><span class="tag">code-mode-runtime/ · tools/code_mode/</span></summary>
+    <div class="recipe-body">
+      <p>开启后模型可以调用 <code>exec</code> 工具提交一段 JavaScript，在内嵌 V8（<code>code-mode-runtime</code>）里运行，脚本里能调用其他工具并组合结果，长任务用 <code>wait</code> 续读。思路和 pylon 的 <code>python_repl</code> 相同，都是让模型写代码编排工具。不同之处在于它是可选模式：结构化工具仍是默认面，代码里的工具调用最终还是回到同一个 ToolRouter / orchestrator，权限与沙箱不变。</p>
+    </div>
+  </details>
+
+  </div>
+</section>
+
+<section id="protocol">
+  <div class="sec-head">
+    <div class="eyebrow">04 · 协议速查</div>
+    <h2>app-server JSON-RPC v2</h2>
+    <p class="lede">JSON-RPC 2.0，传输可以是进程内 channel（TUI 默认）、stdio（IDE）或 WebSocket（远程 / daemon）。核心对象：thread（会话）→ turn（一次输入到完成）→ item（消息、推理、命令、补丁、工具调用）。</p>
+  </div>
+  <div class="refgrid">
+    <div>
+      <h3>客户端 → 服务端请求</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>method</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>initialize</code></td><td>握手，声明客户端能力（如 experimentalApi）</td></tr>
+          <tr><td><code>thread/start · resume · fork · archive</code></td><td>线程生命周期</td></tr>
+          <tr><td><code>turn/start · turn/steer · turn/interrupt</code></td><td>发起、追加引导、打断</td></tr>
+          <tr><td><code>thread/compact/start</code></td><td>手动压缩</td></tr>
+          <tr><td><code>review/start</code></td><td>代码审查任务</td></tr>
+          <tr><td><code>thread/settings/update</code></td><td>模型、审批策略、沙箱等线程设置</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3>服务端 → 客户端通知</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>method</th><th>含义</th></tr></thead>
+        <tbody>
+          <tr><td><code>thread/started · thread/status/changed</code></td><td>线程状态</td></tr>
+          <tr><td><code>turn/started · turn/completed</code></td><td>turn 边界，带 usage</td></tr>
+          <tr><td><code>item/started · item/completed</code></td><td>每个 item 的生命周期</td></tr>
+          <tr><td><code>item/agentMessage/delta</code></td><td>回复文本增量</td></tr>
+          <tr><td><code>item/commandExecution/outputDelta</code></td><td>命令输出增量</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3>服务端 → 客户端请求</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>method</th><th>回复</th></tr></thead>
+        <tbody>
+          <tr><td><code>item/commandExecution/requestApproval</code></td><td>accept / acceptForSession / decline / cancel；也可带上 execpolicy 或网络策略修订，顺手把放行规则落盘</td></tr>
+          <tr><td><code>item/fileChange/requestApproval</code></td><td>补丁审批</td></tr>
+        </tbody>
+      </table></div>
+      <p class="hint">客户端断开时，待决审批会在能处理它的客户端重连后重放；没有可处理的连接时，命令被拒绝。</p>
+    </div>
+  </div>
+</section>
+
+<section id="compare">
+  <div class="sec-head">
+    <div class="eyebrow">05 · 对照</div>
+    <h2>与 pylon 的同与不同</h2>
+  </div>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>维度</th><th>Codex</th><th>pylon</th></tr></thead>
+    <tbody>
+      <tr><td class="dim">模型工具面</td><td>多个结构化工具（exec_command、apply_patch、MCP…），code mode 可选</td><td>只有 <code>python_repl</code>，能力都是 SDK 函数</td></tr>
+      <tr><td class="dim">副作用在哪执行</td><td>core 里的 handler，经 orchestrator 落到沙箱子进程</td><td>Python 发 host_call，Zig 宿主执行</td></tr>
+      <tr><td class="dim">安全边界</td><td>OS 沙箱（Seatbelt / bwrap / Windows）+ 审批策略 + execpolicy</td><td>workspace jail + <code>Policy.check</code> 审批，无 OS 沙箱</td></tr>
+      <tr><td class="dim">进程模型</td><td>TUI 内嵌 app-server；也可起常驻 daemon 供远程连接</td><td>常驻 <code>pylond</code>，TUI 随时 detach / attach</td></tr>
+      <tr><td class="dim">子 Agent</td><td><code>spawn_agent</code> 等工具，子线程由 ThreadManager 管理</td><td><code>rlm.gather</code>，子会话跑完整 loop</td></tr>
+      <tr><td class="dim">持久化</td><td>rollout JSONL + SQLite 状态库</td><td>events.jsonl + history.jsonl</td></tr>
+      <tr><td class="dim">协议</td><td>JSON-RPC v2，类型可导出到 TS</td><td>自定义 NDJSON 信封 <code>{type, session_id, seq, payload}</code></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="index">
+  <div class="sec-head">
+    <div class="eyebrow">06 · 模块索引</div>
+    <h2>图中模块与源码位置</h2>
+    <p class="lede">路径相对 <code>codex-rs/</code>。</p>
+  </div>
+  <div class="tbl-wrap"><table id="module-table">
+    <thead><tr><th>路径</th><th>行数</th><th>职责</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<footer>根据 openai/codex 源码（commit af71942）整理。修改本页底部脚本里的 NODES / EDGES / FLOWS 即可更新图。</footer>
+</div>
+
+<script>
+// ---------------------------------------------------------------- data
+// Grid: core columns at x = 318 / 500 / 682 (w 160); rows at y = 96 / 190 / 284 / 378 / 472.
+const C1 = 318, C2 = 500, C3 = 682, W = 160, H = 58;
+const RA = 96, RB = 190, RC = 284, RD = 378, RE = 472;
+const TX = 36, TW = 198, PX = 936, PW = 220;
+
+const CONFIG = { storageKey: "codex-arch-flow", initialFlow: "turn", initialNode: "orch", apiLabel: "关键入口", tipLabel: "看点：" };
+
+const LANES = [
+  { cls: "l1", x: 20, y: 56, w: 230, h: 400, label: "客户端 · TUI / EXEC / IDE" },
+  { cls: "l2", x: 298, y: 56, w: 564, h: 570, label: "APP-SERVER + CODEX-CORE · 一个进程" },
+  { cls: "l3", x: 920, y: 346, w: 256, h: 286, label: "子进程 · 沙箱 / MCP" },
+];
+
+const NODES = [
+  // clients
+  { id: "client", layer: "l1", x: TX, y: RA, w: TW, title: "app_server_session.rs", sub: "AppServerClient · 进程内 / 远程", file: "tui/src/app_server_session.rs", lines: 5726,
+    desc: "TUI 与 app-server 之间的会话层。默认用 app-server-client 在本进程里启动 app-server（InProcess），也可以连到远程 / daemon 模式的 app-server（WebSocket）。负责请求发送、通知消费与服务端请求（审批）的应答。",
+    api: ["AppServerClient::InProcess / Remote", "app-server-client：进程内 facade，有界命令队列 + 无界事件队列"],
+    ext: "TUI 不直接链接 core 的会话对象，所有交互都走协议，这让远程模式与本地模式共用一套 UI。" },
+  { id: "tui", layer: "l1", x: TX, y: RB, w: TW, title: "app.rs · chatwidget.rs", sub: "App · ChatWidget · BottomPane", file: "tui/src/app.rs · tui/src/chatwidget.rs", lines: 3871,
+    desc: "ratatui 界面：App 处理事件循环与按键，ChatWidget 把协议通知渲染成 history cell（消息、命令、补丁、计划），BottomPane 管输入框、斜杠命令与审批弹层。",
+    api: ["ChatWidget：item 通知 → history cell", "BottomPane：composer · 审批 overlay · 选择列表"],
+    ext: "tui 是全仓最大的 crate，大部分体量是渲染与快照测试。" },
+  { id: "exec", layer: "l1", x: TX, y: RC, w: TW, title: "codex exec", sub: "无界面模式 · JSONL 输出", file: "exec/src", lines: 5220,
+    desc: "非交互模式：读入一个 prompt 跑到结束，事件打印为人类可读文本或 JSONL。同样通过 app-server-client 驱动 core，常用于 CI 与脚本。",
+    api: ["codex exec \"<prompt>\"", "--json：逐行输出事件"],
+    ext: "和 TUI 共用 app-server-client，所以行为一致。" },
+  { id: "ide", layer: "ext", x: TX, y: RD, w: TW, title: "IDE · SDK · 桌面端", sub: "codex app-server 外部客户端", file: "codex app-server（stdio / WebSocket）", lines: null,
+    desc: "VS Code 等编辑器插件与 SDK 以子进程方式启动 codex app-server，通过 stdio 或 WebSocket 说同一套 JSON-RPC v2。",
+    api: ["initialize { capabilities }", "thread/start → turn/start"],
+    ext: "新前端只需要实现协议，不需要链接 Rust。" },
+  { id: "disk", layer: "ext", x: TX, y: RE, w: TW, h: 150, title: "文件系统", sub: "", file: "~/.codex/ · <repo>", lines: null,
+    lines2: ["~/.codex/  (CODEX_HOME)", "  config.toml · auth.json", "  sessions/YYYY/MM/DD/", "    rollout-*.jsonl", "  sqlite 状态库 · rules/", "<repo>/AGENTS.md"],
+    desc: "CODEX_HOME 下保存配置、凭据、按日期分目录的 rollout 文件、SQLite 状态库（线程列表、索引）和 execpolicy 规则；仓库里的 AGENTS.md 沿目录逐级合并进指令。",
+    api: ["sessions/…/rollout-<ts>-<id>.jsonl", "archived_sessions/", "rules/default.rules"],
+    ext: "rollout 是 resume / fork 的唯一事实来源。" },
+
+  // core
+  { id: "appserver", layer: "l2", x: C1, y: RA, w: C2 + W - C1, title: "app-server/", sub: "JSON-RPC 2.0 · MessageProcessor · thread / turn / item", file: "app-server/src", lines: 59696,
+    desc: "协议服务端：MessageProcessor 处理请求，把 thread/turn 操作转成 core 的 Op，再把 core 的 EventMsg 翻译成 v2 通知与服务端请求；管理连接、审批重放、配置读写、模型目录等。",
+    api: ["in_process.rs：TUI / exec 内嵌", "message_processor.rs：请求分发", "bespoke_event_handling.rs：EventMsg → item 通知"],
+    ext: "所有客户端的统一入口；新增能力通常要在这里暴露成 method 或通知。" },
+  { id: "proto", layer: "l2", x: C3, y: RA, w: W, title: "app-server-protocol", sub: "v2 类型 · TS / Schema 导出", file: "app-server-protocol/src", lines: 38064,
+    desc: "协议的全部请求、通知、item 类型定义，可导出 TypeScript 与 JSON Schema 给外部客户端使用。",
+    api: ["v2：Thread / Turn / ThreadItem", "experimental 字段需 initialize 时声明"],
+    ext: "跨语言客户端从这里生成类型。" },
+  { id: "threads", layer: "l2", x: C1, y: RB, w: W, title: "thread_manager.rs", sub: "线程表 · 新建 / 恢复 / fork", file: "core/src/thread_manager.rs · thread_manager/", lines: 4495,
+    desc: "持有所有已加载线程（CodexThread）：新建、从 rollout 恢复、fork、关闭；构建 thread store 与 rollout 记录器；子 Agent 的线程也由它创建。",
+    api: ["ThreadManager::start / resume / fork", "thread_store_builder.rs", "shutdown.rs：有序关闭"],
+    ext: "多线程并存是 IDE 与多 Agent 的基础。" },
+  { id: "session", layer: "l2", x: C2, y: RB, w: W, title: "session/", sub: "Session · submission_loop", file: "core/src/session/{session,handlers,submission}.rs", lines: 3407,
+    desc: "一个线程的运行时：串行处理提交队列里的 Op（用户输入、审批结果、打断、设置变更、Agent 间消息），启动 turn 任务，发出 EventMsg。",
+    api: ["submission_loop · handlers.rs", "Op::ExecApproval / PatchApproval → 唤醒等待中的工具", "interrupt() · compact() · shutdown()"],
+    ext: "SQ / EQ 模型：所有外部输入都是 Op，所有输出都是 EventMsg。" },
+  { id: "agents", layer: "l2", x: C3, y: RB, w: W, title: "agent/", sub: "多 Agent 控制 · 角色 · 消息", file: "core/src/agent/", lines: 9091,
+    desc: "多 Agent 的控制面：登记子 Agent、加载角色配置（agent-roles）、跟踪状态，处理 Agent 间通信（InterAgentCommunication）与等待。",
+    api: ["control.rs · registry.rs · role.rs", "agent_communication.rs：消息投递"],
+    ext: "子 Agent 是独立线程，有自己的 history 与 turn 循环。" },
+  { id: "context", layer: "l2", x: C1, y: RC, w: W, title: "agents_md.rs", sub: "AGENTS.md · skills · hooks", file: "core/src/{agents_md,skills,hook_runtime}.rs", lines: 2471,
+    desc: "为 turn 拼装上下文：基础指令（prompts crate）、逐级合并的 AGENTS.md、可用 skills 列表；在用户输入、工具调用前后等节点执行 hooks。",
+    api: ["agents_md.rs：AGENTS.override.md 优先，project_doc_max_bytes", "skills.rs：SKILL.md 发现", "hook_runtime.rs：执行 hook 命令"],
+    ext: "零代码扩展大多落在这里读取的文件上。" },
+  { id: "turn", layer: "l2", x: C2, y: RC, w: W, title: "session/turn.rs", sub: "run_turn · 采样 · 自动压缩", file: "core/src/session/turn.rs", lines: 4045,
+    desc: "turn 主循环：记录输入与 hooks 结果，必要时先压缩，构建 prompt 与工具列表，发起采样，收集工具调用交给 ToolRouter，写回输出，直到模型不再调用工具。",
+    api: ["run_turn · turn.rs:228", "build_prompt · :2052", "run_sampling_request · :2101", "run_auto_compact · :1887"],
+    ext: "改变循环策略（压缩时机、工具组装）在这里。" },
+  { id: "client2", layer: "l2", x: C3, y: RC, w: W, title: "client.rs", sub: "ModelClient · SSE / WS", file: "core/src/client.rs", lines: 3712,
+    desc: "Responses API 客户端：支持 SSE 与 WebSocket 两种流式传输、重试、鉴权刷新、请求元数据；把流事件解析成 ResponseItem。",
+    api: ["ModelClient · client.rs", "responses_retry.rs", "codex-api / model-provider：provider 抽象"],
+    ext: "换 provider 在 config.toml 的 model_providers 里配置。" },
+  { id: "router", layer: "l2", x: C1, y: RD, w: W, title: "tools/router.rs", sub: "ToolRouter · registry · 并行", file: "core/src/tools/{router,registry,parallel}.rs", lines: 3083,
+    desc: "把模型的 function / custom / MCP 调用映射到注册的 handler；声明可并行的工具会并发执行；同时负责工具 spec 的组装（spec_plan）。",
+    api: ["ToolRouter::dispatch", "ToolRegistry：name → handler", "parallel.rs：并发控制"],
+    ext: "新工具要在 registry 注册并给出 spec。" },
+  { id: "handlers", layer: "l2", x: C2, y: RD, w: W, title: "tools/handlers/", sub: "exec · patch · mcp · agents", file: "core/src/tools/handlers/", lines: 13889,
+    desc: "所有内置工具的实现：unified_exec（exec_command / write_stdin）、apply_patch、update_plan、view_image、MCP、multi_agents（spawn_agent / send_input / wait）、request_user_input、tool_search 等。",
+    api: ["unified_exec.rs", "apply_patch.rs", "multi_agents.rs · multi_agents_v2.rs", "mcp.rs · tool_search.rs · plan.rs"],
+    ext: "加内置工具的主战场：一个 handler + 一个 spec。" },
+  { id: "mcp", layer: "l2", x: C3, y: RD, w: W, title: "mcp_tool_call.rs", sub: "MCP 调用 · elicitation", file: "core/src/mcp_tool_call.rs", lines: 2874,
+    desc: "执行 MCP 工具调用：按配置决定是否需要审批，处理 server 发起的 elicitation（向用户索取输入），把结果转换为模型可读的输出。",
+    api: ["mcp_tool_call.rs", "codex-mcp：连接管理", "mcp_tool_exposure.rs：哪些工具暴露给模型"],
+    ext: "工具很多时配合 tool_search 延迟暴露。" },
+  { id: "policy", layer: "l2", x: C1, y: RE, w: W, title: "exec_policy.rs", sub: "execpolicy 规则 · 安全判定", file: "core/src/exec_policy.rs（+ execpolicy/）", lines: 1292,
+    desc: "命令级策略：解析命令（含 bash -lc 包装），匹配 execpolicy 前缀规则与已知安全命令列表，给出 allow / prompt / forbidden，并与 approval_policy 组合成最终审批要求。",
+    api: ["rules/*.rules：前缀规则", "requirements.toml：托管的 prompt-user 规则", "command_canonicalization.rs"],
+    ext: "想让某类命令免审或必审，加规则即可。" },
+  { id: "orch", layer: "l2", x: C2, y: RE, w: W, title: "orchestrator.rs", sub: "审批 → 选沙箱 → 升级重试", file: "core/src/tools/orchestrator.rs", lines: 622,
+    desc: "所有有副作用工具的统一执行器：先确定审批要求（人或 Guardian 自动审查），再按 sandbox policy 选择沙箱首轮执行；如果被沙箱拒绝且策略允许，申请升级并在放宽的沙箱下重试。",
+    api: ["ToolOrchestrator::run", "sandboxing.rs：ToolRuntime / SandboxAttempt", "network_approval.rs"],
+    ext: "Codex 安全模型的中枢，新的副作用工具都应经过它。" },
+  { id: "uexec", layer: "l2", x: C3, y: RE, w: W, title: "unified_exec/", sub: "PTY 进程会话 · write_stdin", file: "core/src/unified_exec/", lines: 3976,
+    desc: "进程管理：每次 exec_command 起一个 PTY 会话，短命令直接返回输出，长命令返回 session id，模型用 write_stdin 继续交互或轮询；带 shell 环境快照与输出截断。",
+    api: ["process_manager.rs", "command_sessions.rs", "shell_snapshot.rs"],
+    ext: "交互式程序（REPL、ssh）也能被模型驱动。" },
+  { id: "persist", layer: "l2", x: C1, y: 566, w: C3 + W - C1, h: 44, title: "rollout · thread-store · state", sub: "", file: "rollout/ · thread-store/ · state/", lines: 64499,
+    desc: "持久化：rollout 记录线程的每个 item（JSONL，可压缩、可归档）；thread-store 抽象本地 / 远程线程存储；state 是 SQLite 状态库，用于线程列表、搜索与元数据。",
+    api: ["RolloutRecorder：追加写", "rollout_reconstruction.rs：重建 history", "state：SQLite + 迁移"],
+    ext: "resume / fork / 列表 / 搜索都读这里。" },
+
+  // external + child processes
+  { id: "api", layer: "ext", x: PX, y: RC, w: PW, title: "Responses API", sub: "OpenAI 或兼容 provider", file: "config.toml：model / model_providers", lines: null,
+    desc: "外部模型服务。支持 SSE 与 WebSocket 流式，支持服务端压缩。也可以配置本地 provider（ollama、lmstudio）。",
+    api: ["model_providers.<id>.base_url", "ChatGPT 登录或 API key"],
+    ext: "换模型改 config.toml。" },
+  { id: "rmcp", layer: "l3", x: PX, y: RD, w: PW, title: "rmcp-client", sub: "MCP servers · stdio / HTTP", file: "rmcp-client/src", lines: 24309,
+    desc: "MCP 客户端：启动 stdio 子进程或连接 streamable HTTP server，处理 OAuth、列工具、调用工具。",
+    api: ["[mcp_servers.<name>] command / url", "OAuth 登录：codex mcp login"],
+    ext: "外部能力最省事的接入方式。" },
+  { id: "sandbox", layer: "l3", x: PX, y: RE, w: PW, title: "sandboxing · linux-sandbox", sub: "Seatbelt · bwrap+seccomp · Win", file: "sandboxing/ · linux-sandbox/", lines: 11332,
+    desc: "把命令包进平台沙箱：macOS 生成 Seatbelt 配置，Linux 用 bubblewrap 挂载 + seccomp 过滤，Windows 用受限 token（windows-sandbox-rs）。按 sandbox policy 决定可写路径与网络。",
+    api: ["SandboxManager · SandboxType", "codex sandbox <cmd>：手动在沙箱里跑命令"],
+    ext: "安全边界在 OS 层，而不是在工具实现里。" },
+  { id: "proc", layer: "l3", x: PX, y: 560, w: PW, title: "子进程（PTY）", sub: "bash / zsh · 网络经代理", file: "codex-utils-pty · network-proxy/", lines: null,
+    desc: "真正执行命令的子进程。网络请求通过 network-proxy 按域名策略放行或触发审批。",
+    api: ["CODEX_THREAD_ID / CODEX_TOOL_CALL_ID 环境变量", "network-proxy：域名级策略"],
+    ext: "exec-server 可以把这一层放到远程环境里。" },
+];
+
+const EDGES = [
+  { id: "tui-client", d: `M135 190 V154` },
+  { id: "exec-client", d: `M36 313 H28 V125 H36`, dash: true },
+  { id: "client-server", d: `M234 125 H318`, label: "JSON-RPC", lx: 276, ly: 117 },
+  { id: "ide-server", d: `M234 407 H288 V145 H318`, label: "stdio/ws", lx: 260, ly: 399 },
+  { id: "server-proto", d: `M660 125 H682` },
+  { id: "server-threads", d: `M398 154 V190` },
+  { id: "server-session", d: `M580 154 V190` },
+  { id: "threads-session", d: `M478 219 H500` },
+  { id: "session-agents", d: `M660 219 H682` },
+  { id: "agents-threads", d: `M762 190 V172 H438 V190`, dash: true },
+  { id: "session-turn", d: `M580 248 V284` },
+  { id: "turn-context", d: `M500 313 H478` },
+  { id: "turn-client", d: `M660 313 H682` },
+  { id: "client-api", d: `M842 313 H936`, label: "SSE / WS", lx: 889, ly: 305 },
+  { id: "turn-router", d: `M540 342 V360 H398 V378` },
+  { id: "router-handlers", d: `M478 407 H500` },
+  { id: "handlers-mcp", d: `M660 407 H682` },
+  { id: "mcp-rmcp", d: `M842 407 H936`, label: "MCP", lx: 889, ly: 399 },
+  { id: "handlers-agents", d: `M640 378 V366 H896 V219 H842`, dash: true },
+  { id: "handlers-orch", d: `M580 436 V472` },
+  { id: "orch-policy", d: `M500 501 H478` },
+  { id: "orch-uexec", d: `M660 501 H682` },
+  { id: "uexec-sandbox", d: `M842 501 H936`, label: "spawn", lx: 889, ly: 493 },
+  { id: "sandbox-proc", d: `M1046 530 V560` },
+  { id: "threads-persist", d: `M318 236 H306 V588 H318` },
+  { id: "persist-disk", d: `M318 600 H234` },
+  { id: "context-disk", d: `M318 330 H272 V560 H234` },
+];
+
+const FLOWS = {
+  none: { title: "只看结构", intro: "没有选中数据流。选择上方按钮查看一次请求依次经过哪些模块。", steps: [], edges: [] },
+  turn: {
+    title: "一次对话 turn",
+    intro: "用户输入一句话，到模型给出最终回答。中间可以有多轮采样，每轮模型都可以并行调用多个工具。",
+    edges: ["tui-client", "client-server", "server-session", "session-turn", "turn-context", "context-disk", "turn-client", "client-api", "turn-router", "router-handlers", "threads-persist"],
+    steps: [
+      ["tui", "Composer 回车，ChatWidget 把输入交给会话层"],
+      ["client", "发 turn/start {threadId, input}；本地是进程内 channel，远程是 WebSocket"],
+      ["appserver", "MessageProcessor 找到线程，把输入作为 TurnInput 提交"],
+      ["session", "submission_loop 取出提交，启动 RegularTask"],
+      ["turn", "run_turn：跑输入相关 hooks，token 超阈值时先压缩"],
+      ["context", "拼指令：基础 prompt + AGENTS.md + skills 列表 + 环境上下文"],
+      ["client2", "ModelClient 发起 Responses 流式请求"],
+      ["api", "流回 reasoning、message 与 function_call 等 output item"],
+      ["router", "ToolRouter 把调用映射到 handler，可并行的工具并发执行"],
+      ["handlers", "工具输出写回 history；还有工具调用就回到第 7 步"],
+      ["session", "每个 item 以 EventMsg 发出，同时交给 rollout 记录"],
+      ["persist", "rollout JSONL 追加，SQLite 状态库更新线程元数据"],
+      ["appserver", "EventMsg 翻译成 item/started、item/*/delta、item/completed、turn/completed"],
+      ["tui", "ChatWidget 渲染成 history cell"],
+    ],
+  },
+  exec: {
+    title: "命令执行与审批",
+    intro: "模型调用 exec_command。先判定要不要问人，再选沙箱执行；沙箱拒绝时按策略升级重试。apply_patch 走同一条路径。",
+    edges: ["router-handlers", "handlers-orch", "orch-policy", "orch-uexec", "uexec-sandbox", "sandbox-proc", "server-session", "client-server", "tui-client"],
+    steps: [
+      ["handlers", "exec_command {cmd, workdir, …}：UnifiedExecHandler 解析参数"],
+      ["orch", "ToolOrchestrator.run：计算这次调用的审批要求"],
+      ["policy", "execpolicy 规则 + 已知安全命令 → allow / prompt / forbidden，再与 approval_policy 组合"],
+      ["session", "需要审批：发出审批请求事件，工具挂起等待 Op::ExecApproval"],
+      ["appserver", "转成服务端请求 item/commandExecution/requestApproval"],
+      ["tui", "审批弹层：本次允许 / 本会话允许 / 拒绝；结果原路返回"],
+      ["orch", "按 sandbox_mode 选择首轮沙箱"],
+      ["uexec", "起 PTY 会话；长命令返回 session id，之后用 write_stdin 续读"],
+      ["sandbox", "Seatbelt / bwrap + seccomp / Windows 受限 token 包住命令"],
+      ["proc", "命令运行，网络请求经代理按策略放行"],
+      ["orch", "如果被沙箱拒绝且策略允许，申请升级，获批后放宽沙箱重试"],
+      ["handlers", "截断后的输出作为 function_call_output 交回模型"],
+    ],
+  },
+  mcp: {
+    title: "MCP 工具调用",
+    intro: "config.toml 里声明的 MCP server 在线程启动时连接，工具以 mcp__server__tool 的名字出现在模型的工具列表里。",
+    edges: ["session-turn", "turn-router", "router-handlers", "handlers-mcp", "mcp-rmcp"],
+    steps: [
+      ["session", "线程启动时预热 MCP：按 [mcp_servers] 启动或连接 server"],
+      ["rmcp", "stdio 子进程或 streamable HTTP；需要时走 OAuth"],
+      ["turn", "工具列表里加入 MCP 工具；数量多时只暴露 tool_search，按需展开"],
+      ["router", "模型调用 mcp__server__tool，路由到 MCP handler"],
+      ["handlers", "McpHandler 准备调用参数"],
+      ["mcp", "按配置决定是否需要审批；server 可发起 elicitation 向用户要输入"],
+      ["rmcp", "call_tool 发给 server，等待结果"],
+      ["handlers", "结果转成模型可读的输出写回 history"],
+    ],
+  },
+  agents: {
+    title: "多 Agent（spawn_agent）",
+    intro: "模型用 spawn_agent 派生子 Agent。子 Agent 是一个新线程，有自己的 turn 循环，通过 Agent 间消息与父线程交流。",
+    edges: ["router-handlers", "handlers-agents", "agents-threads", "threads-session", "session-turn"],
+    steps: [
+      ["handlers", "模型调用 spawn_agent {task, role?}，multi_agents handler 接手"],
+      ["agents", "AgentControl 登记子 Agent，按角色配置生成子线程配置"],
+      ["threads", "ThreadManager 新建线程，沿用父线程的沙箱与审批设置"],
+      ["session", "子线程有自己的 Session 与提交队列"],
+      ["turn", "子 Agent 独立跑 turn，事件也会推给客户端展示"],
+      ["agents", "父 Agent 用 send_input / wait 交互；结果经 InterAgentCommunication 投递"],
+      ["handlers", "父线程拿到子 Agent 的结果继续推理"],
+    ],
+  },
+  resume: {
+    title: "resume 与重建",
+    intro: "codex resume 或 thread/resume：从 rollout 文件重建 history，压缩过的线程从最近的压缩点往后重放。",
+    edges: ["tui-client", "client-server", "server-threads", "threads-persist", "persist-disk", "threads-session"],
+    steps: [
+      ["tui", "选择历史线程（列表来自 SQLite 状态库）"],
+      ["client", "发 thread/resume {threadId}"],
+      ["appserver", "MessageProcessor 交给 ThreadManager"],
+      ["threads", "ThreadManager::resume：定位 rollout 文件"],
+      ["persist", "读取 rollout JSONL，rollout_reconstruction 从最近的 compacted 条目往后重放"],
+      ["disk", "~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl"],
+      ["session", "用重建的 history 启动 Session，新的 item 继续追加到同一文件"],
+      ["tui", "收到线程快照，渲染历史"],
+    ],
+  },
+};
+
+// ---------------------------------------------------------------- render
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("diagram");
+const byId = Object.fromEntries(NODES.map((n) => [n.id, n]));
+const nameOf = (n) => n.title || n.file;
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(parent, x, y, cls, s, anchor) {
+  const t = el("text", { x, y, class: cls }, parent);
+  if (anchor) t.setAttribute("text-anchor", anchor);
+  t.textContent = s;
+  return t;
+}
+
+for (const l of LANES) {
+  const g = el("g", { class: `lane ${l.cls}` }, svg);
+  el("rect", { x: l.x, y: l.y, width: l.w, height: l.h, rx: 12 }, g);
+  txt(g, l.x + 14, l.y + 22, "lane-label", l.label);
+}
+
+const edgeEls = {};
+for (const e of EDGES) {
+  edgeEls[e.id] = el("path", { d: e.d, class: `edge${e.dash ? " dash" : ""}` }, svg);
+  if (e.label) txt(svg, e.lx, e.ly, "edge-label", e.label, "middle");
+}
+
+const nodeEls = {};
+for (const n of NODES) {
+  const h = n.h || H;
+  const g = el("g", { class: `node ${n.layer}`, tabindex: 0, role: "button", "aria-label": nameOf(n) }, svg);
+  if (n.chips) {
+    // chip grid: cols per row, chip width cw, column pitch cw + 8, row pitch 34
+    const cols = n.cols || 3, cw = n.cw || 68;
+    el("rect", { x: n.x - 4, y: n.y - 4, width: n.w + 8, height: h + 8, rx: 8, class: "box grp" }, g);
+    n.chips.forEach((c, i) => {
+      const cx = n.x + (i % cols) * (cw + 8), cy = n.y + Math.floor(i / cols) * 34;
+      el("rect", { x: cx, y: cy, width: cw, height: 26, rx: 5, class: "chipbox" }, g);
+      txt(g, cx + cw / 2, cy + 17, "chiptxt", c, "middle");
+    });
+  } else {
+    el("rect", { x: n.x, y: n.y, width: n.w, height: h, rx: 8, class: "box" }, g);
+    if (n.lines2) {
+      txt(g, n.x + 12, n.y + 22, "t", n.title);
+      n.lines2.forEach((s, i) => txt(g, n.x + 12, n.y + 42 + i * 18, "s mono", s).setAttribute("xml:space", "preserve"));
+    } else if (n.sub) {
+      txt(g, n.x + 12, n.y + 24, "t", n.title);
+      txt(g, n.x + 12, n.y + 43, "s", n.sub);
+    } else {
+      txt(g, n.x + n.w / 2, n.y + h / 2 + 4, "t", n.title, "middle");
+    }
+  }
+  g.addEventListener("click", () => selectNode(n.id));
+  g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectNode(n.id); } });
+  nodeEls[n.id] = g;
+}
+const badgeLayer = el("g", {}, svg);
+
+// ---------------------------------------------------------------- panels
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function selectNode(id) {
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("selected", k === id);
+  const n = byId[id];
+  const p = document.getElementById("node-panel");
+  p.innerHTML = `
+    <div class="eyebrow">模块</div>
+    <h3>${esc(nameOf(n))} <span class="path">${esc(n.file)}${n.lines ? ` · 约 ${n.lines.toLocaleString()} 行` : ""}</span></h3>
+    <p>${esc(n.desc)}</p>
+    <div class="kv"><span class="lbl">${esc(CONFIG.apiLabel)}</span><ul>${n.api.map((a) => `<li><code>${esc(a)}</code></li>`).join("")}</ul></div>
+    <div class="ext-tip"><b>${esc(CONFIG.tipLabel)}</b>${esc(n.ext)}</div>`;
+}
+
+function setFlow(name) {
+  const f = FLOWS[name];
+  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.flow === name)));
+  svg.classList.toggle("has-flow", name !== "none");
+  const onNodes = new Set(f.steps.map((s) => s[0]));
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("on", onNodes.has(k));
+  for (const [k, p] of Object.entries(edgeEls)) p.classList.toggle("on", f.edges.includes(k));
+
+  // numbered badges at each node's top-right corner, all steps that visit it
+  badgeLayer.innerHTML = "";
+  const nums = {};
+  f.steps.forEach(([id], i) => (nums[id] = nums[id] || []).push(i + 1));
+  for (const [id, list] of Object.entries(nums)) {
+    const n = byId[id];
+    const label = list.join("·");
+    const w = Math.max(20, 8 + label.length * 6.4);
+    const x = n.x + n.w - w + 6, y = n.y - 9;
+    const g = el("g", { class: "badge" }, badgeLayer);
+    el("rect", { x, y, width: w, height: 18, rx: 9 }, g);
+    txt(g, x + w / 2, y + 12.5, "", label, "middle");
+  }
+
+  const p = document.getElementById("flow-panel");
+  p.innerHTML = `
+    <div class="eyebrow">数据流</div>
+    <h3>${esc(f.title)}</h3>
+    <p class="lede">${esc(f.intro)}</p>
+    ${f.steps.length ? `<ol class="steps">${f.steps.map(([id, t]) => `<li data-node="${id}"><span><span class="who">${esc(nameOf(byId[id]))}</span>${esc(t)}</span></li>`).join("")}</ol>` : ""}`;
+  p.querySelectorAll("li[data-node]").forEach((li) => li.addEventListener("click", () => selectNode(li.dataset.node)));
+  try { localStorage.setItem(CONFIG.storageKey, name); } catch (_) {}
+}
+
+document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => setFlow(c.dataset.flow)));
+
+// module index table
+const tbody = document.querySelector("#module-table tbody");
+for (const n of NODES.filter((n) => n.layer !== "ext")) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><code>${esc(n.file)}</code></td><td class="num">${n.lines ? n.lines.toLocaleString() : "—"}</td><td>${esc(n.desc)}</td>`;
+  tbody.appendChild(tr);
+}
+
+let initialFlow = CONFIG.initialFlow;
+try { const saved = localStorage.getItem(CONFIG.storageKey); if (saved && FLOWS[saved]) initialFlow = saved; } catch (_) {}
+setFlow(initialFlow);
+selectNode(CONFIG.initialNode);
+</script>

@@ -36,7 +36,7 @@ export function SessionsModal({ visible, sessions, onAttach }: SessionsModalProp
           focused
           options={sessions.map((s) => ({
             name: `${s.attached ? "❯ " : "  "}${s.id} (${s.attached ? "attached" : "detached"})`,
-            description: `${s.title} · mode:${s.mode} · ${s.event_count} events`,
+            description: `${s.title || s.first_prompt || "(empty)"} · mode:${s.mode} · ${s.turn_count} turns`,
             value: s.id,
           }))}
           height={Math.min(8, Math.max(2, sessions.length * 2))}

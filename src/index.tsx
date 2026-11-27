@@ -19,7 +19,9 @@ import type {
   PyVarInfo,
   RefineProposal,
   RlmNode,
+  RestoreResult,
   SessionInfo,
+  TurnInfo,
   TimelineEntry,
 } from "./client/protocol"
 import { BackgroundTasksPanel } from "./components/BackgroundTasksPanel"
@@ -32,6 +34,7 @@ import {
 import { HelpOverlay } from "./components/HelpOverlay"
 import { type PaletteOption, PromptBox } from "./components/PromptBox"
 import { RefineModal } from "./components/RefineModal"
+import { RewindModal } from "./components/RewindModal"
 import { SessionsModal } from "./components/SessionsModal"
 import { StatusBar } from "./components/StatusBar"
 import { SubagentPanel } from "./components/SubagentPanel"
@@ -46,9 +49,12 @@ export const SLASH_COMMANDS: PaletteOption[] = [
   { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
   { cmd: "/refine", desc: "Propose Continual Harness Skills / Memory diffs" },
   { cmd: "/compact", desc: "Compact earlier conversation (preserves Python vars)" },
-  { cmd: "/clear", desc: "Clear current session conversation history (preserves Python vars)" },
+  { cmd: "/undo", desc: "Undo the last turn: conversation, Python vars and workspace files" },
+  { cmd: "/redo", desc: "Redo what the last /undo took back" },
+  { cmd: "/rewind", desc: "Pick a turn and go back to before it" },
+  { cmd: "/clear", desc: "Start a fresh session (the current one is kept in /sessions)" },
   { cmd: "/rlm", desc: "Open RLM Subagent tree & drill-down view" },
-  { cmd: "/reset", desc: "Create and attach a fresh session" },
+  { cmd: "/reset", desc: "Alias of /clear" },
   { cmd: "/detach", desc: "Detach TUI (keeps pylond & Python kernel alive)" },
 ]
 
@@ -77,6 +83,8 @@ export function App() {
   const [entries, setEntries] = useState<TimelineEntry[]>([])
   const [vars, setVars] = useState<PyVarInfo[]>([])
   const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [turns, setTurns] = useState<TurnInfo[]>([])
+  const [rewindRestoreFiles, setRewindRestoreFiles] = useState(true)
   const [rlmNodes, setRlmNodes] = useState<RlmNode[]>([])
   const [bgTasks, setBgTasks] = useState<BackgroundTaskInfo[]>([])
   const [bgToast, setBgToast] = useState<string | null>(null)
@@ -88,6 +96,7 @@ export function App() {
   const [showVars, setShowVars] = useState(false)
   const [showBgPanel, setShowBgPanel] = useState(false)
   const [showSessions, setShowSessions] = useState(false)
+  const [showRewind, setShowRewind] = useState(false)
   const [showRlm, setShowRlm] = useState(false)
   const [selectedRlmId, setSelectedRlmId] = useState<string | null>(null)
   const [showRefine, setShowRefine] = useState(false)
@@ -175,13 +184,25 @@ export function App() {
         break
       }
       case "ptc.kernel_started": {
-        if (p.restarted) {
+        if (p.revived) {
+          const restored = Array.isArray(p.restored) ? p.restored.join(", ") : ""
+          const skipped = Array.isArray(p.skipped) ? p.skipped.join(", ") : ""
           setEntries((prev) => [
             ...prev,
             {
               id: `kern-${ev.seq}-${Date.now()}`,
               kind: "system",
-              text: "Python kernel restarted — variables from before the restart are gone.",
+              text: `Python kernel restored from its snapshot — restored: ${restored || "nothing"}${skipped ? ` · not restored: ${skipped}` : ""}`,
+              tone: skipped ? "warn" : "info",
+            },
+          ])
+        } else if (p.restarted) {
+          setEntries((prev) => [
+            ...prev,
+            {
+              id: `kern-${ev.seq}-${Date.now()}`,
+              kind: "system",
+              text: "Python kernel restarted with no snapshot — earlier variables are gone.",
               tone: "warn",
             },
           ])
@@ -267,7 +288,7 @@ export function App() {
         const durationMs = Number(p.duration_ms ?? 0)
         const truncated = Boolean(p.truncated)
         const error = String(p.error ?? "")
-        const finalOut = String(p.stdout ?? "") + String(p.stderr ?? "")
+        const finalOut = String(p.stdout ?? "") + String(p.stderr ?? "") + String(p.subprocess_output ?? "")
         if (Array.isArray(p.vars)) setVars(p.vars as PyVarInfo[])
         setEntries((prev) => {
           const idx = prev.findIndex((e) => e.kind === "ptc" && e.execId === execId)
@@ -406,6 +427,27 @@ export function App() {
         if (Array.isArray(p.sessions)) setSessions(p.sessions as SessionInfo[])
         break
       }
+      case "turn.list_result": {
+        if (Array.isArray(p.items)) setTurns(p.items as TurnInfo[])
+        break
+      }
+      case "session.restore_result": {
+        const r = p as RestoreResult
+        const restored = r.files?.restored?.length ?? 0
+        const deleted = r.files?.deleted?.length ?? 0
+        const files = r.files?.note ? r.files.note : `${restored} file(s) restored, ${deleted} deleted`
+        const kernel = r.kernel?.has_snapshot ? "Python vars come back on the next run" : "Python kernel starts empty"
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `rst-${ev.seq}-${Date.now()}`,
+            kind: "system",
+            text: `${r.op === "redo" ? "Redo" : "Undo"} done — ${files}; ${kernel}.${r.redo_available ? " /redo is available." : ""}`,
+            tone: "success",
+          },
+        ])
+        break
+      }
       case "rlm.tree_update": {
         if (Array.isArray(p.nodes)) {
           setRlmNodes((prev) =>
@@ -480,14 +522,6 @@ export function App() {
         ])
         break
       }
-      case "session.cleared": {
-        setEntries([])
-        setPasteChips([])
-        setRlmNodes([])
-        setSelectedRlmId(null)
-        setBgToast(null)
-        break
-      }
       case "mode.changed": {
         if (typeof p.mode === "string") setMode(p.mode as PermissionMode)
         break
@@ -542,7 +576,7 @@ export function App() {
   }, [activeApprovalCallId])
 
   const promptFocused =
-    approvals.length === 0 && !showSessions && !showRefine && !showRlm && !showConfig && !rejectMode
+    approvals.length === 0 && !showSessions && !showRewind && !showRefine && !showRlm && !showConfig && !rejectMode
 
   function focusPromptIfActive() {
     if (!promptFocused) return
@@ -620,23 +654,30 @@ export function App() {
       client?.runCompact()
       return
     }
-    if (cmd === "/clear") {
-      setEntries([])
+    if (cmd === "/clear" || cmd === "/reset") {
+      // A fresh session; the current one stays in /sessions with its kernel snapshot.
       setPasteChips([])
-      setRlmNodes([])
-      setSelectedRlmId(null)
       setBgToast(null)
-      if (client?.getConnectionState() === "connected") {
-        client.clearSession()
-      }
+      client?.createSession("New PTC Session")
+      return
+    }
+    if (cmd === "/undo") {
+      client?.undo()
+      return
+    }
+    if (cmd === "/redo") {
+      client?.redo()
+      return
+    }
+    if (cmd === "/rewind") {
+      setTurns([])
+      setRewindRestoreFiles(true)
+      setShowRewind(true)
+      client?.listTurns()
       return
     }
     if (cmd === "/rlm") {
       setShowRlm((v) => !v)
-      return
-    }
-    if (cmd === "/reset") {
-      client?.createSession("New PTC Session")
       return
     }
     if (cmd === "/detach") {
@@ -781,6 +822,7 @@ export function App() {
       if (selectedRlmId) return setSelectedRlmId(null)
       if (showRlm) return setShowRlm(false)
       if (showSessions) return setShowSessions(false)
+      if (showRewind) return setShowRewind(false)
       if (showRefine) return setShowRefine(false)
       if (showBgPanel) return setShowBgPanel(false)
       if (showVars) return setShowVars(false)
@@ -885,6 +927,12 @@ export function App() {
         if (proposals.length <= 1) setShowRefine(false)
         return
       }
+    }
+
+    // Toggle file restore inside /rewind
+    if (showRewind && key.name === "f") {
+      setRewindRestoreFiles((v) => !v)
+      return
     }
 
     // 7. Create session shortcut inside /sessions
@@ -1057,6 +1105,16 @@ export function App() {
         onCreateNew={() => {
           clientRef.current?.createSession("New PTC Session")
           setShowSessions(false)
+        }}
+      />
+
+      <RewindModal
+        visible={showRewind}
+        turns={turns}
+        restoreFiles={rewindRestoreFiles}
+        onRewind={(turnId) => {
+          clientRef.current?.undo(turnId, rewindRestoreFiles)
+          setShowRewind(false)
         }}
       />
 

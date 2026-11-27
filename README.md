@@ -23,7 +23,7 @@ bun run test:py    # Python kernel tests
 bun test           # end-to-end (mock Responses API) + UI tests
 ```
 
-Architecture: see [docs/DESIGN.md](docs/DESIGN.md).
+Architecture: see [docs/DESIGN.md](docs/DESIGN.md) and the interactive diagram [docs/architecture.html](docs/architecture.html).
 
 To typecheck:
 

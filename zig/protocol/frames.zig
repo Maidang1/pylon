@@ -36,9 +36,25 @@ pub const ApprovalDecision = enum {
 };
 
 /// Appends a JSON-escaped quoted string (including surrounding quotes) to an allocating writer.
+/// Invalid UTF-8 (binary file contents, output cut mid-character) becomes U+FFFD,
+/// so every frame and history item stays valid UTF-8 JSON.
 pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
     try writer.writeByte('"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+                try writer.writeAll(s[i .. i + n]);
+                i += n;
+            } else {
+                try writer.writeAll("\u{FFFD}");
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
         switch (c) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
@@ -227,4 +243,13 @@ test "writeJsonString and formatEnvelope escape special chars" {
     defer aw.deinit();
     try writeJsonString(&aw.writer, "a\"b\\c\nd");
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\"", aw.written());
+}
+
+test "writeJsonString replaces invalid UTF-8 and keeps valid multibyte text" {
+    const alloc = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    // "中" followed by a truncated "文" (first two of three bytes) and a lone 0xff.
+    try writeJsonString(&aw.writer, "\xe4\xb8\xad\xe6\x96\xff");
+    try std.testing.expectEqualStrings("\"中\u{FFFD}\u{FFFD}\u{FFFD}\"", aw.written());
 }

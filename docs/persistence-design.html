@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pylon 持久化设计图解</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Same visual system as docs/persistence-comparison.html and docs/architecture.html.
+   Blue (--l1): host runtime / inputs; Orange (--l2): Python live kernel state;
+   Green (--l3): linear truth logs; Purple dashed (--ext): disposable/archived derived structures;
+   Red (--hl): recovery & rewind/redo verbs. Static page, no script. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --l1: #2d68d2;      --l1-tint: #e7effc;
+  --l2: #b8680f;      --l2-tint: #fbf0e1;
+  --l3: #12806a;      --l3-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;
+  --hl-tint: #fde8df;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --hl-tint: #2a1512; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --hl-tint: #2a1512; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 700; }
+h3 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--l1); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 74ch; }
+section { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+.nav { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; }
+.nav a, .nav span { font-family: var(--f-mono); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--muted); background: var(--surface); }
+.nav a:hover { border-color: var(--muted); color: var(--ink); }
+.nav span[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+header { display: flex; flex-direction: column; gap: 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.sw.l1 { border-color: var(--l1); background: var(--l1-tint); }
+.sw.l3 { border-color: var(--l3); background: var(--l3-tint); }
+.sw.l2 { border-color: var(--l2); background: var(--l2-tint); }
+.sw.ext { border-color: var(--ext); background: var(--ext-tint); border-style: dashed; }
+.sw.hl { border-color: var(--hl); background: transparent; }
+
+.principles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.principles div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.principles b { font-weight: 600; }
+.principles span { color: var(--muted); }
+.note { font-size: 13px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 12px; }
+
+.diagram-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; padding: 8px; }
+.diagram-box svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.hint { font-size: 13px; color: var(--muted); }
+
+svg text { font-family: var(--f-body); fill: var(--ink); }
+svg .t { font-family: var(--f-mono); font-size: 12.5px; font-weight: 600; }
+svg .s { font-size: 11px; fill: var(--muted); }
+svg .lab { font-family: var(--f-mono); font-size: 10.5px; fill: var(--muted); }
+svg .verb-lab { font-family: var(--f-mono); font-size: 10.5px; font-weight: 600; fill: var(--hl); }
+svg .head { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; }
+
+.n-src rect.box { fill: var(--surface); stroke: var(--l1); stroke-width: 1.5; }
+.n-src-tint rect.box { fill: var(--l1-tint); stroke: var(--l1); stroke-width: 1.5; }
+.n-truth rect.box { fill: var(--l3-tint); stroke: var(--l3); stroke-width: 1.5; }
+.n-live rect.box { fill: var(--l2-tint); stroke: var(--l2); stroke-width: 1.5; }
+.n-derived rect.box { fill: var(--ext-tint); stroke: var(--ext); stroke-width: 1.5; stroke-dasharray: 5 3; }
+.n-verb rect.box { fill: var(--hl-tint); stroke: var(--hl); stroke-width: 1.5; }
+rect.panel { stroke-opacity: 0.45; stroke-width: 1; }
+rect.panel-dash { stroke-opacity: 0.55; stroke-width: 1.2; stroke-dasharray: 6 4; }
+
+.edge { fill: none; stroke: var(--muted); stroke-opacity: 0.65; stroke-width: 1.5; }
+.edge.dash { stroke-dasharray: 4 4; }
+.edge.verb { stroke: var(--hl); stroke-opacity: 1; stroke-width: 2; stroke-dasharray: none; }
+
+.split { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 20px; align-items: start; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 6px; border-radius: 6px; font-size: 14px; }
+.steps li::before { counter-increment: s; content: counter(s); font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--on-hl); background: var(--hl); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; margin-top: 2px; }
+.steps .who { font-family: var(--f-mono); font-size: 11.5px; color: var(--muted); display: block; }
+.rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.ext-tip { border-left: 3px solid var(--hl); padding: 8px 12px; background: var(--sunk); border-radius: 0 6px 6px 0; font-size: 14px; }
+
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; background: var(--sunk); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.dim { font-weight: 600; white-space: nowrap; }
+td code { white-space: normal; word-break: break-all; }
+
+footer { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+<nav class="nav" aria-label="架构图">
+  <a href="architecture.html">pylon</a>
+  <a href="architecture-claude-code.html">Claude Code</a>
+  <a href="architecture-codex.html">Codex</a>
+  <a href="architecture-prime-agent.html">Prime Agent</a>
+  <a href="agent-modules.html">功能模块对比</a>
+  <a href="persistence-comparison.html">持久化对比</a>
+  <span aria-current="page">pylon 持久化设计</span>
+</nav>
+
+<header>
+  <div class="eyebrow">PYLON 持久化系统设计图解 · 完整版设计文档见 <a href="persistence-design.md">persistence-design.md</a></div>
+  <h1>pylon 持久化设计方案图解</h1>
+  <p class="lede">结合双日志（<code>events.jsonl</code> + <code>history.jsonl</code>）、常驻 Python PTC 内核与统一权限门，设计“线性活跃真相 + 容错内核快照（Revive）+ 三态 Checkpoint（Rewind / Redo）+ 轻量索引”四位一体的持久化架构，且零新增必选外部依赖。</p>
+  <div class="legend">
+    <span><i class="sw l1"></i>运行态入口 / 宿主组件</span>
+    <span><i class="sw l3"></i>第一层：线性真相源（日志与元数据）</span>
+    <span><i class="sw l2"></i>第二层：Python 内核活状态（Revive 真相）</span>
+    <span><i class="sw ext"></i>第三层：可丢弃 / 可重建派生物（虚线）</span>
+    <span><i class="sw hl"></i>恢复 / 回退 / 重做动词</span>
+  </div>
+  <div class="principles">
+    <div><b>活跃日志永远线性</b><span>不改为树形文件，TUI <code>attach</code> 重放与模型读取保持零负担。</span></div>
+    <div><b>派生物可丢可重建</b><span><code>index.json</code>、<code>checkpoints/</code>、<code>blobs/</code> 丢失不伤会话主日志。</span></div>
+    <div><b>按变量容错快照</b><span>优先 <code>dill</code>，默认回退标准库 <code>pickle</code> + <code>importlib</code> 模块重绑定。</span></div>
+    <div><b>四路同步三态回退</b><span><code>Rewind</code> 同步还原对话、历史、内核与 SDK 修改文件，<code>seq</code> 单调不减。</span></div>
+  </div>
+  <p class="note">本页展示架构与数据流图；完整 JSON Schema、RPC 字段定义、容量裁剪与测试用例请对照阅读 <a href="persistence-design.md">docs/persistence-design.md</a>。</p>
+</header>
+
+<section id="overview">
+  <div class="sec-head">
+    <div class="eyebrow">01 · 全景分层</div>
+    <h2>三层存储全景：运行态、真相层与可丢弃派生层</h2>
+    <p class="lede">左边是请求执行入口，中间是被持久守护的线性真相与内核快照，右边是为了快查与时间旅行而派生的可重建层。</p>
+  </div>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 470" role="img" aria-label="pylon 三层持久化存储全景图">
+      <defs>
+        <marker id="arr-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+        </marker>
+        <marker id="arrh-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/>
+        </marker>
+      </defs>
+
+      <!-- 三大背景泳道 -->
+      <rect class="panel" x="20" y="20" width="290" height="420" rx="12" fill="var(--l1-tint)" stroke="var(--l1)"/>
+      <text class="head" x="40" y="48" fill="var(--l1)">运行态 · ZIG / PYTHON 进程</text>
+
+      <rect class="panel" x="350" y="20" width="380" height="420" rx="12" fill="var(--l3-tint)" stroke="var(--l3)"/>
+      <text class="head" x="370" y="48" fill="var(--l3)">第一 / 二层 · 真相源 (持久化核心)</text>
+
+      <rect class="panel-dash" x="770" y="20" width="410" height="420" rx="12" fill="var(--ext-tint)" stroke="var(--ext)"/>
+      <text class="head" x="790" y="48" fill="var(--ext)">第三层 · 可丢弃 / 可重建派生层</text>
+
+      <!-- 左栏：运行态 -->
+      <g class="n-src"><rect class="box" x="40" y="75" width="250" height="84" rx="10"/>
+        <text class="t" x="58" y="103">AgentLoop &amp; Session</text>
+        <text class="s" x="58" y="125">loop.zig · session.zig</text>
+        <text class="s" x="58" y="143">驱动 Turn、compact 与事件 seq</text>
+      </g>
+
+      <g class="n-live"><rect class="box" x="40" y="195" width="250" height="92" rx="10"/>
+        <text class="t" x="58" y="223">PtcRuntime.namespace</text>
+        <text class="s" x="58" y="245">runtime.py · 常驻 Python 内核</text>
+        <text class="s" x="58" y="265">变量、import 模块与函数现场</text>
+      </g>
+
+      <g class="n-src"><rect class="box" x="40" y="320" width="250" height="92" rx="10"/>
+        <text class="t" x="58" y="348">Host SDK 文件门</text>
+        <text class="s" x="58" y="370">tools.zig · fs.write / edit.*</text>
+        <text class="s" x="58" y="390">审批前已有 readExisting 读原内容</text>
+      </g>
+
+      <!-- 中栏：真相源 -->
+      <g class="n-truth"><rect class="box" x="372" y="70" width="336" height="72" rx="10"/>
+        <text class="t" x="392" y="96">events.jsonl + history.jsonl</text>
+        <text class="s" x="392" y="118">双线性日志：UI 重放流 &amp; 模型输入历史</text>
+      </g>
+
+      <g class="n-truth"><rect class="box" x="372" y="158" width="336" height="72" rx="10"/>
+        <text class="t" x="392" y="184">meta.json (schema_version=2)</text>
+        <text class="s" x="392" y="206">补全 last_seq / turn_count / tokens (O(1) 加载)</text>
+      </g>
+
+      <g class="n-live"><rect class="box" x="372" y="254" width="336" height="90" rx="10"/>
+        <text class="t" x="392" y="282">kernel/latest.bin + latest.json</text>
+        <text class="s" x="392" y="304">第二真相：Python 命名空间按变量快照</text>
+        <text class="s" x="392" y="324">权限 0600 · 损坏时优雅降级为空内核</text>
+      </g>
+
+      <g class="n-verb"><rect class="box" x="372" y="362" width="336" height="56" rx="10"/>
+        <text class="t" x="392" y="388" fill="var(--hl)">注意：sh.run / Python open() 写盘不入快照</text>
+        <text class="s" x="392" y="406">文件回退边界明确锁定于 SDK 文件门写操作</text>
+      </g>
+
+      <!-- 右栏：派生层 -->
+      <g class="n-derived"><rect class="box" x="792" y="70" width="366" height="72" rx="10"/>
+        <text class="t" x="812" y="96">sessions/index.json</text>
+        <text class="s" x="812" y="118">根会话列表缓存（忽略 RLM 子会话 · 可扫 meta 重建）</text>
+      </g>
+
+      <g class="n-derived"><rect class="box" x="792" y="162" width="366" height="92" rx="10"/>
+        <text class="t" x="812" y="188">checkpoints/turn-NNNN/</text>
+        <text class="s" x="812" y="210">manifest.json + kernel_after.bin</text>
+        <text class="s" x="812" y="230">+ pre_history.jsonl（仅 compact 时 Copy-on-Rewrite）</text>
+      </g>
+
+      <g class="n-derived"><rect class="box" x="792" y="274" width="366" height="70" rx="10"/>
+        <text class="t" x="812" y="300">blobs/&lt;sha256&gt;</text>
+        <text class="s" x="812" y="322">内容寻址仓库 · 写前原内容与 redo 内容去重共用</text>
+      </g>
+
+      <g class="n-derived"><rect class="box" x="792" y="362" width="366" height="60" rx="10"/>
+        <text class="t" x="812" y="387">redo/turn-NNNN/</text>
+        <text class="s" x="812" y="407">Rewind 裁下后缀栈（新正向 Turn 到来即清空 + GC）</text>
+      </g>
+
+      <!-- 连线 -->
+      <path class="edge" d="M 290 105 H 372" marker-end="url(#arr-1)"/>
+      <text class="lab" x="302" y="97">append</text>
+
+      <path class="edge" d="M 290 135 L 372 184" marker-end="url(#arr-1)"/>
+      <text class="lab" x="298" y="170">saveMeta</text>
+
+      <path class="edge verb" d="M 290 232 C 330 232, 332 288, 372 288" marker-end="url(#arrh-1)"/>
+      <text class="verb-lab" x="296" y="268">snapshot</text>
+
+      <path class="edge verb" d="M 372 312 C 332 312, 330 256, 290 256" marker-end="url(#arrh-1)"/>
+      <text class="verb-lab" x="302" y="328">Revive</text>
+
+      <path class="edge dash" d="M 708 188 C 745 188, 748 106, 792 106" marker-end="url(#arr-1)"/>
+      <text class="lab" x="722" y="138">索引</text>
+
+      <path class="edge dash" d="M 708 112 L 792 195" marker-end="url(#arr-1)"/>
+      <path class="edge dash" d="M 290 366 C 480 350, 620 350, 792 312" marker-end="url(#arr-1)"/>
+      <text class="lab" x="510" y="355">首次写前落 blob</text>
+
+      <path class="edge verb" d="M 975 254 V 274" marker-end="url(#arrh-1)"/>
+      <path class="edge verb" d="M 880 254 C 860 315, 760 345, 792 385" marker-end="url(#arrh-1)"/>
+      <text class="verb-lab" x="726" y="356">Rewind</text>
+    </svg>
+  </div>
+</section>
+
+<section id="kernel">
+  <div class="sec-head">
+    <div class="eyebrow">02 · 机制二：PYTHON 内核快照与 REVIVE</div>
+    <h2>按变量独立序列化 + 崩溃自动无感恢复</h2>
+    <p class="lede">不强绑第三方依赖，也不让一个 <code>socket</code> 拖垮整份快照：<code>PtcRuntime.namespace</code> 按类型分流打包，崩溃重启后自动还原。</p>
+  </div>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 390" role="img" aria-label="Python 内核按变量序列化与 Revive 流程">
+      <defs>
+        <marker id="arr-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+        </marker>
+        <marker id="arrh-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/>
+        </marker>
+      </defs>
+
+      <!-- 左侧：Namespace 分流 -->
+      <g class="n-live"><rect class="box" x="28" y="130" width="210" height="110" rx="10"/>
+        <text class="t" x="44" y="160">PtcRuntime.namespace</text>
+        <text class="s" x="44" y="182">逐键遍历内存命名空间</text>
+        <text class="s" x="44" y="202">在执行线程串行执行</text>
+        <text class="s" x="44" y="222">不阻塞 RPC reader</text>
+      </g>
+
+      <!-- 中间四路分流 -->
+      <g class="n-derived"><rect class="box" x="305" y="24" width="290" height="66" rx="10"/>
+        <text class="t" x="323" y="50">1. _reserved_keys / 私有 _*</text>
+        <text class="s" x="323" y="72">fs/edit/sh/rlm 等 SDK：跳过，恢复时重绑</text>
+      </g>
+
+      <g class="n-src"><rect class="box" x="305" y="106" width="290" height="72" rx="10"/>
+        <text class="t" x="323" y="132">2. inspect.ismodule(val)</text>
+        <text class="s" x="323" y="154">import pd -> 记入 modules: {"pd":"pandas"}</text>
+        <text class="s" x="323" y="170">恢复时先 importlib.import_module</text>
+      </g>
+
+      <g class="n-truth"><rect class="box" x="305" y="194" width="290" height="78" rx="10"/>
+        <text class="t" x="323" y="220">3. 可序列化对象 (k, v)</text>
+        <text class="s" x="323" y="242">优先 dill，未安装退回标准库 pickle</text>
+        <text class="s" x="323" y="260">单变量 &lt;= 64MB / 总量 &lt;= 256MB 入 values</text>
+      </g>
+
+      <g class="n-verb"><rect class="box" x="305" y="288" width="290" height="72" rx="10"/>
+        <text class="t" x="323" y="314" fill="var(--hl)">4. 不可序列化或超限对象</text>
+        <text class="s" x="323" y="336">socket / 锁 / 生成器 / 超限 -&gt; skipped_vars</text>
+        <text class="s" x="323" y="352">单变量失败绝不拖垮整场快照</text>
+      </g>
+
+      <!-- 右上：原子落盘 -->
+      <g class="n-live"><rect class="box" x="665" y="90" width="240" height="100" rx="10"/>
+        <text class="t" x="683" y="118">kernel/latest.bin</text>
+        <text class="s" x="683" y="140">标准 pickle 封装信封</text>
+        <text class="s" x="683" y="160">tmp + fsync + 0600 + replace</text>
+        <text class="s" x="683" y="178">Turn 结束 / 关机(1.5s超时)写入</text>
+      </g>
+
+      <!-- 右下：Revive 恢复 -->
+      <g class="n-src"><rect class="box" x="665" y="230" width="240" height="112" rx="10"/>
+        <text class="t" x="683" y="258">ensureStarted() -&gt; Revive</text>
+        <text class="s" x="683" y="280">崩溃或重启拉起后收到 ready</text>
+        <text class="s" x="683" y="300">Zig 下发 restore_state(path)</text>
+        <text class="s" x="683" y="320">先还原 modules，再逐变量反序列化</text>
+      </g>
+
+      <!-- 最右：结果通知 -->
+      <g class="n-truth"><rect class="box" x="955" y="155" width="220" height="120" rx="10"/>
+        <text class="t" x="972" y="185">ptc.kernel_started</text>
+        <text class="s" x="972" y="207">revived: true, count: N</text>
+        <text class="s" x="972" y="227">skipped_vars 若非空：</text>
+        <text class="s" x="972" y="247">TUI 提示 + 模型一次性</text>
+        <text class="s" x="972" y="264">注入失效变量提醒</text>
+      </g>
+
+      <!-- 连线 -->
+      <path class="edge" d="M 238 158 C 270 120, 270 60, 305 57" marker-end="url(#arr-2)"/>
+      <path class="edge" d="M 238 175 L 305 142" marker-end="url(#arr-2)"/>
+      <path class="edge" d="M 238 195 L 305 230" marker-end="url(#arr-2)"/>
+      <path class="edge verb" d="M 238 215 C 270 250, 270 320, 305 324" marker-end="url(#arrh-2)"/>
+
+      <path class="edge" d="M 595 142 L 665 130" marker-end="url(#arr-2)"/>
+      <path class="edge" d="M 595 232 L 665 155" marker-end="url(#arr-2)"/>
+      <path class="edge dash" d="M 595 324 L 665 175" marker-end="url(#arr-2)"/>
+
+      <path class="edge verb" d="M 785 190 V 230" marker-end="url(#arrh-2)"/>
+      <text class="verb-lab" x="795" y="214">重启恢复</text>
+
+      <path class="edge verb" d="M 905 286 L 955 230" marker-end="url(#arrh-2)"/>
+    </svg>
+  </div>
+</section>
+
+<section id="turn">
+  <div class="sec-head">
+    <div class="eyebrow">03 · 机制三（上）：单轮 TURN 三路捕获</div>
+    <h2>入口清 Redo · 运行期按需备份 · 收尾提交快照</h2>
+    <p class="lede">平时追加对话几乎零开销；只有真触发了 <code>compact</code> 或 SDK 写文件时，才通过 Copy-on-Rewrite / Copy-on-First-Write 落盘原状态。</p>
+  </div>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 320" role="img" aria-label="单轮 Turn 三路捕获时间轴">
+      <defs>
+        <marker id="arr-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+        </marker>
+        <marker id="arrh-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/>
+        </marker>
+      </defs>
+
+      <g class="n-src"><rect class="box" x="25" y="95" width="235" height="125" rx="10"/>
+        <text class="t" x="43" y="125">1. beginTurn(turn=k)</text>
+        <text class="s" x="43" y="147">prompt / shell / compact</text>
+        <text class="s" x="43" y="167">• 立即清空 redo/ 归档栈</text>
+        <text class="s" x="43" y="187">• 记 pre_events / history 行号</text>
+        <text class="s" x="43" y="207">• 记 pre_input/output_tokens</text>
+      </g>
+
+      <g class="n-derived"><rect class="box" x="315" y="30" width="285" height="108" rx="10"/>
+        <text class="t" x="333" y="58">2A. History Copy-on-Rewrite</text>
+        <text class="s" x="333" y="80">仅当本轮触发 replaceHistory(compact)</text>
+        <text class="s" x="333" y="100">首次改写前写入 pre_history.jsonl</text>
+        <text class="s" x="333" y="120">常规追加 Turn 不生成此文件 (0 开销)</text>
+      </g>
+
+      <g class="n-derived"><rect class="box" x="315" y="175" width="285" height="114" rx="10"/>
+        <text class="t" x="333" y="203">2B. 文件 Copy-on-First-Write</text>
+        <text class="s" x="333" y="225">fs.write / edit.create / edit.replace</text>
+        <text class="s" x="333" y="245">（含 RLM 子会话经 s.root() 发起的写）</text>
+        <text class="s" x="333" y="265">复用审批 readExisting 原文 -&gt; blobs/&lt;sha256&gt;</text>
+      </g>
+
+      <g class="n-live"><rect class="box" x="660" y="95" width="235" height="125" rx="10"/>
+        <text class="t" x="678" y="125">3. 内核收尾快照</text>
+        <text class="s" x="678" y="147">若内核存活：</text>
+        <text class="s" x="678" y="167">• 写 turn-k/kernel_after.bin</text>
+        <text class="s" x="678" y="187">• 同步更新 kernel/latest.bin</text>
+        <text class="s" x="678" y="207">• 记录 skipped_vars</text>
+      </g>
+
+      <g class="n-truth"><rect class="box" x="945" y="95" width="230" height="125" rx="10"/>
+        <text class="t" x="963" y="125">4. commitTurn()</text>
+        <text class="s" x="963" y="147">• 算文件 post_sha256 指纹</text>
+        <text class="s" x="963" y="167">• 写 turn-k/manifest.json</text>
+        <text class="s" x="963" y="187">• 更新 meta.json &amp; index.json</text>
+        <text class="s" x="963" y="207">• 裁剪超过 20 轮 + Blob GC</text>
+      </g>
+
+      <path class="edge" d="M 260 132 L 315 84" marker-end="url(#arr-3)"/>
+      <path class="edge" d="M 260 182 L 315 232" marker-end="url(#arr-3)"/>
+      <path class="edge" d="M 600 84 L 660 132" marker-end="url(#arr-3)"/>
+      <path class="edge" d="M 600 232 L 660 182" marker-end="url(#arr-3)"/>
+      <path class="edge verb" d="M 895 157 H 945" marker-end="url(#arrh-3)"/>
+    </svg>
+  </div>
+</section>
+
+<section id="rewind">
+  <div class="sec-head">
+    <div class="eyebrow">04 · 机制三（下）：跨 COMPACT 的 REWIND &amp; REDO</div>
+    <h2>示例：从 Turn 4（经过 Turn 3 Compact）回退到 Turn 2</h2>
+    <p class="lede">被裁掉的 Turn 3、Turn 4 迁入 <code>redo/</code> 栈；即使 Turn 3 曾压缩过 <code>history.jsonl</code>，也能借由 <code>pre_history.jsonl</code> 完整还原 Turn 2 的上下文。</p>
+  </div>
+  <div class="diagram-box">
+    <svg viewBox="0 0 1200 440" role="img" aria-label="跨 Compact 的 Rewind 与 Redo 状态演进图">
+      <defs>
+        <marker id="arr-4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+        </marker>
+        <marker id="arrh-4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="var(--hl)"/>
+        </marker>
+      </defs>
+
+      <!-- 上半：时间线与 Redo -->
+      <rect class="panel" x="24" y="18" width="1152" height="142" rx="10" fill="var(--sunk)" stroke="var(--line)"/>
+      <text class="head" x="44" y="44" fill="var(--muted)">时间线与 REDO 归档栈</text>
+
+      <circle cx="110" cy="100" r="24" fill="var(--l3-tint)" stroke="var(--l3)" stroke-width="1.8"/><text class="t" x="110" y="105" text-anchor="middle">T0</text>
+      <circle cx="240" cy="100" r="24" fill="var(--l3-tint)" stroke="var(--l3)" stroke-width="1.8"/><text class="t" x="240" y="105" text-anchor="middle">T1</text>
+      <circle cx="370" cy="100" r="26" fill="var(--hl-tint)" stroke="var(--hl)" stroke-width="2.2"/><text class="t" x="370" y="105" text-anchor="middle">T2</text>
+
+      <circle cx="560" cy="100" r="24" fill="var(--ext-tint)" stroke="var(--ext)" stroke-dasharray="4 3" stroke-width="1.5"/><text class="t" x="560" y="105" text-anchor="middle">T3*</text>
+      <circle cx="700" cy="100" r="24" fill="var(--ext-tint)" stroke="var(--ext)" stroke-dasharray="4 3" stroke-width="1.5"/><text class="t" x="700" y="105" text-anchor="middle">T4</text>
+
+      <path class="edge" d="M 134 100 H 216" marker-end="url(#arr-4)"/>
+      <path class="edge" d="M 264 100 H 344" marker-end="url(#arr-4)"/>
+      <path class="edge dash" d="M 396 100 H 536" marker-end="url(#arr-4)"/>
+      <path class="edge dash" d="M 584 100 H 676" marker-end="url(#arr-4)"/>
+
+      <text class="verb-lab" x="370" y="64" text-anchor="middle">Rewind 目标 (T2)</text>
+      <text class="lab" x="560" y="142" text-anchor="middle">T3* 含 compact (存有 pre_history.jsonl)</text>
+
+      <g class="n-derived"><rect class="box" x="790" y="54" width="360" height="88" rx="10"/>
+        <text class="t" x="810" y="80">redo/ 栈 (turn-0003, turn-0004)</text>
+        <text class="s" x="810" y="102">存 events_slice、history_slice、kernel_after</text>
+        <text class="s" x="810" y="122">+ 回滚前磁盘快照 redo_files (防覆盖丢失)</text>
+      </g>
+      <path class="edge verb" d="M 724 100 H 790" marker-end="url(#arrh-4)"/>
+
+      <!-- 下半：四路同步恢复 -->
+      <g class="n-truth"><rect class="box" x="24" y="200" width="270" height="196" rx="10"/>
+        <text class="t" x="42" y="230">1. history.jsonl 回滚</text>
+        <text class="s" x="42" y="256">检测 T3..T4 是否含 compact：</text>
+        <text class="s" x="42" y="278">• 有 -&gt; 读 T3/pre_history.jsonl</text>
+        <text class="s" x="42" y="298">  截取前 T2.post_history_lines 行</text>
+        <text class="s" x="42" y="322">• 无 -&gt; 直接切片当前 history</text>
+        <text class="s" x="42" y="348">调用 replaceHistory 原子重写</text>
+        <text class="s" x="42" y="372">确保跨越压缩也能无损退回</text>
+      </g>
+
+      <g class="n-truth"><rect class="box" x="318" y="200" width="270" height="196" rx="10"/>
+        <text class="t" x="336" y="230">2. events.jsonl &amp; 计数器</text>
+        <text class="s" x="336" y="256">读取前 T3.pre_events_lines 行</text>
+        <text class="s" x="336" y="278">调用 store.rewrite 原子重写</text>
+        <text class="s" x="336" y="304">• turn_count = 2</text>
+        <text class="s" x="336" y="324">• tokens 回到 T3.pre_tokens</text>
+        <text class="s" x="336" y="348" fill="var(--hl)">• s.seq 保持单调递增绝不回退</text>
+        <text class="s" x="336" y="372">向所有 client 重放并发 rewind_result</text>
+      </g>
+
+      <g class="n-live"><rect class="box" x="612" y="200" width="270" height="196" rx="10"/>
+        <text class="t" x="630" y="230">3. Python 内核原位切换</text>
+        <text class="s" x="630" y="256">把 T2/kernel_after.bin 复制为</text>
+        <text class="s" x="630" y="276">kernel/latest.bin</text>
+        <text class="s" x="630" y="304">• 内核存活 -&gt; 发 restore_state</text>
+        <text class="s" x="630" y="324">  毫秒级切换变量，免重启进程</text>
+        <text class="s" x="630" y="348">• 回退到 T0 -&gt; 发 reset_state</text>
+        <text class="s" x="630" y="372">• restore 失败则 stop() 兜底</text>
+      </g>
+
+      <g class="n-verb"><rect class="box" x="906" y="200" width="270" height="196" rx="10"/>
+        <text class="t" x="924" y="230" fill="var(--hl)">4. 工作区文件逆序回滚</text>
+        <text class="s" x="924" y="256">沿 T4 -&gt; T3 逆序合并每条路径，</text>
+        <text class="s" x="924" y="276">对比磁盘现哈希与 post_sha256：</text>
+        <text class="s" x="924" y="304">• 一致 -&gt; 从 blobs/ 写回或删除</text>
+        <text class="s" x="924" y="324">• 不一致（用户外部手改过）：</text>
+        <text class="s" x="924" y="344">  默认跳过保护，列入 conflicts</text>
+        <text class="s" x="924" y="368">• restore_files=false 可仅退对话</text>
+      </g>
+
+      <path class="edge verb" d="M 355 126 L 170 200" marker-end="url(#arrh-4)"/>
+      <path class="edge verb" d="M 370 126 L 445 200" marker-end="url(#arrh-4)"/>
+      <path class="edge verb" d="M 385 126 L 725 200" marker-end="url(#arrh-4)"/>
+      <path class="edge verb" d="M 395 120 L 1015 200" marker-end="url(#arrh-4)"/>
+    </svg>
+  </div>
+  <div class="split">
+    <div class="panel">
+      <div class="eyebrow">Rewind 与 Redo 的分叉规则</div>
+      <ol class="steps">
+        <li><span><span class="who">执行 Rewind</span>把 T3..T4 移入 <code>redo/</code>，四路状态同步退回到 T2。</span></li>
+        <li><span><span class="who">若接着执行 /redo</span>从 <code>redo/</code> 按序重放切片、写回 <code>redo_files</code> 与 <code>kernel_after</code>，无损回到 T4。</span></li>
+        <li><span><span class="who">若发送新消息 T3'</span>新正向 Turn 的 <code>beginTurn()</code> 立刻清空 <code>redo/</code> 并触发 Blob GC，开启新时间线。</span></li>
+      </ol>
+    </div>
+    <div class="panel">
+      <div class="eyebrow">容量治理与安全底线</div>
+      <ul class="rules">
+        <li><b>滚动裁剪（20 轮上限）</b>：只删除最老的 <code>checkpoints/turn-*</code> 归档目录并运行 Mark &amp; Sweep <code>gcBlobs</code>，绝不碰 <code>events.jsonl</code> 与 <code>history.jsonl</code>。</li>
+        <li><b>反序列化权限隔离</b>：<code>~/.pylon</code> 与会话目录强制 <code>0700</code>，<code>.bin</code> 文件强制 <code>0600</code>；<code>restore_state</code> 路径仅由 Zig 服务端内部拼接，不信任外部输入。</li>
+        <li><b>边界诚实</b>：不承诺还原通过 <code>sh.run</code> 或原生 <code>open()</code> 绕过 SDK 修改的文件。</li>
+      </ul>
+      <div class="ext-tip">结构红利：因为 TUI 本来就在 <code>session.attached</code> 时清屏并重放全量 <code>events.jsonl</code>，所以 Rewind / Redo 只需复用这套重同步机制即可让多端界面瞬间一致。</div>
+    </div>
+  </div>
+</section>
+
+<section id="roadmap">
+  <div class="sec-head">
+    <div class="eyebrow">05 · 分阶段落地</div>
+    <h2>4 个独立可合并、可验证的实施阶段</h2>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>阶段</th><th>核心目标</th><th>主要改造文件</th><th>验证标准</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="dim">Phase 1 · 索引与元数据</td>
+          <td>补全 <code>last_seq</code> / <code>turn_count</code> / <code>tokens</code>；新增根会话 <code>index.json</code> 缓存与自愈重建。</td>
+          <td><code>zig/session/store.zig</code>、<code>session.zig</code>、<code>manager.zig</code></td>
+          <td><code>bun run test:zig</code>（v1→v2 兼容、索引损坏自动重建）</td>
+        </tr>
+        <tr>
+          <td class="dim">Phase 2 · 内核 Revive</td>
+          <td>Python 按变量容错快照（<code>dill</code> 优先，<code>pickle</code> + <code>importlib</code> 兜底）；崩溃 / 重启自动 <code>restore_state</code>。</td>
+          <td><code>python/ptc_worker/runtime.py</code>、<code>zig/ptc/bridge.zig</code>、<code>loop.zig</code>、<code>src/index.tsx</code></td>
+          <td><code>bun run test:py</code> + <code>bun test</code>（<code>SIGKILL</code> 与 daemon 重启变量存活）</td>
+        </tr>
+        <tr>
+          <td class="dim">Phase 3 · 对话与内核 Rewind</td>
+          <td>实现 Turn Checkpoint、<code>pre_history.jsonl</code>（Copy-on-Rewrite）、<code>redo/</code> 栈、<code>/rewind</code> &amp; <code>/redo</code> UI。</td>
+          <td>新增 <code>zig/session/checkpoint.zig</code>、<code>RewindModal.tsx</code>；改 <code>server.zig</code>、<code>loop.zig</code></td>
+          <td><code>bun run test:zig</code> + <code>bun run typecheck</code> + <code>bun test</code>（跨 compact 回退）</td>
+        </tr>
+        <tr>
+          <td class="dim">Phase 4 · 文件回退与冲突保护</td>
+          <td>SDK 写前存入 <code>blobs/&lt;sha256&gt;</code>；外部修改检测（<code>conflicts</code>）与 <code>force</code> 覆盖、Blob GC。</td>
+          <td><code>zig/ptc/tools.zig</code>、<code>zig/session/checkpoint.zig</code>、<code>RewindModal.tsx</code></td>
+          <td><code>bun run test:zig</code> + <code>bun test</code>（新建删除、权限还原、冲突保护、GC）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<footer>
+  <p>对应详细技术规范：<a href="persistence-design.md">docs/persistence-design.md</a> · 横向对比参考：<a href="persistence-comparison.html">docs/persistence-comparison.html</a></p>
+</footer>
+</div>
+</html>

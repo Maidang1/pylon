@@ -9,6 +9,7 @@ comptime {
     _ = @import("llm/responses.zig");
     _ = @import("policy/policy.zig");
     _ = @import("session/store.zig");
+    _ = @import("session/journal.zig");
     _ = @import("harness/harness.zig");
     _ = @import("ptc/diff.zig");
     _ = @import("ptc/shell.zig");
@@ -17,6 +18,22 @@ comptime {
 }
 
 var signal_target: std.atomic.Value(?*DaemonServer) = .init(null);
+
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+
+/// Holds `<home>/pylond.lock` for the life of the process: two daemons on one
+/// home would append to the same session files and index.
+fn lockHome(alloc: std.mem.Allocator, io: std.Io, home_dir: []const u8) !std.Io.File {
+    try std.Io.Dir.cwd().createDirPath(io, home_dir);
+    const path = try std.fmt.allocPrint(alloc, "{s}/pylond.lock", .{home_dir});
+    defer alloc.free(path);
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+    errdefer file.close(io);
+    if (flock(file.handle, LOCK_EX | LOCK_NB) != 0) return error.HomeLocked;
+    return file;
+}
 
 fn onSignal(_: std.posix.SIG) callconv(.c) void {
     if (signal_target.load(.acquire)) |srv| srv.requestStop();
@@ -79,6 +96,12 @@ pub fn main(init: std.process.Init) !void {
     }
     if (socket_path == null) socket_path = try std.fmt.allocPrint(alloc, "{s}/pylond.sock", .{home_dir});
     if (python_script == null) python_script = try findPythonScript(alloc, io, cwd, workspace);
+
+    var home_lock = lockHome(alloc, io, home_dir) catch |err| {
+        if (err == error.HomeLocked) std.log.err("another pylond is already using {s}", .{home_dir});
+        return err;
+    };
+    defer home_lock.close(io);
 
     const rt = try alloc.create(Runtime);
     defer alloc.destroy(rt);

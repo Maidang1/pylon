@@ -258,12 +258,21 @@ export class DaemonClient {
     this.send("session.attach", { session_id: sessionId })
   }
 
-  clearSession(sessionId?: string): void {
-    this.send("session.clear", sessionId ? { session_id: sessionId } : {})
+  listSessions(query = "", scope: "workspace" | "all" = "workspace"): void {
+    this.send("session.list", { query, scope })
   }
 
-  listSessions(): void {
-    this.send("session.list", {})
+  /** Undoes the newest turn, or every turn back to `turnId` (/rewind). */
+  undo(turnId?: number, restoreFiles = true): void {
+    this.send("session.undo", turnId ? { turn_id: turnId, restore_files: restoreFiles } : { restore_files: restoreFiles })
+  }
+
+  redo(): void {
+    this.send("session.redo", {})
+  }
+
+  listTurns(): void {
+    this.send("turn.list", {})
   }
 
   submitPrompt(text: string): void {

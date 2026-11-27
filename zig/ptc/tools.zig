@@ -63,12 +63,19 @@ const Ctx = struct {
         return full;
     }
 
-    /// Returns an owned rejection message, or null when allowed.
+    /// Returns an owned rejection message, or null when allowed. Fails with
+    /// error.Interrupted when this call was cancelled while waiting, so an
+    /// approval granted after the caller gave up never takes effect.
     fn gate(c: Ctx, req: @import("../session/session.zig").ApprovalRequest) !?[]u8 {
-        return switch (try c.s.requestApproval(req)) {
-            .allowed => null,
-            .rejected => |msg| msg,
-        };
+        var r = req;
+        r.token = c.token;
+        switch (try c.s.requestApproval(r)) {
+            .allowed => {
+                if (c.token.isCancelled()) return error.Interrupted;
+                return null;
+            },
+            .rejected => |msg| return msg,
+        }
     }
 
     fn jsonString(c: Ctx, s: []const u8) ![]u8 {
@@ -270,7 +277,10 @@ fn editReplace(c: Ctx) !Outcome {
 // --------------------------------------------------------------- search
 
 fn searchGlob(c: Ctx) !Outcome {
-    const pattern = std.mem.trimStart(u8, c.str("pattern") orelse "*", "./");
+    // Strip leading "./" prefixes only; trimStart would also eat the dot of
+    // hidden paths such as ".github/**".
+    var pattern = c.str("pattern") orelse "*";
+    while (std.mem.startsWith(u8, pattern, "./")) pattern = pattern[2..];
     var root = try std.Io.Dir.cwd().openDir(c.io, c.workspace(), .{ .iterate = true });
     defer root.close(c.io);
     var walker = try root.walkSelectively(c.a);

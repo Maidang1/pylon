@@ -5,6 +5,7 @@ const TaskGroup = @import("util/tasks.zig").TaskGroup;
 const SessionStore = @import("session/store.zig").SessionStore;
 const atomicWriteFile = @import("session/store.zig").atomicWriteFile;
 const SessionManager = @import("session/manager.zig").SessionManager;
+const ShadowGit = @import("session/shadow_git.zig").ShadowGit;
 const HarnessManager = @import("harness/harness.zig").HarnessManager;
 const RlmScheduler = @import("rlm/scheduler.zig").RlmScheduler;
 
@@ -46,6 +47,7 @@ pub const Runtime = struct {
 
     tasks: TaskGroup,
     store: SessionStore,
+    shadow: ShadowGit,
     sessions: SessionManager,
     harness: HarnessManager,
     scheduler: RlmScheduler,
@@ -66,12 +68,15 @@ pub const Runtime = struct {
             .paths = paths,
             .tasks = TaskGroup.init(io),
             .store = try SessionStore.init(allocator, io, paths.home_dir),
+            .shadow = undefined,
             .sessions = undefined,
             .harness = undefined,
             .scheduler = undefined,
             .llm_settings = undefined,
         };
         errdefer self.store.deinit();
+        self.shadow = try ShadowGit.init(allocator, io, paths.home_dir, paths.workspace);
+        errdefer self.shadow.deinit();
         self.llm_settings = .{
             .base_url = try allocator.dupe(u8, defaults.base_url),
             .api_key = try allocator.dupe(u8, defaults.api_key),
@@ -97,6 +102,7 @@ pub const Runtime = struct {
         self.sessions.deinit();
         self.scheduler.deinit();
         self.harness.deinit();
+        self.shadow.deinit();
         self.store.deinit();
         self.llm_settings.deinit(self.allocator);
     }

@@ -375,7 +375,7 @@ describe("pylond agent daemon E2E", () => {
     c.close()
   }, T)
 
-  test("/compact replaces history with a model summary", async () => {
+  test("/compact restarts history from a model summary", async () => {
     const c = await freshSession("sess-compact")
     const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
     c.submitPrompt("hello")
@@ -388,8 +388,8 @@ describe("pylond agent daemon E2E", () => {
     const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
     c.submitPrompt("after")
     expect(String((await next).payload.text)).toContain("history=2")
-    const history = readFileSync(join(homeDir, "sessions", "sess-compact", "history.jsonl"), "utf8")
-    expect(history).toContain("Summary of the earlier conversation")
+    const file = readFileSync(join(homeDir, "sessions", "sess-compact.jsonl"), "utf8")
+    expect(file).toContain('"type":"compaction"')
     c.close()
   }, T)
 
@@ -417,25 +417,17 @@ describe("pylond agent daemon E2E", () => {
     c.close()
   }, T)
 
-  test("/clear empties events and history but keeps Python variables", async () => {
+  test("/clear starts a new session and keeps the old one on disk", async () => {
     const c = await freshSession("sess-clear")
-    await execOnce(c, "clear_test_var = 99")
     const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
     c.submitPrompt("one")
     await first
     await waitIdle(c)
 
-    const cleared = c.waitForEvent((e) => e.type === "session.cleared")
-    c.clearSession()
-    await cleared
-    expect(readFileSync(join(homeDir, "sessions", "sess-clear", "events.jsonl"), "utf8")).toBe("")
-    expect(readFileSync(join(homeDir, "sessions", "sess-clear", "history.jsonl"), "utf8")).toBe("")
-
-    const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
-    c.submitPrompt("two")
-    expect(String((await next).payload.text)).toContain("history=1")
-    await waitIdle(c)
-    expect((await execOnce(c, "clear_test_var")).payload.stdout).toBe("99\n")
+    const attached = c.waitForEvent((e) => e.type === "session.attached" && e.payload.session_id !== "sess-clear")
+    c.createSession("New PTC Session")
+    await attached
+    expect(readFileSync(join(homeDir, "sessions", "sess-clear.jsonl"), "utf8")).toContain('"type":"turn"')
     c.close()
   }, T)
 
