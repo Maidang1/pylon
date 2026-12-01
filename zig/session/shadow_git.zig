@@ -3,10 +3,13 @@ const shell = @import("../ptc/shell.zig");
 const store_mod = @import("store.zig");
 
 const Allocator = std.mem.Allocator;
+pub const IdSet = std.AutoHashMapUnmanaged(u64, void);
 
-/// Above this many non-ignored files the first snapshot is refused and file
-/// snapshots stay off for the workspace (docs/persistence-design.md §8.4).
-const MAX_FIRST_SNAPSHOT_FILES = 20_000;
+/// Above this many non-ignored files or total bytes, the first snapshot is
+/// refused and file snapshots stay off for the workspace (§8.4).
+const MAX_FIRST_SNAPSHOT_FILES: usize = 20_000;
+const MAX_FIRST_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SNAPSHOT_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 120_000;
 
 /// Last commit a session wrote, so an unchanged tree reuses it.
@@ -53,6 +56,9 @@ pub const ShadowGit = struct {
     home_dir: []const u8,
     workspace: []const u8,
     git_dir: []u8,
+    max_first_files: usize = MAX_FIRST_SNAPSHOT_FILES,
+    max_first_bytes: u64 = MAX_FIRST_SNAPSHOT_BYTES,
+    max_file_bytes: u64 = MAX_SNAPSHOT_FILE_BYTES,
 
     mutex: std.Io.Mutex = .init,
     state: enum { unknown, ready, disabled } = .unknown,
@@ -129,9 +135,13 @@ pub const ShadowGit = struct {
             const parent = std.fs.path.dirname(self.git_dir).?;
             try std.Io.Dir.cwd().createDirPath(self.io, parent);
             store_mod.chmodPath(a, parent, 0o700);
+            var created_repo = false;
+            errdefer if (created_repo) std.Io.Dir.cwd().deleteTree(self.io, self.git_dir) catch {};
+
             var res = try shell.run(a, self.io, .{ .argv = &.{ "git", "init", "--bare", "-q", self.git_dir }, .cwd = self.workspace, .timeout_ms = 30_000 });
             defer res.deinit(a);
             if (res.exit_code != 0) return error.GitInitFailed;
+            created_repo = true;
             store_mod.chmodPath(a, self.git_dir, 0o700);
             const marker = try std.fmt.allocPrint(a, "{s}/pylon-workspace", .{self.git_dir});
             defer a.free(marker);
@@ -139,10 +149,39 @@ pub const ShadowGit = struct {
             defer a.free(line);
             try store_mod.atomicWriteFile(a, self.io, marker, line, .fromMode(0o600));
 
-            // First snapshot of this workspace: refuse huge trees up front.
+            // First snapshot of this workspace: refuse huge trees up front and
+            // exclude individual oversized files. On error, `created_repo`
+            // removes the bare repo so restart does not bypass this check.
             var listing = try self.git(session_id, &.{ "ls-files", "--others", "--exclude-standard", "-z" }, 64 * 1024 * 1024);
             defer listing.deinit(a);
-            if (std.mem.count(u8, listing.stdout, "\x00") > MAX_FIRST_SNAPSHOT_FILES) return error.WorkspaceTooLarge;
+            if (listing.exit_code != 0) return error.GitFailed;
+            if (listing.truncated) return error.WorkspaceTooLarge;
+
+            var count: usize = 0;
+            var total_bytes: u64 = 0;
+            var large_files: std.ArrayList([]const u8) = .empty;
+            defer large_files.deinit(a);
+
+            const ws_trim = std.mem.trimEnd(u8, self.workspace, "/");
+            var it = std.mem.splitScalar(u8, listing.stdout, 0);
+            while (it.next()) |rel| {
+                if (rel.len == 0) continue;
+                count += 1;
+                if (count > self.max_first_files) return error.WorkspaceTooLarge;
+                const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ ws_trim, rel });
+                defer a.free(full);
+                const st = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch continue;
+                if (st.size > self.max_file_bytes) {
+                    try large_files.append(a, rel);
+                    continue;
+                }
+                total_bytes += st.size;
+                if (total_bytes > self.max_first_bytes) return error.WorkspaceTooLarge;
+            }
+            if (large_files.items.len > 0) {
+                try self.appendExcludes(large_files.items);
+                std.log.warn("shadow git excluded {d} oversized file(s) (> {d} bytes)", .{ large_files.items.len, self.max_file_bytes });
+            }
         }
     }
 
@@ -196,9 +235,12 @@ pub const ShadowGit = struct {
 
     /// Snapshots the workspace and points `refs/pylon/<session>/<entry_id>`
     /// at the commit. Returns the owned commit sha, or null when snapshots are off.
+    /// Commits have no parent: each one is reachable only through its own ref,
+    /// so `pruneRefs` actually frees the snapshots it drops.
     pub fn snapshot(self: *ShadowGit, session_id: []const u8, entry_id: u64, last: *LastCommit) !?[]u8 {
         if (!self.ensureReady(session_id)) return null;
         const a = self.allocator;
+        self.excludeLargePending(session_id);
         {
             var add = try self.git(session_id, &.{ "add", "-A" }, 1024 * 1024);
             defer add.deinit(a);
@@ -215,10 +257,7 @@ pub const ShadowGit = struct {
         else blk: {
             var msg_buf: [96]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "pylon {s} {d}", .{ session_id[0..@min(session_id.len, 64)], entry_id }) catch "pylon";
-            break :blk if (last.commit) |parent|
-                try self.gitOut(session_id, &.{ "commit-tree", tree, "-p", parent, "-m", msg })
-            else
-                try self.gitOut(session_id, &.{ "commit-tree", tree, "-m", msg });
+            break :blk try self.gitOut(session_id, &.{ "commit-tree", tree, "-m", msg });
         };
         errdefer a.free(commit);
         last.set(a, tree, commit);
@@ -294,12 +333,260 @@ pub const ShadowGit = struct {
         }
     }
 
-    /// Drops the refs of entries that are no longer kept (§7.5).
-    pub fn deleteRef(self: *ShadowGit, session_id: []const u8, entry_id: u64) void {
-        if (self.unavailableReason() != null) return;
-        var ref_buf: [160]u8 = undefined;
-        const ref = std.fmt.bufPrint(&ref_buf, "refs/pylon/{s}/{d}", .{ session_id, entry_id }) catch return;
-        var res = self.git(session_id, &.{ "update-ref", "-d", ref }, 64 * 1024) catch return;
-        res.deinit(self.allocator);
+    /// Entry ids that still have a file snapshot ref in this session. Empty
+    /// when snapshots are off or the repository does not exist yet.
+    pub fn refIds(self: *ShadowGit, session_id: []const u8) !IdSet {
+        const a = self.allocator;
+        var ids: IdSet = .empty;
+        errdefer ids.deinit(a);
+        if (self.unavailableReason() != null) return ids;
+        const head = try std.fmt.allocPrint(a, "{s}/HEAD", .{self.git_dir});
+        defer a.free(head);
+        if (!store_mod.fileExists(self.io, head)) return ids;
+
+        const prefix = try std.fmt.allocPrint(a, "refs/pylon/{s}/", .{session_id});
+        defer a.free(prefix);
+        var res = try self.git(session_id, &.{ "for-each-ref", "--format=%(refname)", prefix }, 16 * 1024 * 1024);
+        defer res.deinit(a);
+        if (res.exit_code != 0) return error.GitFailed;
+        var it = std.mem.tokenizeScalar(u8, res.stdout, '\n');
+        while (it.next()) |ref| {
+            if (!std.mem.startsWith(u8, ref, prefix)) continue;
+            const id = std.fmt.parseInt(u64, ref[prefix.len..], 10) catch continue;
+            try ids.put(a, id, {});
+        }
+        return ids;
+    }
+
+    /// Deletes this session's refs whose entry is not in `keep` (§7.5), then
+    /// lets git collect what became unreachable (§8.4). `gc --auto` only
+    /// repacks once enough loose objects piled up and runs detached; git's
+    /// own `gc.pid` lock keeps two sessions from collecting at once, and the
+    /// one-hour grace protects objects another session wrote but has not
+    /// referenced yet.
+    pub fn pruneRefs(self: *ShadowGit, session_id: []const u8, keep: *const IdSet) void {
+        const a = self.allocator;
+        var ids = self.refIds(session_id) catch return;
+        defer ids.deinit(a);
+        var dropped: usize = 0;
+        var it = ids.keyIterator();
+        while (it.next()) |id| {
+            if (keep.contains(id.*)) continue;
+            var ref_buf: [160]u8 = undefined;
+            const ref = std.fmt.bufPrint(&ref_buf, "refs/pylon/{s}/{d}", .{ session_id, id.* }) catch continue;
+            var res = self.git(session_id, &.{ "update-ref", "-d", ref }, 64 * 1024) catch continue;
+            defer res.deinit(a);
+            if (res.exit_code == 0) dropped += 1;
+        }
+        if (dropped == 0) return;
+        var gc = self.git(session_id, &.{ "gc", "--auto", "--quiet", "--prune=1.hour.ago" }, 64 * 1024) catch return;
+        defer gc.deinit(a);
+        if (gc.exit_code != 0) std.log.warn("shadow git gc failed: {s}", .{std.mem.trim(u8, gc.stderr, " \r\n\t")});
+    }
+
+    fn excludeLargePending(self: *ShadowGit, session_id: []const u8) void {
+        const a = self.allocator;
+        var listing = self.git(session_id, &.{ "ls-files", "--others", "--modified", "--exclude-standard", "-z" }, 16 * 1024 * 1024) catch return;
+        defer listing.deinit(a);
+        if (listing.exit_code != 0) return;
+
+        var large: std.ArrayList([]const u8) = .empty;
+        defer large.deinit(a);
+        const ws_trim = std.mem.trimEnd(u8, self.workspace, "/");
+        var it = std.mem.splitScalar(u8, listing.stdout, 0);
+        while (it.next()) |rel| {
+            if (rel.len == 0) continue;
+            const full = std.fmt.allocPrint(a, "{s}/{s}", .{ ws_trim, rel }) catch continue;
+            defer a.free(full);
+            const st = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch continue;
+            if (st.size > self.max_file_bytes) large.append(a, rel) catch {};
+        }
+        if (large.items.len > 0) {
+            self.appendExcludes(large.items) catch |err| {
+                std.log.warn("failed to update shadow git excludes: {s}", .{@errorName(err)});
+                return;
+            };
+            std.log.warn("shadow git excluded {d} oversized file(s) (> {d} bytes)", .{ large.items.len, self.max_file_bytes });
+        }
+    }
+
+    fn appendExcludes(self: *ShadowGit, rels: []const []const u8) !void {
+        const a = self.allocator;
+        const exclude_path = try std.fmt.allocPrint(a, "{s}/info/exclude", .{self.git_dir});
+        defer a.free(exclude_path);
+        if (std.fs.path.dirname(exclude_path)) |dir| try std.Io.Dir.cwd().createDirPath(self.io, dir);
+        var file = try std.Io.Dir.cwd().createFile(self.io, exclude_path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+        defer file.close(self.io);
+        const end_pos = try file.length(self.io);
+        var write_buf: [4096]u8 = undefined;
+        var fw = file.writer(self.io, &write_buf);
+        try fw.seekTo(end_pos);
+        for (rels) |rel| {
+            try fw.interface.writeByte('/');
+            try fw.interface.writeAll(rel);
+            try fw.interface.writeByte('\n');
+        }
+        try fw.interface.flush();
     }
 };
+
+test "ShadowGit snapshot and restore reverts modified and newly created files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_sg_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer a.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const f1 = try std.fmt.allocPrint(a, "{s}/a.txt", .{ws});
+    defer a.free(f1);
+    const f_keep = try std.fmt.allocPrint(a, "{s}/keep.txt", .{ws});
+    defer a.free(f_keep);
+    const f_new = try std.fmt.allocPrint(a, "{s}/sub/new.txt", .{ws});
+    defer a.free(f_new);
+    try store_mod.atomicWriteFile(a, io, f1, "v1\n", .fromMode(0o644));
+    try store_mod.atomicWriteFile(a, io, f_keep, "untouched\n", .fromMode(0o644));
+
+    var sg = try ShadowGit.init(a, io, home, ws);
+    defer sg.deinit();
+    var last: LastCommit = .{};
+    defer last.deinit(a);
+
+    const c1 = (try sg.snapshot("s1", 1, &last)).?;
+    defer a.free(c1);
+
+    try store_mod.atomicWriteFile(a, io, f1, "v2\n", .fromMode(0o644));
+    try store_mod.atomicWriteFile(a, io, f_new, "created\n", .fromMode(0o644));
+    const c2 = (try sg.snapshot("s1", 2, &last)).?;
+    defer a.free(c2);
+
+    var restored = try sg.restore("s1", c1, c2);
+    defer restored.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), restored.restored.items.len);
+    try std.testing.expectEqual(@as(usize, 1), restored.deleted.items.len);
+
+    const after_f1 = try std.Io.Dir.cwd().readFileAlloc(io, f1, a, .limited(4096));
+    defer a.free(after_f1);
+    try std.testing.expectEqualStrings("v1\n", after_f1);
+    try std.testing.expect(!store_mod.fileExists(io, f_new));
+    try std.testing.expect(store_mod.fileExists(io, f_keep));
+}
+
+test "ShadowGit refuses oversized workspace persistently across restarts and excludes huge files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_sglim_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer a.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    for (0..3) |idx| {
+        const p = try std.fmt.allocPrint(a, "{s}/f{d}.txt", .{ ws, idx });
+        defer a.free(p);
+        try store_mod.atomicWriteFile(a, io, p, "x", .fromMode(0o644));
+    }
+
+    // Too many files -> disabled AND bare repo removed so restart also refuses.
+    {
+        var sg1 = try ShadowGit.init(a, io, home, ws);
+        defer sg1.deinit();
+        sg1.max_first_files = 2;
+        var last1: LastCommit = .{};
+        defer last1.deinit(a);
+        try std.testing.expect((try sg1.snapshot("s1", 1, &last1)) == null);
+        try std.testing.expect(sg1.unavailableReason() != null);
+    }
+    {
+        var sg2 = try ShadowGit.init(a, io, home, ws);
+        defer sg2.deinit();
+        sg2.max_first_files = 2;
+        var last2: LastCommit = .{};
+        defer last2.deinit(a);
+        try std.testing.expect((try sg2.snapshot("s1", 1, &last2)) == null);
+        try std.testing.expect(sg2.unavailableReason() != null);
+    }
+
+    // Oversized single file is written to info/exclude and left out of the snapshot.
+    const big_path = try std.fmt.allocPrint(a, "{s}/big.bin", .{ws});
+    defer a.free(big_path);
+    const big_buf = try a.alloc(u8, 128);
+    defer a.free(big_buf);
+    @memset(big_buf, 'Z');
+    try store_mod.atomicWriteFile(a, io, big_path, big_buf, .fromMode(0o644));
+
+    var sg3 = try ShadowGit.init(a, io, home, ws);
+    defer sg3.deinit();
+    sg3.max_file_bytes = 64;
+    var last3: LastCommit = .{};
+    defer last3.deinit(a);
+    const c = (try sg3.snapshot("s1", 1, &last3)).?;
+    defer a.free(c);
+
+    const exclude_path = try std.fmt.allocPrint(a, "{s}/info/exclude", .{sg3.git_dir});
+    defer a.free(exclude_path);
+    const ex = try std.Io.Dir.cwd().readFileAlloc(io, exclude_path, a, .limited(4096));
+    defer a.free(ex);
+    try std.testing.expect(std.mem.indexOf(u8, ex, "/big.bin\n") != null);
+}
+
+test "ShadowGit pruneRefs drops unkept refs and leaves their commits unreachable" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_sgprune_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer a.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, home);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+    const f = try std.fmt.allocPrint(a, "{s}/a.txt", .{ws});
+    defer a.free(f);
+
+    var sg = try ShadowGit.init(a, io, home, ws);
+    defer sg.deinit();
+    var last: LastCommit = .{};
+    defer last.deinit(a);
+
+    var commits: [3][]u8 = undefined;
+    for (&commits, 0..) |*c, i| {
+        const body = try std.fmt.allocPrint(a, "v{d}\n", .{i});
+        defer a.free(body);
+        try store_mod.atomicWriteFile(a, io, f, body, .fromMode(0o644));
+        c.* = (try sg.snapshot("s1", i + 1, &last)).?;
+    }
+    defer for (commits) |c| a.free(c);
+    // Another session's refs are never touched.
+    const other = (try sg.snapshot("s2", 1, &last)).?;
+    defer a.free(other);
+
+    var keep: IdSet = .empty;
+    defer keep.deinit(a);
+    try keep.put(a, 3, {});
+    sg.pruneRefs("s1", &keep);
+
+    var left = try sg.refIds("s1");
+    defer left.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), left.count());
+    try std.testing.expect(left.contains(3));
+    var other_left = try sg.refIds("s2");
+    defer other_left.deinit(a);
+    try std.testing.expect(other_left.contains(1));
+
+    var reachable = try sg.git("s1", &.{ "rev-list", "--all" }, 1024 * 1024);
+    defer reachable.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, reachable.stdout, commits[0]) == null);
+    try std.testing.expect(std.mem.indexOf(u8, reachable.stdout, commits[1]) == null);
+    try std.testing.expect(std.mem.indexOf(u8, reachable.stdout, commits[2]) != null);
+}

@@ -14,6 +14,8 @@ extern "c" fn link(old: [*:0]const u8, new: [*:0]const u8) c_int;
 
 /// Kernel snapshots kept for this many turns on the current path.
 const KEEP_KERNEL_TURNS = 20;
+/// Shadow git refs kept for this many turns on the current path.
+const KEEP_FILE_TURNS = 50;
 
 // ----------------------------------------------------------------- turns
 
@@ -53,13 +55,15 @@ pub fn beginTurn(s: *Session, op: []const u8, text: []const u8) void {
     node.label = a.dupe(u8, label) catch null;
     _ = s.appendEntry(node, extra, .leaf) catch |err|
         std.log.warn("turn entry failed for {s}: {s}", .{ s.id, @errorName(err) });
-    pruneKernelSnapshots(s);
+    pruneSnapshots(s);
 }
 
 /// `{"leaf":…,"redo_available":…,"items":[…]}`: turns on the current path,
 /// newest first (for `/rewind`).
 pub fn turnsJson(s: *Session) ![]u8 {
     const a = s.allocator;
+    var refs = s.rt.shadow.refIds(s.id) catch journal_mod.IdSet.empty;
+    defer refs.deinit(a);
     s.file_mutex.lockUncancelable(s.rt.io);
     defer s.file_mutex.unlock(s.rt.io);
     const turns = try s.journal.pathTurns(a);
@@ -78,8 +82,8 @@ pub fn turnsJson(s: *Session) ![]u8 {
         defer o.deinit();
         try o.int("id", @intCast(id));
         try o.str("label", n.label orelse "");
-        try o.boolean("has_files", n.sha != null);
-        try o.boolean("has_kernel", n.flag);
+        try o.boolean("has_files", n.sha != null and refs.contains(id));
+        try o.boolean("has_kernel", n.flag and hasKernelSnapshot(s, id));
         const obj = try o.finish();
         defer a.free(obj);
         try w.writeAll(obj);
@@ -136,6 +140,16 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
     };
     if (!found) return s.emitMessage("system.notice", "text", "Nothing to undo.", false);
     defer target.deinit(a);
+    if (target.files) |f| {
+        // Turns past the retention window lost their ref; gc may already have
+        // removed the commit, so do not try to restore from it.
+        var refs = s.rt.shadow.refIds(s.id) catch journal_mod.IdSet.empty;
+        defer refs.deinit(a);
+        if (!refs.contains(target.id)) {
+            a.free(f);
+            target.files = null;
+        }
+    }
 
     // 1. Save the current state so the undo can be redone.
     s.kernel.waitSnapshot();
@@ -151,9 +165,14 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
 
     // 2. Intent, then the entry that commits the undo.
     try writePending(s, u, "undo");
+    const target_has_kernel = target.has_kernel and hasKernelSnapshot(s, target.id);
+    const kernel_note = if (target_has_kernel)
+        "The Python kernel restarts on the next run with the variables it had when that turn started."
+    else
+        "No Python kernel snapshot was available for that turn, so the Python kernel starts empty on the next run.";
     const notice = try std.fmt.allocPrint(a,
-        "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. The Python kernel restarts on the next run with the variables it had when that turn started. External side effects (network requests, writes outside the workspace) were not undone.",
-        .{ target.id, target.label, if (!restore_files) "were left as they are" else if (target.files != null and files_from != null) "were restored to that point" else "could not be restored" });
+        "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s} External side effects (network requests, writes outside the workspace) were not undone.",
+        .{ target.id, target.label, if (!restore_files) "were left as they are" else if (target.files != null and files_from != null) "were restored to that point" else "could not be restored", kernel_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -177,7 +196,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
     }
 
     // 3. Make files and the kernel match the new leaf.
-    var res = apply(s, target.files, files_from, restore_files, if (target.has_kernel) target.id else null);
+    var res = apply(s, target.files, files_from, restore_files, if (target_has_kernel) target.id else null);
     defer res.deinit(a);
     deletePending(s);
     finish(s, "undo", u, target.id, &res);
@@ -211,9 +230,14 @@ fn redo(s: *Session) !void {
 
     const r = s.reserveId();
     try writePending(s, r, "redo");
+    const undo_has_kernel = hasKernelSnapshot(s, undo_id);
+    const kernel_note = if (undo_has_kernel)
+        "The Python kernel restarts on the next run with the variables it had at the undo."
+    else
+        "No Python kernel snapshot was available at the undo, so the Python kernel starts empty on the next run.";
     const notice = try std.fmt.allocPrint(a,
-        "[pylon] The user redid the undone turn #{d}: the conversation is back where it was before the undo. Workspace files {s}. The Python kernel restarts on the next run with the variables it had at the undo.",
-        .{ turn_id, if (!restore_files) "were left as they are" else if (undo_files != null and turn_files != null) "were restored too" else "could not be restored" });
+        "[pylon] The user redid the undone turn #{d}: the conversation is back where it was before the undo. Workspace files {s}. {s}",
+        .{ turn_id, if (!restore_files) "were left as they are" else if (undo_files != null and turn_files != null) "were restored too" else "could not be restored", kernel_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -225,7 +249,7 @@ fn redo(s: *Session) !void {
         _ = try s.appendEntry(.{ .id = r, .kind = .redo, .target = undo_id }, extra, .{ .at = back_to });
     }
 
-    var res = apply(s, undo_files, turn_files, restore_files, undo_id);
+    var res = apply(s, undo_files, turn_files, restore_files, if (undo_has_kernel) undo_id else null);
     defer res.deinit(a);
     deletePending(s);
     finish(s, "redo", r, turn_id, &res);
@@ -234,6 +258,7 @@ fn redo(s: *Session) !void {
 const Applied = struct {
     files: ?@import("shadow_git.zig").Restored = null,
     files_note: ?[]const u8 = null,
+    files_failed: bool = false,
     has_kernel: bool = false,
 
     fn deinit(self: *Applied, a: Allocator) void {
@@ -251,18 +276,29 @@ fn apply(s: *Session, files_to: ?[]const u8, files_from: ?[]const u8, restore_fi
         res.files = s.rt.shadow.restore(s.id, files_to.?, files_from.?) catch |err| blk: {
             std.log.warn("file restore failed for {s}: {s}", .{ s.id, @errorName(err) });
             res.files_note = "file restore failed";
+            res.files_failed = true;
             break :blk null;
         };
     } else {
         res.files_note = s.rt.shadow.unavailableReason() orelse "no file snapshot for this point";
     }
-    s.kernel.stop();
+    s.kernel.stopDiscard();
     res.has_kernel = setKernelState(s, kernel_src);
     return res;
 }
 
 fn finish(s: *Session, op: []const u8, entry_id: u64, turn_id: u64, res: *const Applied) void {
     s.rebuildContext() catch |err| std.log.warn("context rebuild failed for {s}: {s}", .{ s.id, @errorName(err) });
+    if (res.files_failed) {
+        if (journal_mod.messageItem(
+            s.allocator,
+            "developer",
+            "[pylon] Note: restoring workspace files failed during the last undo/redo; files on disk may not match the reverted turn.",
+        )) |item| {
+            defer s.allocator.free(item);
+            s.appendHistory(item) catch {};
+        } else |_| {}
+    }
     s.republish();
     if (s.rt.scheduler.treeJson(s)) |j| {
         defer s.allocator.free(j);
@@ -357,6 +393,12 @@ pub fn recoverPending(s: *Session) void {
 
 // --------------------------------------------------------- kernel files
 
+fn hasKernelSnapshot(s: *Session, entry_id: u64) bool {
+    const path = s.kernelFile(s.allocator, entry_id, "dill") catch return false;
+    defer s.allocator.free(path);
+    return store_mod.fileExists(s.rt.io, path);
+}
+
 fn linkZ(a: Allocator, old: []const u8, new: []const u8) bool {
     const oz = a.dupeZ(u8, old) catch return false;
     defer a.free(oz);
@@ -417,23 +459,37 @@ fn setKernelState(s: *Session, src: ?u64) bool {
     return has;
 }
 
-/// Keeps the kernel snapshots of the newest turns on the path and of undo
-/// entries a redo can still reach; deletes the rest (§7.5).
-fn pruneKernelSnapshots(s: *Session) void {
+/// Keeps the snapshots of the newest turns on the path and of undo entries a
+/// redo can still reach; deletes the rest (§7.5). A redo also restores files
+/// from the undone turn, so that turn's ref is kept too.
+fn pruneSnapshots(s: *Session) void {
     const a = s.allocator;
-    var keep: journal_mod.IdSet = .empty;
-    defer keep.deinit(a);
+    var keep_kernel: journal_mod.IdSet = .empty;
+    defer keep_kernel.deinit(a);
+    var keep_files: journal_mod.IdSet = .empty;
+    defer keep_files.deinit(a);
     {
         s.file_mutex.lockUncancelable(s.rt.io);
         defer s.file_mutex.unlock(s.rt.io);
         const turns = s.journal.pathTurns(a) catch return;
         defer a.free(turns);
-        for (turns[0..@min(turns.len, KEEP_KERNEL_TURNS)]) |id| keep.put(a, id, {}) catch return;
+        for (turns[0..@min(turns.len, KEEP_KERNEL_TURNS)]) |id| keep_kernel.put(a, id, {}) catch return;
+        for (turns[0..@min(turns.len, KEEP_FILE_TURNS)]) |id| keep_files.put(a, id, {}) catch return;
         var chain = s.journal.redoChain(a) catch return;
         defer chain.deinit(a);
         var it = chain.keyIterator();
-        while (it.next()) |id| keep.put(a, id.*, {}) catch return;
+        while (it.next()) |id| {
+            keep_kernel.put(a, id.*, {}) catch return;
+            keep_files.put(a, id.*, {}) catch return;
+            if (s.journal.get(id.*)) |u| keep_files.put(a, u.target, {}) catch return;
+        }
     }
+    pruneKernelSnapshots(s, &keep_kernel);
+    s.rt.shadow.pruneRefs(s.id, &keep_files);
+}
+
+fn pruneKernelSnapshots(s: *Session, keep: *const journal_mod.IdSet) void {
+    const a = s.allocator;
     const dir_path = std.fmt.allocPrint(a, "{s}/kernel", .{s.artifact_dir}) catch return;
     defer a.free(dir_path);
     var dir = std.Io.Dir.cwd().openDir(s.rt.io, dir_path, .{ .iterate = true }) catch return;

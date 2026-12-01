@@ -38,6 +38,7 @@ class TestPtcRuntime(unittest.TestCase):
         out = MemoryStream()
         rpc = RpcTransport(proto_in=io.StringIO(""), proto_out=out)
         rt = PtcRuntime(rpc=rpc)
+        self.addCleanup(rt._loop.close)
         return rt, out
 
     def test_persistent_variables_and_inspect_vars(self) -> None:

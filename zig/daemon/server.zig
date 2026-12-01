@@ -562,26 +562,7 @@ pub const DaemonServer = struct {
     };
 
     fn sendSnapshot(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
-        var settings = self.rt.llmSnapshot() catch return;
-        defer settings.deinit(self.allocator);
-        var o = frames.JsonObject.init(self.allocator) catch return;
-        defer o.deinit();
-        const title = s.titleDup() catch return;
-        defer self.allocator.free(title);
-        o.str("session_id", s.id) catch return;
-        o.str("title", title) catch return;
-        o.optStr("parent_id", if (s.parent) |p| p.id else null) catch return;
-        o.str("mode", s.policy().getMode().toString()) catch return;
-        o.str("model", settings.model) catch return;
-        o.int("skills_count", @intCast(self.rt.harness.skillsCount())) catch return;
-        o.boolean("busy", s.isBusy()) catch return;
-        o.boolean("kernel_alive", s.kernel.isAlive()) catch return;
-        o.int("total_tokens", @intCast(s.totalTokens())) catch return;
-        o.int("history_bytes", @intCast(s.historyBytes())) catch return;
-        o.int("compact_threshold", loop.AUTO_COMPACT_BYTES) catch return;
-        o.int("turn_count", @intCast(s.root().turnCount())) catch return;
-        o.boolean("redo_available", s.root().redoAvailable()) catch return;
-        const json = o.finish() catch return;
+        const json = s.snapshotJson() catch return;
         defer self.allocator.free(json);
         self.reply(conn, s.id, "session.snapshot", json);
     }

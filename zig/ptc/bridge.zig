@@ -15,6 +15,7 @@ const MAX_CHILD_OUTPUT_BYTES = 16 * 1024;
 const SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
 const SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TIMEOUT_MS = 300_000;
+const SHUTDOWN_SNAPSHOT_TIMEOUT_MS = 10_000;
 /// A snapshot that keeps crashing the kernel on restore is abandoned.
 const MAX_REVIVE_FAILURES = 2;
 
@@ -59,6 +60,8 @@ pub const PtcBridge = struct {
     dirty: bool = false,
     /// A turn-end snapshot was scheduled and has not finished yet.
     snapshot_pending: bool = false,
+    snapshot_disabled: bool = false,
+    snapshot_disabled_notified: bool = false,
     revive_failures: u8 = 0,
     current_exec: ?[]u8 = null,
     child_output: std.ArrayList(u8) = .empty,
@@ -174,10 +177,38 @@ pub const PtcBridge = struct {
         self.session.emit("ptc.kernel_started", json, starts > 1 or revived != null);
     }
 
+    fn isSnapshotDisabled(self: *PtcBridge) bool {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        return self.snapshot_disabled;
+    }
+
+    fn handleDillMissing(self: *PtcBridge, err_msg: []const u8) bool {
+        if (!std.mem.startsWith(u8, err_msg, "dill unavailable")) return false;
+        const notify = blk: {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            self.snapshot_disabled = true;
+            if (self.snapshot_disabled_notified) break :blk false;
+            self.snapshot_disabled_notified = true;
+            break :blk true;
+        };
+        if (notify) {
+            self.session.emitMessage(
+                "system.notice",
+                "text",
+                "Python package 'dill' is not installed; kernel snapshots and variable revive are disabled. Install dill to enable them.",
+                false,
+            );
+        }
+        return true;
+    }
+
     /// Sends `restore_state` for `kernel-state.dill` and returns the owned
     /// `restore_result` line; null when there is no snapshot to restore.
     /// Caller holds start_mutex.
     fn revive(self: *PtcBridge) !?[]u8 {
+        if (self.isSnapshotDisabled()) return null;
         const a = self.allocator;
         const s = self.session;
         const path = try s.kernelFile(a, null, "dill");
@@ -208,6 +239,34 @@ pub const PtcBridge = struct {
             self.revive_failures += 1;
             return error.ReviveFailed;
         };
+        var parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch {
+            a.free(line);
+            s.queueNotice("[pylon] Failed to restore the Python kernel snapshot (invalid response); the kernel started empty and earlier variables are gone.");
+            s.emitMessage("system.notice", "text", "Python kernel snapshot could not be restored (invalid response); kernel started empty.", false);
+            return null;
+        };
+        defer parsed.deinit();
+        const ok = parsed.value == .object and (frames.getBoolField(parsed.value.object, "ok") orelse false);
+        if (!ok) {
+            const err_msg = if (parsed.value == .object)
+                (frames.getStringField(parsed.value.object, "error") orelse "unknown error")
+            else
+                "invalid response";
+            if (!self.handleDillMissing(err_msg)) {
+                const ui_msg = std.fmt.allocPrint(a, "Python kernel snapshot could not be restored ({s}); kernel started empty.", .{err_msg}) catch null;
+                if (ui_msg) |m| {
+                    defer a.free(m);
+                    s.emitMessage("system.notice", "text", m, false);
+                }
+            }
+            const dev_msg = std.fmt.allocPrint(a, "[pylon] Failed to restore the Python kernel snapshot ({s}); the kernel started empty and earlier variables are gone.", .{err_msg}) catch null;
+            if (dev_msg) |m| {
+                defer a.free(m);
+                s.queueNotice(m);
+            }
+            a.free(line);
+            return null;
+        }
         self.revive_failures = 0;
         return line;
     }
@@ -298,10 +357,20 @@ pub const PtcBridge = struct {
     }
 
     pub fn stop(self: *PtcBridge) void {
-        // Do not lose what ran since the last snapshot (prime-agent's dispose flush).
-        self.waitSnapshot();
-        if (self.session.parent == null and self.isDirty() and self.isAlive()) self.snapshotNow() catch |err|
-            std.log.warn("final kernel snapshot failed for {s}: {s}", .{ self.session.id, @errorName(err) });
+        self.stopInner(true);
+    }
+
+    pub fn stopDiscard(self: *PtcBridge) void {
+        self.stopInner(false);
+    }
+
+    fn stopInner(self: *PtcBridge, flush_snapshot: bool) void {
+        if (flush_snapshot) {
+            // Do not lose what ran since the last snapshot (prime-agent's dispose flush).
+            self.waitSnapshot();
+            if (self.session.parent == null and self.isDirty() and self.isAlive()) self.snapshotNowTimeout(SHUTDOWN_SNAPSHOT_TIMEOUT_MS) catch |err|
+                std.log.warn("final kernel snapshot failed for {s}: {s}", .{ self.session.id, @errorName(err) });
+        }
 
         self.start_mutex.lockUncancelable(self.io);
         defer self.start_mutex.unlock(self.io);
@@ -443,6 +512,16 @@ pub const PtcBridge = struct {
     /// Writes the namespace to `kernel-state.dill` / `.json` (the worker
     /// stages both files and renames them into place) and clears `dirty`.
     pub fn snapshotNow(self: *PtcBridge) !void {
+        return self.snapshotNowTimeout(SNAPSHOT_TIMEOUT_MS);
+    }
+
+    fn snapshotNowTimeout(self: *PtcBridge, timeout_ms: u64) !void {
+        if (self.isSnapshotDisabled()) {
+            self.state_mutex.lockUncancelable(self.io);
+            self.dirty = false;
+            self.state_mutex.unlock(self.io);
+            return;
+        }
         if (!self.isAlive()) return error.NotRunning;
         const a = self.allocator;
         const s = self.session;
@@ -463,12 +542,14 @@ pub const PtcBridge = struct {
         try o.int("max_variable_bytes", SNAPSHOT_MAX_VARIABLE_BYTES);
         const req = try o.finish();
         defer a.free(req);
-        const line = self.request(&self.pending_state, id, req, SNAPSHOT_TIMEOUT_MS) orelse return error.SnapshotFailed;
+        const line = self.request(&self.pending_state, id, req, timeout_ms) orelse return error.SnapshotFailed;
         defer a.free(line);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
         defer parsed.deinit();
         if (parsed.value != .object or !(frames.getBoolField(parsed.value.object, "ok") orelse false)) {
-            std.log.warn("kernel snapshot of {s} failed: {s}", .{ s.id, if (parsed.value == .object) frames.getStringField(parsed.value.object, "error") orelse "" else "" });
+            const err_msg = if (parsed.value == .object) frames.getStringField(parsed.value.object, "error") orelse "" else "";
+            _ = self.handleDillMissing(err_msg);
+            std.log.warn("kernel snapshot of {s} failed: {s}", .{ s.id, err_msg });
             return error.SnapshotFailed;
         }
         self.state_mutex.lockUncancelable(self.io);

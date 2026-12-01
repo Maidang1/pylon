@@ -210,15 +210,17 @@ pub const SessionManager = struct {
             if (!listed) {
                 const title = try s.titleDup();
                 defer a.free(title);
+                const first_prompt = try s.firstPromptDup();
+                defer a.free(first_prompt);
                 const e: store_mod.IndexEntry = .{
                     .id = s.id,
                     .title = title,
                     .workspace = @constCast(self.rt.paths.workspace),
-                    .first_prompt = s.first_prompt orelse @constCast(""),
+                    .first_prompt = first_prompt,
                     .mode = s.policy().getMode(),
                     .turn_count = s.turnCount(),
                     .created_at_ms = s.created_at_ms,
-                    .updated_at_ms = s.updated_at_ms,
+                    .updated_at_ms = s.updatedAtMs(),
                 };
                 const obj = try store_mod.indexEntryJson(a, &e, true);
                 defer a.free(obj);

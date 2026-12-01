@@ -10,6 +10,7 @@ comptime {
     _ = @import("policy/policy.zig");
     _ = @import("session/store.zig");
     _ = @import("session/journal.zig");
+    _ = @import("session/shadow_git.zig");
     _ = @import("harness/harness.zig");
     _ = @import("ptc/diff.zig");
     _ = @import("ptc/shell.zig");

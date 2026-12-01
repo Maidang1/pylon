@@ -149,6 +149,7 @@ export function App() {
           setSessionId(p.session_id)
         }
         setEntries([])
+        setVars([])
         setApprovals([])
         setRlmNodes([])
         setSelectedRlmId(null)
@@ -160,6 +161,7 @@ export function App() {
         if (typeof p.model === "string") setModelName(p.model)
         if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
         if (typeof p.busy === "boolean") setStreaming(p.busy)
+        if (p.kernel_alive === true) clientRef.current?.requestVars()
         updateCtx(p)
         break
       }

@@ -242,16 +242,36 @@ pub const Session = struct {
         return self.allocator.dupe(u8, self.title);
     }
 
+    pub fn firstPromptDup(self: *Session) ![]u8 {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return self.allocator.dupe(u8, self.first_prompt orelse "");
+    }
+
+    pub fn updatedAtMs(self: *Session) i64 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return self.updated_at_ms;
+    }
+
     /// First prompt of a session whose title was never set by hand: becomes
     /// the title (first line, 60 bytes) and the searchable first prompt.
     pub fn recordFirstPrompt(self: *Session, prompt: []const u8) void {
-        if (!self.title_auto or self.first_prompt != null) return;
         const trimmed = std.mem.trim(u8, prompt, " \r\n\t");
         if (trimmed.len == 0) return;
         const first_line = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
         const title = journal_mod.utf8Prefix(std.mem.trim(u8, first_line, " \r\t"), 60);
         const first = journal_mod.utf8Prefix(trimmed, 200);
-        self.first_prompt = self.allocator.dupe(u8, first) catch return;
+        const first_dup = self.allocator.dupe(u8, first) catch return;
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            if (!self.title_auto or self.first_prompt != null) {
+                self.allocator.free(first_dup);
+                return;
+            }
+            self.first_prompt = first_dup;
+        }
         self.setTitle(title);
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
@@ -295,6 +315,8 @@ pub const Session = struct {
         if (self.parent != null) return;
         const title = self.titleDup() catch return;
         defer self.allocator.free(title);
+        const first = self.firstPromptDup() catch return;
+        defer self.allocator.free(first);
         var exists: bool = undefined;
         var turns: u64 = undefined;
         var updated: i64 = undefined;
@@ -310,7 +332,7 @@ pub const Session = struct {
             .id = self.id,
             .title = title,
             .workspace = @constCast(self.rt.paths.workspace),
-            .first_prompt = self.first_prompt orelse @constCast(""),
+            .first_prompt = first,
             .mode = self.policy().getMode(),
             .turn_count = turns,
             .created_at_ms = self.created_at_ms,
@@ -522,21 +544,53 @@ pub const Session = struct {
         }
     }
 
-    /// Re-sends the whole path to every subscribed client, as on attach
-    /// (`session.attached` first, so clients start from a clean slate).
-    pub fn republish(self: *Session) void {
-        self.file_mutex.lockUncancelable(self.rt.io);
-        defer self.file_mutex.unlock(self.rt.io);
-        var o = frames.JsonObject.init(self.allocator) catch return;
+    /// Current session metadata snapshot payload for `session.snapshot`.
+    pub fn snapshotJson(self: *Session) ![]u8 {
+        var settings = try self.rt.llmSnapshot();
+        defer settings.deinit(self.allocator);
+        const title = try self.titleDup();
+        defer self.allocator.free(title);
+        var o = try frames.JsonObject.init(self.allocator);
         defer o.deinit();
-        o.str("session_id", self.id) catch return;
-        const json = o.finish() catch return;
-        defer self.allocator.free(json);
-        const frame = frames.formatEnvelope(self.allocator, "session.attached", self.id, 0, json) catch return;
-        defer self.allocator.free(frame);
-        self.rt.publish(self.id, frame);
-        self.replayLocked(self, publishFrame) catch |err|
-            std.log.warn("republish failed for {s}: {s}", .{ self.id, @errorName(err) });
+        try o.str("session_id", self.id);
+        try o.str("title", title);
+        try o.optStr("parent_id", if (self.parent) |p| p.id else null);
+        try o.str("mode", self.policy().getMode().toString());
+        try o.str("model", settings.model);
+        try o.int("skills_count", @intCast(self.rt.harness.skillsCount()));
+        try o.boolean("busy", self.isBusy());
+        try o.boolean("kernel_alive", self.kernel.isAlive());
+        try o.int("total_tokens", @intCast(self.totalTokens()));
+        try o.int("history_bytes", @intCast(self.historyBytes()));
+        try o.int("compact_threshold", @import("../agent/loop.zig").AUTO_COMPACT_BYTES);
+        try o.int("turn_count", @intCast(self.root().turnCount()));
+        try o.boolean("redo_available", self.root().redoAvailable());
+        return o.finish();
+    }
+
+    /// Re-sends the whole path to every subscribed client, as on attach
+    /// (`session.attached` first, so clients start from a clean slate),
+    /// followed by `session.snapshot`.
+    pub fn republish(self: *Session) void {
+        {
+            self.file_mutex.lockUncancelable(self.rt.io);
+            defer self.file_mutex.unlock(self.rt.io);
+            var o = frames.JsonObject.init(self.allocator) catch return;
+            defer o.deinit();
+            o.str("session_id", self.id) catch return;
+            const json = o.finish() catch return;
+            defer self.allocator.free(json);
+            const frame = frames.formatEnvelope(self.allocator, "session.attached", self.id, 0, json) catch return;
+            defer self.allocator.free(frame);
+            self.rt.publish(self.id, frame);
+            self.replayLocked(self, publishFrame) catch |err|
+                std.log.warn("republish failed for {s}: {s}", .{ self.id, @errorName(err) });
+        }
+        const snap = self.snapshotJson() catch return;
+        defer self.allocator.free(snap);
+        const snap_frame = frames.formatEnvelope(self.allocator, "session.snapshot", self.id, 0, snap) catch return;
+        defer self.allocator.free(snap_frame);
+        self.rt.publish(self.id, snap_frame);
     }
 
     fn publishFrame(self: *Session, frame: []const u8) void {

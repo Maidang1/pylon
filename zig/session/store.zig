@@ -58,10 +58,12 @@ pub const SessionStore = struct {
         errdefer allocator.free(dup_home);
         var store = SessionStore{ .allocator = allocator, .io = io, .home_dir = dup_home };
         try store.ensureBaseDirs();
-        store.loadIndex() catch |err| {
+        if (store.loadIndex()) |_| {
+            store.reconcileIndex() catch |e| std.log.warn("index reconcile failed: {s}", .{@errorName(e)});
+        } else |err| {
             std.log.info("rebuilding sessions/index.json ({s})", .{@errorName(err)});
             store.rebuildIndex() catch |e| std.log.warn("index rebuild failed: {s}", .{@errorName(e)});
-        };
+        }
         return store;
     }
 
@@ -197,6 +199,54 @@ pub const SessionStore = struct {
             };
         }
         try self.writeIndexLocked();
+    }
+
+    /// Reconciles `index.json` against `sessions/*.jsonl`: drops missing files
+    /// and scans session files created before the index was last flushed.
+    fn reconcileIndex(self: *SessionStore) !void {
+        const a = self.allocator;
+        var changed = false;
+
+        var i: usize = 0;
+        while (i < self.index.items.len) {
+            const path = try self.rootFile(self.index.items[i].id);
+            defer a.free(path);
+            if (!fileExists(self.io, path)) {
+                var removed = self.index.swapRemove(i);
+                removed.deinit(a);
+                changed = true;
+                continue;
+            }
+            i += 1;
+        }
+
+        const dir_path = try std.fmt.allocPrint(a, "{s}/sessions", .{self.home_dir});
+        defer a.free(dir_path);
+        var dir = try std.Io.Dir.cwd().openDir(self.io, dir_path, .{ .iterate = true });
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+            const id = entry.name[0 .. entry.name.len - ".jsonl".len];
+            if (!frames.isValidSessionId(id)) continue;
+            const present = for (self.index.items) |e| {
+                if (std.mem.eql(u8, e.id, id)) break true;
+            } else false;
+            if (present) continue;
+            const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, entry.name });
+            defer a.free(path);
+            var e = scanEntry(a, self.io, path) catch |err| {
+                std.log.warn("skipping {s}: {s}", .{ path, @errorName(err) });
+                continue;
+            };
+            self.index.append(a, e) catch |err| {
+                e.deinit(a);
+                return err;
+            };
+            changed = true;
+        }
+
+        if (changed) try self.writeIndexLocked();
     }
 
     /// Replaces (or adds) one entry and writes the index file.
@@ -335,8 +385,46 @@ pub fn atomicWriteFile(
         };
         try fw.interface.flush();
     }
-    std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io) catch |err| {
+        std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io) catch |err| {
         std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
         return err;
     };
+}
+
+test "SessionStore reconciles missing and unindexed session files on init" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const home = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_store_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, home) catch {};
+
+    const sess_dir = try std.fmt.allocPrint(a, "{s}/sessions", .{home});
+    defer a.free(sess_dir);
+    try std.Io.Dir.cwd().createDirPath(io, sess_dir);
+
+    const orphan_path = try std.fmt.allocPrint(a, "{s}/sess-orphan.jsonl", .{sess_dir});
+    defer a.free(orphan_path);
+    try atomicWriteFile(a, io, orphan_path,
+        \\{"type":"session","id":"sess-orphan","created_at_ms":1000,"workspace":"/ws","parent_id":null,"rlm_depth":0}
+        \\{"type":"turn","id":1,"parent_id":null,"ts_ms":1005,"op":"prompt","label":"hi","files":null,"kernel":false}
+        \\{"type":"session_info","id":2,"parent_id":1,"ts_ms":1006,"title":"Recovered Title","title_auto":true,"first_prompt":"hi"}
+        \\
+    , .fromMode(0o600));
+
+    // Pre-populate index.json with a stale entry whose file was deleted, omitting sess-orphan.
+    const idx_path = try std.fmt.allocPrint(a, "{s}/index.json", .{sess_dir});
+    defer a.free(idx_path);
+    try atomicWriteFile(a, io, idx_path,
+        \\{"sessions":[{"id":"sess-ghost","title":"Gone","workspace":"/ws","first_prompt":"","mode":"ask","turn_count":0,"created_at_ms":1,"updated_at_ms":1}]}
+    , .fromMode(0o600));
+
+    var store = try SessionStore.init(a, io, home);
+    defer store.deinit();
+
+    var snap = try store.indexSnapshot();
+    defer freeIndexList(a, &snap);
+    try std.testing.expectEqual(@as(usize, 1), snap.items.len);
+    try std.testing.expectEqualStrings("sess-orphan", snap.items[0].id);
+    try std.testing.expectEqualStrings("Recovered Title", snap.items[0].title);
+    try std.testing.expectEqual(@as(u64, 1), snap.items[0].turn_count);
 }

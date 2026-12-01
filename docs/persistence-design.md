@@ -252,7 +252,7 @@ dill 反序列化等价于执行代码。`~/.pylon` 与会话目录 `0700`，快
 ### 7.5 保留与清理
 
 * 内核快照：保留当前路径上最近 20 个 turn 的 `kernel/<turn_id>.*`，以及重做链上 `undo` entry 的快照，总量不超过 2GB，超出时从最旧的删起。更早的 turn 仍可撤销对话和文件，内核不恢复，并在说明里注明。
-* shadow git ref：保留当前路径上最近 50 个 turn 和重做链上的 `undo` 对应的 ref，其余删除，gc 规则见 8.4。
+* shadow git ref：保留当前路径上最近 50 个 turn、重做链上的 `undo` 及其 `target` turn（重做要用它做 diff）对应的 ref，其余删除，gc 规则见 8.4。ref 已删除的 turn 在 `/rewind` 列表里 `has_files = false`，撤销到它时只恢复对话和内核，并在结果里注明文件未恢复。
 * 会话文件里被放弃的分支不删除（只追加）。体积影响见待验证 3。
 
 ---
@@ -280,12 +280,13 @@ dill 反序列化等价于执行代码。`~/.pylon` 与会话目录 `0700`，快
 ```
 git add -A                                   # 进入会话自己的 index
 tree=$(git write-tree)
-commit=$(git commit-tree $tree [-p <上一个 commit>] -m "pylon <session_id> <entry_id>")
+commit=$(git commit-tree $tree -m "pylon <session_id> <entry_id>")
 git update-ref refs/pylon/<session_id>/<entry_id> $commit
 ```
 
 * 触发时机：每个 `turn` entry 写入前、每次撤销保存现场时。
 * tree 与上一个 commit 相同时复用它，不新建。
+* commit 不带父节点：每个快照只靠自己的 ref 可达，删掉 ref 后 gc 才能真正回收（带 `-p` 时最新的 ref 会让整条链永远可达）。
 * workspace 外的 SDK 写入：`tools.zig` 的 `writeFile` / `editReplace` 在 `rp.inside == false` 时追加 `files.uncovered` 事件（7.1），仅用于告知。
 
 ### 8.3 恢复
@@ -304,7 +305,7 @@ git update-ref refs/pylon/<session_id>/<entry_id> $commit
 | 首次快照规模过大 | 首次快照前用 `git ls-files --others --exclude-standard -z` 统计未忽略的文件数与体积；超过阈值（默认 20,000 个文件或 1GB）时对该 workspace 关闭文件快照并提示用户补 `.gitignore` |
 | 单个大文件 | 超过 `MAX_SNAPSHOT_FILE_BYTES = 50MB` 的文件写入 `<shadow>.git/info/exclude`，并在结果里提示 |
 | 嵌套 git 仓库 / submodule | git 只会记录 gitlink，不记录其内容；在文档与提示中说明 |
-| 并发 GC 的安全性 | 只用 `git gc --prune=1.hour.ago`，绝不 `--prune=now`，防止删掉其他会话刚写入、尚未建 ref 的对象；daemon 级互斥，同时只跑一个 gc |
+| ref 清理与 GC | 每个 turn 开始时按 7.5 删除本会话不再保留的 ref；删掉过 ref 时跑 `git gc --auto --prune=1.hour.ago`：松散对象攒够才真正打包、后台运行，不阻塞 turn。绝不 `--prune=now`，防止删掉其他会话刚写入、尚未建 ref 的对象；并发由 git 自己的 `gc.pid` 锁保证同时只跑一个 gc |
 | 用户的 `.gitignore` 忽略了被 agent 修改的文件 | 不跟踪；如实告知是已知限制 |
 
 ---

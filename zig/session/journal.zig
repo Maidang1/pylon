@@ -515,3 +515,88 @@ test "quickId reads the id of an entry line" {
     try std.testing.expectEqual(@as(?u64, 42), quickId("{\"type\":\"item\",\"id\":42,\"parent_id\":41}"));
     try std.testing.expectEqual(@as(?u64, null), quickId("{\"type\":\"session\",\"id\":\"sess-a\"}"));
 }
+
+test "Journal.load folds metadata, sums usage, and truncates torn last line" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_journal_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/sess-1.jsonl", .{tmp_dir});
+    defer a.free(path);
+
+    {
+        var j = try Journal.init(a, io, path);
+        defer j.deinit();
+        try j.appendLine("{\"type\":\"session\",\"id\":\"sess-1\",\"created_at_ms\":1000,\"workspace\":\"/ws\",\"parent_id\":null,\"rlm_depth\":0}");
+        try j.appendLine("{\"type\":\"session_info\",\"id\":1,\"parent_id\":null,\"ts_ms\":1001,\"title\":\"first\",\"title_auto\":true,\"first_prompt\":\"hello\"}");
+        try j.appendLine("{\"type\":\"usage\",\"id\":2,\"parent_id\":1,\"ts_ms\":1002,\"input_tokens\":10,\"output_tokens\":5}");
+        try j.appendLine("{\"type\":\"usage\",\"id\":3,\"parent_id\":2,\"ts_ms\":1003,\"input_tokens\":20,\"output_tokens\":15}");
+
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        const end_pos = try file.length(io);
+        var buf: [64]u8 = undefined;
+        var fw = file.writer(io, &buf);
+        try fw.seekTo(end_pos);
+        try fw.interface.writeAll("{\"type\":\"item\",\"id\":4,"); // torn crash tail without newline
+        try fw.interface.flush();
+    }
+
+    var j2 = try Journal.init(a, io, path);
+    defer j2.deinit();
+    var loaded = try j2.load();
+    defer loaded.header.deinit(a);
+    defer loaded.meta.deinit(a);
+
+    try std.testing.expectEqualStrings("sess-1", loaded.header.id);
+    try std.testing.expectEqualStrings("first", loaded.meta.title.?);
+    try std.testing.expectEqualStrings("hello", loaded.meta.first_prompt.?);
+    try std.testing.expectEqual(@as(u64, 30), loaded.meta.input_tokens);
+    try std.testing.expectEqual(@as(u64, 20), loaded.meta.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 3), j2.leaf());
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"id\":4") == null);
+    try std.testing.expect(std.mem.endsWith(u8, raw, "\n"));
+}
+
+test "Journal tree tracks undo/redo chain and clears redo on new turn" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var j = try Journal.init(a, io, "/tmp/unused.jsonl");
+    defer j.deinit();
+
+    try j.add(.{ .id = 1, .parent = null, .kind = .turn });
+    try j.add(.{ .id = 2, .parent = 1, .kind = .item });
+    try j.add(.{ .id = 3, .parent = 2, .kind = .turn });
+    try j.add(.{ .id = 4, .parent = 3, .kind = .item });
+    try std.testing.expectEqual(@as(u64, 2), j.turnCount());
+    try std.testing.expect(j.redoTarget() == null);
+
+    // Undo turn #3 (parent 2) from leaf 4.
+    try j.add(.{ .id = 5, .parent = 2, .kind = .undo, .target = 3, .from_leaf = 4 });
+    try std.testing.expectEqual(@as(u64, 1), j.turnCount());
+    try std.testing.expectEqual(@as(u64, 5), j.redoTarget().?.id);
+
+    // Undo turn #1 (parent null) from leaf 5.
+    try j.add(.{ .id = 6, .parent = null, .kind = .undo, .target = 1, .from_leaf = 5 });
+    try std.testing.expectEqual(@as(u64, 0), j.turnCount());
+    try std.testing.expectEqual(@as(u64, 6), j.redoTarget().?.id);
+
+    var chain = try j.redoChain(a);
+    defer chain.deinit(a);
+    try std.testing.expect(chain.contains(6));
+    try std.testing.expect(chain.contains(5));
+
+    // Redo undo #6 -> back to 5.
+    try j.add(.{ .id = 7, .parent = 5, .kind = .redo, .target = 6 });
+    try std.testing.expectEqual(@as(u64, 1), j.turnCount());
+    try std.testing.expectEqual(@as(u64, 5), j.redoTarget().?.id);
+
+    // New turn under 7 invalidates redo.
+    try j.add(.{ .id = 8, .parent = 7, .kind = .turn });
+    try std.testing.expectEqual(@as(u64, 2), j.turnCount());
+    try std.testing.expect(j.redoTarget() == null);
+}

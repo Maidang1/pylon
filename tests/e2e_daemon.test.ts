@@ -330,18 +330,27 @@ describe("pylond agent daemon E2E", () => {
     b.close()
   }, T)
 
-  test("kernel crash is reported and the kernel restarts; stray fd writes don't break the protocol", async () => {
+  test("kernel crash is reported and the kernel restarts and revives the last completed turn; stray fd writes don't break the protocol", async () => {
     const c = await freshSession("sess-crash")
     await execOnce(c, "before = 1")
-    const crash = await execOnce(c, "import os\nos._exit(3)")
+    await waitIdle(c)
+    // Wait briefly so the turn-end async snapshot_state finishes writing kernel-state.dill.
+    await Bun.sleep(200)
+
+    const crash = await execOnce(c, "unsaved = 99\nimport os\nos._exit(3)")
     expect(crash.payload.ok).toBe(false)
     expect(String(crash.payload.error)).toContain("kernel")
+    await waitIdle(c)
 
     const restarted = c.waitForEvent((e) => e.type === "ptc.kernel_started" && e.payload.restarted === true, 20_000)
-    const after = await execOnce(c, "import os, subprocess\nos.write(1, b'garbage-not-json\\n')\nsubprocess.run(['echo', 'child-out'])\n'before' in globals()")
-    await restarted
+    const after = await execOnce(c, "import os, subprocess\nos.write(1, b'garbage-not-json\\n')\nsubprocess.run(['echo', 'child-out'])\n(before if 'before' in globals() else None, 'unsaved' in globals())")
+    const startedEv = await restarted
     expect(after.payload.ok).toBe(true)
-    expect(String(after.payload.stdout)).toContain("False")
+    if (startedEv.payload.revived) {
+      expect(String(after.payload.stdout)).toContain("(1, False)")
+    } else {
+      expect(String(after.payload.stdout)).toContain("(None, False)")
+    }
     c.close()
   }, T)
 
@@ -609,6 +618,101 @@ describe("pylond agent daemon E2E", () => {
     expect(endEv.payload.cancelled).toBe(true)
     expect(Date.now() - started).toBeLessThan(3_000)
     expect(requests.length).toBe(before)
+    c.close()
+  }, T)
+
+  test("/undo and /redo restore workspace files, model history, and emit session.snapshot", async () => {
+    const c = await freshSession("sess-undo-redo")
+    const target = join(workspaceDir, "undo_target.txt")
+    const created = join(workspaceDir, "undo_created.txt")
+    writeFileSync(target, "original\n", "utf8")
+
+    const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("turn one")
+    await first
+    await waitIdle(c)
+
+    // Turn 2: modify existing file and create a new file via Python.
+    await execOnce(c, `open(${JSON.stringify(target)}, "w").write("modified\\n")\nopen(${JSON.stringify(created)}, "w").write("new\\n")`)
+    await waitIdle(c)
+    expect(readFileSync(target, "utf8")).toBe("modified\n")
+    expect(existsSync(created)).toBe(true)
+
+    const order: string[] = []
+    const cWatch = newClient((ev) => {
+      if (ev.session_id === "sess-undo-redo" && ["session.attached", "session.snapshot", "session.restore_result"].includes(ev.type)) {
+        order.push(ev.type)
+      }
+    })
+    await cWatch.connect()
+    const watchAttach = cWatch.waitForEvent((e) => e.type === "session.snapshot")
+    cWatch.attachSession("sess-undo-redo")
+    await watchAttach
+    order.length = 0
+
+    const undoDone = cWatch.waitForEvent((e) => e.type === "session.restore_result" && e.payload.op === "undo", 20_000)
+    c.undo()
+    const undoRes = await undoDone
+    await waitIdle(c)
+    expect(undoRes.payload.redo_available).toBe(true)
+    expect(order).toEqual(["session.attached", "session.snapshot", "session.restore_result"])
+    expect(readFileSync(target, "utf8")).toBe("original\n")
+    expect(existsSync(created)).toBe(false)
+
+    // Redo brings the modified & created files back.
+    order.length = 0
+    const redoDone = cWatch.waitForEvent((e) => e.type === "session.restore_result" && e.payload.op === "redo", 20_000)
+    c.redo()
+    const redoRes = await redoDone
+    await waitIdle(c)
+    expect(redoRes.payload.redo_available).toBe(false)
+    expect(order).toEqual(["session.attached", "session.snapshot", "session.restore_result"])
+    expect(readFileSync(target, "utf8")).toBe("modified\n")
+    expect(existsSync(created)).toBe(true)
+
+    cWatch.close()
+    c.close()
+  }, T)
+
+  test("/undo across /compact restores pre-compaction history", async () => {
+    const c = await freshSession("sess-undo-compact")
+    const t1 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("alpha")
+    await t1
+    await waitIdle(c)
+
+    const t2 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("beta")
+    await t2
+    await waitIdle(c)
+
+    const cmp = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
+    c.runCompact()
+    await cmp
+    await waitIdle(c)
+
+    const t3 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("gamma")
+    expect(String((await t3).payload.text)).toContain("history=2")
+    await waitIdle(c)
+
+    // Rewind to before turn 2 (the "beta" turn), which crosses the compaction entry.
+    const turnsP = c.waitForEvent((e) => e.type === "turn.list_result")
+    c.listTurns()
+    const turns = (await turnsP).payload.items as Array<{ id: number; label: string }>
+    const betaTurn = turns.find((t) => t.label === "beta")!
+    expect(betaTurn).toBeDefined()
+
+    const undoDone = c.waitForEvent((e) => e.type === "session.restore_result", 20_000)
+    c.undo(betaTurn.id, false)
+    await undoDone
+    await waitIdle(c)
+
+    // Pre-compaction turn 1 (user + assistant = 2) + undo developer notice (1) + new user prompt (1) = 4.
+    const t4 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("delta")
+    expect(String((await t4).payload.text)).toContain("history=4")
+    await waitIdle(c)
     c.close()
   }, T)
 })
