@@ -301,7 +301,8 @@ fn modelStep(s: *Session) StepResult {
     const a = s.allocator;
     var settings = s.rt.llmSnapshot() catch return .failed;
     defer settings.deinit(a);
-    const instructions = s.rt.harness.buildInstructions(s.depth < tools.MAX_RLM_DEPTH) catch return .failed;
+    const mode = s.policy().getMode();
+    const instructions = s.rt.harness.buildInstructions(s.depth < tools.MAX_RLM_DEPTH, mode, s.rt.sandboxProfile(mode)) catch return .failed;
     defer a.free(instructions);
 
     var outcome = llm.stream(a, s.rt.io, settings.config(), .{
@@ -394,6 +395,21 @@ fn executeCall(s: *Session, call: llm.FunctionCall) ![]u8 {
     defer parsed.deinit();
     const code = if (parsed.value == .object) frames.getStringField(parsed.value.object, "code") else null;
     const code_str = code orelse return a.dupe(u8, "Invalid arguments: missing string field `code`.");
+
+    // Outside the sandbox a cell can do anything, so it is approved first
+    // (by the auto-mode reviewer or the user).
+    const sandboxed = s.rt.sandboxProfile(s.policy().getMode()) != .none;
+    const gate = s.requestApproval(.{ .effect = .cell, .inside = true, .kind = "ptc.exec", .command = code_str, .sandboxed = sandboxed }) catch |err| switch (err) {
+        error.Interrupted => return a.dupe(u8, "Not executed: the user interrupted the turn."),
+        else => return err,
+    };
+    switch (gate) {
+        .allowed => {},
+        .rejected => |msg| {
+            defer a.free(msg);
+            return std.fmt.allocPrint(a, "[error] Not executed.\nerror:\n{s}\n", .{msg});
+        },
+    }
 
     const result_json = try s.kernel.exec(code_str);
     defer a.free(result_json);

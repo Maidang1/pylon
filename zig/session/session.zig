@@ -8,6 +8,7 @@ const Runtime = @import("../runtime.zig").Runtime;
 const PtcBridge = @import("../ptc/bridge.zig").PtcBridge;
 const shell = @import("../ptc/shell.zig");
 const RefineProposal = @import("../harness/harness.zig").RefineProposal;
+const reviewer = @import("../agent/reviewer.zig");
 
 const Allocator = std.mem.Allocator;
 const Policy = policy_mod.Policy;
@@ -46,7 +47,14 @@ pub const ApprovalRequest = struct {
     kind: []const u8,
     path: []const u8 = "",
     diff: []const u8 = "",
+    /// Shell command (`.exec`) or Python code (`.cell`).
     command: []const u8 = "",
+    /// Runs inside the OS sandbox.
+    sandboxed: bool = false,
+    /// The model asked to run this command outside the sandbox.
+    escalate: bool = false,
+    /// The model's reason for an escalation, shown to the user.
+    justification: []const u8 = "",
     /// The host call's own token: a per-call cancel (Python timeout or task
     /// cancellation) withdraws the pending approval, not only a session interrupt.
     token: ?*shell.CancelToken = null,
@@ -556,6 +564,7 @@ pub const Session = struct {
         try o.str("title", title);
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.str("mode", self.policy().getMode().toString());
+        try o.str("sandbox", self.rt.sandbox.toString());
         try o.str("model", settings.model);
         try o.int("skills_count", @intCast(self.rt.harness.skillsCount()));
         try o.boolean("busy", self.isBusy());
@@ -742,6 +751,23 @@ pub const Session = struct {
         return self.history.items;
     }
 
+    /// Copies raw `"role":"user"` history items under `self.mutex`, preserving
+    /// order. Safe to call on a root session from a subagent thread.
+    pub fn copyUserHistory(self: *Session, a: Allocator) !std.ArrayList([]u8) {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |item| a.free(item);
+            out.deinit(a);
+        }
+        for (self.history.items) |item| {
+            if (std.mem.indexOf(u8, item, "\"role\":\"user\"") == null) continue;
+            try out.append(a, try a.dupe(u8, item));
+        }
+        return out;
+    }
+
     pub fn historyBytes(self: *Session) usize {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
@@ -884,9 +910,11 @@ pub const Session = struct {
     /// request is shown to clients attached to the root session).
     pub fn requestApproval(self: *Session, req: ApprovalRequest) !Gate {
         const pol = self.policy();
-        switch (pol.check(req.effect, req.inside, req.command)) {
+        const verdict = pol.check(.{ .effect = req.effect, .inside = req.inside, .command = req.command, .sandboxed = req.sandboxed });
+        switch (verdict) {
             .allow => return .allowed,
-            .deny => return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by permission mode '{s}' ({s} is not allowed)", .{ pol.getMode().toString(), req.kind }) },
+            .deny => return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by permission mode '{s}' ({s}{s} is not allowed)", .{ pol.getMode().toString(), req.kind, if (req.escalate) " outside the sandbox" else "" }) },
+            .review => if (try self.reviewCell(req.command)) |gate| return gate,
             .ask => {},
         }
         if (self.isCancelled() or callCancelled(req.token)) return error.Interrupted;
@@ -910,6 +938,10 @@ pub const Session = struct {
         try o.str("diff", req.diff);
         try o.str("command", req.command);
         try o.boolean("outside_workspace", !req.inside);
+        try o.boolean("escalate", req.escalate);
+        const review_fallback = req.effect == .cell and (verdict == .review or pol.getMode() == .auto);
+        try o.boolean("review_fallback", review_fallback);
+        try o.str("justification", req.justification);
         const request_json = try o.finish();
         errdefer if (!transferred) self.allocator.free(request_json);
         const command = try self.allocator.dupe(u8, req.command);
@@ -929,6 +961,33 @@ pub const Session = struct {
             transferred = true;
         }
         return self.awaitDecision(r, id, request_json, req.token);
+    }
+
+    /// Auto mode: lets the reviewer model decide on an unsandboxed cell.
+    /// Returns null when the reviewer is unavailable, so the user decides.
+    fn reviewCell(self: *Session, code: []const u8) !?Gate {
+        const pol = self.policy();
+        var result = try reviewer.review(self, code);
+        defer result.deinit(self.allocator);
+        switch (result) {
+            .allow => {
+                pol.recordCellDecision(true);
+                return .allowed;
+            },
+            .block => |reason| {
+                pol.recordCellDecision(false);
+                const ui = try std.fmt.allocPrint(self.allocator, "Auto mode blocked a Python cell: {s}", .{reason});
+                defer self.allocator.free(ui);
+                self.root().emitMessage("system.notice", "text", ui, true);
+                return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by the auto-mode safety reviewer: {s}. Take a safer approach, or ask the user if this step is really needed.", .{reason}) };
+            },
+            .unavailable => |why| {
+                const ui = try std.fmt.allocPrint(self.allocator, "Auto-mode reviewer unavailable ({s}); asking you instead.", .{why});
+                defer self.allocator.free(ui);
+                self.root().emitMessage("system.notice", "text", ui, true);
+                return null;
+            },
+        }
     }
 
     fn callCancelled(token: ?*shell.CancelToken) bool {
@@ -992,6 +1051,7 @@ pub const Session = struct {
             a.decision = decision;
             if (feedback) |fb| a.feedback = self.allocator.dupe(u8, fb) catch null;
             if (decision == .always) r.policy_storage.remember(a.effect, a.inside, a.command);
+            if (a.effect == .cell) r.policy_storage.recordCellDecision(decision != .reject);
             r.cond.broadcast(self.rt.io);
             self.emitResolved(r, call_id, switch (decision) {
                 .allow => "allow",

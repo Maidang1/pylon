@@ -1,6 +1,7 @@
 const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;
 const DaemonServer = @import("daemon/server.zig").DaemonServer;
+const sandbox = @import("sandbox/sandbox.zig");
 
 comptime {
     _ = @import("protocol/frames.zig");
@@ -8,6 +9,7 @@ comptime {
     _ = @import("llm/sse.zig");
     _ = @import("llm/responses.zig");
     _ = @import("policy/policy.zig");
+    _ = @import("sandbox/sandbox.zig");
     _ = @import("session/store.zig");
     _ = @import("session/journal.zig");
     _ = @import("session/shadow_git.zig");
@@ -16,6 +18,7 @@ comptime {
     _ = @import("ptc/shell.zig");
     _ = @import("ptc/tools.zig");
     _ = @import("agent/loop.zig");
+    _ = @import("agent/reviewer.zig");
 }
 
 var signal_target: std.atomic.Value(?*DaemonServer) = .init(null);
@@ -115,6 +118,10 @@ pub fn main(init: std.process.Init) !void {
         .api_key = init.environ_map.get("OPENAI_API_KEY") orelse "",
         .model = init.environ_map.get("OPENAI_MODEL") orelse "gpt-5.2-codex",
     });
+    // PYLON_SANDBOX=off runs as if no sandbox were installed.
+    const sandbox_off = if (init.environ_map.get("PYLON_SANDBOX")) |v| std.mem.eql(u8, v, "off") else false;
+    rt.sandbox = if (sandbox_off) .unavailable else sandbox.detect(alloc, io);
+    std.log.info("sandbox: {s}", .{rt.sandbox.toString()});
 
     const srv = try DaemonServer.init(alloc, rt, socket_path.?);
     signal_target.store(srv, .release);

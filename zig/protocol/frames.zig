@@ -2,23 +2,23 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const PermissionMode = enum {
-    ask,
-    auto_edit,
+    /// Read-only: the kernel runs in a read-only sandbox, SDK writes are blocked.
     plan,
+    /// Sandboxed kernel; SDK edits and sandbox escalations ask the user.
+    ask,
+    /// Like `ask`, but SDK edits inside the workspace are applied without asking.
+    auto_edit,
+    /// No sandbox; a model reviewer approves each Python cell before it runs.
+    auto,
+    /// No sandbox, no approvals.
+    full_access,
 
     pub fn toString(self: PermissionMode) []const u8 {
-        return switch (self) {
-            .ask => "ask",
-            .auto_edit => "auto_edit",
-            .plan => "plan",
-        };
+        return @tagName(self);
     }
 
     pub fn fromString(s: []const u8) ?PermissionMode {
-        if (std.mem.eql(u8, s, "ask")) return .ask;
-        if (std.mem.eql(u8, s, "auto_edit")) return .auto_edit;
-        if (std.mem.eql(u8, s, "plan")) return .plan;
-        return null;
+        return std.meta.stringToEnum(PermissionMode, s);
     }
 };
 

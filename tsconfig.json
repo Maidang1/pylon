@@ -26,5 +26,7 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
-  }
+  },
+  // The GitHub Pages site under site/ is a separate React-DOM package with its own tsconfig.
+  "exclude": ["node_modules", "site"]
 }

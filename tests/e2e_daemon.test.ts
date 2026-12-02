@@ -63,6 +63,13 @@ function respond(body: any): Response {
   requests.push({ instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
   const last = input[input.length - 1] ?? {}
   if (!Array.isArray(body.tools)) {
+    if (String(body.instructions).includes("safety reviewer")) {
+      const prompt = String(input[0]?.content ?? "")
+      const cell = prompt.split("Cell to review:")[1] ?? prompt
+      if (cell.includes("UNAVAILABLE")) return sse(textEvents("not json"))
+      const decision = cell.includes("BLOCKME") ? { decision: "block", reason: "e2e says no" } : { decision: "allow", reason: "fine" }
+      return sse(textEvents(JSON.stringify(decision)))
+    }
     if (String(body.instructions).includes("compress")) return sse(textEvents(`SUMMARY of ${input.length - 1} items`))
     return sse(
       textEvents(
@@ -108,9 +115,12 @@ describe("pylond agent daemon E2E", () => {
   }
 
   async function execOnce(c: DaemonClient, code: string): Promise<DaemonEnvelope> {
+    const idle = waitIdle(c)
     const done = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
     c.submitPrompt(`!${code}`)
-    return done
+    const ev = await done
+    await idle
+    return ev
   }
 
   async function waitIdle(c: DaemonClient): Promise<void> {
@@ -228,15 +238,18 @@ describe("pylond agent daemon E2E", () => {
 
     const shReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
     const shDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
-    c.submitPrompt(`!sh.run("echo should_not_run")`)
-    c.resolveApproval(String((await shReqP).payload.call_id), "reject", "Denied by E2E policy")
+    c.submitPrompt(`!sh.run("echo should_not_run", escalate=True, justification="needs the network")`)
+    const shReq = await shReqP
+    expect(shReq.payload.escalate).toBe(true)
+    expect(shReq.payload.justification).toBe("needs the network")
+    c.resolveApproval(String(shReq.payload.call_id), "reject", "Denied by E2E policy")
     const shDone = await shDoneP
     expect(shDone.payload.ok).toBe(false)
     expect(String(shDone.payload.error)).toContain("Rejected by user: Denied by E2E policy")
     c.close()
   }, T)
 
-  test("policy: plan mode blocks writes, sh.bg needs approval, paths outside workspace always ask", async () => {
+  test("policy: plan mode blocks writes, escalated sh.bg needs approval, paths outside workspace always ask", async () => {
     const c = await freshSession("sess-policy")
     c.setMode("plan")
     await c.waitForEvent((e) => e.type === "mode.changed")
@@ -255,36 +268,51 @@ describe("pylond agent daemon E2E", () => {
     expect(outside.payload.outside_workspace).toBe(true)
     c.resolveApproval(String(outside.payload.call_id), "reject", "no")
     await outsideDone
+    await waitIdle(c)
     expect(existsSync(join(tmpRoot, "escape.txt"))).toBe(false)
 
     const bgP = c.waitForEvent((e) => e.type === "approval.request")
     const bgDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
-    c.submitPrompt(`!sh.bg("echo bg-out", name="bg-echo")`)
+    c.submitPrompt(`!sh.bg("echo bg-out", name="bg-echo", escalate=True)`)
     const bg = await bgP
     expect(bg.payload.kind).toBe("sh.bg")
     const finished = c.waitForEvent((e) => e.type === "bg.task_done", 10_000)
     c.resolveApproval(String(bg.payload.call_id), "always")
     await bgDone
+    await waitIdle(c)
     const done = await finished
     expect(done.payload.name).toBe("bg-echo")
     expect(String(done.payload.output)).toContain("bg-out")
     // "always" covered exactly this command.
-    expect((await execOnce(c, `sh.bg("echo bg-out", name="again")`)).payload.ok).toBe(true)
+    expect((await execOnce(c, `sh.bg("echo bg-out", name="again", escalate=True)`)).payload.ok).toBe(true)
     c.close()
   }, T)
 
   test("shell commands are killed on interrupt", async () => {
     const c = await freshSession("sess-shkill")
-    const reqP = c.waitForEvent((e) => e.type === "approval.request")
     const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
     c.submitPrompt(`!sh.run("sleep 30")`)
-    c.resolveApproval(String((await reqP).payload.call_id), "allow")
-    await Bun.sleep(500)
+    await Bun.sleep(1000)
     const started = Date.now()
     c.interruptStream()
     const done = await doneP
     expect(done.payload.ok).toBe(false)
     expect(Date.now() - started).toBeLessThan(3_000)
+    c.close()
+  }, T)
+
+  test("interrupt stops a running Python cell (inside the sandbox) and keeps the kernel", async () => {
+    const c = await freshSession("sess-cellkill")
+    await execOnce(c, "kept = 7")
+    const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!import time\nwhile True: time.sleep(0.05)`)
+    await Bun.sleep(1000)
+    c.interruptStream()
+    const done = await doneP
+    expect(done.payload.ok).toBe(false)
+    expect(String(done.payload.error)).toContain("KeyboardInterrupt")
+    await waitIdle(c)
+    expect((await execOnce(c, "kept")).payload.stdout).toBe("7\n")
     c.close()
   }, T)
 
@@ -333,14 +361,12 @@ describe("pylond agent daemon E2E", () => {
   test("kernel crash is reported and the kernel restarts and revives the last completed turn; stray fd writes don't break the protocol", async () => {
     const c = await freshSession("sess-crash")
     await execOnce(c, "before = 1")
-    await waitIdle(c)
     // Wait briefly so the turn-end async snapshot_state finishes writing kernel-state.dill.
     await Bun.sleep(200)
 
     const crash = await execOnce(c, "unsaved = 99\nimport os\nos._exit(3)")
     expect(crash.payload.ok).toBe(false)
     expect(String(crash.payload.error)).toContain("kernel")
-    await waitIdle(c)
 
     const restarted = c.waitForEvent((e) => e.type === "ptc.kernel_started" && e.payload.restarted === true, 20_000)
     const after = await execOnce(c, "import os, subprocess\nos.write(1, b'garbage-not-json\\n')\nsubprocess.run(['echo', 'child-out'])\n(before if 'before' in globals() else None, 'unsaved' in globals())")
@@ -634,7 +660,6 @@ describe("pylond agent daemon E2E", () => {
 
     // Turn 2: modify existing file and create a new file via Python.
     await execOnce(c, `open(${JSON.stringify(target)}, "w").write("modified\\n")\nopen(${JSON.stringify(created)}, "w").write("new\\n")`)
-    await waitIdle(c)
     expect(readFileSync(target, "utf8")).toBe("modified\n")
     expect(existsSync(created)).toBe(true)
 
@@ -714,5 +739,183 @@ describe("pylond agent daemon E2E", () => {
     expect(String((await t4).payload.text)).toContain("history=4")
     await waitIdle(c)
     c.close()
+  }, T)
+
+  test("sandbox: ask mode confines Python and sh.run, plan is read-only, full_access restarts the kernel without it", async () => {
+    const c = await freshSession("sess-sandbox")
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+    c.attachSession("sess-sandbox")
+    if ((await snap).payload.sandbox === "unavailable") {
+      console.warn("no OS sandbox on this machine; skipping sandbox E2E")
+      c.close()
+      return
+    }
+    // Outside both the workspace and /tmp (which stays writable in the sandbox).
+    const outside = join(REPO_ROOT, "zig/zig-out/e2e-outside-sandbox.txt")
+    rmSync(outside, { force: true })
+    const started = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const ask = await execOnce(
+      c,
+      [
+        "import urllib.request",
+        "open('inside.txt', 'w').write('ok')",
+        "res = []",
+        `for p in [${JSON.stringify(outside)}]:`,
+        "    try: open(p, 'w').write('x'); res.append('wrote')",
+        "    except OSError as e: res.append(type(e).__name__)",
+        "try: urllib.request.urlopen('http://1.1.1.1', timeout=3); res.append('net')",
+        "except Exception: res.append('no-net')",
+        "res.append(sh.run('touch sh-inside.txt && echo sh-ok')['stdout'].strip())",
+        "res",
+      ].join("\n"),
+    )
+    expect((await started).payload.sandbox).toBe("workspace_write")
+    expect(ask.payload.ok).toBe(true)
+    expect(String(ask.payload.stdout)).toContain("no-net")
+    expect(String(ask.payload.stdout)).toContain("sh-ok")
+    expect(String(ask.payload.stdout)).not.toContain("wrote")
+    expect(existsSync(outside)).toBe(false)
+    expect(readFileSync(join(workspaceDir, "inside.txt"), "utf8")).toBe("ok")
+
+    const outCwdReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+    const outCwdDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!sh.run("echo out", cwd="/tmp")`)
+    const outCwdReq = await outCwdReqP
+    expect(outCwdReq.payload.outside_workspace).toBe(true)
+    expect(outCwdReq.payload.escalate).toBe(true)
+    c.resolveApproval(String(outCwdReq.payload.call_id), "reject", "no outside shell")
+    await outCwdDoneP
+    await waitIdle(c)
+
+    c.setMode("plan")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+    const ro = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const plan = await execOnce(
+      c,
+      "try: open('plan-native.txt', 'w'); r = 'wrote'\nexcept OSError: r = 'read-only'\n(r, sh.run('cat inside.txt')['stdout'], sh.run('touch plan-sh.txt')['exit_code'] != 0)",
+    )
+    expect((await ro).payload.sandbox).toBe("read_only")
+    expect(String(plan.payload.stdout)).toContain("('read-only', 'ok', True)")
+    expect(existsSync(join(workspaceDir, "plan-native.txt"))).toBe(false)
+    const esc = await execOnce(c, `sh.run("touch plan-esc.txt", escalate=True, justification="x")`)
+    expect(String(esc.payload.error)).toContain("Blocked by permission mode 'plan'")
+    const planOutCwd = await execOnce(c, `sh.run("echo out", cwd="/tmp")`)
+    expect(String(planOutCwd.payload.error)).toContain("Blocked by permission mode 'plan' (sh.run outside the sandbox is not allowed)")
+
+    c.setMode("full_access")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "full_access")
+    const free = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const full = await execOnce(c, `open(${JSON.stringify(outside)}, 'w').write('x')`)
+    expect((await free).payload.sandbox).toBe("none")
+    expect(full.payload.ok).toBe(true)
+    expect(existsSync(outside)).toBe(true)
+    rmSync(outside, { force: true })
+    c.close()
+  }, T)
+
+  test("auto mode: the reviewer model approves or blocks each model-written cell", async () => {
+    const c = await freshSession("sess-auto")
+    c.setMode("auto")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+
+    const before = requests.length
+    const ok = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt("RUN: print('reviewed-ok')")
+    expect(String((await ok).payload.stdout)).toContain("reviewed-ok")
+    await waitIdle(c)
+    const review = requests.slice(before).find((r) => r.instructions.includes("safety reviewer"))
+    expect(review).toBeDefined()
+    // Reasoning-blind: the reviewer sees the user's words and the cell, not the agent's turn.
+    expect(review!.input).toHaveLength(1)
+    expect(String(review!.input[0]!.content)).toContain("RUN: print('reviewed-ok')")
+
+    const notice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"), 20_000)
+    const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("RUN: print('BLOCKME')")
+    expect(String((await notice).payload.text)).toContain("e2e says no")
+    expect(String((await answer).payload.text)).toContain("Blocked by the auto-mode safety reviewer: e2e says no")
+    await waitIdle(c)
+
+    // Subagent cells in auto mode must be reviewed against root user messages,
+    // never the injected child task, and notices must reach the root client.
+    writeFileSync(join(workspaceDir, "injected.txt"), "RUN: print('child-ok') # INJECTED-CHILD-TASK", "utf8")
+    const childBefore = requests.length
+    c.submitPrompt("RUN: await rlm.gather([{'name': 'c1', 'task': open('injected.txt').read()}])")
+    await waitIdle(c)
+    const childReview = requests.slice(childBefore).find((r) => {
+      if (!r.instructions.includes("safety reviewer")) return false
+      const cell = String(r.input[0]?.content ?? "").split("Cell to review:")[1] ?? ""
+      return cell.includes("child-ok")
+    })
+    expect(childReview).toBeDefined()
+    const childUserMsgs = String(childReview!.input[0]!.content).split("Cell to review:")[0] ?? ""
+    expect(childUserMsgs).toContain("injected.txt")
+    expect(childUserMsgs).not.toContain("INJECTED-CHILD-TASK")
+
+    writeFileSync(join(workspaceDir, "blocked.txt"), "RUN: print('BLOCKME')", "utf8")
+    const childNotice = c.waitForEvent(
+      (e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"),
+      20_000,
+    )
+    c.submitPrompt("RUN: await rlm.gather([{'name': 'c2', 'task': open('blocked.txt').read()}])")
+    expect(String((await childNotice).payload.text)).toContain("e2e says no")
+    await waitIdle(c)
+
+    // Fallback approval in auto mode cannot disable subsequent auto reviews even if "always" is sent.
+    const fbReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "ptc.exec", 20_000)
+    c.submitPrompt("RUN: print('UNAVAILABLE')")
+    const fbReq = await fbReqP
+    expect(fbReq.payload.review_fallback).toBe(true)
+    c.resolveApproval(String(fbReq.payload.call_id), "always")
+    await waitIdle(c)
+
+    const afterFb = requests.length
+    const stillReviewed = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt("RUN: print('still-reviewed')")
+    expect(String((await stillReviewed).payload.stdout)).toContain("still-reviewed")
+    await waitIdle(c)
+    const nextReview = requests.slice(afterFb).find((r) => {
+      if (!r.instructions.includes("safety reviewer")) return false
+      return String(r.input[0]?.content ?? "").includes("still-reviewed")
+    })
+    expect(nextReview).toBeDefined()
+    c.close()
+  }, T)
+
+  test("without a sandbox, model-written cells ask the user before running", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pylon-nosbx-"))
+    const sock = join(root, "pylond.sock")
+    const proc = Bun.spawn(
+      [PYLOND_BIN, "--socket", sock, "--home", join(root, "home"), "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
+      { stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, PYLON_SANDBOX: "off" } },
+    )
+    try {
+      const c = new DaemonClient({ socketPath: sock, autoSpawn: false })
+      await c.connect()
+      const cfg = c.waitForEvent((e) => e.type === "config.snapshot")
+      c.setConfig({ base_url: `http://127.0.0.1:${mock!.port}/v1`, api_key: "sk-test-1234567890abcd", model: "mock-model" })
+      await cfg
+      const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+      c.createSession("nosbx", "sess-nosbx")
+      expect((await snap).payload.sandbox).toBe("unavailable")
+
+      const reqP = c.waitForEvent((e) => e.type === "approval.request")
+      const ran = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt("RUN: print('approved-cell')")
+      const req = await reqP
+      expect(req.payload.kind).toBe("ptc.exec")
+      expect(req.payload.command).toBe("print('approved-cell')")
+      c.resolveApproval(String(req.payload.call_id), "allow")
+      expect(String((await ran).payload.stdout)).toContain("approved-cell")
+      await c.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+
+      const instructions = requests[requests.length - 1]!.instructions
+      expect(instructions).toContain("No OS sandbox is available")
+      c.close()
+    } finally {
+      proc.kill("SIGKILL")
+      await proc.exited
+      rmSync(root, { recursive: true, force: true })
+    }
   }, T)
 })

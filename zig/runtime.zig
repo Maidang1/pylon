@@ -8,6 +8,7 @@ const SessionManager = @import("session/manager.zig").SessionManager;
 const ShadowGit = @import("session/shadow_git.zig").ShadowGit;
 const HarnessManager = @import("harness/harness.zig").HarnessManager;
 const RlmScheduler = @import("rlm/scheduler.zig").RlmScheduler;
+const sandbox = @import("sandbox/sandbox.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -51,6 +52,8 @@ pub const Runtime = struct {
     sessions: SessionManager,
     harness: HarnessManager,
     scheduler: RlmScheduler,
+    /// Detected once at startup (see `main`).
+    sandbox: sandbox.Backend = .unavailable,
 
     stopping: std.atomic.Value(bool) = .init(false),
 
@@ -105,6 +108,12 @@ pub const Runtime = struct {
         self.shadow.deinit();
         self.store.deinit();
         self.llm_settings.deinit(self.allocator);
+    }
+
+    /// The sandbox `mode` actually gets: `.none` when no backend is available.
+    pub fn sandboxProfile(self: *Runtime, mode: frames.PermissionMode) sandbox.Profile {
+        if (self.sandbox == .unavailable) return .none;
+        return sandbox.Profile.forMode(mode);
     }
 
     pub fn isStopping(self: *Runtime) bool {

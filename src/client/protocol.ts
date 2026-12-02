@@ -1,4 +1,19 @@
-export type PermissionMode = "ask" | "auto_edit" | "plan"
+export type PermissionMode = "plan" | "ask" | "auto_edit" | "auto" | "full_access"
+/** OS sandbox the daemon found at startup (session.snapshot `sandbox`). */
+export type SandboxBackend = "bwrap" | "seatbelt" | "unavailable"
+
+/** Shift+Tab order. */
+export const PERMISSION_MODE_CYCLE: PermissionMode[] = ["ask", "auto_edit", "plan", "auto", "full_access"]
+
+export function nextPermissionMode(mode: PermissionMode): PermissionMode {
+  const idx = PERMISSION_MODE_CYCLE.indexOf(mode)
+  return PERMISSION_MODE_CYCLE[(idx + 1) % PERMISSION_MODE_CYCLE.length]!
+}
+
+/** Modes whose Python kernel and shell commands run inside the OS sandbox. */
+export function modeUsesSandbox(mode: PermissionMode): boolean {
+  return mode === "plan" || mode === "ask" || mode === "auto_edit"
+}
 export type ApprovalDecision = "allow" | "always" | "reject"
 
 export interface PyVarInfo {
@@ -78,11 +93,17 @@ export interface ConfigSnapshot {
 export interface PendingApproval {
   call_id: string
   session_id: string
-  kind: "edit.replace" | "edit.create" | "fs.write" | "sh.run" | "sh.bg" | "fs.read" | string
+  /** `ptc.exec`: a model-written Python cell that would run outside the sandbox (`command` holds the code). */
+  kind: "edit.replace" | "edit.create" | "fs.write" | "sh.run" | "sh.bg" | "fs.read" | "ptc.exec" | string
   path: string
   diff: string
   command: string
   outside_workspace: boolean
+  /** The model asked to run this shell command outside the sandbox. */
+  escalate: boolean
+  /** Auto-mode reviewer could not decide or hit consecutive block limit; asking the user once. */
+  review_fallback?: boolean
+  justification: string
 }
 
 export interface DaemonEnvelope<T = Record<string, any>> {

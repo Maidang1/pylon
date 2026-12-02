@@ -226,8 +226,9 @@ pub const RlmScheduler = struct {
     // ------------------------------------------------------- shell commands
 
     /// Starts a background shell command (already approved by the caller)
-    /// writing combined output to a log file. Returns the status JSON.
-    pub fn spawnShell(self: *RlmScheduler, owner: *Session, cmd: []const u8, cwd: []const u8, name_opt: ?[]const u8) ![]u8 {
+    /// writing combined output to a log file. `argv` runs `cmd` (possibly
+    /// inside the sandbox). Returns the status JSON.
+    pub fn spawnShell(self: *RlmScheduler, owner: *Session, cmd: []const u8, argv: []const []const u8, cwd: []const u8, name_opt: ?[]const u8) ![]u8 {
         const a = self.rt.allocator;
         const t = try self.newTask(owner, .shell, "bg", name_opt, cmd, true);
         errdefer t.deinit(a);
@@ -239,7 +240,7 @@ pub const RlmScheduler = struct {
         var log_file = try std.Io.Dir.cwd().createFile(self.rt.io, log_path, .{ .truncate = true });
         defer log_file.close(self.rt.io);
         var child = try std.process.spawn(self.rt.io, .{
-            .argv = &.{ "/bin/sh", "-c", cmd },
+            .argv = argv,
             .cwd = .{ .path = cwd },
             .stdin = .ignore,
             .stdout = .{ .file = log_file },

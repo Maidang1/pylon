@@ -3,6 +3,7 @@ const frames = @import("../protocol/frames.zig");
 const Session = @import("../session/session.zig").Session;
 const tools = @import("tools.zig");
 const shell = @import("shell.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -47,7 +48,12 @@ pub const PtcBridge = struct {
     /// Guards everything below.
     state_mutex: std.Io.Mutex = .init,
     state_cond: std.Io.Condition = .init,
+    /// Process group of the kernel (the sandbox wrapper when sandboxed).
     pid: std.posix.pid_t = 0,
+    /// The Python process itself, as reported by its `ready` frame.
+    kernel_pid: std.posix.pid_t = 0,
+    /// Sandbox the running kernel was started with.
+    profile: sandbox.Profile = .none,
     alive: bool = false,
     ready: bool = false,
     readers_running: u8 = 0,
@@ -108,8 +114,21 @@ pub const PtcBridge = struct {
         self.reapLocked();
 
         const rt = self.session.rt;
+        const profile = rt.sandboxProfile(self.session.policy().getMode());
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const inner: []const []const u8 = &.{ "python3", "-u", rt.paths.python_script };
+        const argv = if (profile == .none) inner else blk: {
+            // Snapshots are written by the kernel itself.
+            try std.Io.Dir.cwd().createDirPath(self.io, self.session.artifact_dir);
+            break :blk try sandbox.wrap(arena.allocator(), self.io, rt.sandbox, .{
+                .profile = profile,
+                .workspace = rt.paths.workspace,
+                .extra_writable = self.session.artifact_dir,
+            }, inner);
+        };
         const child = try std.process.spawn(self.io, .{
-            .argv = &.{ "python3", "-u", rt.paths.python_script },
+            .argv = argv,
             .cwd = .{ .path = rt.paths.workspace },
             .stdin = .pipe,
             .stdout = .pipe,
@@ -125,6 +144,8 @@ pub const PtcBridge = struct {
             self.alive = true;
             self.ready = false;
             self.pid = pid;
+            self.kernel_pid = 0;
+            self.profile = profile;
             self.readers_running = 2;
             self.stderr_tail.clearRetainingCapacity();
             self.starts += 1;
@@ -171,6 +192,7 @@ pub const PtcBridge = struct {
         try o.int("pid", pid);
         try o.boolean("restarted", starts > 1);
         try o.boolean("revived", revived != null);
+        try o.str("sandbox", profile.toString());
         if (revived) |line| try self.reportRevive(&o, line);
         const json = try o.finish();
         defer self.allocator.free(json);
@@ -403,7 +425,7 @@ pub const PtcBridge = struct {
         var exec_id: ?[]u8 = null;
         defer if (exec_id) |e| self.allocator.free(e);
         self.state_mutex.lockUncancelable(self.io);
-        const pid = self.pid;
+        const pid = if (self.kernel_pid > 0) self.kernel_pid else self.pid;
         const running = self.alive and self.current_exec != null;
         if (running) exec_id = self.allocator.dupe(u8, self.current_exec.?) catch null;
         for (self.inflight.items) |c| c.token.cancel();
@@ -638,7 +660,31 @@ pub const PtcBridge = struct {
         return n;
     }
 
+    /// Restarts a running kernel whose sandbox no longer matches the
+    /// permission mode. Its variables come back from the snapshot taken on stop.
+    fn applyProfile(self: *PtcBridge) void {
+        const s = self.session;
+        const mode = s.policy().getMode();
+        const want = s.rt.sandboxProfile(mode);
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            if (!self.alive or self.profile == want) return;
+        }
+        self.stop();
+        const how = switch (want) {
+            .none => "without a sandbox",
+            .read_only => "in a read-only sandbox (the workspace cannot be written)",
+            .workspace_write => "in a sandbox (workspace writable except .git, no network)",
+        };
+        const lost = if (self.isSnapshotDisabled()) " Its variables are lost because dill is not installed." else "";
+        const msg = std.fmt.allocPrint(self.allocator, "[pylon] Permission mode is now '{s}', so the Python kernel was restarted {s}.{s}", .{ mode.toString(), how, lost }) catch return;
+        defer self.allocator.free(msg);
+        s.queueNotice(msg);
+    }
+
     fn execInner(self: *PtcBridge, id: []const u8, code: []const u8) ![]u8 {
+        self.applyProfile();
         try self.ensureStarted();
         {
             self.state_mutex.lockUncancelable(self.io);
@@ -849,6 +895,7 @@ pub const PtcBridge = struct {
         if (std.mem.eql(u8, msg_type, "ready")) {
             self.state_mutex.lockUncancelable(self.io);
             self.ready = true;
+            if (frames.getIntField(obj, "pid")) |p| self.kernel_pid = @intCast(p);
             self.state_cond.broadcast(self.io);
             self.state_mutex.unlock(self.io);
         } else if (std.mem.eql(u8, msg_type, "stream")) {

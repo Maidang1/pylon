@@ -1,0 +1,185 @@
+import { ModeExplorer, RoundTrips } from "../components/Demos"
+import { Reveal, stagger } from "../components/Motion"
+import { Terminal } from "../components/Terminal"
+
+const FEATURES: { tag: string; title: string; body: string; detail: string }[] = [
+  {
+    tag: "python_repl",
+    title: "常驻 Python 内核",
+    body: "每个会话一个 Python 3.12 async REPL，变量在多次调用之间保留。模型把中间结果放在变量里，不必反复读文件、反复塞进上下文。",
+    detail: "每轮结束后用 dill 按变量快照；内核崩溃或 daemon 重启后自动恢复，恢复不了的变量会如实告诉模型。",
+  },
+  {
+    tag: "Shift+Tab",
+    title: "五档权限模式",
+    body: "plan、ask、auto_edit、auto、full_access 五档，从只读调研到完全放开。所有有副作用的 host 调用都经过同一个权限门。",
+    detail: "auto 模式下由一个独立的审查模型逐个批准 Python cell，它只看用户自己的消息和待执行代码。",
+  },
+  {
+    tag: "bwrap · Seatbelt",
+    title: "系统级沙箱",
+    body: "Linux 用 bubblewrap，macOS 用 sandbox-exec。默认断网，只有工作区和 /tmp 可写，工作区里的 .git 保持只读。",
+    detail: "沙箱不可用时不会静默降级：每个 cell 都要你批准，状态栏显示红色“无沙箱”。",
+  },
+  {
+    tag: "edit.replace",
+    title: "Diff 审批",
+    body: "通过 SDK 写文件时，审批弹窗展示真实的 unified diff。可以允许、本会话总是允许，或者拒绝并写下原因交给模型。",
+    detail: "审批期间文件被改过就拒绝写入；写入走临时文件 + rename，保留原权限。",
+  },
+  {
+    tag: "/undo /redo /rewind",
+    title: "撤销与重做",
+    body: "撤销一轮时，对话、Python 变量和工作区文件一起回到这一轮开始之前。后悔了可以重做，也可以直接回到任意一轮。",
+    detail: "文件快照存在独立的 shadow git 仓库里，永远不碰你自己的 .git。",
+  },
+  {
+    tag: "rlm.gather",
+    title: "子 Agent 与后台任务",
+    body: "在 Python 里 await rlm.gather([...]) 并行派出子 Agent，每个都跑完整的 agent loop。sh.bg 启动后台命令，Ctrl+B 查看进度。",
+    detail: "最多 4 个子 Agent 并行，深度上限 2；/rlm 打开子 Agent 树。",
+  },
+  {
+    tag: "pylond",
+    title: "守护进程常驻",
+    body: "会话、内核和正在运行的任务都托管在 Zig 写的 pylond 里。关掉终端不影响它们，重新打开 TUI 会从断开处接上。",
+    detail: "/sessions 按标题、首条 prompt、工作区找回旧会话；/detach 主动断开。",
+  },
+  {
+    tag: "/refine",
+    title: "Continual Harness",
+    body: "AGENTS.md、用户 Memory 和项目 Skills 索引注入每次请求。/refine 让模型根据这次会话提出 Skill 或 Memory 修改，你按提案批准后才落盘。",
+    detail: "Skills 放在 <workspace>/.pylon/skills/<name>/SKILL.md，Memory 在 ~/.pylon/memory.md。",
+  },
+  {
+    tag: "/compact",
+    title: "上下文压缩",
+    body: "对话历史由 daemon 自己维护，可以真正压缩。超过 400KB 时自动压缩，也可以随时 /compact。压缩只动对话，Python 变量原样保留。",
+    detail: "压缩是往会话文件里追加一条 entry，撤销跨过它时能拿回压缩前的完整上下文。",
+  },
+]
+
+const COMMANDS: [string, string][] = [
+  ["/config", "设置 Base URL、API Key 和模型"],
+  ["/vars", "查看 Python 命名空间里的变量"],
+  ["/undo · /redo", "撤销上一轮 / 重做"],
+  ["/rewind", "选一轮，回到它开始之前"],
+  ["/compact", "压缩之前的对话，保留变量"],
+  ["/refine", "生成 Skills / Memory 修改提案"],
+  ["/sessions", "列出、切换或新建会话"],
+  ["/tasks · /rlm", "后台任务面板 / 子 Agent 树"],
+  ["/clear", "开一个新会话，旧的留在 /sessions"],
+  ["/detach", "断开 TUI，pylond 和内核继续运行"],
+]
+
+const KEYS: [string, string][] = [
+  ["Shift+Tab", "切换权限模式"],
+  ["Esc", "中断当前 turn（同时打断内核和 shell）"],
+  ["Ctrl+O", "切换 Python 步骤视图：列表 / 代码 / 摘要"],
+  ["Ctrl+T", "展开或折叠思考过程"],
+  ["Ctrl+B", "后台任务与子 Agent 面板"],
+  ["Shift+Enter", "输入框换行"],
+  ["!", "进入 Shell 模式，直接跑你自己的命令"],
+  ["!<python>", "跳过模型，直接在内核里执行 Python"],
+]
+
+export function Features() {
+  return (
+    <>
+      <section className="hero">
+        <div className="hero-copy">
+          <p className="hero-kicker" style={stagger(0)}>
+            本地运行 · PTC-first · 原型
+          </p>
+          <h1 style={stagger(1)}>
+            一个工具，
+            <br />
+            <span className="nowrap">一个常驻 Python 内核。</span>
+          </h1>
+          <p className="hero-lede" style={stagger(2)}>
+            pylon 只给模型一个工具：<code>python_repl</code>。读文件、搜代码、改代码、跑命令、派子 Agent，都是在同一个会话内核里写
+            Python。变量跨调用保留；撤销时，对话、变量和文件一起回退。
+          </p>
+          <p className="links" style={stagger(3)}>
+            <a href="#start">快速开始</a>
+            <a href="#tech">技术实现</a>
+          </p>
+        </div>
+        <div className="hero-term" style={stagger(4)}>
+          <Terminal />
+        </div>
+      </section>
+
+      <Reveal className="section">
+        <h2>工具调用写成代码</h2>
+        <p>
+          多工具 agent 每读一个文件、每跑一次搜索都是一次模型往返，所有中间结果都要原样塞回上下文。pylon 在一个 cell
+          里完成循环、过滤和汇总，中间结果留在变量里，只有 print 出来的东西回到模型。
+        </p>
+        <RoundTrips />
+      </Reveal>
+
+      <Reveal className="section">
+        <h2>你在 pylon 里能做什么</h2>
+        <div className="feature-grid">
+          {FEATURES.map((f) => (
+            <article key={f.title} className="feature-card">
+              <span className="feature-tag">{f.tag}</span>
+              <h3>{f.title}</h3>
+              <p>{f.body}</p>
+              <p className="feature-detail">{f.detail}</p>
+            </article>
+          ))}
+        </div>
+      </Reveal>
+
+      <Reveal className="section">
+        <h2>五档权限模式</h2>
+        <p>
+          沙箱管能碰到什么，审批管越界时谁来点头。模式按根会话生效，子 Agent 共享根会话的权限和审批队列。点一下看看每一档意味着什么：
+        </p>
+        <ModeExplorer />
+      </Reveal>
+
+      <Reveal className="section two-col">
+        <div>
+          <h2>命令</h2>
+          <dl className="kv">
+            {COMMANDS.map(([k, v]) => (
+              <div key={k}>
+                <dt className="mono">{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+        <div>
+          <h2>快捷键</h2>
+          <dl className="kv">
+            {KEYS.map(([k, v]) => (
+              <div key={k}>
+                <dt>
+                  <kbd>{k}</kbd>
+                </dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      </Reveal>
+
+      <section className="section" id="start">
+        <h2>在本地跑起来</h2>
+        <p>
+          需要 Bun 1.3.14+、Zig 0.16、Python 3.12。建议安装 <code>dill</code>（变量快照）、<code>git</code>（文件撤销），以及 Linux 上的{" "}
+          <code>bubblewrap</code>（沙箱）。
+        </p>
+        <pre className="code">
+          <code>{`bun install          # 安装依赖
+bun run build:zig    # 构建 pylond
+bun dev              # 启动 TUI，然后用 /config 填好模型`}</code>
+        </pre>
+      </section>
+    </>
+  )
+}

@@ -20,15 +20,18 @@ import type {
   RefineProposal,
   RlmNode,
   RestoreResult,
+  SandboxBackend,
   SessionInfo,
   TurnInfo,
   TimelineEntry,
 } from "./client/protocol"
+import { nextPermissionMode } from "./client/protocol"
 import { BackgroundTasksPanel } from "./components/BackgroundTasksPanel"
 import { ConfigModal } from "./components/ConfigModal"
 import {
   DiffApprovalModal,
   getApprovalOptionCount,
+  isReadApproval,
   isShellApproval,
 } from "./components/DiffApprovalModal"
 import { HelpOverlay } from "./components/HelpOverlay"
@@ -74,6 +77,7 @@ export function App() {
   const [connState, setConnState] = useState<ConnectionState>("connecting")
   const [sessionId, setSessionId] = useState("sess-default")
   const [mode, setMode] = useState<PermissionMode>("ask")
+  const [sandbox, setSandbox] = useState<SandboxBackend | null>(null)
   const [modelName, setModelName] = useState<string>(MODELS[0])
   const [skillsCount, setSkillsCount] = useState(0)
   const [ctxPercent, setCtxPercent] = useState(0)
@@ -158,6 +162,7 @@ export function App() {
       case "session.snapshot": {
         if (typeof p.session_id === "string") setSessionId(p.session_id)
         if (typeof p.mode === "string") setMode(p.mode as PermissionMode)
+        if (typeof p.sandbox === "string") setSandbox(p.sandbox as SandboxBackend)
         if (typeof p.model === "string") setModelName(p.model)
         if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
         if (typeof p.busy === "boolean") setStreaming(p.busy)
@@ -412,6 +417,9 @@ export function App() {
           diff: String(p.diff ?? ""),
           command: String(p.command ?? ""),
           outside_workspace: Boolean(p.outside_workspace),
+          escalate: Boolean(p.escalate),
+          review_fallback: Boolean(p.review_fallback),
+          justification: String(p.justification ?? ""),
         }
         setApprovals((prev) => (prev.some((a) => a.call_id === item.call_id) ? prev : [...prev, item]))
         break
@@ -801,8 +809,7 @@ export function App() {
 
     // 3. Shift+Tab permission mode cycle
     if (key.shift && key.name === "tab") {
-      const next: PermissionMode =
-        mode === "ask" ? "auto_edit" : mode === "auto_edit" ? "plan" : "ask"
+      const next = nextPermissionMode(mode)
       setMode(next)
       clientRef.current?.setMode(next)
       return
@@ -842,7 +849,7 @@ export function App() {
     if (activeApproval) {
       const optCount = getApprovalOptionCount(activeApproval)
       const isShell = isShellApproval(activeApproval.kind)
-      const isRead = !isShell && activeApproval.diff.length === 0
+      const isRead = isReadApproval(activeApproval)
 
       const runChoice = (idx: number) => {
         if (idx === 0) {
@@ -880,7 +887,7 @@ export function App() {
         return
       }
 
-      if (!isShell && !isRead && key.name === "v") {
+      if (activeApproval.diff.length > 0 && key.name === "v") {
         setDiffView((v) => (v === "unified" ? "split" : "unified"))
         return
       }
@@ -1195,6 +1202,7 @@ export function App() {
         bgRunningCount={bgRunningCount}
         skillsCount={skillsCount}
         mode={mode}
+        sandbox={sandbox}
         ctxPercent={ctxPercent}
         width={width}
         shellMode={shellMode}

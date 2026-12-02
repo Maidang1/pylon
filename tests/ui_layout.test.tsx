@@ -4,9 +4,10 @@ import { useKeyboard, usePaste, useRenderer } from "@opentui/react"
 import { testRender } from "@opentui/react/test-utils"
 import { describe, expect, test } from "bun:test"
 import { act, useMemo, useState } from "react"
-import type { TimelineEntry } from "../src/client/protocol"
+import type { PendingApproval, TimelineEntry } from "../src/client/protocol"
+import { nextPermissionMode, PERMISSION_MODE_CYCLE } from "../src/client/protocol"
 import { ConfigModal } from "../src/components/ConfigModal"
-import { DiffApprovalModal } from "../src/components/DiffApprovalModal"
+import { DiffApprovalModal, getApprovalOptionCount } from "../src/components/DiffApprovalModal"
 import { HelpOverlay } from "../src/components/HelpOverlay"
 import { PromptBox } from "../src/components/PromptBox"
 import { StatusBar } from "../src/components/StatusBar"
@@ -560,6 +561,56 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     } finally {
       setupActive.renderer.destroy()
     }
+
+    const setupNoSandbox = await testRender(
+      <StatusBar
+        modelName="m"
+        projectName="zig-agent"
+        connState="connected"
+        varsCount={0}
+        bgRunningCount={0}
+        skillsCount={0}
+        mode="plan"
+        sandbox="unavailable"
+        ctxPercent={0}
+        width={110}
+      />,
+      { width: 110, height: 3 },
+    )
+    try {
+      await setupNoSandbox.renderOnce()
+      const frame = setupNoSandbox.captureCharFrame()
+      expect(frame).toContain("● Plan")
+      expect(frame).toContain("无沙箱")
+    } finally {
+      setupNoSandbox.renderer.destroy()
+    }
+
+    const setupFull = await testRender(
+      <StatusBar
+        modelName="m"
+        projectName="zig-agent"
+        connState="connected"
+        varsCount={0}
+        bgRunningCount={0}
+        skillsCount={0}
+        mode="full_access"
+        sandbox="unavailable"
+        ctxPercent={0}
+        width={110}
+      />,
+      { width: 110, height: 3 },
+    )
+    try {
+      await setupFull.renderOnce()
+      const frame = setupFull.captureCharFrame()
+      expect(frame).toContain("● Full Access")
+      // Full access never has a sandbox, so there is nothing to warn about.
+      expect(frame).not.toContain("无沙箱")
+    } finally {
+      setupFull.renderer.destroy()
+    }
+    expect(PERMISSION_MODE_CYCLE.map((m) => nextPermissionMode(m))).toEqual(["auto_edit", "plan", "auto", "full_access", "ask"])
   })
 
   test("7. DiffApprovalModal renders Claude Code-style numbered options, split diff, shell prompt, and inline reject reason", async () => {
@@ -571,6 +622,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       diff: "@@ -115,2 +115,2 @@\n-    raise TimeoutError()\n+    raise HostCallCancelled()",
       command: "",
       outside_workspace: false,
+      escalate: false,
+      justification: "",
     }
 
     function EditHarness({
@@ -643,6 +696,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
               diff: "",
               command: "bun run test:zig",
               outside_workspace: false,
+              escalate: false,
+              justification: "",
             },
           ]}
           diffView="unified"
@@ -666,6 +721,85 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(frame).toContain("始终允许此精确命令")
     } finally {
       setupShell.renderer.destroy()
+    }
+
+    function QueueHarness({ item }: { item: PendingApproval }) {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <DiffApprovalModal
+          queue={[item]}
+          diffView="unified"
+          selectedChoice={0}
+          rejectMode={false}
+          rejectReason=""
+          syntaxStyle={syntaxStyle}
+        />
+      )
+    }
+
+    const escalation: PendingApproval = {
+      call_id: "c3",
+      session_id: "s1",
+      kind: "sh.run",
+      path: ".",
+      diff: "",
+      command: "git commit -am wip",
+      outside_workspace: false,
+      escalate: true,
+      justification: "the sandbox keeps .git read-only",
+    }
+    const setupEscalate = await testRender(<QueueHarness item={escalation} />, { width: 100, height: 18 })
+    try {
+      await setupEscalate.renderOnce()
+      const frame = setupEscalate.captureCharFrame()
+      expect(frame).toContain("Bash command · 沙箱外")
+      expect(frame).toContain("理由: the sandbox keeps .git read-only")
+      expect(frame).toContain("允许在沙箱外运行一次")
+    } finally {
+      setupEscalate.renderer.destroy()
+    }
+
+    const cell: PendingApproval = {
+      call_id: "c4",
+      session_id: "s1",
+      kind: "ptc.exec",
+      path: "",
+      diff: "",
+      command: "import shutil\nshutil.rmtree('build')",
+      outside_workspace: false,
+      escalate: false,
+      justification: "",
+    }
+    expect(getApprovalOptionCount(cell)).toBe(3)
+    const setupCell = await testRender(<QueueHarness item={cell} />, { width: 100, height: 18 })
+    try {
+      await setupCell.renderOnce()
+      const frame = setupCell.captureCharFrame()
+      expect(frame).toContain("Python cell")
+      expect(frame).toContain("shutil.rmtree('build')")
+      expect(frame).toContain("没有沙箱保护")
+      expect(frame).toContain("本会话不再询问 Python 单元")
+    } finally {
+      setupCell.renderer.destroy()
+    }
+
+    const autoCell: PendingApproval = {
+      ...cell,
+      call_id: "c5",
+      review_fallback: true,
+    }
+    expect(getApprovalOptionCount(autoCell)).toBe(2)
+    const setupAutoCell = await testRender(<QueueHarness item={autoCell} />, { width: 100, height: 18 })
+    try {
+      await setupAutoCell.renderOnce()
+      const frame = setupAutoCell.captureCharFrame()
+      expect(frame).toContain("Python cell · 自动审查降级")
+      expect(frame).toContain("自动审查未放行")
+      expect(frame).toContain("允许本次并恢复自动审查")
+      expect(frame).not.toContain("本会话不再询问 Python 单元")
+    } finally {
+      setupAutoCell.renderer.destroy()
     }
   })
 

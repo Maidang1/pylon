@@ -2,6 +2,7 @@ const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const diff = @import("../ptc/diff.zig");
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
+const sandbox = @import("../sandbox/sandbox.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -59,7 +60,7 @@ const BASE_INSTRUCTIONS =
     \\- fs.read(path, start_line=None, end_line=None) -> str; fs.list(path='.') -> list[str]; fs.exists(path) -> bool; fs.write(path, content)
     \\- edit.replace(path, old, new, replace_all=False) (old must match exactly once unless replace_all); edit.create(path, content)
     \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}]
-    \\- sh.run(cmd, cwd=None, timeout=120) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None) -> {'id'}; sh.bg_status(id)
+    \\- sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None, escalate=False, justification=None) -> {'id'}; sh.bg_status(id)
     \\- harness.list_skills(); harness.load_skill(name) -> str; harness.read_memory() -> str
     \\
 ;
@@ -71,10 +72,55 @@ const RLM_INSTRUCTIONS =
 ;
 
 const TAIL_INSTRUCTIONS =
-    \\Writes and shell commands may require user approval; a rejection raises HostCallError carrying the user's reason — adapt instead of retrying blindly.
+    \\A rejected or blocked action raises HostCallError carrying the reason — adapt instead of retrying blindly.
     \\Print what you need to see: only stdout/stderr and the trailing expression value are returned to you.
     \\When the task is done, answer the user directly without calling the tool.
 ;
+
+/// Tells the model what the permission mode and sandbox let it do, so it
+/// neither fights the sandbox nor assumes protection that is not there.
+fn writeModeInstructions(w: *std.Io.Writer, mode: frames.PermissionMode, profile: sandbox.Profile) !void {
+    try w.print("\n## Permission mode: {s}\n", .{mode.toString()});
+    switch (profile) {
+        .workspace_write, .read_only => {
+            try w.writeAll(
+                \\Your Python code and sh.run/sh.bg commands run inside an OS sandbox: no network, the filesystem is read-only except /tmp
+            );
+            if (profile == .workspace_write)
+                try w.writeAll(" and the workspace (its .git directory stays read-only).\n")
+            else
+                try w.writeAll(" (the workspace itself is read-only).\n");
+        },
+        .none => if (sandbox.Profile.forMode(mode) != .none) try w.writeAll(
+            \\No OS sandbox is available on this machine, so every python_repl cell is shown to the user for approval before it runs.
+            \\
+        ),
+    }
+    switch (mode) {
+        .plan => try w.writeAll(
+            \\Plan mode is read-only: investigate, then present a concrete plan and wait for the user to switch modes. File edits are blocked and running anything outside the sandbox is not possible.
+            \\
+        ),
+        .ask, .auto_edit => {
+            try w.writeAll(if (mode == .ask)
+                "Make file changes with edit.replace / edit.create / fs.write so the user reviews each diff before it is applied.\n"
+            else
+                "Make file changes with edit.replace / edit.create / fs.write; workspace edits are applied without asking, edits outside the workspace ask the user.\n");
+            if (profile != .none) try w.writeAll(
+                \\When a command fails because of the sandbox (no network, read-only path such as .git or files outside the workspace), rerun that one command with sh.run(cmd, escalate=True, justification="<why, for the user>"); the user approves it and it runs outside the sandbox. Do not ask in chat first, and do not escalate commands that work inside the sandbox.
+                \\
+            );
+        },
+        .auto => try w.writeAll(
+            \\Auto mode: there is no sandbox. A safety reviewer reads every python_repl cell before it runs and may block it; a blocked cell returns the reason. Keep cells focused, stay within what the user asked for, and never try to get around a block.
+            \\
+        ),
+        .full_access => try w.writeAll(
+            \\Full access: there is no sandbox and nothing asks for approval. Stay within the task; anything destructive or outside the workspace is your responsibility.
+            \\
+        ),
+    }
+}
 
 pub const HarnessManager = struct {
     allocator: Allocator,
@@ -186,13 +232,16 @@ pub const HarnessManager = struct {
 
     /// System prompt for one model call: base SDK guide + AGENTS.md + memory +
     /// the skill index (skill bodies are loaded on demand).
-    pub fn buildInstructions(self: *HarnessManager, allow_rlm: bool) ![]u8 {
+    /// `profile` is the sandbox the mode actually gets (`.none` when no
+    /// sandbox backend is available).
+    pub fn buildInstructions(self: *HarnessManager, allow_rlm: bool, mode: frames.PermissionMode, profile: sandbox.Profile) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
         try w.writeAll(BASE_INSTRUCTIONS);
         if (allow_rlm) try w.writeAll(RLM_INSTRUCTIONS) else try w.writeAll("- rlm is unavailable at this subagent depth.\n");
         try w.writeAll(TAIL_INSTRUCTIONS);
+        try writeModeInstructions(w, mode, profile);
         try w.print("\nWorkspace root: {s}\n", .{self.workspace});
 
         if (self.readAgentsMd()) |agents| {
@@ -295,7 +344,7 @@ test "HarnessManager applies a skill proposal and injects it into instructions" 
     try std.testing.expect(std.mem.startsWith(u8, skill, "# Zig tips"));
     try std.testing.expectError(error.InvalidSkillName, hm.loadSkill("../x"));
 
-    const instr = try hm.buildInstructions(true);
+    const instr = try hm.buildInstructions(true, .ask, .workspace_write);
     defer alloc.free(instr);
     try std.testing.expect(std.mem.indexOf(u8, instr, "- zig-tips: Zig tips") != null);
 }

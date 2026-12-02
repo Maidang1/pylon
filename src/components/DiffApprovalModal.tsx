@@ -16,10 +16,21 @@ export function isShellApproval(kind: string): boolean {
   return kind === "sh.run" || kind === "sh.bg"
 }
 
+/** A Python cell that would run outside the sandbox. */
+export function isCellApproval(kind: string): boolean {
+  return kind === "ptc.exec"
+}
+
+export function isReadApproval(item: PendingApproval): boolean {
+  return !isShellApproval(item.kind) && !isCellApproval(item.kind) && item.diff.length === 0
+}
+
+export function isAutoFallbackApproval(item: PendingApproval): boolean {
+  return isCellApproval(item.kind) && Boolean(item.review_fallback)
+}
+
 export function getApprovalOptionCount(item: PendingApproval): number {
-  const isShell = isShellApproval(item.kind)
-  const isRead = !isShell && item.diff.length === 0
-  return isRead ? 2 : 3
+  return isReadApproval(item) || isAutoFallbackApproval(item) ? 2 : 3
 }
 
 export function DiffApprovalModal({
@@ -34,33 +45,67 @@ export function DiffApprovalModal({
   if (!current) return null
 
   const isShell = isShellApproval(current.kind)
-  const isRead = !isShell && current.diff.length === 0
+  const isCell = isCellApproval(current.kind)
+  const isAutoFallback = isAutoFallbackApproval(current)
+  const isRead = isReadApproval(current)
 
-  const options = isShell
-    ? [
-        "允许运行一次",
-        "始终允许此精确命令",
-        "拒绝，并告诉 pylon 怎么改",
-      ]
-    : isRead
+  const options = isCell
+    ? isAutoFallback
       ? [
-          "允许本次读取",
+          "允许本次并恢复自动审查",
           "拒绝，并告诉 pylon 怎么改",
         ]
       : [
-          "允许本次修改",
-          "本会话自动允许编辑工作区文件 (Shift+Tab)",
+          "运行此 Python 单元",
+          "本会话不再询问 Python 单元",
           "拒绝，并告诉 pylon 怎么改",
         ]
+    : isShell
+      ? [
+          current.escalate ? "允许在沙箱外运行一次" : "允许运行一次",
+          "始终允许此精确命令",
+          "拒绝，并告诉 pylon 怎么改",
+        ]
+      : isRead
+        ? [
+            "允许本次读取",
+            "拒绝，并告诉 pylon 怎么改",
+          ]
+        : [
+            "允许本次修改",
+            "本会话自动允许编辑工作区文件 (Shift+Tab)",
+            "拒绝，并告诉 pylon 怎么改",
+          ]
 
   const rejectIndex = options.length - 1
   const activeIdx = rejectMode ? rejectIndex : Math.min(selectedChoice, options.length - 1)
 
-  const question = isShell
-    ? "是否允许运行此命令？"
-    : isRead
-      ? `是否允许读取 ${current.path}？`
-      : `是否允许对 ${current.path} 应用此修改？`
+  const question = isCell
+    ? isAutoFallback
+      ? "自动审查未放行，是否运行此 Python 单元？"
+      : "没有沙箱保护，是否运行此 Python 单元？"
+    : isShell
+      ? current.escalate
+        ? "是否允许此命令在沙箱外运行？"
+        : "是否允许运行此命令？"
+      : isRead
+        ? `是否允许读取 ${current.path}？`
+        : `是否允许对 ${current.path} 应用此修改？`
+
+  const title = isCell
+    ? isAutoFallback
+      ? "Python cell · 自动审查降级"
+      : "Python cell"
+    : isShell
+      ? current.escalate
+        ? "Bash command · 沙箱外"
+        : "Bash command"
+      : isRead
+        ? "Read file"
+        : "Edit file"
+  const titleColor = isCell ? TUI_COLORS.purple : isShell ? (current.escalate ? TUI_COLORS.red : TUI_COLORS.cyan) : TUI_COLORS.amber
+  const cellLines = isCell ? current.command.split("\n") : []
+  const cellPreview = cellLines.length > 12 ? [...cellLines.slice(0, 12), `… (${cellLines.length - 12} more lines)`] : cellLines
 
   return (
     <box
@@ -77,10 +122,10 @@ export function DiffApprovalModal({
       {/* Header row */}
       <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
         <box flexDirection="row" gap={1} minWidth={0} flexShrink={1}>
-          <text fg={isShell ? TUI_COLORS.cyan : TUI_COLORS.amber} flexShrink={0}>
-            {isShell ? "Bash command" : isRead ? "Read file" : "Edit file"}
+          <text fg={titleColor} flexShrink={0}>
+            {title}
           </text>
-          {!isShell ? (
+          {!isShell && !isCell ? (
             <text fg={TUI_COLORS.fg} wrapMode="none">
               {current.path}
             </text>
@@ -94,7 +139,7 @@ export function DiffApprovalModal({
         <text fg={TUI_COLORS.dim} flexShrink={0}>
           {isShell
             ? `cwd: ${current.path || "."}`
-            : isRead
+            : isRead || isCell
               ? ""
               : `v ${diffView === "unified" ? "切换分栏" : "切换单栏"}`}
         </text>
@@ -109,8 +154,15 @@ export function DiffApprovalModal({
         flexDirection="column"
         flexShrink={0}
       >
-        {isShell ? (
-          <text fg={TUI_COLORS.cyan} wrapMode="word">{`$ ${current.command}`}</text>
+        {isCell ? (
+          <text fg={TUI_COLORS.fg} wrapMode="word">{cellPreview.join("\n")}</text>
+        ) : isShell ? (
+          <box flexDirection="column" flexShrink={0}>
+            <text fg={TUI_COLORS.cyan} wrapMode="word">{`$ ${current.command}`}</text>
+            {current.justification ? (
+              <text fg={TUI_COLORS.muted} wrapMode="word">{`理由: ${current.justification}`}</text>
+            ) : null}
+          </box>
         ) : isRead ? (
           <text fg={TUI_COLORS.amber} wrapMode="word">{`Read ${current.path}`}</text>
         ) : (
@@ -179,7 +231,7 @@ export function DiffApprovalModal({
         <text fg={TUI_COLORS.dim}>
           {rejectMode
             ? "Enter 发送理由 · Esc 返回选项"
-            : `↑/↓ 选择 · Enter 确认 · 1-${options.length} 快捷选择 · Esc 拒绝${!isShell && !isRead ? " · v 分栏" : ""}`}
+            : `↑/↓ 选择 · Enter 确认 · 1-${options.length} 快捷选择 · Esc 拒绝${current.diff.length > 0 ? " · v 分栏" : ""}`}
         </text>
       </box>
     </box>

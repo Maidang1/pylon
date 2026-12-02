@@ -3,6 +3,7 @@ const frames = @import("../protocol/frames.zig");
 const policy = @import("../policy/policy.zig");
 const diff = @import("diff.zig");
 const shell = @import("shell.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const Session = @import("../session/session.zig").Session;
 
@@ -387,16 +388,67 @@ fn resolveCwd(c: Ctx) !policy.ResolvedPath {
     return c.resolve(c.str("cwd") orelse ".");
 }
 
+/// A shell command after the policy gate: the argv to spawn (inside the
+/// sandbox unless escalated) and its resolved cwd.
+const ShellPlan = struct {
+    arena: std.heap.ArenaAllocator,
+    argv: []const []const u8,
+    cwd: policy.ResolvedPath,
+
+    fn deinit(self: *ShellPlan, a: Allocator) void {
+        self.cwd.deinit(a);
+        self.arena.deinit();
+    }
+};
+
+/// Gates `cmd` and builds its argv. In sandboxed modes commands run inside
+/// the kernel's sandbox without asking; `escalate=True` asks to run outside it.
+/// Returns an owned rejection message in `rejected`.
+fn planShell(c: Ctx, kind: []const u8, cmd: []const u8, rejected: *?[]u8) !?ShellPlan {
+    var cwd = try resolveCwd(c);
+    errdefer cwd.deinit(c.a);
+    const escalate = c.flag("escalate") orelse false;
+    const rt = c.s.rt;
+    // Read the mode once so the gate and the argv agree.
+    const mode_profile = rt.sandboxProfile(c.s.policy().getMode());
+    const profile = if (escalate) .none else mode_profile;
+    // The sandbox's writable root is the session workspace, never the
+    // model's cwd; a cwd outside it still asks and runs outside the sandbox.
+    const sandboxed = profile != .none and cwd.inside;
+    if (try c.gate(.{
+        .effect = .exec,
+        .inside = cwd.inside,
+        .kind = kind,
+        .path = c.displayPath(cwd.full),
+        .command = cmd,
+        .sandboxed = sandboxed,
+        .escalate = escalate or (mode_profile != .none and !cwd.inside),
+        .justification = c.str("justification") orelse "",
+    })) |msg| {
+        cwd.deinit(c.a);
+        rejected.* = msg;
+        return null;
+    }
+    var arena: std.heap.ArenaAllocator = .init(c.a);
+    errdefer arena.deinit();
+    const inner: []const []const u8 = &.{ "/bin/sh", "-c", cmd };
+    const argv = if (sandboxed)
+        try sandbox.wrap(arena.allocator(), c.io, rt.sandbox, .{ .profile = profile, .workspace = c.workspace() }, inner)
+    else
+        try arena.allocator().dupe([]const u8, inner);
+    return .{ .arena = arena, .argv = argv, .cwd = cwd };
+}
+
 fn shRun(c: Ctx) !Outcome {
     const cmd = try c.need("cmd");
-    var cwd = try resolveCwd(c);
-    defer cwd.deinit(c.a);
-    if (try c.gate(.{ .effect = .exec, .inside = cwd.inside, .kind = "sh.run", .path = c.displayPath(cwd.full), .command = cmd })) |msg| return .{ .err = msg };
+    var rejected: ?[]u8 = null;
+    var plan = (try planShell(c, "sh.run", cmd, &rejected)) orelse return .{ .err = rejected.? };
+    defer plan.deinit(c.a);
 
     const timeout_s: u64 = @intCast(std.math.clamp(c.int("timeout") orelse 120, 1, 1800));
     var res = try shell.run(c.a, c.io, .{
-        .argv = &.{ "/bin/sh", "-c", cmd },
-        .cwd = cwd.full,
+        .argv = plan.argv,
+        .cwd = plan.cwd.full,
         .timeout_ms = timeout_s * 1000,
         .token = c.token,
     });
@@ -415,10 +467,10 @@ fn shRun(c: Ctx) !Outcome {
 
 fn shBg(c: Ctx) !Outcome {
     const cmd = try c.need("cmd");
-    var cwd = try resolveCwd(c);
-    defer cwd.deinit(c.a);
-    if (try c.gate(.{ .effect = .exec, .inside = cwd.inside, .kind = "sh.bg", .path = c.displayPath(cwd.full), .command = cmd })) |msg| return .{ .err = msg };
-    return .{ .ok = try c.s.rt.scheduler.spawnShell(c.s, cmd, cwd.full, c.str("name")) };
+    var rejected: ?[]u8 = null;
+    var plan = (try planShell(c, "sh.bg", cmd, &rejected)) orelse return .{ .err = rejected.? };
+    defer plan.deinit(c.a);
+    return .{ .ok = try c.s.rt.scheduler.spawnShell(c.s, cmd, plan.argv, plan.cwd.full, c.str("name")) };
 }
 
 // ------------------------------------------------------------------ rlm
