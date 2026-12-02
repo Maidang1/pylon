@@ -21,9 +21,10 @@ const KEEP_FILE_TURNS = 50;
 
 /// Records the state before a user turn: shadow git commit, a hard link of
 /// the latest kernel snapshot, and a `turn` entry. Root sessions only.
-pub fn beginTurn(s: *Session, op: []const u8, text: []const u8) void {
-    if (s.parent != null) return;
+pub fn beginTurn(s: *Session, op: []const u8, text: []const u8) ?u64 {
+    if (s.parent != null) return null;
     const a = s.allocator;
+    s.executed_code = false;
     s.kernel.waitSnapshot();
     s.recordFirstPrompt(text);
 
@@ -32,17 +33,20 @@ pub fn beginTurn(s: *Session, op: []const u8, text: []const u8) void {
     const label = journal_mod.utf8Prefix(first_line, 80);
 
     const id = s.reserveId();
-    const sha = s.rt.shadow.snapshot(s.id, id, &s.git_last) catch |err| blk: {
+    const sha = s.workspace.shadow.snapshot(s.id, id, &s.git_last) catch |err| blk: {
         std.log.warn("file snapshot failed for {s}: {s}", .{ s.id, @errorName(err) });
         break :blk null;
     };
     if (sha == null) {
-        if (s.rt.shadow.takeDisabledNotice()) |why| s.emitMessage("system.notice", "text", why, false);
+        if (s.workspace.shadow.takeDisabledNotice()) |why| s.emitMessage("system.notice", "text", why, false);
     }
     const has_kernel = linkKernelState(s, id);
 
     var node: journal_mod.Node = .{ .id = id, .kind = .turn, .sha = sha, .flag = has_kernel };
-    var o = frames.JsonObject.init(a) catch return node.deinit(a);
+    var o = frames.JsonObject.init(a) catch {
+        node.deinit(a);
+        return null;
+    };
     defer o.deinit();
     const extra = blk: {
         o.str("op", op) catch break :blk null;
@@ -50,19 +54,38 @@ pub fn beginTurn(s: *Session, op: []const u8, text: []const u8) void {
         o.optStr("files", sha) catch break :blk null;
         o.boolean("kernel", has_kernel) catch break :blk null;
         break :blk o.finish() catch null;
-    } orelse return node.deinit(a);
+    } orelse {
+        node.deinit(a);
+        return null;
+    };
     defer a.free(extra);
     node.label = a.dupe(u8, label) catch null;
-    _ = s.appendEntry(node, extra, .leaf) catch |err|
-        std.log.warn("turn entry failed for {s}: {s}", .{ s.id, @errorName(err) });
+    _ = s.appendEntry(node, extra, .leaf) catch |err| {
+        s.emitError("Turn checkpoint failed: {s}", .{@errorName(err)});
+        return null;
+    };
     pruneSnapshots(s);
+    return if (sha != null) id else null;
+}
+
+pub fn endTurn(s: *Session, turn: ?u64) void {
+    const id = turn orelse return;
+    recordEnd(s, id) catch |err| s.emitError("File checkpoint at turn end failed: {s}", .{@errorName(err)});
+}
+
+fn recordEnd(s: *Session, id: u64) !void {
+    const a = s.allocator;
+    const before = s.git_last.commit orelse return;
+    const captured = if (s.executed_code) try s.workspace.shadow.captureTree(s.id) else null;
+    defer if (captured) |after| a.free(after);
+    a.free(try s.workspace.shadow.saveTransition(s.id, id, before, captured orelse before));
 }
 
 /// `{"leaf":…,"redo_available":…,"items":[…]}`: turns on the current path,
 /// newest first (for `/rewind`).
 pub fn turnsJson(s: *Session) ![]u8 {
     const a = s.allocator;
-    var refs = s.rt.shadow.refIds(s.id) catch journal_mod.IdSet.empty;
+    var refs = s.workspace.shadow.refIds(s.id, true) catch journal_mod.IdSet.empty;
     defer refs.deinit(a);
     s.file_mutex.lockUncancelable(s.rt.io);
     defer s.file_mutex.unlock(s.rt.io);
@@ -110,20 +133,16 @@ pub fn redoThread(s: *Session) void {
 const TurnInfo = struct {
     id: u64,
     parent: ?u64,
-    files: ?[]u8,
     has_kernel: bool,
     label: []u8,
 
     fn deinit(self: *TurnInfo, a: Allocator) void {
-        if (self.files) |f| a.free(f);
         a.free(self.label);
     }
 };
 
 fn turnInfo(a: Allocator, n: *const journal_mod.Node) !TurnInfo {
-    const files: ?[]u8 = if (n.sha) |f| try a.dupe(u8, f) else null;
-    errdefer if (files) |f| a.free(f);
-    return .{ .id = n.id, .parent = n.parent, .files = files, .has_kernel = n.flag, .label = try a.dupe(u8, n.label orelse "") };
+    return .{ .id = n.id, .parent = n.parent, .has_kernel = n.flag, .label = try a.dupe(u8, n.label orelse "") };
 }
 
 fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
@@ -140,27 +159,40 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
     };
     if (!found) return s.emitMessage("system.notice", "text", "Nothing to undo.", false);
     defer target.deinit(a);
-    if (target.files) |f| {
-        // Turns past the retention window lost their ref; gc may already have
-        // removed the commit, so do not try to restore from it.
-        var refs = s.rt.shadow.refIds(s.id) catch journal_mod.IdSet.empty;
-        defer refs.deinit(a);
-        if (!refs.contains(target.id)) {
-            a.free(f);
-            target.files = null;
-        }
-    }
-
     // 1. Save the current state so the undo can be redone.
     s.kernel.waitSnapshot();
     if (s.kernel.isDirty()) s.kernel.snapshotNow() catch |err|
         std.log.warn("kernel snapshot before undo failed for {s}: {s}", .{ s.id, @errorName(err) });
     const u = s.reserveId();
-    const files_from = s.rt.shadow.snapshot(s.id, u, &s.git_last) catch |err| blk: {
+    const files_from = s.workspace.shadow.snapshot(s.id, u, &s.git_last) catch |err| blk: {
         std.log.warn("file snapshot before undo failed for {s}: {s}", .{ s.id, @errorName(err) });
         break :blk null;
     };
     defer if (files_from) |f| a.free(f);
+    var files_to: ?[]u8 = null;
+    defer if (files_to) |f| a.free(f);
+    if (restore_files and files_from != null) {
+        const turns = blk: {
+            s.file_mutex.lockUncancelable(s.rt.io);
+            defer s.file_mutex.unlock(s.rt.io);
+            break :blk try s.journal.pathTurns(a);
+        };
+        defer a.free(turns);
+        var current = try a.dupe(u8, files_from.?);
+        defer a.free(current);
+        for (turns) |id| {
+            const tree = s.workspace.shadow.reverseTurn(s.id, id, current) catch |err| switch (err) {
+                error.WorkspaceEditConflict => return s.emitError("Undo stopped: a file changed after the agent turn. Keep your edit and use /rewind with file restore off, or resolve the change first.", .{}),
+                else => return err,
+            } orelse break;
+            a.free(current);
+            current = tree;
+            if (id == target.id) {
+                files_to = try s.workspace.shadow.saveTransition(s.id, u, files_from.?, current);
+                break;
+            }
+        }
+    }
     _ = linkKernelState(s, u);
 
     // 2. Intent, then the entry that commits the undo.
@@ -170,9 +202,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
         "The Python kernel restarts on the next run with the variables it had when that turn started."
     else
         "No Python kernel snapshot was available for that turn, so the Python kernel starts empty on the next run.";
-    const notice = try std.fmt.allocPrint(a,
-        "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s} External side effects (network requests, writes outside the workspace) were not undone.",
-        .{ target.id, target.label, if (!restore_files) "were left as they are" else if (target.files != null and files_from != null) "were restored to that point" else "could not be restored", kernel_note });
+    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s} External side effects (network requests, writes outside the workspace) were not undone.", .{ target.id, target.label, if (!restore_files) "were left as they are" else if (files_to != null) "were reverted for the selected turns, preserving later edits" else "could not be restored", kernel_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -180,7 +210,8 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
         try o.int("target", @intCast(target.id));
         if (from_leaf) |l| try o.int("from_leaf", @intCast(l)) else try o.raw("from_leaf", "null");
         try o.optStr("files_from", files_from);
-        try o.boolean("restore_files", restore_files);
+        try o.optStr("files_to", files_to);
+        try o.boolean("restore_files", restore_files and files_to != null);
         try o.str("notice", notice);
         const extra = try o.finish();
         defer a.free(extra);
@@ -191,12 +222,13 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
             .target = target.id,
             .from_leaf = from_leaf,
             .sha = sha_dup,
-            .flag = restore_files,
+            .files_to = if (files_to) |f| try a.dupe(u8, f) else null,
+            .flag = restore_files and files_to != null,
         }, extra, .{ .at = target.parent });
     }
 
     // 3. Make files and the kernel match the new leaf.
-    var res = apply(s, target.files, files_from, restore_files, if (target_has_kernel) target.id else null);
+    var res = apply(s, files_to, files_from, restore_files, if (target_has_kernel) target.id else null);
     defer res.deinit(a);
     deletePending(s);
     finish(s, "undo", u, target.id, &res);
@@ -222,22 +254,29 @@ fn redo(s: *Session) !void {
         from_leaf = u.from_leaf;
         restore_files = u.flag;
         if (u.sha) |f| undo_files = try a.dupe(u8, f);
-        if (t.sha) |f| turn_files = try a.dupe(u8, f);
+        if (u.files_to orelse t.sha) |f| turn_files = try a.dupe(u8, f);
         break :blk true;
     };
     if (!found) return s.emitMessage("system.notice", "text", "Nothing to redo.", false);
     const back_to = from_leaf orelse return error.CorruptSessionFile;
 
     const r = s.reserveId();
+    if (restore_files and turn_files != null and undo_files != null) {
+        const current = (try s.workspace.shadow.captureTree(s.id)) orelse return error.SnapshotsDisabled;
+        defer a.free(current);
+        const tree = s.workspace.shadow.mergeTransition(s.id, turn_files.?, current, undo_files.?) catch |err| switch (err) {
+            error.WorkspaceEditConflict => return s.emitError("Redo stopped: a file changed after the undo. Resolve the change before retrying.", .{}),
+            else => return err,
+        };
+        a.free(tree);
+    }
     try writePending(s, r, "redo");
     const undo_has_kernel = hasKernelSnapshot(s, undo_id);
     const kernel_note = if (undo_has_kernel)
         "The Python kernel restarts on the next run with the variables it had at the undo."
     else
         "No Python kernel snapshot was available at the undo, so the Python kernel starts empty on the next run.";
-    const notice = try std.fmt.allocPrint(a,
-        "[pylon] The user redid the undone turn #{d}: the conversation is back where it was before the undo. Workspace files {s}. {s}",
-        .{ turn_id, if (!restore_files) "were left as they are" else if (undo_files != null and turn_files != null) "were restored too" else "could not be restored", kernel_note });
+    const notice = try std.fmt.allocPrint(a, "[pylon] The user redid the undone turn #{d}: the conversation is back where it was before the undo. Workspace files {s}. {s}", .{ turn_id, if (!restore_files) "were left as they are" else if (undo_files != null and turn_files != null) "were restored too" else "could not be restored", kernel_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -273,14 +312,14 @@ fn apply(s: *Session, files_to: ?[]const u8, files_from: ?[]const u8, restore_fi
     if (!restore_files) {
         res.files_note = "files were left as they are";
     } else if (files_to != null and files_from != null) {
-        res.files = s.rt.shadow.restore(s.id, files_to.?, files_from.?) catch |err| blk: {
+        res.files = s.workspace.shadow.restore(s.id, files_to.?, files_from.?) catch |err| blk: {
             std.log.warn("file restore failed for {s}: {s}", .{ s.id, @errorName(err) });
             res.files_note = "file restore failed";
             res.files_failed = true;
             break :blk null;
         };
     } else {
-        res.files_note = s.rt.shadow.unavailableReason() orelse "no file snapshot for this point";
+        res.files_note = s.workspace.shadow.unavailableReason() orelse "workspace files kept: a required turn snapshot is missing";
     }
     s.kernel.stopDiscard();
     res.has_kernel = setKernelState(s, kernel_src);
@@ -379,12 +418,12 @@ pub fn recoverPending(s: *Session) void {
     var res: Applied = switch (n.kind) {
         .undo => blk: {
             const t = s.journal.get(n.target) orelse return;
-            break :blk apply(s, t.sha, n.sha, n.flag, if (t.flag) t.id else null);
+            break :blk apply(s, n.files_to orelse t.sha, n.sha, n.flag, if (t.flag) t.id else null);
         },
         .redo => blk: {
             const u = s.journal.get(n.target) orelse return;
             const t = s.journal.get(u.target) orelse return;
-            break :blk apply(s, u.sha, t.sha, u.flag, u.id);
+            break :blk apply(s, u.sha, u.files_to orelse t.sha, u.flag, u.id);
         },
         else => return,
     };
@@ -485,7 +524,7 @@ fn pruneSnapshots(s: *Session) void {
         }
     }
     pruneKernelSnapshots(s, &keep_kernel);
-    s.rt.shadow.pruneRefs(s.id, &keep_files);
+    s.workspace.shadow.pruneRefs(s.id, &keep_files);
 }
 
 fn pruneKernelSnapshots(s: *Session, keep: *const journal_mod.IdSet) void {

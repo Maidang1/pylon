@@ -32,11 +32,13 @@ pub const Node = struct {
     target: u64 = 0,
     from_leaf: ?u64 = null,
     sha: ?[]u8 = null,
+    files_to: ?[]u8 = null, // effective workspace after an undo, including later user edits
     flag: bool = false,
     label: ?[]u8 = null,
 
     pub fn deinit(self: *Node, a: Allocator) void {
         if (self.sha) |s| a.free(s);
+        if (self.files_to) |f| a.free(f);
         if (self.label) |l| a.free(l);
         self.sha = null;
         self.label = null;
@@ -190,7 +192,7 @@ pub const Journal = struct {
         while (cur) |c| : (guard += 1) {
             if (guard > self.nodes.items.len) break;
             const n = self.get(c) orelse return null;
-            if (n.kind == .redo) {
+            if (n.kind == .redo or n.kind == .session_info or (n.kind == .event and n.flag)) {
                 cur = n.parent;
                 continue;
             }
@@ -209,7 +211,10 @@ pub const Journal = struct {
             if (guard > self.nodes.items.len) break;
             const n = self.get(c) orelse break;
             switch (n.kind) {
-                .redo => cur = n.parent,
+                .redo, .session_info => cur = n.parent,
+                .event => if (n.flag) {
+                    cur = n.parent;
+                } else break,
                 .undo => {
                     try set.put(a, n.id, {});
                     cur = n.from_leaf;
@@ -457,6 +462,7 @@ fn parseNode(a: Allocator, obj: std.json.ObjectMap, kind: Kind) !Node {
     };
     errdefer node.deinit(a);
     switch (kind) {
+        .event => node.flag = std.mem.eql(u8, frames.getStringField(obj, "event") orelse "", "mode.changed"),
         .turn => {
             if (frames.getStringField(obj, "files")) |s| node.sha = try a.dupe(u8, s);
             if (frames.getStringField(obj, "label")) |l| node.label = try a.dupe(u8, l);
@@ -465,6 +471,7 @@ fn parseNode(a: Allocator, obj: std.json.ObjectMap, kind: Kind) !Node {
         .undo => {
             node.target = optId(obj, "target") orelse return error.MissingTarget;
             node.from_leaf = optId(obj, "from_leaf");
+            if (frames.getStringField(obj, "files_to")) |s| node.files_to = try a.dupe(u8, s);
             if (frames.getStringField(obj, "files_from")) |s| node.sha = try a.dupe(u8, s);
             node.flag = frames.getBoolField(obj, "restore_files") orelse true;
         },

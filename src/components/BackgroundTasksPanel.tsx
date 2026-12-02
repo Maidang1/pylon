@@ -3,13 +3,14 @@ import type { BackgroundTaskInfo } from "../client/protocol"
 import { TUI_COLORS } from "./theme"
 
 export interface BackgroundTasksPanelProps {
+  focused?: boolean
   visible: boolean
   tasks: BackgroundTaskInfo[]
   toast: string | null
   onKill: (taskId: string) => void
 }
 
-export function BackgroundTasksPanel({ visible, tasks, toast, onKill }: BackgroundTasksPanelProps) {
+export function BackgroundTasksPanel({ visible, focused = true, tasks, toast, onKill }: BackgroundTasksPanelProps) {
   return (
     <box flexDirection="column" flexShrink={0}>
       {toast ? (
@@ -46,9 +47,8 @@ export function BackgroundTasksPanel({ visible, tasks, toast, onKill }: Backgrou
             <text fg={TUI_COLORS.dim}>No background tasks running.</text>
           ) : (
             <select
-              ref={(el) => {
-                if (el) el.focusable = false
-              }}
+              focused={focused}
+              keyBindings={[{ name: "k", action: "select-current" }]}
               options={tasks.map((t) => ({
                 name: `${t.status === "running" ? "●" : "✓"} ${t.name} [${t.status}]`,
                 description: `${t.cmd} · ${(t.elapsed_ms / 1000).toFixed(1)}s`,
@@ -58,7 +58,8 @@ export function BackgroundTasksPanel({ visible, tasks, toast, onKill }: Backgrou
               selectedBackgroundColor={TUI_COLORS.selBg}
               selectedTextColor={TUI_COLORS.selFg}
               onSelect={(_idx, opt) => {
-                if (opt?.value) onKill(String(opt.value))
+                const task = tasks.find((t) => t.id === opt?.value)
+                if (task?.status === "queued" || task?.status === "running") onKill(task.id)
               }}
             />
           )}

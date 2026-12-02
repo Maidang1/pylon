@@ -22,7 +22,8 @@ pub const TurnOutcome = enum { completed, interrupted, failed };
 pub fn runTurnThread(s: *Session, prompt: []u8) void {
     defer s.allocator.free(prompt);
     defer s.end();
-    rewind.beginTurn(s, "prompt", prompt);
+    const checkpoint = rewind.beginTurn(s, "prompt", prompt);
+    defer rewind.endTurn(s, checkpoint);
     _ = runTurnBody(s, prompt);
 }
 
@@ -30,7 +31,8 @@ pub fn runTurnThread(s: *Session, prompt: []u8) void {
 pub fn runShellThread(s: *Session, command: []u8) void {
     defer s.allocator.free(command);
     defer s.end();
-    rewind.beginTurn(s, "shell", command);
+    const checkpoint = rewind.beginTurn(s, "shell", command);
+    defer rewind.endTurn(s, checkpoint);
     _ = runShellBody(s, command);
 }
 
@@ -159,7 +161,7 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
         defer o.deinit();
         o.str("id", exec_id) catch return .failed;
         o.str("command", trimmed) catch return .failed;
-        o.str("cwd", s.rt.paths.workspace) catch return .failed;
+        o.str("cwd", s.workspace.path) catch return .failed;
         const json = o.finish() catch return .failed;
         defer a.free(json);
         s.emit("shell.exec_start", json, true);
@@ -170,9 +172,10 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
     const sh_bin = defaultShellBin();
     const start = std.Io.Clock.awake.now(s.rt.io);
 
+    s.executed_code = true;
     var res = shell.run(a, s.rt.io, .{
         .argv = &.{ sh_bin, "-c", trimmed },
-        .cwd = s.rt.paths.workspace,
+        .cwd = s.workspace.path,
         .timeout_ms = 120_000,
         .token = &s.shell_cancel,
         .output = output_cb,
@@ -180,7 +183,7 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
         if (err == error.FileNotFound and !std.mem.eql(u8, sh_bin, "/bin/sh")) {
             break :blk shell.run(a, s.rt.io, .{
                 .argv = &.{ "/bin/sh", "-c", trimmed },
-                .cwd = s.rt.paths.workspace,
+                .cwd = s.workspace.path,
                 .timeout_ms = 120_000,
                 .token = &s.shell_cancel,
                 .output = output_cb,
@@ -250,6 +253,7 @@ pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
     const trimmed = std.mem.trim(u8, prompt, " \r\n\t");
     if (trimmed.len > 1 and trimmed[0] == '!') {
         // `!<python>` runs code directly, bypassing the model.
+        s.executed_code = true;
         const res = s.kernel.exec(trimmed[1..]) catch |err| {
             s.emitError("PTC exec failed: {s}", .{@errorName(err)});
             return .failed;
@@ -302,7 +306,7 @@ fn modelStep(s: *Session) StepResult {
     var settings = s.rt.llmSnapshot() catch return .failed;
     defer settings.deinit(a);
     const mode = s.policy().getMode();
-    const instructions = s.rt.harness.buildInstructions(s.depth < tools.MAX_RLM_DEPTH, mode, s.rt.sandboxProfile(mode)) catch return .failed;
+    const instructions = s.workspace.harness.buildInstructions(s.depth < tools.MAX_RLM_DEPTH, mode, s.rt.sandboxProfile(mode)) catch return .failed;
     defer a.free(instructions);
 
     var outcome = llm.stream(a, s.rt.io, settings.config(), .{
@@ -411,6 +415,7 @@ fn executeCall(s: *Session, call: llm.FunctionCall) ![]u8 {
         },
     }
 
+    s.executed_code = true;
     const result_json = try s.kernel.exec(code_str);
     defer a.free(result_json);
     return renderExecResult(a, result_json);
@@ -580,10 +585,10 @@ fn refine(s: *Session) !void {
         try transcript.writer.writeAll(h);
         try transcript.writer.writeByte('\n');
     }
-    const memory = try s.rt.harness.readMemory();
+    const memory = try s.workspace.harness.readMemory();
     defer a.free(memory);
     try transcript.writer.print("\nCurrent user memory:\n{s}\n", .{memory});
-    var skills = try s.rt.harness.discoverSkills();
+    var skills = try s.workspace.harness.discoverSkills();
     defer {
         for (skills.items) |*sk| sk.deinit(a);
         skills.deinit(a);
@@ -601,7 +606,7 @@ fn refine(s: *Session) !void {
         for (props.items) |*p| p.deinit(a);
         props.deinit(a);
     }
-    const json = try s.rt.harness.proposalsToJson(props.items);
+    const json = try s.workspace.harness.proposalsToJson(props.items);
     defer a.free(json);
     s.storeProposals(props);
     s.emit("harness.refine_proposal", json, false);
@@ -633,7 +638,7 @@ fn parseProposals(s: *Session, answer: []const u8) !std.ArrayList(harness_mod.Re
         if (kind == .skill and !frames.isValidSessionId(name)) continue;
         var id_buf: [32]u8 = undefined;
         const id = try std.fmt.bufPrint(&id_buf, "ref-{d}", .{idx + 1});
-        try out.append(a, try s.rt.harness.makeProposal(id, kind, name, frames.getStringField(o, "reason") orelse "", content));
+        try out.append(a, try s.workspace.harness.makeProposal(id, kind, name, frames.getStringField(o, "reason") orelse "", content));
     }
     return out;
 }

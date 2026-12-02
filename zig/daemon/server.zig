@@ -26,6 +26,7 @@ const ClientConn = struct {
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
+    workspace: *@import("../runtime.zig").Workspace,
 
     fn io(self: *ClientConn) std.Io {
         return self.server.rt.io;
@@ -234,6 +235,7 @@ pub const DaemonServer = struct {
         chmodPath(self.allocator, self.socket_path, 0o600);
         self.writePidFile();
 
+        const default_workspace = try self.rt.workspace(self.rt.paths.workspace);
         while (!self.stopping.load(.acquire)) {
             var pfd = [_]std.posix.pollfd{.{
                 .fd = self.server.?.socket.handle,
@@ -254,7 +256,7 @@ pub const DaemonServer = struct {
                 continue;
             };
             self.clients_mutex.lockUncancelable(io);
-            conn.* = .{ .server = self, .id = self.next_client_id, .stream = stream, .writer_running = true };
+            conn.* = .{ .workspace = default_workspace, .server = self, .id = self.next_client_id, .stream = stream, .writer_running = true };
             self.next_client_id += 1;
             const added = if (self.clients.append(self.allocator, conn)) true else |_| false;
             self.clients_mutex.unlock(io);
@@ -331,7 +333,7 @@ pub const DaemonServer = struct {
     /// Session a command applies to: the connection's, else "latest".
     fn targetSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
         if (self.attachedSession(conn)) |s| return s;
-        const s = self.rt.sessions.latest() catch return null;
+        const s = self.rt.sessions.latest(conn.workspace) catch return null;
         self.attach(conn, s);
         return s;
     }
@@ -355,10 +357,19 @@ pub const DaemonServer = struct {
         const eql = std.mem.eql;
         const rt = self.rt;
 
+        if (eql(u8, cmd, "workspace.select")) {
+            if (self.attachedSession(conn) != null) return error.AlreadyAttached;
+            const path = frames.getStringField(p, "path") orelse return error.MissingPath;
+            if (!std.fs.path.isAbsolute(path)) return error.InvalidWorkspace;
+            var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
+            dir.close(rt.io);
+            conn.workspace = try rt.workspace(path);
+            return self.reply(conn, null, "workspace.selected", "{}");
+        }
         if (eql(u8, cmd, "session.create")) {
             const title = frames.getStringField(p, "title") orelse "New PTC Session";
             const mode = if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
-            const s = rt.sessions.create(frames.getStringField(p, "session_id"), title, mode) catch |err| switch (err) {
+            const s = rt.sessions.create(conn.workspace, frames.getStringField(p, "session_id"), title, mode) catch |err| switch (err) {
                 error.InvalidSessionId => return self.replyError(conn, null, "Invalid session id (use letters, digits, '-' or '_')", .{}),
                 error.SessionExists => return self.replyError(conn, null, "Session already exists", .{}),
                 else => return err,
@@ -367,13 +378,13 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "session.attach")) {
             const req = frames.getStringField(p, "session_id") orelse "latest";
-            const s = if (eql(u8, req, "latest")) try rt.sessions.latest() else rt.sessions.get(req) orelse
+            const s = if (eql(u8, req, "latest")) try rt.sessions.latest(conn.workspace) else rt.sessions.get(req) orelse
                 return self.replyError(conn, null, "Unknown session: {s}", .{req});
             return self.attach(conn, s);
         }
         if (eql(u8, cmd, "session.list")) {
             const scope: SessionManager.ListScope = if (eql(u8, frames.getStringField(p, "scope") orelse "", "all")) .all else .workspace;
-            const json = try rt.sessions.listJson(self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
+            const json = try rt.sessions.listJson(conn.workspace, self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
             defer self.allocator.free(json);
             return self.reply(conn, null, "session.list_result", json);
         }
@@ -408,7 +419,7 @@ pub const DaemonServer = struct {
                 s.end();
                 return err;
             };
-            return;
+            return self.reply(conn, s.id, "turn.accepted", "{}");
         }
         if (eql(u8, cmd, "shell.exec")) {
             const command = frames.getStringField(p, "command") orelse return error.MissingCommand;
@@ -422,7 +433,7 @@ pub const DaemonServer = struct {
                 s.end();
                 return err;
             };
-            return;
+            return self.reply(conn, s.id, "turn.accepted", "{}");
         }
         if (eql(u8, cmd, "stream.interrupt")) return s.interrupt();
         if (eql(u8, cmd, "approval.resolve")) {
@@ -502,10 +513,10 @@ pub const DaemonServer = struct {
             const id = frames.getStringField(p, "id") orelse return error.MissingProposalId;
             var prop = s.takeProposal(id) orelse return self.replyError(conn, s.id, "Unknown or already applied proposal {s}", .{id});
             defer prop.deinit(self.allocator);
-            try rt.harness.applyProposal(&prop);
+            try s.workspace.harness.applyProposal(&prop);
             var o = try frames.JsonObject.init(self.allocator);
             defer o.deinit();
-            try o.int("skills_count", @intCast(rt.harness.skillsCount()));
+            try o.int("skills_count", @intCast(s.workspace.harness.skillsCount()));
             try o.str("applied", prop.target);
             const json = try o.finish();
             defer self.allocator.free(json);
@@ -525,6 +536,7 @@ pub const DaemonServer = struct {
             defer s.file_mutex.unlock(io);
             self.clients_mutex.lockUncancelable(io);
             conn.attached = s;
+            conn.workspace = s.workspace;
             self.clients_mutex.unlock(io);
 
             var o = frames.JsonObject.init(self.allocator) catch return;

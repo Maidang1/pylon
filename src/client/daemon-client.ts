@@ -20,6 +20,7 @@ export class DaemonClient {
   readonly homeDir: string
   readonly workspace: string
   readonly daemonBin: string
+  private readonly selectWorkspace: boolean
   private readonly autoSpawn: boolean
 
   private socket: Bun.Socket<undefined> | null = null
@@ -36,10 +37,11 @@ export class DaemonClient {
     const home = opts.homeDir ?? process.env.PYLON_HOME ?? join(homedir(), ".pylon")
     this.homeDir = home
     this.socketPath = opts.socketPath ?? process.env.PYLON_SOCK ?? join(home, "pylond.sock")
-    this.workspace = opts.workspace ?? process.cwd()
+    this.workspace = resolve(opts.workspace ?? process.cwd())
     this.daemonBin =
       opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
     this.autoSpawn = opts.autoSpawn ?? true
+    this.selectWorkspace = this.autoSpawn || opts.workspace !== undefined
     this.onEvent = opts.onEvent
     this.onStateChange = opts.onStateChange
   }
@@ -119,16 +121,28 @@ export class DaemonClient {
       if (this.disposed) return
       try {
         await this.openUnixSocket()
-        this.reconnectAttempt = 0
-        this.setState("connected")
-        return
       } catch {
         if (attempt === 0 && this.autoSpawn && !this.spawnedDaemon) {
           this.spawnedDaemon = true
           this.spawnPylond()
         }
         await Bun.sleep(100)
+        continue
       }
+      if (this.selectWorkspace) {
+        try {
+          const ack = this.waitForEvent((ev) => ev.type === "workspace.selected" || ev.type === "error")
+          this.send("workspace.select", { path: this.workspace })
+          const ev = await ack
+          if (ev.type === "error") throw new Error(String(ev.payload.message))
+        } catch (err) {
+          this.close()
+          throw err
+        }
+      }
+      this.reconnectAttempt = 0
+      this.setState("connected")
+      return
     }
     throw new Error(`Failed to connect to pylond at ${this.socketPath}`)
   }
@@ -142,6 +156,8 @@ export class DaemonClient {
           this.socketPath,
           "--home",
           this.homeDir,
+          "--python-script",
+          resolve(import.meta.dir, "../../python/ptc_worker/runtime.py"),
           "--workspace",
           this.workspace,
         ],
@@ -213,7 +229,7 @@ export class DaemonClient {
   }
 
   private dispatchEvent(ev: DaemonEnvelope): void {
-    this.onEvent?.(ev)
+    if (ev.type !== "workspace.selected") this.onEvent?.(ev)
     const remaining: Array<(ev: DaemonEnvelope) => boolean> = []
     for (const waiter of this.waiters) {
       const matched = waiter(ev)

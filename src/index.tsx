@@ -75,6 +75,7 @@ export function App() {
   const attachedRef = useRef<string | null>(null)
 
   const [connState, setConnState] = useState<ConnectionState>("connecting")
+  const [workspace, setWorkspace] = useState(process.cwd())
   const [sessionId, setSessionId] = useState("sess-default")
   const [mode, setMode] = useState<PermissionMode>("ask")
   const [sandbox, setSandbox] = useState<SandboxBackend | null>(null)
@@ -124,6 +125,7 @@ export function App() {
   const [rejectReason, setRejectReason] = useState("")
 
   const [pasteChips, setPasteChips] = useState<Array<{ id: number; lines: number; bytes: number; text: string }>>([])
+  const pendingDraft = useRef<{ text: string; chips: typeof pasteChips; shell: boolean } | null>(null)
   const [shellMode, setShellMode] = useState(false)
   const [paletteMode, setPaletteMode] = useState<"slash" | "file" | null>(null)
   const [paletteQuery, setPaletteQuery] = useState("")
@@ -152,6 +154,7 @@ export function App() {
           attachedRef.current = p.session_id
           setSessionId(p.session_id)
         }
+        pendingDraft.current = null
         setEntries([])
         setVars([])
         setApprovals([])
@@ -161,6 +164,7 @@ export function App() {
       }
       case "session.snapshot": {
         if (typeof p.session_id === "string") setSessionId(p.session_id)
+        if (typeof p.workspace === "string") setWorkspace(p.workspace)
         if (typeof p.mode === "string") setMode(p.mode as PermissionMode)
         if (typeof p.sandbox === "string") setSandbox(p.sandbox as SandboxBackend)
         if (typeof p.model === "string") setModelName(p.model)
@@ -540,7 +544,17 @@ export function App() {
         setStreaming(p.state === "running")
         break
       }
+      case "turn.accepted": {
+        const draft = pendingDraft.current
+        pendingDraft.current = null
+        if (!draft) break
+        if (textareaRef.current?.plainText === draft.text) textareaRef.current.clear()
+        if (draft.shell) setShellMode(false)
+        else setPasteChips((prev) => prev.filter((p) => !draft.chips.includes(p)))
+        break
+      }
       case "error": {
+        pendingDraft.current = null
         setEntries((prev) => [
           ...prev,
           { id: `err-${ev.seq}-${Date.now()}`, kind: "system", text: String(p.message ?? "Error"), tone: "error" },
@@ -555,6 +569,7 @@ export function App() {
       onEvent: handleDaemonEvent,
       onStateChange: (next) => {
         setConnState(next)
+        if (next !== "connected") pendingDraft.current = null
         if (next === "connected") {
           client.attachSession(attachedRef.current ?? "latest")
           client.requestVars()
@@ -583,10 +598,12 @@ export function App() {
   const activeApprovalCallId = approvals[0]?.call_id ?? null
   useEffect(() => {
     setApprovalChoice(0)
+    setRejectMode(false)
+    setRejectReason("")
   }, [activeApprovalCallId])
 
   const promptFocused =
-    approvals.length === 0 && !showSessions && !showRewind && !showRefine && !showRlm && !showConfig && !rejectMode
+    approvals.length === 0 && !showBgPanel && !showSessions && !showRewind && !showRefine && !showRlm && !showConfig && !rejectMode
 
   function focusPromptIfActive() {
     if (!promptFocused) return
@@ -715,31 +732,23 @@ export function App() {
   }
 
   function submitText(raw: string) {
-    if (shellMode) {
-      const cmd = raw.trim()
+    const text = raw.trim()
+    if (!shellMode && SLASH_COMMANDS.some((c) => c.cmd === text)) {
       textareaRef.current?.clear()
       setPaletteMode(null)
-      if (!cmd) return
-      setShellMode(false)
-      clientRef.current?.execShell(cmd)
-      return
-    }
-
-    const text = raw.trim()
-    textareaRef.current?.clear()
-    setPaletteMode(null)
-
-    if (!text && pasteChips.length === 0) return
-
-    if (text.startsWith("/") && SLASH_COMMANDS.some((c) => c.cmd === text)) {
       runSlashCommand(text)
       return
     }
+    if (!text && (shellMode || pasteChips.length === 0)) return
+    if (streaming || pendingDraft.current || connState !== "connected") return
 
-    const pastedPrefix = pasteChips.map((p) => p.text).join("\n\n")
-    const combined = [pastedPrefix, text].filter(Boolean).join("\n\n")
-    setPasteChips([])
-    clientRef.current?.submitPrompt(combined)
+    pendingDraft.current = { text: raw, chips: pasteChips, shell: shellMode }
+    setPaletteMode(null)
+    if (shellMode) clientRef.current?.execShell(text)
+    else {
+      const combined = [...pasteChips.map((p) => p.text), text].filter(Boolean).join("\n\n")
+      clientRef.current?.submitPrompt(combined)
+    }
   }
 
   useKeyboard((key) => {
@@ -817,10 +826,6 @@ export function App() {
 
     // 4. Escape closes overlays / interrupts stream / rejects approval
     if (key.name === "escape") {
-      if (streaming) {
-        clientRef.current?.interruptStream()
-        return
-      }
       if (activeApproval) {
         key.preventDefault()
         setRejectMode(true)
@@ -840,6 +845,10 @@ export function App() {
       if (shellMode) {
         key.preventDefault()
         setShellMode(false)
+        return
+      }
+      if (streaming) {
+        clientRef.current?.interruptStream()
         return
       }
       return
@@ -1060,7 +1069,7 @@ export function App() {
     }
   }
 
-  const projectName = basename(process.cwd()) || process.cwd()
+  const projectName = basename(workspace) || workspace
 
   return (
     <box
@@ -1091,7 +1100,7 @@ export function App() {
               thinkingExpanded={thinkingExpanded}
               spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
               modelName={modelName}
-              cwd={process.cwd()}
+              cwd={workspace}
               syntaxStyle={syntaxStyle}
             />
           )}
@@ -1158,6 +1167,7 @@ export function App() {
 
       <BackgroundTasksPanel
         visible={showBgPanel}
+        focused={approvals.length === 0 && !showConfig && !showRefine && !showSessions && !showRewind && !showRlm}
         tasks={bgTasks}
         toast={bgToast}
         onKill={(id) => clientRef.current?.killBgTask(id)}

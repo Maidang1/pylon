@@ -2,6 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { act, createElement } from "react"
+import { testRender } from "@opentui/react/test-utils"
+import { App } from "../src/index"
 import { DaemonClient } from "../src/client/daemon-client"
 import type { DaemonEnvelope } from "../src/client/protocol"
 
@@ -233,6 +236,7 @@ describe("pylond agent daemon E2E", () => {
     expect((await doneP).payload.ok).toBe(true)
     expect(readFileSync(join(workspaceDir, "sample.txt"), "utf8")).toContain("hello pylon")
 
+    await waitIdle(c)
     const ambiguous = await execOnce(c, `edit.replace("sample.txt", "l", "L")`)
     expect(String(ambiguous.payload.error)).toContain("matches")
 
@@ -286,6 +290,65 @@ describe("pylond agent daemon E2E", () => {
     // "always" covered exactly this command.
     expect((await execOnce(c, `sh.bg("echo bg-out", name="again", escalate=True)`)).payload.ok).toBe(true)
     c.close()
+  }, T)
+
+  test("Plan withdraws a pending write and a late approval cannot publish it", async () => {
+    const c = await freshSession("sess-mode-change")
+    try {
+      const req = c.waitForEvent((e) => e.type === "approval.request")
+      const end = c.waitForEvent((e) => e.type === "ptc.exec_end")
+      c.submitPrompt('RUN: edit.create("stale-approval.txt", "contents")')
+      const id = String((await req).payload.call_id)
+      c.setMode("plan")
+      c.resolveApproval(id, "allow")
+      expect((await end).payload.ok).toBe(false)
+      expect(existsSync(join(workspaceDir, "stale-approval.txt"))).toBe(false)
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("creating an existing file preserves it and large files support ranged reads", async () => {
+    const c = await freshSession("sess-file-tools")
+    try {
+      c.setMode("auto_edit")
+      const path = join(workspaceDir, "large-build.log")
+      writeFileSync(path, "x".repeat(5 * 1024 * 1024) + "\nlast line")
+      expect((await execOnce(c, 'fs.read("large-build.log", 2, 2)')).payload.stdout).toContain("last line")
+      expect((await execOnce(c, 'fs.read("large-build.log", 1, 1)')).payload.ok).toBe(false)
+      const existing = join(workspaceDir, "handwritten.ts")
+      writeFileSync(existing, "// handwritten")
+      const r = await execOnce(c, 'edit.create("handwritten.ts", "// generated")')
+      expect(r.payload.ok).toBe(false)
+      expect(String(r.payload.error)).toContain("already exists")
+      expect(readFileSync(existing, "utf8")).toBe("// handwritten")
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("two workspaces share a daemon and config but keep their tools and sessions local", async () => {
+    const a = await freshSession("sess-project-a")
+    const bDir = join(tmpRoot, "second-project")
+    mkdirSync(bDir)
+    writeFileSync(join(bDir, "sample.txt"), "only in the second project")
+    const b = new DaemonClient({ workspace: bDir, socketPath: sockPath })
+    try {
+      await b.connect()
+      const snapshot = b.waitForEvent((e) => e.type === "session.snapshot")
+      b.attachSession()
+      const ev = await snapshot
+      expect(ev.payload.workspace).toBe(bDir)
+      expect(ev.session_id).not.toBe("sess-project-a")
+      expect((await execOnce(b, 'fs.read("sample.txt")')).payload.stdout).toContain("only in the second project")
+      expect((await execOnce(a, 'fs.read("sample.txt")')).payload.stdout).not.toContain("only in the second project")
+      const list = b.waitForEvent((e) => e.type === "session.list_result")
+      b.listSessions()
+      expect((await list).payload.sessions.every((s: { workspace: string }) => s.workspace === bDir)).toBe(true)
+    } finally {
+      a.close()
+      b.close()
+    }
   }, T)
 
   test("shell commands are killed on interrupt", async () => {
@@ -526,10 +589,12 @@ describe("pylond agent daemon E2E", () => {
     }
   }, T)
 
-  test("DaemonClient auto-restarts stale pylond when daemonBin is newer than pid file", async () => {
+  test("DaemonClient auto-restarts a stale pylond and reopens the workspace with redo available", async () => {
     const staleRoot = mkdtempSync(join(tmpdir(), "pylon-stale-"))
     const staleHome = join(staleRoot, "home")
     const staleSock = join(staleRoot, "pylond.sock")
+    const project = join(staleRoot, "project")
+    mkdirSync(project)
     const pidPath = `${staleSock}.pid`
     mkdirSync(staleHome, { recursive: true })
 
@@ -537,22 +602,44 @@ describe("pylond agent daemon E2E", () => {
     let newPid: number | null = null
     let c1: DaemonClient | null = null
     let c2: DaemonClient | null = null
-    const opts = { socketPath: staleSock, homeDir: staleHome, workspace: REPO_ROOT, daemonBin: PYLOND_BIN, autoSpawn: true }
+    const opts = { socketPath: staleSock, homeDir: staleHome, workspace: project, daemonBin: PYLOND_BIN, autoSpawn: true }
     try {
       c1 = new DaemonClient(opts)
       await c1.connect()
       oldPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
       expect(Number.isInteger(oldPid) && oldPid > 1).toBe(true)
+      expect((await execOnce(c1, 'open("generated.txt", "w").write("agent")')).payload.ok).toBe(true)
+      const notes = join(project, "notes.md")
+      writeFileSync(notes, "manual notes")
+      const undo = c1.waitForEvent((e) => e.type === "session.restore_result")
+      const idle = waitIdle(c1)
+      c1.undo()
+      await undo
+      await idle
+      expect(existsSync(join(project, "generated.txt"))).toBe(false)
+      expect(readFileSync(notes, "utf8")).toBe("manual notes")
+      const modeChanged = c1.waitForEvent((e) => e.type === "mode.changed")
+      c1.setMode("plan")
+      await modeChanged
       c1.close()
       c1 = null
 
-      const past = new Date(Date.now() - 3600_000)
+      const past = new Date(statSync(PYLOND_BIN).mtimeMs - 3600_000)
       utimesSync(pidPath, past, past)
 
       c2 = new DaemonClient(opts)
       await c2.connect()
       newPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
       expect(newPid).not.toBe(oldPid)
+      writeFileSync(notes, "updated while disconnected")
+      const redo = c2.waitForEvent((e) => e.type === "session.restore_result")
+      const redoIdle = waitIdle(c2)
+      c2.redo()
+      expect((await redo).payload.op).toBe("redo")
+      await redoIdle
+      expect(readFileSync(join(project, "generated.txt"), "utf8")).toBe("agent")
+      expect(readFileSync(notes, "utf8")).toBe("updated while disconnected")
+      expect((await execOnce(c2, "2 + 2")).payload.stdout).toBe("4\n")
     } finally {
       c1?.close()
       c2?.close()
@@ -663,6 +750,8 @@ describe("pylond agent daemon E2E", () => {
     expect(readFileSync(target, "utf8")).toBe("modified\n")
     expect(existsSync(created)).toBe(true)
 
+    const notes = join(workspaceDir, "editor-notes.md")
+    writeFileSync(notes, "written after the agent finished")
     const order: string[] = []
     const cWatch = newClient((ev) => {
       if (ev.session_id === "sess-undo-redo" && ["session.attached", "session.snapshot", "session.restore_result"].includes(ev.type)) {
@@ -684,7 +773,12 @@ describe("pylond agent daemon E2E", () => {
     expect(readFileSync(target, "utf8")).toBe("original\n")
     expect(existsSync(created)).toBe(false)
 
-    // Redo brings the modified & created files back.
+    expect(readFileSync(notes, "utf8")).toBe("written after the agent finished")
+    const changed = c.waitForEvent((e) => e.type === "mode.changed")
+    c.setMode("plan")
+    await changed
+    writeFileSync(notes, "updated after undo")
+    // Redo brings only the agent changes back.
     order.length = 0
     const redoDone = cWatch.waitForEvent((e) => e.type === "session.restore_result" && e.payload.op === "redo", 20_000)
     c.redo()
@@ -695,8 +789,42 @@ describe("pylond agent daemon E2E", () => {
     expect(readFileSync(target, "utf8")).toBe("modified\n")
     expect(existsSync(created)).toBe(true)
 
+    expect(readFileSync(notes, "utf8")).toBe("updated after undo")
     cWatch.close()
     c.close()
+  }, T)
+
+  test("rewind preserves edits between turns and refuses conflicting edits before changing files", async () => {
+    const c = await freshSession("sess-rewind-edits")
+    const first = join(workspaceDir, "first.txt")
+    const second = join(workspaceDir, "second.txt")
+    const manual = join(workspaceDir, "between-turns.txt")
+    try {
+      await execOnce(c, 'open("first.txt", "w").write("one")')
+      writeFileSync(manual, "user draft")
+      await execOnce(c, 'open("second.txt", "w").write("two")')
+      writeFileSync(first, "hand edited")
+      const listing = c.waitForEvent((e) => e.type === "turn.list_result")
+      c.listTurns()
+      const oldest = Number((await listing).payload.items.at(-1).id)
+      const conflict = c.waitForEvent((e) => e.type === "error")
+      const idle = waitIdle(c)
+      c.undo(oldest)
+      expect(String((await conflict).payload.message)).toContain("changed after")
+      await idle
+      expect(readFileSync(first, "utf8")).toBe("hand edited")
+      expect(readFileSync(second, "utf8")).toBe("two")
+
+      writeFileSync(first, "one")
+      const restored = c.waitForEvent((e) => e.type === "session.restore_result")
+      c.undo(oldest)
+      await restored
+      expect(readFileSync(manual, "utf8")).toBe("user draft")
+      expect(existsSync(first)).toBe(false)
+      expect(existsSync(second)).toBe(false)
+    } finally {
+      c.close()
+    }
   }, T)
 
   test("/undo across /compact restores pre-compaction history", async () => {
@@ -880,6 +1008,70 @@ describe("pylond agent daemon E2E", () => {
     })
     expect(nextReview).toBeDefined()
     c.close()
+  }, T)
+
+  test("TUI preserves a busy draft, rejects one edit with Esc, and kills the selected background task with k", async () => {
+    const previousSocket = process.env.PYLON_SOCK
+    const previousCwd = process.cwd()
+    const ws = join(tmpRoot, "keyboard-project")
+    mkdirSync(ws)
+    process.chdir(ws)
+    process.env.PYLON_SOCK = sockPath
+    const ui = await testRender(createElement(App), { width: 120, height: 48 })
+    async function frame() {
+      await act(async () => { await Bun.sleep(30) })
+      await ui.renderOnce()
+      return ui.captureCharFrame()
+    }
+    async function see(text: string, visible = true) {
+      let last = ""
+      for (let attempt = 0; attempt < 120; attempt++) {
+        last = await frame()
+        if (last.includes(text) === visible) return last
+      }
+      throw new Error(`Expected ${text} to be ${visible ? "visible" : "hidden"} in TUI frame\n${last}`)
+    }
+    async function key(press: () => unknown) {
+      await act(async () => { await press() })
+      await frame()
+    }
+    async function submit(text: string) {
+      await key(() => ui.mockInput.pasteBracketedText(text))
+      await key(() => ui.mockInput.pressEnter())
+    }
+    try {
+      await see("mock-model")
+      await submit("SLOW")
+      await see("Working...")
+      await submit("my follow-up")
+      await see("❯ my follow-up")
+      await key(() => ui.mockInput.pressEscape())
+      await see("Interrupted by user")
+      await see("Working...", false)
+      await key(() => ui.mockInput.pressEnter())
+      await see("echo: my follow-up")
+      await see("Working...", false)
+      await submit('RUN: fs.write("review.txt", "contents")')
+      await see("Esc 拒绝")
+      await key(() => ui.mockInput.pressEscape())
+      await see("Enter 发送理由")
+      await key(() => ui.mockInput.typeText("keep original"))
+      await key(() => ui.mockInput.pressEnter())
+      await see("keep original")
+      expect(existsSync(join(ws, "review.txt"))).toBe(false)
+      await see("Working...", false)
+      await submit('RUN: sh.bg("sleep 20", name="timer")')
+      await see("1 bg")
+      await key(() => ui.mockInput.pressKey("b", { ctrl: true }))
+      await see("timer [running]")
+      await key(() => ui.mockInput.typeText("k"))
+      expect(await see("timer [killed]")).not.toContain("❯ k")
+    } finally {
+      ui.renderer.destroy()
+      process.chdir(previousCwd)
+      if (previousSocket === undefined) delete process.env.PYLON_SOCK
+      else process.env.PYLON_SOCK = previousSocket
+    }
   }, T)
 
   test("without a sandbox, model-written cells ask the user before running", async () => {

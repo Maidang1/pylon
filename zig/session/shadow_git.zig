@@ -209,6 +209,7 @@ pub const ShadowGit = struct {
             "GIT_COMMITTER_NAME=pylon",
             "GIT_COMMITTER_EMAIL=pylon@localhost",
             "git",
+            "--literal-pathspecs",
             "-c",
             "core.autocrlf=false",
             "-c",
@@ -238,6 +239,23 @@ pub const ShadowGit = struct {
     /// Commits have no parent: each one is reachable only through its own ref,
     /// so `pruneRefs` actually frees the snapshots it drops.
     pub fn snapshot(self: *ShadowGit, session_id: []const u8, entry_id: u64, last: *LastCommit) !?[]u8 {
+        const a = self.allocator;
+        const tree = (try self.captureTree(session_id)) orelse return null;
+        defer a.free(tree);
+        const commit = if (last.tree != null and last.commit != null and std.mem.eql(u8, last.tree.?, tree))
+            try a.dupe(u8, last.commit.?)
+        else blk: {
+            var msg_buf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "pylon {s} {d}", .{ session_id[0..@min(session_id.len, 64)], entry_id }) catch "pylon";
+            break :blk try self.gitOut(session_id, &.{ "commit-tree", tree, "-m", msg });
+        };
+        errdefer a.free(commit);
+        try self.setRef(session_id, entry_id, commit);
+        last.set(a, tree, commit);
+        return commit;
+    }
+
+    pub fn captureTree(self: *ShadowGit, session_id: []const u8) !?[]u8 {
         if (!self.ensureReady(session_id)) return null;
         const a = self.allocator;
         self.excludeLargePending(session_id);
@@ -249,24 +267,54 @@ pub const ShadowGit = struct {
                 return error.GitFailed;
             }
         }
-        const tree = try self.gitOut(session_id, &.{"write-tree"});
-        defer a.free(tree);
+        return try self.gitOut(session_id, &.{"write-tree"});
+    }
 
-        const commit = if (last.tree != null and last.commit != null and std.mem.eql(u8, last.tree.?, tree))
-            try a.dupe(u8, last.commit.?)
-        else blk: {
-            var msg_buf: [96]u8 = undefined;
-            const msg = std.fmt.bufPrint(&msg_buf, "pylon {s} {d}", .{ session_id[0..@min(session_id.len, 64)], entry_id }) catch "pylon";
-            break :blk try self.gitOut(session_id, &.{ "commit-tree", tree, "-m", msg });
-        };
-        errdefer a.free(commit);
-        last.set(a, tree, commit);
-
+    fn setRef(self: *ShadowGit, session_id: []const u8, entry_id: u64, commit: []const u8) !void {
+        const a = self.allocator;
         var ref_buf: [160]u8 = undefined;
         const ref = try std.fmt.bufPrint(&ref_buf, "refs/pylon/{s}/{d}", .{ session_id, entry_id });
         const updated = try self.gitOut(session_id, &.{ "update-ref", ref, commit });
         a.free(updated);
-        return commit;
+    }
+
+    /// Keep both endpoints under one retention ref. Its parent is the before
+    /// commit and its tree contains the after state.
+    pub fn saveTransition(self: *ShadowGit, session_id: []const u8, entry_id: u64, before: []const u8, after: []const u8) ![]u8 {
+        const a = self.allocator;
+        const tree = try std.fmt.allocPrint(a, "{s}^{{tree}}", .{after});
+        defer a.free(tree);
+        const pair = try self.gitOut(session_id, &.{ "commit-tree", tree, "-p", before, "-m", "pylon file transition" });
+        errdefer a.free(pair);
+        try self.setRef(session_id, entry_id, pair);
+        return pair;
+    }
+
+    /// Apply before -> after to an independent tree in the shadow index.
+    /// A conflicting user edit stops the operation before touching live files.
+    pub fn mergeTransition(self: *ShadowGit, session_id: []const u8, before: []const u8, current: []const u8, after: []const u8) ![]u8 {
+        const a = self.allocator;
+        const index = try std.fmt.allocPrint(a, "{s}.merge", .{session_id});
+        defer a.free(index);
+        a.free(try self.gitOut(index, &.{ "read-tree", "--reset", "-i", current }));
+        a.free(try self.gitOut(index, &.{ "read-tree", "-i", "-m", "--aggressive", before, current, after }));
+        const conflicts = try self.gitOut(index, &.{ "ls-files", "--unmerged" });
+        defer a.free(conflicts);
+        if (conflicts.len != 0) return error.WorkspaceEditConflict;
+        return self.gitOut(index, &.{"write-tree"});
+    }
+
+    /// A legacy or unfinished turn has no end snapshot (no parent).
+    pub fn reverseTurn(self: *ShadowGit, session_id: []const u8, id: u64, current: []const u8) !?[]u8 {
+        var buf: [160]u8 = undefined;
+        const ref = try std.fmt.bufPrint(&buf, "refs/pylon/{s}/{d}", .{ session_id, id });
+        var endpoint = try self.git(session_id, &.{ "rev-list", "-1", "--parents", ref }, 1024);
+        defer endpoint.deinit(self.allocator);
+        if (endpoint.exit_code != 0) return null;
+        var words = std.mem.tokenizeAny(u8, endpoint.stdout, " \r\n");
+        const end = words.next() orelse return null;
+        const start = words.next() orelse return null;
+        return try self.mergeTransition(session_id, end, current, start);
     }
 
     /// Makes the workspace match `target` for every path that differs between
@@ -290,7 +338,7 @@ pub const ShadowGit = struct {
             if (path.len == 0) continue;
             if (status[0] == 'D') {
                 // Absent in the target: remove it and any directories it leaves empty.
-                self.removePath(path);
+                try self.removePath(path);
                 try out.deleted.append(a, try a.dupe(u8, path));
             } else {
                 try checkout.append(a, path);
@@ -319,12 +367,14 @@ pub const ShadowGit = struct {
         return out;
     }
 
-    fn removePath(self: *ShadowGit, rel: []const u8) void {
+    fn removePath(self: *ShadowGit, rel: []const u8) !void {
         const a = self.allocator;
-        if (std.mem.indexOf(u8, rel, "..") != null) return;
-        const full = std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, self.workspace, "/"), rel }) catch return;
+        const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, self.workspace, "/"), rel });
         defer a.free(full);
-        std.Io.Dir.cwd().deleteFile(self.io, full) catch return;
+        std.Io.Dir.cwd().deleteFile(self.io, full) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
         var dir = std.fs.path.dirname(rel);
         while (dir) |d| : (dir = std.fs.path.dirname(d)) {
             const full_dir = std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, self.workspace, "/"), d }) catch return;
@@ -335,7 +385,7 @@ pub const ShadowGit = struct {
 
     /// Entry ids that still have a file snapshot ref in this session. Empty
     /// when snapshots are off or the repository does not exist yet.
-    pub fn refIds(self: *ShadowGit, session_id: []const u8) !IdSet {
+    pub fn refIds(self: *ShadowGit, session_id: []const u8, completed_only: bool) !IdSet {
         const a = self.allocator;
         var ids: IdSet = .empty;
         errdefer ids.deinit(a);
@@ -346,13 +396,15 @@ pub const ShadowGit = struct {
 
         const prefix = try std.fmt.allocPrint(a, "refs/pylon/{s}/", .{session_id});
         defer a.free(prefix);
-        var res = try self.git(session_id, &.{ "for-each-ref", "--format=%(refname)", prefix }, 16 * 1024 * 1024);
+        var res = try self.git(session_id, &.{ "for-each-ref", "--format=%(refname) %(parent)", prefix }, 16 * 1024 * 1024);
         defer res.deinit(a);
         if (res.exit_code != 0) return error.GitFailed;
         var it = std.mem.tokenizeScalar(u8, res.stdout, '\n');
         while (it.next()) |ref| {
             if (!std.mem.startsWith(u8, ref, prefix)) continue;
-            const id = std.fmt.parseInt(u64, ref[prefix.len..], 10) catch continue;
+            const space = std.mem.indexOfScalar(u8, ref, ' ') orelse continue;
+            if (completed_only and ref[space + 1 ..].len == 0) continue;
+            const id = std.fmt.parseInt(u64, ref[prefix.len..space], 10) catch continue;
             try ids.put(a, id, {});
         }
         return ids;
@@ -366,7 +418,7 @@ pub const ShadowGit = struct {
     /// referenced yet.
     pub fn pruneRefs(self: *ShadowGit, session_id: []const u8, keep: *const IdSet) void {
         const a = self.allocator;
-        var ids = self.refIds(session_id) catch return;
+        var ids = self.refIds(session_id, false) catch return;
         defer ids.deinit(a);
         var dropped: usize = 0;
         var it = ids.keyIterator();
@@ -576,11 +628,11 @@ test "ShadowGit pruneRefs drops unkept refs and leaves their commits unreachable
     try keep.put(a, 3, {});
     sg.pruneRefs("s1", &keep);
 
-    var left = try sg.refIds("s1");
+    var left = try sg.refIds("s1", false);
     defer left.deinit(a);
     try std.testing.expectEqual(@as(u32, 1), left.count());
     try std.testing.expect(left.contains(3));
-    var other_left = try sg.refIds("s2");
+    var other_left = try sg.refIds("s2", false);
     defer other_left.deinit(a);
     try std.testing.expect(other_left.contains(1));
 

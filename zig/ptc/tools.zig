@@ -4,6 +4,7 @@ const policy = @import("../policy/policy.zig");
 const diff = @import("diff.zig");
 const shell = @import("shell.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
+const atomicCreateFile = @import("../session/store.zig").atomicCreateFile;
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const Session = @import("../session/session.zig").Session;
 
@@ -51,7 +52,7 @@ const Ctx = struct {
     }
 
     fn workspace(c: Ctx) []const u8 {
-        return c.s.rt.paths.workspace;
+        return c.s.workspace.path;
     }
 
     fn resolve(c: Ctx, rel: []const u8) !policy.ResolvedPath {
@@ -119,12 +120,12 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "rlm.wait")) return .{ .ok = try c.s.rt.scheduler.wait(c.s, try c.need("id")) };
     if (eql(u8, tool, "harness.list_skills")) return harnessListSkills(c);
     if (eql(u8, tool, "harness.load_skill")) {
-        const body = c.s.rt.harness.loadSkill(try c.need("name")) catch |err| return fail(c, "load_skill: {s}", .{@errorName(err)});
+        const body = c.s.workspace.harness.loadSkill(try c.need("name")) catch |err| return fail(c, "load_skill: {s}", .{@errorName(err)});
         defer c.a.free(body);
         return .{ .ok = try c.jsonString(body) };
     }
     if (eql(u8, tool, "harness.read_memory")) {
-        const mem = try c.s.rt.harness.readMemory();
+        const mem = try c.s.workspace.harness.readMemory();
         defer c.a.free(mem);
         return .{ .ok = try c.jsonString(mem) };
     }
@@ -142,35 +143,46 @@ fn fsRead(c: Ctx) !Outcome {
     var rp = try c.resolve(try c.need("path"));
     defer rp.deinit(c.a);
     if (try gateRead(c, "fs.read", &rp)) |o| return o;
+    const start = c.int("start_line");
+    const end = c.int("end_line");
+    if (start != null or end != null) {
+        const first = @max(start orelse 1, 1);
+        const last = end orelse std.math.maxInt(i64);
+        var file = try std.Io.Dir.cwd().openFile(c.io, rp.full, .{});
+        defer file.close(c.io);
+        var buf: [16 * 1024]u8 = undefined;
+        var reader = file.reader(c.io, &buf);
+        var line: i64 = 1;
+        while (line < first) : (line += 1) {
+            _ = reader.interface.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => return .{ .ok = try c.jsonString("") },
+                else => return err,
+            };
+        }
+        var out: std.Io.Writer.Allocating = .init(c.a);
+        defer out.deinit();
+        while (line <= last) {
+            const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            const newline = std.mem.indexOfScalar(u8, chunk, '\n');
+            const count = if (newline) |at| at + 1 else chunk.len;
+            if (count > MAX_READ_BYTES - out.written().len)
+                return fail(c, "Selected lines exceed {d} bytes; read fewer lines", .{MAX_READ_BYTES});
+            try out.writer.writeAll(chunk[0..count]);
+            reader.interface.toss(count);
+            if (newline != null) line += 1;
+        }
+        return .{ .ok = try c.jsonString(out.written()) };
+    }
     const content = std.Io.Dir.cwd().readFileAlloc(c.io, rp.full, c.a, .limited(MAX_READ_BYTES)) catch |err| switch (err) {
         error.StreamTooLong => return fail(c, "{s} is larger than {d} bytes; read a line range or use sh.run", .{ c.displayPath(rp.full), MAX_READ_BYTES }),
         else => return fail(c, "fs.read {s}: {s}", .{ c.displayPath(rp.full), @errorName(err) }),
     };
     defer c.a.free(content);
 
-    const start = c.int("start_line");
-    const end = c.int("end_line");
-    if (start == null and end == null) return .{ .ok = try c.jsonString(content) };
-    // 1-based, inclusive line range.
-    const first: usize = @intCast(@max(start orelse 1, 1));
-    const last: usize = if (end) |e| @intCast(@max(e, 0)) else std.math.maxInt(usize);
-    var line_no: usize = 1;
-    var begin: ?usize = null;
-    var stop: usize = content.len;
-    var i: usize = 0;
-    while (i <= content.len) : (i += 1) {
-        if (line_no == first and begin == null) begin = i;
-        if (i == content.len) break;
-        if (content[i] == '\n') {
-            if (line_no == last) {
-                stop = i + 1;
-                break;
-            }
-            line_no += 1;
-        }
-    }
-    const b = begin orelse content.len;
-    return .{ .ok = try c.jsonString(content[b..@max(b, stop)]) };
+    return .{ .ok = try c.jsonString(content) };
 }
 
 fn fsList(c: Ctx) !Outcome {
@@ -225,12 +237,19 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
     const current = try readExisting(c, rp.full);
     defer if (current) |cur| c.a.free(cur);
 
+    const create = std.mem.eql(u8, kind, "edit.create");
+    if (create and current != null) return fail(c, "{s} already exists; read it before editing", .{c.displayPath(rp.full)});
     const d = try diff.unifiedDiff(c.a, c.displayPath(rp.full), current orelse "", content);
     defer c.a.free(d);
     if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = kind, .path = c.displayPath(rp.full), .diff = d })) |msg| return .{ .err = msg };
     if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{c.displayPath(rp.full)});
 
-    try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
+    if (create) {
+        atomicCreateFile(c.a, c.io, rp.full, content, .default_file) catch |err| switch (err) {
+            error.PathAlreadyExists => return fail(c, "{s} already exists; read it before editing", .{c.displayPath(rp.full)}),
+            else => return err,
+        };
+    } else try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
     return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"bytes\":{d},\"created\":{s}}}", .{ content.len, if (current == null) "true" else "false" }) };
 }
 
@@ -500,7 +519,7 @@ fn rlmSpawn(c: Ctx) !Outcome {
 // -------------------------------------------------------------- harness
 
 fn harnessListSkills(c: Ctx) !Outcome {
-    var skills = try c.s.rt.harness.discoverSkills();
+    var skills = try c.s.workspace.harness.discoverSkills();
     defer {
         for (skills.items) |*sk| sk.deinit(c.a);
         skills.deinit(c.a);

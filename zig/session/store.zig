@@ -371,24 +371,29 @@ pub fn atomicWriteFile(
     content: []const u8,
     permissions: std.Io.File.Permissions,
 ) !void {
-    if (std.fs.path.dirname(path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    return publishFile(allocator, io, path, content, permissions, true);
+}
+
+pub fn atomicCreateFile(allocator: Allocator, io: std.Io, path: []const u8, content: []const u8, permissions: std.Io.File.Permissions) !void {
+    return publishFile(allocator, io, path, content, permissions, false);
+}
+
+fn publishFile(allocator: Allocator, io: std.Io, path: []const u8, content: []const u8, permissions: std.Io.File.Permissions, replace: bool) !void {
+    const dir = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
     const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp-{d}", .{ path, std.Io.Clock.real.now(io).toNanoseconds() });
     defer allocator.free(tmp);
+    var file = try dir.createFile(io, tmp, .{ .exclusive = true, .permissions = permissions });
+    errdefer dir.deleteFile(io, tmp) catch {};
     {
-        var file = try std.Io.Dir.cwd().createFile(io, tmp, .{ .truncate = true, .permissions = permissions });
         defer file.close(io);
-        var buf: [8192]u8 = undefined;
-        var fw = file.writer(io, &buf);
-        fw.interface.writeAll(content) catch |err| {
-            std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-            return err;
-        };
-        try fw.interface.flush();
+        try file.writeStreamingAll(io, content);
     }
-        std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io) catch |err| {
-        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-        return err;
-    };
+    if (replace) {
+        try dir.rename(tmp, dir, path, io);
+    } else {
+        try dir.renamePreserve(tmp, dir, path, io);
+    }
 }
 
 test "SessionStore reconciles missing and unindexed session files on init" {

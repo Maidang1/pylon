@@ -123,13 +123,13 @@ pub const PtcBridge = struct {
             try std.Io.Dir.cwd().createDirPath(self.io, self.session.artifact_dir);
             break :blk try sandbox.wrap(arena.allocator(), self.io, rt.sandbox, .{
                 .profile = profile,
-                .workspace = rt.paths.workspace,
+                .workspace = self.session.workspace.path,
                 .extra_writable = self.session.artifact_dir,
             }, inner);
         };
         const child = try std.process.spawn(self.io, .{
             .argv = argv,
-            .cwd = .{ .path = rt.paths.workspace },
+            .cwd = .{ .path = self.session.workspace.path },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,

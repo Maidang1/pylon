@@ -75,6 +75,7 @@ pub const Gate = union(enum) {
 /// history is rebuilt from the entries on the current path.
 pub const Session = struct {
     rt: *Runtime,
+    workspace: *@import("../runtime.zig").Workspace,
     allocator: Allocator,
     id: []u8,
     title: []u8,
@@ -92,6 +93,8 @@ pub const Session = struct {
     artifact_dir: []u8,
     /// Last shadow git commit written for this session (turn owner only).
     git_last: LastCommit = .{},
+    /// Set by a root turn only when it executes Python or a shell.
+    executed_code: bool = false,
 
     /// Guards the fields below.
     mutex: std.Io.Mutex = .init,
@@ -121,6 +124,7 @@ pub const Session = struct {
     journal: Journal,
 
     pub const Init = struct {
+        workspace: *@import("../runtime.zig").Workspace,
         id: []const u8,
         title: []const u8,
         parent: ?*Session = null,
@@ -143,6 +147,7 @@ pub const Session = struct {
         errdefer journal.deinit();
         self.* = .{
             .rt = rt,
+            .workspace = opts.workspace,
             .allocator = allocator,
             .id = id,
             .title = title,
@@ -176,6 +181,7 @@ pub const Session = struct {
         var header = try journal_mod.readHeader(a, rt.io, path);
         defer header.deinit(a);
         const self = try alloc(rt, .{
+            .workspace = try rt.workspace(header.workspace),
             .id = header.id,
             .title = "",
             .parent = parent,
@@ -295,7 +301,19 @@ pub const Session = struct {
     /// Records a permission-mode change (root sessions only).
     pub fn setMode(self: *Session, mode: frames.PermissionMode) void {
         const r = self.root();
-        r.policy_storage.setMode(mode);
+        {
+            r.mutex.lockUncancelable(r.rt.io);
+            defer r.mutex.unlock(r.rt.io);
+            if (r.policy_storage.getMode() == mode) return;
+            r.policy_storage.setMode(mode);
+            for (r.approvals.items) |*pending| {
+                if (pending.decision != null) continue;
+                pending.decision = .reject;
+                pending.feedback = r.allocator.dupe(u8, "Permission mode changed; request approval under the new mode.") catch null;
+                r.emitResolved(r, pending.id, "cancelled");
+            }
+            r.cond.broadcast(r.rt.io);
+        }
         var o = frames.JsonObject.init(r.allocator) catch return;
         defer o.deinit();
         o.str("mode", mode.toString()) catch return;
@@ -339,7 +357,7 @@ pub const Session = struct {
         self.rt.store.upsertIndex(.{
             .id = self.id,
             .title = title,
-            .workspace = @constCast(self.rt.paths.workspace),
+            .workspace = @constCast(self.workspace.path),
             .first_prompt = first,
             .mode = self.policy().getMode(),
             .turn_count = turns,
@@ -365,7 +383,7 @@ pub const Session = struct {
         try o.str("type", "session");
         try o.str("id", self.id);
         try o.int("created_at_ms", self.created_at_ms);
-        try o.str("workspace", self.rt.paths.workspace);
+        try o.str("workspace", self.workspace.path);
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.int("rlm_depth", self.depth);
         const line = try o.finish();
@@ -561,12 +579,13 @@ pub const Session = struct {
         var o = try frames.JsonObject.init(self.allocator);
         defer o.deinit();
         try o.str("session_id", self.id);
+        try o.str("workspace", self.workspace.path);
         try o.str("title", title);
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.str("mode", self.policy().getMode().toString());
         try o.str("sandbox", self.rt.sandbox.toString());
         try o.str("model", settings.model);
-        try o.int("skills_count", @intCast(self.rt.harness.skillsCount()));
+        try o.int("skills_count", @intCast(self.workspace.harness.skillsCount()));
         try o.boolean("busy", self.isBusy());
         try o.boolean("kernel_alive", self.kernel.isAlive());
         try o.int("total_tokens", @intCast(self.totalTokens()));
@@ -641,7 +660,7 @@ pub const Session = struct {
         try o.raw("payload", payload_json);
         const extra = try o.finish();
         defer self.allocator.free(extra);
-        return self.appendEntryLocked(.{ .kind = .event }, extra, .leaf);
+        return self.appendEntryLocked(.{ .kind = .event, .flag = std.mem.eql(u8, event_type, "mode.changed") }, extra, .leaf);
     }
 
     pub fn emitMessage(self: *Session, event_type: []const u8, key: []const u8, text: []const u8, persist: bool) void {
@@ -910,6 +929,7 @@ pub const Session = struct {
     /// request is shown to clients attached to the root session).
     pub fn requestApproval(self: *Session, req: ApprovalRequest) !Gate {
         const pol = self.policy();
+        const requested_mode = pol.getMode();
         const verdict = pol.check(.{ .effect = req.effect, .inside = req.inside, .command = req.command, .sandboxed = req.sandboxed });
         switch (verdict) {
             .allow => return .allowed,
@@ -950,6 +970,7 @@ pub const Session = struct {
         {
             r.mutex.lockUncancelable(self.rt.io);
             defer r.mutex.unlock(self.rt.io);
+            if (pol.getMode() != requested_mode) return error.PermissionModeChanged;
             try r.approvals.append(self.allocator, .{
                 .id = id,
                 .origin = self,
@@ -959,8 +980,9 @@ pub const Session = struct {
                 .request_json = request_json,
             });
             transferred = true;
+            r.emit("approval.request", request_json, false);
         }
-        return self.awaitDecision(r, id, request_json, req.token);
+        return self.awaitDecision(r, id, req.token);
     }
 
     /// Auto mode: lets the reviewer model decide on an unsandboxed cell.
@@ -1002,9 +1024,7 @@ pub const Session = struct {
         r.mutex.unlock(self.rt.io);
     }
 
-    fn awaitDecision(self: *Session, r: *Session, id: []const u8, request_json: []const u8, token: ?*shell.CancelToken) !Gate {
-        r.emit("approval.request", request_json, false);
-
+    fn awaitDecision(self: *Session, r: *Session, id: []const u8, token: ?*shell.CancelToken) !Gate {
         r.mutex.lockUncancelable(self.rt.io);
         defer r.mutex.unlock(self.rt.io);
         while (true) {

@@ -40,6 +40,13 @@ pub const LlmSettings = struct {
     }
 };
 
+/// Project resources shared by sessions in the same workspace.
+pub const Workspace = struct {
+    path: []u8,
+    harness: HarnessManager,
+    shadow: ShadowGit,
+};
+
 /// Process-wide shared state. Every subsystem holds a `*Runtime`.
 pub const Runtime = struct {
     allocator: Allocator,
@@ -48,9 +55,9 @@ pub const Runtime = struct {
 
     tasks: TaskGroup,
     store: SessionStore,
-    shadow: ShadowGit,
+    workspaces: std.ArrayList(*Workspace) = .empty,
+    workspace_mutex: std.Io.Mutex = .init,
     sessions: SessionManager,
-    harness: HarnessManager,
     scheduler: RlmScheduler,
     /// Detected once at startup (see `main`).
     sandbox: sandbox.Backend = .unavailable,
@@ -71,23 +78,17 @@ pub const Runtime = struct {
             .paths = paths,
             .tasks = TaskGroup.init(io),
             .store = try SessionStore.init(allocator, io, paths.home_dir),
-            .shadow = undefined,
             .sessions = undefined,
-            .harness = undefined,
             .scheduler = undefined,
             .llm_settings = undefined,
         };
         errdefer self.store.deinit();
-        self.shadow = try ShadowGit.init(allocator, io, paths.home_dir, paths.workspace);
-        errdefer self.shadow.deinit();
         self.llm_settings = .{
             .base_url = try allocator.dupe(u8, defaults.base_url),
             .api_key = try allocator.dupe(u8, defaults.api_key),
             .model = try allocator.dupe(u8, defaults.model),
         };
         errdefer self.llm_settings.deinit(allocator);
-        self.harness = try HarnessManager.init(allocator, io, paths.workspace, paths.home_dir);
-        errdefer self.harness.deinit();
         self.scheduler = RlmScheduler.init(self);
         self.sessions = SessionManager.init(self);
         self.loadPersistedConfig();
@@ -104,10 +105,34 @@ pub const Runtime = struct {
         self.tasks.wait();
         self.sessions.deinit();
         self.scheduler.deinit();
-        self.harness.deinit();
-        self.shadow.deinit();
+        for (self.workspaces.items) |ws| {
+            ws.harness.deinit();
+            ws.shadow.deinit();
+            self.allocator.free(ws.path);
+            self.allocator.destroy(ws);
+        }
+        self.workspaces.deinit(self.allocator);
         self.store.deinit();
         self.llm_settings.deinit(self.allocator);
+    }
+
+    pub fn workspace(self: *Runtime, path: []const u8) !*Workspace {
+        self.workspace_mutex.lockUncancelable(self.io);
+        defer self.workspace_mutex.unlock(self.io);
+        for (self.workspaces.items) |ws| {
+            if (std.mem.eql(u8, path, ws.path)) return ws;
+        }
+        const a = self.allocator;
+        const ws = try a.create(Workspace);
+        errdefer a.destroy(ws);
+        ws.path = try a.dupe(u8, path);
+        errdefer a.free(ws.path);
+        ws.harness = try HarnessManager.init(a, self.io, path, self.paths.home_dir);
+        errdefer ws.harness.deinit();
+        ws.shadow = try ShadowGit.init(a, self.io, self.paths.home_dir, ws.path);
+        errdefer ws.shadow.deinit();
+        try self.workspaces.append(a, ws);
+        return ws;
     }
 
     /// The sandbox `mode` actually gets: `.none` when no backend is available.

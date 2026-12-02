@@ -5,6 +5,7 @@ const Session = @import("session.zig").Session;
 const store_mod = @import("store.zig");
 const journal_mod = @import("journal.zig");
 
+const Workspace = @import("../runtime.zig").Workspace;
 const Allocator = std.mem.Allocator;
 
 /// Owns every loaded Session. Sessions stay loaded until shutdown.
@@ -79,7 +80,7 @@ pub const SessionManager = struct {
 
     /// Creates a root session (in memory until its first entry is written).
     /// `id` defaults to a timestamp-based id.
-    pub fn create(self: *SessionManager, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode) !*Session {
+    pub fn create(self: *SessionManager, workspace: *Workspace, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode) !*Session {
         const now = self.rt.nowMs();
         var id_buf: [64]u8 = undefined;
         const id = id_opt orelse try std.fmt.bufPrint(&id_buf, "sess-{x}", .{@as(u64, @intCast(@max(now, 1)))});
@@ -88,7 +89,7 @@ pub const SessionManager = struct {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         if (self.findLocked(id) != null or self.rt.store.exists(id)) return error.SessionExists;
-        const s = try Session.create(self.rt, .{ .id = id, .title = title, .mode = mode, .created_at_ms = now });
+        const s = try Session.create(self.rt, .{ .workspace = workspace, .id = id, .title = title, .mode = mode, .created_at_ms = now });
         errdefer s.destroy();
         try self.sessions.append(self.rt.allocator, s);
         return s;
@@ -106,6 +107,7 @@ pub const SessionManager = struct {
         const s = try Session.create(self.rt, .{
             .id = id,
             .title = title,
+            .workspace = parent.workspace,
             .parent = parent,
             .mode = parent.policy().getMode(),
             .created_at_ms = self.rt.nowMs(),
@@ -118,7 +120,7 @@ pub const SessionManager = struct {
 
     /// Resolves "latest": the most recently updated root session of this
     /// workspace, creating a default one when none exists.
-    pub fn latest(self: *SessionManager) !*Session {
+    pub fn latest(self: *SessionManager, workspace: *Workspace) !*Session {
         const a = self.rt.allocator;
         var best_id: ?[]u8 = null;
         defer if (best_id) |b| a.free(b);
@@ -127,7 +129,7 @@ pub const SessionManager = struct {
             defer store_mod.freeIndexList(a, &list);
             var best_ts: i64 = std.math.minInt(i64);
             for (list.items) |e| {
-                if (!std.mem.eql(u8, e.workspace, self.rt.paths.workspace)) continue;
+                if (!std.mem.eql(u8, e.workspace, workspace.path)) continue;
                 if (e.updated_at_ms > best_ts) {
                     best_ts = e.updated_at_ms;
                     if (best_id) |b| a.free(b);
@@ -138,7 +140,13 @@ pub const SessionManager = struct {
         if (best_id) |id| {
             if (self.get(id)) |s| return s;
         }
-        return self.get("sess-default") orelse self.create("sess-default", "Default PTC Session", .ask);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(workspace.path, &digest, .{});
+        const id = "sess-" ++ std.fmt.bytesToHex(digest[0..12].*, .lower);
+        return self.get(id) orelse self.create(workspace, id, "Default PTC Session", .ask) catch |err| switch (err) {
+            error.SessionExists => self.get(id) orelse return err,
+            else => return err,
+        };
     }
 
     pub fn interruptAll(self: *SessionManager) void {
@@ -188,7 +196,7 @@ pub const SessionManager = struct {
     /// `{"sessions":[…]}` from the index, newest first. `query` matches title,
     /// first prompt and workspace (case-insensitive; every word must match).
     /// The attached session is listed even before its file exists.
-    pub fn listJson(self: *SessionManager, attached: ?*Session, query: []const u8, scope: ListScope) ![]u8 {
+    pub fn listJson(self: *SessionManager, workspace: *Workspace, attached: ?*Session, query: []const u8, scope: ListScope) ![]u8 {
         const a = self.rt.allocator;
         var list = try self.rt.store.indexSnapshot();
         defer store_mod.freeIndexList(a, &list);
@@ -215,7 +223,7 @@ pub const SessionManager = struct {
                 const e: store_mod.IndexEntry = .{
                     .id = s.id,
                     .title = title,
-                    .workspace = @constCast(self.rt.paths.workspace),
+                    .workspace = @constCast(s.workspace.path),
                     .first_prompt = first_prompt,
                     .mode = s.policy().getMode(),
                     .turn_count = s.turnCount(),
@@ -229,7 +237,7 @@ pub const SessionManager = struct {
             }
         }
         for (list.items) |*e| {
-            if (scope == .workspace and !std.mem.eql(u8, e.workspace, self.rt.paths.workspace)) continue;
+            if (scope == .workspace and !std.mem.eql(u8, e.workspace, workspace.path)) continue;
             if (!matchesQuery(e, query)) continue;
             if (!first) try aw.writer.writeByte(',');
             first = false;

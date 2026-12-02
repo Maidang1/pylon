@@ -49,7 +49,7 @@ pub fn review(s: *Session, code: []const u8) !Review {
         for (user_history.items) |item| a.free(item);
         user_history.deinit(a);
     }
-    const prompt = try buildPrompt(a, user_history.items, s.rt.paths.workspace, code);
+    const prompt = try buildPrompt(a, user_history.items, s.workspace.path, code);
     defer a.free(prompt);
     var o = try frames.JsonObject.init(a);
     defer o.deinit();
