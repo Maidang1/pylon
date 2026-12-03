@@ -50,7 +50,7 @@ export function StatusBar({
 }: StatusBarProps) {
   const modeLabel = MODE_LABELS[mode] ?? mode
   const modeColor = MODE_COLORS[mode] ?? TUI_COLORS.fg
-  // A sandboxed mode without a sandbox: every Python cell asks instead.
+  // A sandboxed mode without a sandbox: every Python cell needs approval instead.
   const sandboxMissing = sandbox === "unavailable" && modeUsesSandbox(mode)
 
   const shortModel = modelName.includes("/")

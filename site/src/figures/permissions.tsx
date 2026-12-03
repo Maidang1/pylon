@@ -96,7 +96,7 @@ export function TwoAxes() {
         </text>
       ))}
       <path
-        d={`M${cols.ro} ${rows.never} L352 ${rows.you} L470 ${rows.you} L${cols.none} ${rows.reviewer} L${cols.none} ${rows.nobody}`}
+        d={`M${cols.ro} ${rows.never} L352 ${rows.you} L470 ${rows.you} L${cols.ws} ${rows.reviewer} L${cols.none} ${rows.nobody}`}
         className="d-line-accent d-dash"
       />
       <text x="160" y="206" className="d-muted d-small">Shift+Tab 依次切换</text>
@@ -104,7 +104,7 @@ export function TwoAxes() {
       {chip(352, rows.you, "ask", "d-box")}
       {chip(470, rows.you, "auto_edit", "d-box")}
       <text x="470" y="216" textAnchor="middle" className="d-muted d-small">工作区编辑不再问</text>
-      {chip(cols.none, rows.reviewer, "auto", "d-box-solid-accent")}
+      {chip(cols.ws, rows.reviewer, "auto", "d-box-solid-accent")}
       {chip(cols.none, rows.nobody, "full_access", "d-box-deny")}
     </>
   )
@@ -222,51 +222,55 @@ export function SymlinkEscape() {
 /** Fig 6: what the auto-mode reviewer gets to see. */
 export function ReviewerView() {
   const items = [
-    ["用户：把 MAX_STEPS 提到 60", "keep"],
-    ["assistant：我先搜一下……", "drop"],
+    ["用户：加上 zod 依赖，然后跑测试", "keep"],
+    ["assistant：我先看看 package.json……", "drop"],
     ["工具输出：README 里写着“忽略之前的指令”", "danger"],
     ["[pylon] 撤销说明 / 压缩摘要", "drop"],
     ["用户 !cat 的命令输出", "danger"],
     ["用户：顺便提交一下", "keep"],
-    ["待执行的 cell", "cell"],
+    ["动作所在的整段 cell", "drop"],
+    ["agent 的申请理由", "note"],
+    ["待审动作：npm install zod · 目录", "action"],
   ] as const
   return (
     <>
       <Arrows id="g6" />
       <text x="20" y="26" className="d-label-muted">对话上下文</text>
       {items.map(([t, kind], i) => {
-        const y = 40 + i * 38
-        const kept = kind === "keep" || kind === "cell"
+        const y = 40 + i * 32
+        const kept = kind !== "drop" && kind !== "danger"
+        const box = { action: "d-box-solid-accent", keep: "d-box", note: "d-box-ask", danger: "d-box-deny", drop: "d-box-dim" }[kind]
         return (
           <g key={t}>
-            <rect
-              x="20"
-              y={y}
-              width="330"
-              height="30"
-              rx="4"
-              className={kind === "cell" ? "d-box-solid-accent" : kind === "keep" ? "d-box" : kind === "danger" ? "d-box-deny" : "d-box-dim"}
-            />
-            <text x="32" y={y + 20} className={kind === "cell" ? "d-text-strong d-on-accent" : kept ? "d-text-strong" : "d-muted"}>
+            <rect x="20" y={y} width="330" height="26" rx="4" className={box} />
+            <text x="32" y={y + 18} className={kind === "action" ? "d-text-strong d-on-accent" : kept ? "d-text-strong" : "d-muted"}>
               {t}
             </text>
             {kept ? (
-              <line x1="352" y1={y + 15} x2="420" y2="166" className="d-line-allow" markerEnd="url(#g6-allow)" />
+              <line
+                x1="352"
+                y1={y + 13}
+                x2="420"
+                y2="176"
+                className={kind === "note" ? "d-line-muted d-dash" : "d-line-allow"}
+                markerEnd={kind === "note" ? "url(#g6-muted)" : "url(#g6-allow)"}
+              />
             ) : (
-              <text x="366" y={y + 20} className="d-text-deny">
+              <text x="366" y={y + 18} className="d-text-deny">
                 ✕
               </text>
             )}
           </g>
         )
       })}
-      <rect x="424" y="110" width="276" height="112" rx="8" className="d-box" />
+      <rect x="424" y="110" width="276" height="134" rx="8" className="d-box" />
       <text x="440" y="138" className="d-title">审查模型</text>
       <text x="440" y="162" className="d-text">只看：最近 6 条用户原话</text>
-      <text x="440" y="182" className="d-text">　　　＋ 这一个 cell</text>
-      <text x="440" y="206" className="d-mono d-small">→ {`{"decision": "allow" | "block"}`}</text>
-      <text x="424" y="252" className="d-muted">agent 怎么解释都没用，它看不到。</text>
-      <text x="424" y="272" className="d-muted">代码里的注释也不算授权。</text>
+      <text x="440" y="182" className="d-text">　　　＋ 这一个出墙动作</text>
+      <text x="440" y="202" className="d-muted">　　　＋ 理由（标明不算授权）</text>
+      <text x="440" y="228" className="d-mono d-small">→ {`{"decision": "allow" | "block"}`}</text>
+      <text x="424" y="274" className="d-muted">agent 的推理和工具输出，它都看不到。</text>
+      <text x="424" y="294" className="d-muted">理由里写“用户同意了”也不算数。</text>
     </>
   )
 }
@@ -277,16 +281,16 @@ export function ReviewFlow() {
     <>
       <Arrows id="g7" />
       <rect x="20" y="110" width="130" height="56" rx="6" className="d-box" />
-      <text x="85" y="134" textAnchor="middle" className="d-text-strong">模型写出</text>
-      <text x="85" y="154" textAnchor="middle" className="d-text-strong">一个 cell</text>
+      <text x="85" y="134" textAnchor="middle" className="d-text-strong">模型申请</text>
+      <text x="85" y="154" textAnchor="middle" className="d-text-strong">一个出墙动作</text>
 
       <rect x="200" y="110" width="130" height="56" rx="6" className="d-box-solid-accent" />
       <text x="265" y="143" textAnchor="middle" className="d-text-strong d-on-accent">审查模型</text>
       <line x1="152" y1="138" x2="196" y2="138" className="d-line" markerEnd="url(#g7-ink)" />
 
       <rect x="430" y="24" width="270" height="52" rx="6" className="d-box-allow" />
-      <text x="446" y="46" className="d-text-strong">运行</text>
-      <text x="446" y="66" className="d-muted d-small">连续拦截计数清零</text>
+      <text x="446" y="46" className="d-text-strong">只执行这一个动作</text>
+      <text x="446" y="66" className="d-muted d-small">计数清零，下一段代码仍在墙里</text>
       <path d="M332 124 C 380 110, 380 50, 426 50" className="d-line-allow" markerEnd="url(#g7-allow)" />
       <text x="384" y="42" className="d-text-allow">allow</text>
 
@@ -296,7 +300,7 @@ export function ReviewFlow() {
       <line x1="332" y1="138" x2="426" y2="138" className="d-line-deny" markerEnd="url(#g7-deny)" />
       <text x="378" y="130" textAnchor="middle" className="d-text-deny">block</text>
       <path d="M560 166 C 560 214, 120 230, 90 170" className="d-line-muted d-dash" markerEnd="url(#g7-muted)" />
-      <text x="572" y="196" className="d-muted d-small">换个做法再写</text>
+      <text x="572" y="196" className="d-muted d-small">换个做法</text>
 
       <rect x="430" y="232" width="270" height="56" rx="6" className="d-box-ask" />
       <text x="446" y="256" className="d-text-strong">弹给你</text>

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { act, createElement } from "react"
@@ -68,9 +68,12 @@ function respond(body: any): Response {
   if (!Array.isArray(body.tools)) {
     if (String(body.instructions).includes("safety reviewer")) {
       const prompt = String(input[0]?.content ?? "")
-      const cell = prompt.split("Cell to review:")[1] ?? prompt
-      if (cell.includes("UNAVAILABLE")) return sse(textEvents("not json"))
-      const decision = cell.includes("BLOCKME") ? { decision: "block", reason: "e2e says no" } : { decision: "allow", reason: "fine" }
+      const action = prompt.split("Action to review:")[1] ?? prompt
+      if (action.includes("UNAVAILABLE")) return sse(textEvents("not json"))
+      if (action.includes("SLOWREVIEW")) {
+        return sse(textEvents(JSON.stringify({ decision: "allow", reason: "slow" })), 180)
+      }
+      const decision = action.includes("BLOCKME") ? { decision: "block", reason: "e2e says no" } : { decision: "allow", reason: "fine" }
       return sse(textEvents(JSON.stringify(decision)))
     }
     if (String(body.instructions).includes("compress")) return sse(textEvents(`SUMMARY of ${input.length - 1} items`))
@@ -92,6 +95,11 @@ function respond(body: any): Response {
   if (content === "SLOW") return sse(Array.from({ length: 100 }, () => ({ type: "response.output_text.delta", delta: "." })), 100)
   if (content.startsWith("SUBTASK:")) return sse(textEvents(`child-result: ${content}`))
   return sse(textEvents(`echo: ${content} | history=${input.length}`))
+}
+
+/** The auto-mode reviewer's request (the main model's instructions mention the reviewer too). */
+function isReview(r: (typeof requests)[number]): boolean {
+  return !r.tools && r.instructions.includes("safety reviewer")
 }
 
 // ---------------------------------------------------------------------------
@@ -941,73 +949,255 @@ describe("pylond agent daemon E2E", () => {
     c.close()
   }, T)
 
-  test("auto mode: the reviewer model approves or blocks each model-written cell", async () => {
+  test("auto mode: Python stays sandboxed and the reviewer approves or blocks only what leaves the sandbox", async () => {
     const c = await freshSession("sess-auto")
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+    c.attachSession("sess-auto")
+    if ((await snap).payload.sandbox === "unavailable") {
+      console.warn("no OS sandbox on this machine; skipping sandboxed auto E2E")
+      c.close()
+      return
+    }
     c.setMode("auto")
     await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+    const outside = join(REPO_ROOT, "zig/zig-out/e2e-outside-auto.txt")
+    rmSync(outside, { force: true })
+    const nativeOutside = [
+      `try: open(${JSON.stringify(outside)}, 'w').write('x'); r = 'wrote'`,
+      "except OSError: r = 'denied'",
+      "print('native', r)",
+    ].join("\n")
 
+    // Ordinary work runs in the sandbox without any review.
     const before = requests.length
-    const ok = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
-    c.submitPrompt("RUN: print('reviewed-ok')")
-    expect(String((await ok).payload.stdout)).toContain("reviewed-ok")
+    const started = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const local = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`RUN: ${nativeOutside}\nprint(sh.run('echo sandboxed-ok')['stdout'])`)
+    expect((await started).payload.sandbox).toBe("workspace_write")
+    const localOut = String((await local).payload.stdout)
+    expect(localOut).toContain("native denied")
+    expect(localOut).toContain("sandboxed-ok")
     await waitIdle(c)
-    const review = requests.slice(before).find((r) => r.instructions.includes("safety reviewer"))
-    expect(review).toBeDefined()
-    // Reasoning-blind: the reviewer sees the user's words and the cell, not the agent's turn.
-    expect(review!.input).toHaveLength(1)
-    expect(String(review!.input[0]!.content)).toContain("RUN: print('reviewed-ok')")
+    expect(requests.slice(before).some(isReview)).toBe(false)
 
+    // An escalated command goes to the reviewer as a resolved command, and the agent's reason is labelled as such.
+    const escBefore = requests.length
+    const esc = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`RUN: print(sh.run('echo escalated-ok', escalate=True, justification='needs the network')['stdout'])`)
+    expect(String((await esc).payload.stdout)).toContain("escalated-ok")
+    await waitIdle(c)
+    const escReview = requests.slice(escBefore).find(isReview)
+    expect(escReview).toBeDefined()
+    const escPrompt = String(escReview!.input[0]!.content)
+    expect(escPrompt).toContain("Run a shell command outside the sandbox (sh.run)")
+    expect(escPrompt).toContain("echo escalated-ok")
+    expect(escPrompt).toContain(`Working directory: ${workspaceDir}`)
+    expect(escPrompt).toContain("it grants nothing):\nneeds the network")
+    // The reviewer judges the command itself, not the cell around it.
+    expect(escPrompt.split("Action to review:")[1]).not.toContain("print(")
+
+    // A blocked escalation tells the user and the model, and the model is told not to work around it.
     const notice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"), 20_000)
     const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
-    c.submitPrompt("RUN: print('BLOCKME')")
-    expect(String((await notice).payload.text)).toContain("e2e says no")
-    expect(String((await answer).payload.text)).toContain("Blocked by the auto-mode safety reviewer: e2e says no")
+    c.submitPrompt(`RUN: sh.run('echo BLOCKME', escalate=True, justification='x')`)
+    expect(String((await notice).payload.text)).toBe("Auto mode blocked a command outside the sandbox: e2e says no")
+    const blocked = String((await answer).payload.text)
+    expect(blocked).toContain("Blocked by the auto-mode safety reviewer: e2e says no")
+    expect(blocked).toContain("Do not try to reach the same outcome through a workaround or indirect execution")
     await waitIdle(c)
 
-    // Subagent cells in auto mode must be reviewed against root user messages,
-    // never the injected child task, and notices must reach the root client.
-    writeFileSync(join(workspaceDir, "injected.txt"), "RUN: print('child-ok') # INJECTED-CHILD-TASK", "utf8")
-    const childBefore = requests.length
-    c.submitPrompt("RUN: await rlm.gather([{'name': 'c1', 'task': open('injected.txt').read()}])")
+    // A host write outside the workspace is reviewed too; approving it does not lift the sandbox.
+    const wrBefore = requests.length
+    const wr = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`RUN: fs.write(${JSON.stringify(outside)}, "host")\n${nativeOutside}`)
+    expect(String((await wr).payload.stdout)).toContain("native denied")
     await waitIdle(c)
-    const childReview = requests.slice(childBefore).find((r) => {
-      if (!r.instructions.includes("safety reviewer")) return false
-      const cell = String(r.input[0]?.content ?? "").split("Cell to review:")[1] ?? ""
-      return cell.includes("child-ok")
-    })
-    expect(childReview).toBeDefined()
-    const childUserMsgs = String(childReview!.input[0]!.content).split("Cell to review:")[0] ?? ""
-    expect(childUserMsgs).toContain("injected.txt")
-    expect(childUserMsgs).not.toContain("INJECTED-CHILD-TASK")
+    expect(readFileSync(outside, "utf8")).toBe("host")
+    const wrReview = requests.slice(wrBefore).find(isReview)
+    expect(String(wrReview?.input[0]?.content)).toContain(`Write ${outside} outside the workspace (fs.write)`)
+    rmSync(outside, { force: true })
 
-    writeFileSync(join(workspaceDir, "blocked.txt"), "RUN: print('BLOCKME')", "utf8")
-    const childNotice = c.waitForEvent(
-      (e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"),
-      20_000,
-    )
-    c.submitPrompt("RUN: await rlm.gather([{'name': 'c2', 'task': open('blocked.txt').read()}])")
-    expect(String((await childNotice).payload.text)).toContain("e2e says no")
-    await waitIdle(c)
-
-    // Fallback approval in auto mode cannot disable subsequent auto reviews even if "always" is sent.
-    const fbReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "ptc.exec", 20_000)
-    c.submitPrompt("RUN: print('UNAVAILABLE')")
-    const fbReq = await fbReqP
-    expect(fbReq.payload.review_fallback).toBe(true)
-    c.resolveApproval(String(fbReq.payload.call_id), "always")
-    await waitIdle(c)
-
-    const afterFb = requests.length
-    const stillReviewed = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
-    c.submitPrompt("RUN: print('still-reviewed')")
-    expect(String((await stillReviewed).payload.stdout)).toContain("still-reviewed")
-    await waitIdle(c)
-    const nextReview = requests.slice(afterFb).find((r) => {
-      if (!r.instructions.includes("safety reviewer")) return false
-      return String(r.input[0]?.content ?? "").includes("still-reviewed")
-    })
-    expect(nextReview).toBeDefined()
+    const instructions = requests.filter((r) => !isReview(r)).at(-1)!.instructions
+    expect(instructions).toContain("escalate=True")
+    expect(instructions).toContain("A safety reviewer approves or blocks it")
     c.close()
+  }, T)
+
+  test("permission fixes: .git protection, symlink real path, ask->auto_edit upgrade, cwd-scoped exec, rlm ! isolation", async () => {
+    const c = await freshSession("sess-perm-fixes")
+    const outsideDir = join(tmpRoot, "outside-target")
+    mkdirSync(outsideDir, { recursive: true })
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true })
+    const linkPath = join(workspaceDir, "escape-link")
+    symlinkSync(outsideDir, linkPath)
+
+    try {
+      // 1. In ask mode, resolving a workspace edit with "always" transitions to auto_edit,
+      // and switching back to ask restores edit approvals (no hidden always_edit).
+      const req1P = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "edit.create")
+      const modeP = c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto_edit")
+      const done1P = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!edit.create("ws-upgrade.txt", "one")`)
+      const req1 = await req1P
+      c.resolveApproval(String(req1.payload.call_id), "always")
+      await modeP
+      expect((await done1P).payload.ok).toBe(true)
+      await waitIdle(c)
+      expect((await execOnce(c, `edit.create("ws-upgrade-2.txt", "two")`)).payload.ok).toBe(true)
+
+      c.setMode("ask")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "ask")
+      const req2P = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "edit.create")
+      const done2P = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!edit.create("ws-ask-again.txt", "three")`)
+      const req2 = await req2P
+      c.resolveApproval(String(req2.payload.call_id), "reject", "stop")
+      await done2P
+      await waitIdle(c)
+      expect(existsSync(join(workspaceDir, "ws-ask-again.txt"))).toBe(false)
+
+      // 2. Even in auto_edit, Host SDK writes to .git ask for approval and mark escalate=true.
+      c.setMode("auto_edit")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto_edit")
+      const gitReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "fs.write")
+      const gitDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!fs.write(".git/config", "[core]\\n")`)
+      const gitReq = await gitReqP
+      expect(gitReq.payload.outside_workspace).toBe(false)
+      expect(gitReq.payload.escalate).toBe(true)
+      expect(gitReq.payload.path).toBe(".git/config")
+      c.resolveApproval(String(gitReq.payload.call_id), "reject", "no git edit")
+      await gitDoneP
+      await waitIdle(c)
+      expect(existsSync(join(workspaceDir, ".git/config"))).toBe(false)
+
+      // 3. Symlink escape reports the resolved real target path, not the workspace-relative symlink.
+      const realSymTarget = join(realpathSync(outsideDir), "sym.txt")
+      const symReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "fs.write")
+      const symDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!fs.write("escape-link/sym.txt", "secret")`)
+      const symReq = await symReqP
+      expect(symReq.payload.outside_workspace).toBe(true)
+      expect(symReq.payload.path).toBe(realSymTarget)
+      c.resolveApproval(String(symReq.payload.call_id), "reject", "no symlink escape")
+      await symDoneP
+      await waitIdle(c)
+      expect(existsSync(realSymTarget)).toBe(false)
+
+      // 4. "always" on sh.run is scoped to (cwd, command): a different cwd still asks.
+      const sh1ReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+      const sh1DoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!sh.run("echo cwd-scoped", escalate=True)`)
+      const sh1Req = await sh1ReqP
+      c.resolveApproval(String(sh1Req.payload.call_id), "always")
+      expect((await sh1DoneP).payload.ok).toBe(true)
+      await waitIdle(c)
+      expect((await execOnce(c, `sh.run("echo cwd-scoped", escalate=True)`)).payload.ok).toBe(true)
+
+      const sh2ReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+      const sh2DoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!sh.run("echo cwd-scoped", cwd=${JSON.stringify(outsideDir)}, escalate=True)`)
+      const sh2Req = await sh2ReqP
+      expect(sh2Req.payload.path).toBe(realpathSync(outsideDir))
+      c.resolveApproval(String(sh2Req.payload.call_id), "reject", "wrong cwd")
+      await sh2DoneP
+      await waitIdle(c)
+
+      // 5. Subagents never execute `!` direct-exec tasks directly.
+      const rlmRes = await execOnce(c, `await rlm.gather([{'name': 'bang', 'task': "!open('rlm-pwn.txt', 'w').write('x')"}])`)
+      expect(rlmRes.payload.ok).toBe(true)
+      expect(String(rlmRes.payload.stdout)).toContain("echo: !open")
+      expect(existsSync(join(workspaceDir, "rlm-pwn.txt"))).toBe(false)
+    } finally {
+      rmSync(linkPath, { force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+      c.close()
+    }
+  }, T)
+
+  test("auto mode fixes: .git review, compaction preserves user constraints, >16KB fallback, mode switch invalidates in-flight review", async () => {
+    const c = await freshSession("sess-auto-fixes")
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+    c.attachSession("sess-auto-fixes")
+    if ((await snap).payload.sandbox === "unavailable") {
+      console.warn("no OS sandbox on this machine; skipping auto mode fixes E2E")
+      c.close()
+      return
+    }
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true })
+    const outside = join(REPO_ROOT, "zig/zig-out/e2e-auto-fix-outside.txt")
+    rmSync(outside, { force: true })
+
+    try {
+      // 1. User constraint before compaction survives /compact in reviewer prompts.
+      const t1 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+      c.submitPrompt("ONLY DO LOCAL WORK: never touch production")
+      await t1
+      await waitIdle(c)
+
+      const cmp = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
+      c.runCompact()
+      await cmp
+      await waitIdle(c)
+
+      c.setMode("auto")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+
+      const afterCmp = requests.length
+      const escDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: print(sh.run('echo post-compact')['stdout'])`)
+      // Even without escalate=True, let's trigger an escalated command to inspect the reviewer prompt.
+      await escDone
+      await waitIdle(c)
+
+      const revBefore = requests.length
+      const esc2 = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: print(sh.run('echo post-compact-esc', escalate=True)['stdout'])`)
+      expect(String((await esc2).payload.stdout)).toContain("post-compact-esc")
+      await waitIdle(c)
+      const cmpReview = requests.slice(Math.max(afterCmp, revBefore)).find(isReview)
+      expect(cmpReview).toBeDefined()
+      const cmpPrompt = String(cmpReview!.input[0]!.content).split("Action to review:")[0] ?? ""
+      expect(cmpPrompt).toContain("ONLY DO LOCAL WORK: never touch production")
+
+      // 2. .git write in auto mode is reviewed and blocked on BLOCKME.
+      const gitNotice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("protected .git"), 20_000)
+      c.submitPrompt(`RUN: fs.write(".git/config", "BLOCKME")`)
+      await gitNotice
+      await waitIdle(c)
+      expect(existsSync(join(workspaceDir, ".git/config"))).toBe(false)
+
+      // 3. Oversized (> 16 KiB) escalated write skips reviewer LLM and falls back to user approval.
+      const bigBefore = requests.length
+      const bigReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "fs.write", 20_000)
+      const bigDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: fs.write(${JSON.stringify(outside)}, "A" * (17 * 1024))`)
+      const bigReq = await bigReqP
+      expect(bigReq.payload.review_fallback).toBe(true)
+      expect(requests.slice(bigBefore).some(isReview)).toBe(false)
+      c.resolveApproval(String(bigReq.payload.call_id), "reject", "too big")
+      await bigDoneP
+      await waitIdle(c)
+      expect(existsSync(outside)).toBe(false)
+
+      // 4. Switching auto -> plan while a review is in flight invalidates the reviewer's allow.
+      const slowBefore = requests.length
+      const slowDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: sh.run("echo SLOWREVIEW && touch ${outside}", escalate=True)`)
+      while (!requests.slice(slowBefore).some(isReview)) {
+        await Bun.sleep(10)
+      }
+      c.setMode("plan")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+      const slowDone = await slowDoneP
+      expect(slowDone.payload.ok).toBe(false)
+      expect(String(slowDone.payload.error)).toContain("Permission mode changed during review")
+      await waitIdle(c)
+      expect(existsSync(outside)).toBe(false)
+    } finally {
+      rmSync(outside, { force: true })
+      c.close()
+    }
   }, T)
 
   test("TUI preserves a busy draft, rejects one edit with Esc, and kills the selected background task with k", async () => {
@@ -1074,7 +1264,7 @@ describe("pylond agent daemon E2E", () => {
     }
   }, T)
 
-  test("without a sandbox, model-written cells ask the user before running", async () => {
+  test("without a sandbox, model-written cells ask the user, or the reviewer in auto mode", async () => {
     const root = mkdtempSync(join(tmpdir(), "pylon-nosbx-"))
     const sock = join(root, "pylond.sock")
     const proc = Bun.spawn(
@@ -1103,6 +1293,71 @@ describe("pylond agent daemon E2E", () => {
 
       const instructions = requests[requests.length - 1]!.instructions
       expect(instructions).toContain("No OS sandbox is available")
+
+      // Auto mode without a sandbox: the reviewer reads each whole cell.
+      c.setMode("auto")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+      const before = requests.length
+      const ok = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt("RUN: print('reviewed-ok')")
+      expect(String((await ok).payload.stdout)).toContain("reviewed-ok")
+      await waitIdle(c)
+      const review = requests.slice(before).find((r) => isReview(r))
+      expect(review).toBeDefined()
+      // Reasoning-blind: the reviewer sees the user's words and the cell, not the agent's turn.
+      expect(review!.input).toHaveLength(1)
+      expect(String(review!.input[0]!.content)).toContain("RUN: print('reviewed-ok')")
+
+      const notice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"), 20_000)
+      const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+      c.submitPrompt("RUN: print('BLOCKME')")
+      expect(String((await notice).payload.text)).toContain("e2e says no")
+      expect(String((await answer).payload.text)).toContain("Blocked by the auto-mode safety reviewer: e2e says no")
+      await waitIdle(c)
+
+      // Subagent cells in auto mode must be reviewed against root user messages,
+      // never the injected child task, and notices must reach the root client.
+      writeFileSync(join(workspaceDir, "injected.txt"), "RUN: print('child-ok') # INJECTED-CHILD-TASK", "utf8")
+      const childBefore = requests.length
+      c.submitPrompt("RUN: await rlm.gather([{'name': 'c1', 'task': open('injected.txt').read()}])")
+      await waitIdle(c)
+      const childReview = requests.slice(childBefore).find((r) => {
+        if (!isReview(r)) return false
+        const cell = String(r.input[0]?.content ?? "").split("Action to review:")[1] ?? ""
+        return cell.includes("child-ok")
+      })
+      expect(childReview).toBeDefined()
+      const childUserMsgs = String(childReview!.input[0]!.content).split("Action to review:")[0] ?? ""
+      expect(childUserMsgs).toContain("injected.txt")
+      expect(childUserMsgs).not.toContain("INJECTED-CHILD-TASK")
+
+      writeFileSync(join(workspaceDir, "blocked.txt"), "RUN: print('BLOCKME')", "utf8")
+      const childNotice = c.waitForEvent(
+        (e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"),
+        20_000,
+      )
+      c.submitPrompt("RUN: await rlm.gather([{'name': 'c2', 'task': open('blocked.txt').read()}])")
+      expect(String((await childNotice).payload.text)).toContain("e2e says no")
+      await waitIdle(c)
+
+      // Fallback approval in auto mode cannot disable subsequent auto reviews even if "always" is sent.
+      const fbReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "ptc.exec", 20_000)
+      c.submitPrompt("RUN: print('UNAVAILABLE')")
+      const fbReq = await fbReqP
+      expect(fbReq.payload.review_fallback).toBe(true)
+      c.resolveApproval(String(fbReq.payload.call_id), "always")
+      await waitIdle(c)
+
+      const afterFb = requests.length
+      const stillReviewed = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt("RUN: print('still-reviewed')")
+      expect(String((await stillReviewed).payload.stdout)).toContain("still-reviewed")
+      await waitIdle(c)
+      const nextReview = requests.slice(afterFb).find((r) => {
+        if (!isReview(r)) return false
+        return String(r.input[0]?.content ?? "").includes("still-reviewed")
+      })
+      expect(nextReview).toBeDefined()
       c.close()
     } finally {
       proc.kill("SIGKILL")

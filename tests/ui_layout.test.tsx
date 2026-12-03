@@ -801,6 +801,104 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     } finally {
       setupAutoCell.renderer.destroy()
     }
+
+    // In auto mode an escalated command reaches the user only when the reviewer gave no decision.
+    const autoEscalation: PendingApproval = { ...escalation, call_id: "c6", review_fallback: true }
+    expect(getApprovalOptionCount(autoEscalation)).toBe(2)
+    const setupAutoEscalation = await testRender(<QueueHarness item={autoEscalation} />, { width: 100, height: 18 })
+    try {
+      await setupAutoEscalation.renderOnce()
+      const frame = setupAutoEscalation.captureCharFrame()
+      expect(frame).toContain("Bash command · 沙箱外 · 自动审查降级")
+      expect(frame).toContain("自动审查未放行，是否允许此命令在沙箱外运行？")
+      expect(frame).toContain("允许本次并恢复自动审查")
+      expect(frame).not.toContain("始终允许此精确命令")
+    } finally {
+      setupAutoEscalation.renderer.destroy()
+    }
+
+    // Outside-workspace and protected .git writes never offer "always allow workspace edits".
+    const outsideWrite: PendingApproval = {
+      call_id: "c7",
+      session_id: "s1",
+      kind: "fs.write",
+      path: "/tmp/outside.txt",
+      diff: "--- a/outside.txt\n+++ b/outside.txt\n@@ -0,0 +1,1 @@\n+hi\n",
+      command: "",
+      outside_workspace: true,
+      escalate: true,
+      justification: "",
+    }
+    expect(getApprovalOptionCount(outsideWrite)).toBe(2)
+    const setupOutsideWrite = await testRender(<QueueHarness item={outsideWrite} />, { width: 100, height: 18 })
+    try {
+      await setupOutsideWrite.renderOnce()
+      const frame = setupOutsideWrite.captureCharFrame()
+      expect(frame).toContain("OUTSIDE WORKSPACE")
+      expect(frame).toContain("允许本次修改")
+      expect(frame).not.toContain("本会话自动允许编辑工作区文件")
+    } finally {
+      setupOutsideWrite.renderer.destroy()
+    }
+
+    const gitWrite: PendingApproval = {
+      ...outsideWrite,
+      call_id: "c8",
+      path: ".git/config",
+      outside_workspace: false,
+      escalate: true,
+    }
+    expect(getApprovalOptionCount(gitWrite)).toBe(2)
+    const setupGitWrite = await testRender(<QueueHarness item={gitWrite} />, { width: 100, height: 18 })
+    try {
+      await setupGitWrite.renderOnce()
+      const frame = setupGitWrite.captureCharFrame()
+      expect(frame).toContain("PROTECTED (.git)")
+      expect(frame).toContain("允许本次修改")
+      expect(frame).not.toContain("本会话自动允许编辑工作区文件")
+    } finally {
+      setupGitWrite.renderer.destroy()
+    }
+
+    // Long Python cells support expanding the full code preview.
+    const longCell: PendingApproval = {
+      ...cell,
+      call_id: "c9",
+      command: Array.from({ length: 15 }, (_, i) => `line_${i + 1} = ${i + 1}`).join("\n"),
+    }
+    function LongCellHarness({ expanded }: { expanded: boolean }) {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <DiffApprovalModal
+          queue={[longCell]}
+          diffView="unified"
+          selectedChoice={0}
+          cellExpanded={expanded}
+          rejectMode={false}
+          rejectReason=""
+          syntaxStyle={syntaxStyle}
+        />
+      )
+    }
+    const setupCollapsed = await testRender(<LongCellHarness expanded={false} />, { width: 100, height: 26 })
+    try {
+      await setupCollapsed.renderOnce()
+      const frame = setupCollapsed.captureCharFrame()
+      expect(frame).toContain("more lines · 按 e 展开全文")
+      expect(frame).not.toContain("line_15 = 15")
+    } finally {
+      setupCollapsed.renderer.destroy()
+    }
+    const setupExpanded = await testRender(<LongCellHarness expanded />, { width: 100, height: 32 })
+    try {
+      await setupExpanded.renderOnce()
+      const frame = setupExpanded.captureCharFrame()
+      expect(frame).toContain("line_15 = 15")
+      expect(frame).toContain("e 收起")
+    } finally {
+      setupExpanded.renderer.destroy()
+    }
   })
 
   test("8. Timeline renders Claude Code startup banner, ● bullet hanging indent, tight lists, and PromptBox top/bottom hairlines", async () => {

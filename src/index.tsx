@@ -31,6 +31,7 @@ import { ConfigModal } from "./components/ConfigModal"
 import {
   DiffApprovalModal,
   getApprovalOptionCount,
+  isCellApproval,
   isReadApproval,
   isShellApproval,
 } from "./components/DiffApprovalModal"
@@ -120,6 +121,7 @@ export function App() {
   const [cfgModel, setCfgModel] = useState("")
 
   const [diffView, setDiffView] = useState<"unified" | "split">("unified")
+  const [cellExpanded, setCellExpanded] = useState(false)
   const [approvalChoice, setApprovalChoice] = useState<0 | 1 | 2>(0)
   const [rejectMode, setRejectMode] = useState(false)
   const [rejectReason, setRejectReason] = useState("")
@@ -130,6 +132,10 @@ export function App() {
   const [paletteMode, setPaletteMode] = useState<"slash" | "file" | null>(null)
   const [paletteQuery, setPaletteQuery] = useState("")
   const [paletteIndex, setPaletteIndex] = useState(0)
+
+  useEffect(() => {
+    setCellExpanded(false)
+  }, [approvals[0]?.call_id])
 
   useEffect(() => {
     if (!streaming) return
@@ -901,6 +907,11 @@ export function App() {
         return
       }
 
+      if (isCellApproval(activeApproval.kind) && key.name === "e") {
+        setCellExpanded((v) => !v)
+        return
+      }
+
       if (isShell) {
         if (key.name === "r") {
           clientRef.current?.resolveApproval(activeApproval.call_id, "allow")
@@ -924,7 +935,7 @@ export function App() {
           clientRef.current?.resolveApproval(activeApproval.call_id, "allow")
           return
         }
-        if (key.name === "a" && activeApproval.diff.length > 0) {
+        if (key.name === "a" && activeApproval.diff.length > 0 && optCount === 3) {
           clientRef.current?.resolveApproval(activeApproval.call_id, "always")
           return
         }
@@ -1160,6 +1171,7 @@ export function App() {
         queue={approvals}
         diffView={diffView}
         selectedChoice={approvalChoice}
+        cellExpanded={cellExpanded}
         rejectMode={rejectMode}
         rejectReason={rejectReason}
         syntaxStyle={syntaxStyle}

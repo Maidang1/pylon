@@ -12,7 +12,7 @@ export function nextPermissionMode(mode: PermissionMode): PermissionMode {
 
 /** Modes whose Python kernel and shell commands run inside the OS sandbox. */
 export function modeUsesSandbox(mode: PermissionMode): boolean {
-  return mode === "plan" || mode === "ask" || mode === "auto_edit"
+  return mode !== "full_access"
 }
 export type ApprovalDecision = "allow" | "always" | "reject"
 

@@ -268,7 +268,8 @@ kbd {
 
 .site-nav {
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 8px 20px;
   line-height: 1.4;
 }
 
@@ -603,6 +604,11 @@ tbody th {
   background: var(--deny-bg);
 }
 
+.verdict-review {
+  color: var(--ink);
+  background: var(--bg-3);
+}
+
 /* ---------- long-form pages (reference, podcast, blog) ---------- */
 
 .doc-head,
@@ -786,6 +792,29 @@ tbody th {
 
 .split h3 {
   margin-top: 0;
+}
+
+.post-section > h3 {
+  margin-top: 8px;
+}
+
+.quote {
+  margin: 0;
+  padding: 2px 0 2px 16px;
+  border-left: 2px solid var(--line-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.quote p:first-child {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.quote-zh {
+  color: var(--muted);
+  font-size: 14px;
 }
 
 .analogy {
@@ -1199,6 +1228,8 @@ main > p.muted {
 .post-section > ol,
 .post-section > .analogy,
 .post-section > .code,
+.post-section > .quote,
+.post-section > h3,
 .line,
 .doc-section > p,
 .doc-section > ul,

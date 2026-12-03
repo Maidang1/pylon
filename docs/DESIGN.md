@@ -109,23 +109,24 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 
 权限由两根轴决定：**沙箱**限定 Python 内核和 shell 命令能碰到什么，**审批**决定越过边界时由谁点头。
 
-| 模式 | 内核 / `sh.run` 沙箱 | 模型写的 Python cell | SDK 写工作区 | SDK 写工作区外 | 沙箱外命令（`escalate=True`） |
+| 模式 | 内核 / `sh.run` 沙箱 | 模型写的 Python cell | SDK 写工作区 | SDK 写工作区外 / `.git` | 沙箱外命令（`escalate=True`） |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `plan` | 只读（仅 /tmp 可写） | 直接运行 | **deny** | **deny** | **deny** |
-| `ask`（默认） | 工作区可写（`.git` 只读） | 直接运行 | ask（"always" 后 allow） | ask | ask（"always" 只放行完全相同的命令） |
+| `ask`（默认） | 工作区可写（`.git` 只读） | 直接运行 | ask（"always" 切到 `auto_edit`） | ask | ask（"always" 按 `(cwd, command)` 放行） |
 | `auto_edit` | 同 `ask` | 直接运行 | allow | ask | ask |
-| `auto` | 无 | **审查模型**逐个批准 | allow | allow | allow（cell 已审查） |
+| `auto` | 同 `ask` | 直接运行 | allow | **审查模型**批准 | **审查模型**批准 |
 | `full_access` | 无 | 直接运行 | allow | allow | allow |
 
 * 沙箱：Linux 用 bubblewrap（`--ro-bind / /`、`--unshare-net`、/tmp 与工作区 `--bind`、`.git` 再 `--ro-bind`；挂载顺序保证后者覆盖前者，工作区在 /tmp 下也成立），macOS 用 `sandbox-exec`（Seatbelt：`deny file-write*` 后放行 /tmp、工作区，再拒绝 `.git`；`deny network*`）。读不受限，网络一律断开。内核的快照目录 `session-artifacts/<id>/` 额外可写。可写根只取自 daemon 的工作区，绝不取自模型传入的 `cwd`；`cwd` 在工作区外的命令按沙箱外处理。
 * 启动时探测一次沙箱（`PYLON_SANDBOX=off` 视为不可用）。**沙箱不可用时不静默降级**：`plan`/`ask`/`auto_edit` 下每个模型写的 cell 都要用户批准（"always" 后本会话不再询问），状态栏显示红色"无沙箱"，system prompt 也会如实告知模型。
-* 切换模式导致沙箱配置变化时，内核在下一个 cell 前重启：先写快照，再以新配置启动并恢复变量；没有 dill 时会明确告诉模型变量已丢失。
-* `auto` 模式的审查模型只看到用户自己的消息和待执行的 cell（不看 assistant 文字和工具输出，防止被说服或被注入），返回 `{"decision":"allow"|"block","reason"}`。被拦截时理由作为 cell 结果返回给模型（deny-and-continue）；连续 3 次拦截、或审查调用失败/回复无法解析时，改为询问用户。
-* 用户 `!<python>` 直接执行的代码不经审批，但同样运行在当前模式的沙箱里；`!` shell 模式（用户自己的命令）不进沙箱。
-* 读：工作区内 allow；工作区外 ask（`auto` / `full_access` 下 allow）。
-* 路径先按词法解析，再对最深的已存在祖先目录做 `realpath`，防止通过 workspace 内的符号链接逃逸。
-* 写文件：审批时展示真实 diff；审批后若文件已变化则拒绝写入（防止覆盖审批期间的修改）；通过临时文件 + rename 原子写入并保留原权限。`edit.replace` 要求唯一匹配（或传 `replace_all=True`）。
-* 沙箱内的 Python 可以直接 `open(..., "w")` 写工作区，不经 diff 审批；`ask` 模式下 system prompt 要求模型用 `edit.*` / `fs.write` 改文件，安全边界由沙箱保证。
+* 切换模式导致沙箱配置变化时，内核在下一个 cell 前重启：先写快照，再以新配置启动并恢复变量（子会话不做快照，重启后变量清空并如实告知）；没有 dill 时会明确告诉模型变量已丢失。
+* `auto` 模式参照 Codex 的 Guardian：沙箱照常开着，审查模型只替用户审越过沙箱的单个动作（`escalate=True` 或 cwd 在工作区外的命令、工作区外或 `.git` 内的 SDK 写入），看到的是宿主解析好的真实路径 / 命令 + cwd / diff。批准只管这一个动作，之后的 cell 仍在沙箱里；若审查过程中模式已切换，放行结果作废。机器上没有沙箱时退回到审整个 cell，cell 内的 SDK 操作不再单独审。
+* 审查模型只看到用户自己的消息（跨 `/compact` 保留原始用户约束）和待审动作（不看 assistant 文字和工具输出，防止被说服或被注入）；模型写的 `justification` 会附上，但标明"不是用户的话，不构成授权"。单次待审代码或 diff 超过 16 KiB 时不截断放行，直接降级交由用户审批。返回 `{"decision":"allow"|"block","reason"}`。被拦截时理由作为工具错误返回给模型，并要求它不要用变通手段或间接执行达成同样结果（deny-and-continue）；连续 3 次拦截、或审查调用失败/回复无法解析时，改为询问用户。`auto` 下用户回答的 "always" 不被记住。
+* 用户 `!<python>` 直接执行的代码仅对根会话生效（RLM 子会话始终进入模型循环），不经审批但同样运行在当前模式的沙箱里；`!` shell 模式（用户自己的命令）不进沙箱。
+* 读：工作区内 allow；沙箱可用或 `auto` / `full_access` 下工作区外读同样 allow（与沙箱边界一致），无沙箱且非 `auto` / `full_access` 时工作区外读 ask。
+* 路径先按词法解析，再对最深的已存在祖先目录做 `realpath`，防止通过 workspace 内的符号链接逃逸或绕过 `.git` 只读保护；越界或通过符号链接进入 `.git` 时，审批弹窗与审查模型均展示解析后的真实目标路径。
+* 写文件：审批时展示真实 diff；工作区外或 `.git` 写入不提供“自动允许编辑工作区”选项；`ask` 下工作区写入选 `always` 时显式升级会话模式至 `auto_edit`。审批后若文件已变化则拒绝写入（防止覆盖审批期间的修改）；通过临时文件 + rename 原子写入并保留原权限。`edit.replace` 要求唯一匹配（或传 `replace_all=True`）。
+* 沙箱内的 Python 可以直接 `open(..., "w")` 写工作区，不经 diff 审批；`ask` 模式下 system prompt 要求模型用 `edit.*` / `fs.write` 改文件，硬安全边界由沙箱（含 `.git` 只读）保证。
 * 子 Agent 共享根会话的 policy 和审批队列，审批弹窗出现在根会话。
 
 ---

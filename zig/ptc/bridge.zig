@@ -677,7 +677,12 @@ pub const PtcBridge = struct {
             .read_only => "in a read-only sandbox (the workspace cannot be written)",
             .workspace_write => "in a sandbox (workspace writable except .git, no network)",
         };
-        const lost = if (self.isSnapshotDisabled()) " Its variables are lost because dill is not installed." else "";
+        const lost = if (s.parent != null)
+            " Its variables were cleared."
+        else if (self.isSnapshotDisabled())
+            " Its variables are lost because dill is not installed."
+        else
+            "";
         const msg = std.fmt.allocPrint(self.allocator, "[pylon] Permission mode is now '{s}', so the Python kernel was restarted {s}.{s}", .{ mode.toString(), how, lost }) catch return;
         defer self.allocator.free(msg);
         s.queueNotice(msg);

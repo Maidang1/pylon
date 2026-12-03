@@ -251,8 +251,8 @@ pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
     s.emitMessage("user.message", "text", prompt, true);
 
     const trimmed = std.mem.trim(u8, prompt, " \r\n\t");
-    if (trimmed.len > 1 and trimmed[0] == '!') {
-        // `!<python>` runs code directly, bypassing the model.
+    if (s.parent == null and trimmed.len > 1 and trimmed[0] == '!') {
+        // `!<python>` runs code directly, bypassing the model (root sessions only).
         s.executed_code = true;
         const res = s.kernel.exec(trimmed[1..]) catch |err| {
             s.emitError("PTC exec failed: {s}", .{@errorName(err)});

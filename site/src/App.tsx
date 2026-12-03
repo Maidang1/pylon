@@ -4,26 +4,37 @@ import { ThemeToggle } from "./components/ThemeToggle"
 import { Features } from "./pages/Features"
 import { POSTS, PostPage } from "./pages/Blog"
 import { EPISODES, EpisodePage } from "./pages/Podcast"
+import { RESEARCH, ResearchIndex } from "./pages/Research"
 import { TechIndex } from "./pages/TechIndex"
 import { Tech } from "./pages/Tech"
 
 const REPO_URL = "https://github.com/Maidang1/pylon"
 
-type Tab = "features" | "tech"
+type Tab = "features" | "tech" | "research"
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "features", label: "功能" },
   { id: "tech", label: "技术实现" },
+  { id: "research", label: "技术调研分析" },
 ]
 
-/** `#tech`, `#tech/blog/<post>`, `#tech/<episode>` and `#tech/reference` are tech routes; any other hash (e.g. `#start`) stays on features. */
+/** `#tech/...` and `#research/...` are page routes; any other hash (e.g. `#start`) stays on features. */
 function routeFromHash(): string {
   const hash = window.location.hash
-  return hash === "#tech" || hash.startsWith("#tech/") ? hash.slice(1) : "features"
+  const isPage = ["tech", "research"].some((t) => hash === `#${t}` || hash.startsWith(`#${t}/`))
+  return isPage ? hash.slice(1) : "features"
+}
+
+function tabOf(route: string): Tab {
+  return route === "features" ? "features" : route.startsWith("research") ? "research" : "tech"
 }
 
 function Page({ route }: { route: string }) {
   if (route === "features") return <Features />
+  if (route.startsWith("research")) {
+    const note = RESEARCH.posts.find((p) => route === `research/${p.slug}`)
+    return note ? <PostPage post={note} shelf={RESEARCH} /> : <ResearchIndex />
+  }
   if (route === "tech/reference") return <Tech />
   const post = POSTS.find((p) => route === `tech/blog/${p.slug}`)
   if (post) return <PostPage post={post} />
@@ -33,7 +44,7 @@ function Page({ route }: { route: string }) {
 
 export function App() {
   const [route, setRoute] = useState(routeFromHash)
-  const tab: Tab = route === "features" ? "features" : "tech"
+  const tab = tabOf(route)
 
   useEffect(() => {
     let current = routeFromHash()

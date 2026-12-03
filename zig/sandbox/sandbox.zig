@@ -19,8 +19,8 @@ pub const Profile = enum {
     pub fn forMode(mode: frames.PermissionMode) Profile {
         return switch (mode) {
             .plan => .read_only,
-            .ask, .auto_edit => .workspace_write,
-            .auto, .full_access => .none,
+            .ask, .auto_edit, .auto => .workspace_write,
+            .full_access => .none,
         };
     }
 
@@ -147,7 +147,7 @@ test "Profile follows the permission mode" {
     try std.testing.expectEqual(Profile.read_only, Profile.forMode(.plan));
     try std.testing.expectEqual(Profile.workspace_write, Profile.forMode(.ask));
     try std.testing.expectEqual(Profile.workspace_write, Profile.forMode(.auto_edit));
-    try std.testing.expectEqual(Profile.none, Profile.forMode(.auto));
+    try std.testing.expectEqual(Profile.workspace_write, Profile.forMode(.auto));
     try std.testing.expectEqual(Profile.none, Profile.forMode(.full_access));
 }
 

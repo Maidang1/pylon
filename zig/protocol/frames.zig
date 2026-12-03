@@ -8,7 +8,7 @@ pub const PermissionMode = enum {
     ask,
     /// Like `ask`, but SDK edits inside the workspace are applied without asking.
     auto_edit,
-    /// No sandbox; a model reviewer approves each Python cell before it runs.
+    /// Sandboxed kernel; a model reviewer approves actions that leave the sandbox (or whole cells when no sandbox is available).
     auto,
     /// No sandbox, no approvals.
     full_access,

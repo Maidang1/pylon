@@ -91,7 +91,7 @@ fn writeModeInstructions(w: *std.Io.Writer, mode: frames.PermissionMode, profile
             else
                 try w.writeAll(" (the workspace itself is read-only).\n");
         },
-        .none => if (sandbox.Profile.forMode(mode) != .none) try w.writeAll(
+        .none => if (sandbox.Profile.forMode(mode) != .none and mode != .auto) try w.writeAll(
             \\No OS sandbox is available on this machine, so every python_repl cell is shown to the user for approval before it runs.
             \\
         ),
@@ -111,8 +111,12 @@ fn writeModeInstructions(w: *std.Io.Writer, mode: frames.PermissionMode, profile
                 \\
             );
         },
-        .auto => try w.writeAll(
-            \\Auto mode: there is no sandbox. A safety reviewer reads every python_repl cell before it runs and may block it; a blocked cell returns the reason. Keep cells focused, stay within what the user asked for, and never try to get around a block.
+        .auto => try w.writeAll(if (profile != .none)
+            \\Make file changes with edit.replace / edit.create / fs.write; workspace edits are applied without asking.
+            \\When a command fails because of the sandbox (no network, read-only path such as .git or files outside the workspace), rerun that one command with sh.run(cmd, escalate=True, justification="<why>"). A safety reviewer approves or blocks it, and edits outside the workspace, in the user's place; a block raises the reason. Do not escalate commands that work inside the sandbox, stay within what the user asked for, and never try to get around a block.
+            \\
+        else
+            \\Auto mode: no OS sandbox is available on this machine. A safety reviewer reads every python_repl cell before it runs and may block it; a blocked cell returns the reason. Keep cells focused, stay within what the user asked for, and never try to get around a block.
             \\
         ),
         .full_access => try w.writeAll(

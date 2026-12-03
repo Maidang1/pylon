@@ -26,14 +26,20 @@ pub const Approval = struct {
     origin: *Session,
     effect: policy_mod.Effect,
     inside: bool,
+    protected: bool = false,
+    cwd: []u8,
     command: []u8,
     /// Payload of the `approval.request` frame, re-sent to clients that attach later.
     request_json: []u8,
+    /// Asked because the auto-mode reviewer gave no decision; the answer
+    /// counts toward the reviewer's block streak.
+    review_fallback: bool = false,
     decision: ?frames.ApprovalDecision = null,
     feedback: ?[]u8 = null,
 
     fn deinit(self: *Approval, allocator: Allocator) void {
         allocator.free(self.id);
+        allocator.free(self.cwd);
         allocator.free(self.command);
         allocator.free(self.request_json);
         if (self.feedback) |f| allocator.free(f);
@@ -44,16 +50,20 @@ pub const Approval = struct {
 pub const ApprovalRequest = struct {
     effect: policy_mod.Effect,
     inside: bool,
+    protected: bool = false,
     kind: []const u8,
     path: []const u8 = "",
     diff: []const u8 = "",
+    /// Canonical cwd for `.exec` `allowed_commands` matching.
+    cwd: []const u8 = "",
     /// Shell command (`.exec`) or Python code (`.cell`).
     command: []const u8 = "",
     /// Runs inside the OS sandbox.
     sandboxed: bool = false,
-    /// The model asked to run this command outside the sandbox.
+    /// Reaches past the OS sandbox: a command the model asked to run outside
+    /// it, or a host write outside the workspace while the kernel is sandboxed.
     escalate: bool = false,
-    /// The model's reason for an escalation, shown to the user.
+    /// The model's reason for an escalation, shown to the user and the reviewer.
     justification: []const u8 = "",
     /// The host call's own token: a per-call cancel (Python timeout or task
     /// cancellation) withdraws the pending approval, not only a session interrupt.
@@ -101,6 +111,8 @@ pub const Session = struct {
     cond: std.Io.Condition = .init,
     /// Model items on the current path (compaction and notices applied).
     history: std.ArrayList([]u8) = .empty,
+    /// Real user message texts on the current path (survive compaction for reviewer).
+    user_messages: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
     busy: bool = false,
     approvals: std.ArrayList(Approval) = .empty,
@@ -213,6 +225,8 @@ pub const Session = struct {
         self.kernel.deinit();
         for (self.history.items) |h| a.free(h);
         self.history.deinit(a);
+        for (self.user_messages.items) |m| a.free(m);
+        self.user_messages.deinit(a);
         for (self.approvals.items) |*ap| ap.deinit(a);
         self.approvals.deinit(a);
         for (self.proposals.items) |*p| p.deinit(a);
@@ -314,6 +328,10 @@ pub const Session = struct {
             }
             r.cond.broadcast(r.rt.io);
         }
+        persistModeChange(r, mode);
+    }
+
+    fn persistModeChange(r: *Session, mode: frames.PermissionMode) void {
         var o = frames.JsonObject.init(r.allocator) catch return;
         defer o.deinit();
         o.str("mode", mode.toString()) catch return;
@@ -460,6 +478,7 @@ pub const Session = struct {
         const Ctx = struct {
             a: Allocator,
             list: std.ArrayList([]u8) = .empty,
+            user_msgs: std.ArrayList([]u8) = .empty,
             failed: bool = false,
 
             fn push(c: *@This(), item: []u8) void {
@@ -473,10 +492,20 @@ pub const Session = struct {
                 switch (kind) {
                     .item => {
                         const v = obj.get("item") orelse return;
-                        c.push(frames.stringifyValue(c.a, v) catch {
+                        const item_str = frames.stringifyValue(c.a, v) catch {
                             c.failed = true;
                             return;
-                        });
+                        };
+                        c.push(item_str);
+                        if (extractRealUserMessage(c.a, item_str) catch {
+                            c.failed = true;
+                            return;
+                        }) |msg| {
+                            c.user_msgs.append(c.a, msg) catch {
+                                c.a.free(msg);
+                                c.failed = true;
+                            };
+                        }
                     },
                     .compaction => {
                         for (c.list.items) |h| c.a.free(h);
@@ -501,6 +530,8 @@ pub const Session = struct {
         errdefer {
             for (ctx.list.items) |h| a.free(h);
             ctx.list.deinit(a);
+            for (ctx.user_msgs.items) |m| a.free(m);
+            ctx.user_msgs.deinit(a);
         }
         {
             self.file_mutex.lockUncancelable(self.rt.io);
@@ -517,6 +548,9 @@ pub const Session = struct {
         for (self.history.items) |h| a.free(h);
         self.history.deinit(a);
         self.history = ctx.list;
+        for (self.user_messages.items) |m| a.free(m);
+        self.user_messages.deinit(a);
+        self.user_messages = ctx.user_msgs;
         self.history_bytes = bytes;
     }
 
@@ -717,6 +751,8 @@ pub const Session = struct {
         const a = self.allocator;
         const dup = try a.dupe(u8, item_json);
         errdefer a.free(dup);
+        const umsg = try extractRealUserMessage(a, item_json);
+        errdefer if (umsg) |m| a.free(m);
         {
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
@@ -730,8 +766,11 @@ pub const Session = struct {
         }
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
-        try self.history.append(a, dup);
+        try self.history.ensureUnusedCapacity(a, 1);
+        if (umsg != null) try self.user_messages.ensureUnusedCapacity(a, 1);
+        self.history.appendAssumeCapacity(dup);
         self.history_bytes += dup.len;
+        if (umsg) |m| self.user_messages.appendAssumeCapacity(m);
     }
 
     /// Records a compaction: a `compaction` entry (the file is never
@@ -770,8 +809,8 @@ pub const Session = struct {
         return self.history.items;
     }
 
-    /// Copies raw `"role":"user"` history items under `self.mutex`, preserving
-    /// order. Safe to call on a root session from a subagent thread.
+    /// Copies real user message texts under `self.mutex`, preserving order
+    /// across compactions. Safe to call on a root session from a subagent thread.
     pub fn copyUserHistory(self: *Session, a: Allocator) !std.ArrayList([]u8) {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
@@ -780,9 +819,8 @@ pub const Session = struct {
             for (out.items) |item| a.free(item);
             out.deinit(a);
         }
-        for (self.history.items) |item| {
-            if (std.mem.indexOf(u8, item, "\"role\":\"user\"") == null) continue;
-            try out.append(a, try a.dupe(u8, item));
+        for (self.user_messages.items) |msg| {
+            try out.append(a, try a.dupe(u8, msg));
         }
         return out;
     }
@@ -930,11 +968,24 @@ pub const Session = struct {
     pub fn requestApproval(self: *Session, req: ApprovalRequest) !Gate {
         const pol = self.policy();
         const requested_mode = pol.getMode();
-        const verdict = pol.check(.{ .effect = req.effect, .inside = req.inside, .command = req.command, .sandboxed = req.sandboxed });
+        const verdict = pol.check(.{
+            .effect = req.effect,
+            .inside = req.inside,
+            .protected = req.protected,
+            .cwd = req.cwd,
+            .command = req.command,
+            .sandboxed = req.sandboxed,
+            .escalate = req.escalate,
+        });
         switch (verdict) {
             .allow => return .allowed,
             .deny => return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by permission mode '{s}' ({s}{s} is not allowed)", .{ pol.getMode().toString(), req.kind, if (req.escalate) " outside the sandbox" else "" }) },
-            .review => if (try self.reviewCell(req.command)) |gate| return gate,
+            .review => if (try self.reviewAction(req)) |gate| {
+                if (gate == .allowed and pol.getMode() != requested_mode) {
+                    return .{ .rejected = try self.allocator.dupe(u8, "Permission mode changed during review; request approval under the new mode.") };
+                }
+                return gate;
+            },
             .ask => {},
         }
         if (self.isCancelled() or callCancelled(req.token)) return error.Interrupted;
@@ -959,11 +1010,14 @@ pub const Session = struct {
         try o.str("command", req.command);
         try o.boolean("outside_workspace", !req.inside);
         try o.boolean("escalate", req.escalate);
-        const review_fallback = req.effect == .cell and (verdict == .review or pol.getMode() == .auto);
+        // In auto mode the user is only asked when the reviewer did not decide.
+        const review_fallback = requested_mode == .auto;
         try o.boolean("review_fallback", review_fallback);
         try o.str("justification", req.justification);
         const request_json = try o.finish();
         errdefer if (!transferred) self.allocator.free(request_json);
+        const cwd = try self.allocator.dupe(u8, req.cwd);
+        errdefer if (!transferred) self.allocator.free(cwd);
         const command = try self.allocator.dupe(u8, req.command);
         errdefer if (!transferred) self.allocator.free(command);
 
@@ -976,8 +1030,11 @@ pub const Session = struct {
                 .origin = self,
                 .effect = req.effect,
                 .inside = req.inside,
+                .protected = req.protected,
+                .cwd = cwd,
                 .command = command,
                 .request_json = request_json,
+                .review_fallback = review_fallback,
             });
             transferred = true;
             r.emit("approval.request", request_json, false);
@@ -985,23 +1042,30 @@ pub const Session = struct {
         return self.awaitDecision(r, id, req.token);
     }
 
-    /// Auto mode: lets the reviewer model decide on an unsandboxed cell.
+    /// Auto mode: lets the reviewer model decide in place of the user.
     /// Returns null when the reviewer is unavailable, so the user decides.
-    fn reviewCell(self: *Session, code: []const u8) !?Gate {
+    fn reviewAction(self: *Session, req: ApprovalRequest) !?Gate {
         const pol = self.policy();
-        var result = try reviewer.review(self, code);
+        var result = try reviewer.review(self, .{
+            .kind = req.kind,
+            .path = req.path,
+            .diff = req.diff,
+            .command = req.command,
+            .justification = req.justification,
+            .protected = req.protected,
+        });
         defer result.deinit(self.allocator);
         switch (result) {
             .allow => {
-                pol.recordCellDecision(true);
+                pol.recordReview(true);
                 return .allowed;
             },
             .block => |reason| {
-                pol.recordCellDecision(false);
-                const ui = try std.fmt.allocPrint(self.allocator, "Auto mode blocked a Python cell: {s}", .{reason});
+                pol.recordReview(false);
+                const ui = try std.fmt.allocPrint(self.allocator, "Auto mode blocked {s}: {s}", .{ describe(req.kind, req.protected), reason });
                 defer self.allocator.free(ui);
                 self.root().emitMessage("system.notice", "text", ui, true);
-                return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by the auto-mode safety reviewer: {s}. Take a safer approach, or ask the user if this step is really needed.", .{reason}) };
+                return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by the auto-mode safety reviewer: {s}. Do not try to reach the same outcome through a workaround or indirect execution. Take a safer approach, or ask the user if this step is really needed.", .{reason}) };
             },
             .unavailable => |why| {
                 const ui = try std.fmt.allocPrint(self.allocator, "Auto-mode reviewer unavailable ({s}); asking you instead.", .{why});
@@ -1010,6 +1074,14 @@ pub const Session = struct {
                 return null;
             },
         }
+    }
+
+    /// What the user reads in a block notice.
+    fn describe(kind: []const u8, protected: bool) []const u8 {
+        if (protected) return "a write to protected .git";
+        if (std.mem.eql(u8, kind, "ptc.exec")) return "a Python cell";
+        if (std.mem.startsWith(u8, kind, "sh.")) return "a command outside the sandbox";
+        return "a write outside the workspace";
     }
 
     fn callCancelled(token: ?*shell.CancelToken) bool {
@@ -1064,23 +1136,39 @@ pub const Session = struct {
     /// Resolves an approval of this session tree (call on the root).
     pub fn resolveApproval(self: *Session, call_id: []const u8, decision: frames.ApprovalDecision, feedback: ?[]const u8) bool {
         const r = self.root();
-        r.mutex.lockUncancelable(self.rt.io);
-        defer r.mutex.unlock(self.rt.io);
-        for (r.approvals.items) |*a| {
-            if (!std.mem.eql(u8, a.id, call_id) or a.decision != null) continue;
-            a.decision = decision;
-            if (feedback) |fb| a.feedback = self.allocator.dupe(u8, fb) catch null;
-            if (decision == .always) r.policy_storage.remember(a.effect, a.inside, a.command);
-            if (a.effect == .cell) r.policy_storage.recordCellDecision(decision != .reject);
-            r.cond.broadcast(self.rt.io);
-            self.emitResolved(r, call_id, switch (decision) {
-                .allow => "allow",
-                .always => "always",
-                .reject => "reject",
-            });
-            return true;
+        var upgraded = false;
+        var found = false;
+        {
+            r.mutex.lockUncancelable(self.rt.io);
+            defer r.mutex.unlock(self.rt.io);
+            for (r.approvals.items) |*a| {
+                if (!std.mem.eql(u8, a.id, call_id) or a.decision != null) continue;
+                found = true;
+                a.decision = decision;
+                if (feedback) |fb| a.feedback = self.allocator.dupe(u8, fb) catch null;
+                if (decision == .always) {
+                    if (a.effect == .write and a.inside and !a.protected and r.policy_storage.getMode() == .ask) {
+                        r.policy_storage.setMode(.auto_edit);
+                        upgraded = true;
+                    } else {
+                        r.policy_storage.remember(a.effect, a.inside, a.cwd, a.command);
+                    }
+                }
+                if (a.review_fallback) r.policy_storage.recordReview(decision != .reject);
+                r.cond.broadcast(self.rt.io);
+                self.emitResolved(r, call_id, switch (decision) {
+                    .allow => "allow",
+                    .always => "always",
+                    .reject => "reject",
+                });
+                break;
+            }
         }
-        return false;
+        if (upgraded) {
+            persistModeChange(r, .auto_edit);
+            r.emitMessage("mode.changed", "mode", "auto_edit", true);
+        }
+        return found;
     }
 
     /// Calls `cb` with every still-pending approval request payload.
@@ -1113,6 +1201,25 @@ pub const Session = struct {
         return null;
     }
 };
+
+/// Extracts the text of a real user message item, skipping daemon notices,
+/// compaction summaries, and direct `!` shell transcripts.
+pub fn extractRealUserMessage(a: Allocator, item_json: []const u8) !?[]u8 {
+    if (std.mem.indexOf(u8, item_json, "\"role\":\"user\"") == null) return null;
+    var p = std.json.parseFromSlice(std.json.Value, a, item_json, .{}) catch return null;
+    defer p.deinit();
+    if (p.value != .object) return null;
+    const is_user = std.mem.eql(u8, frames.getStringField(p.value.object, "role") orelse "", "user");
+    if (!is_user) return null;
+    const t = frames.getStringField(p.value.object, "content") orelse return null;
+    if (std.mem.startsWith(u8, t, "[pylon]") or
+        std.mem.startsWith(u8, t, "[Summary of the earlier conversation]") or
+        std.mem.startsWith(u8, t, "[User ran shell command]"))
+    {
+        return null;
+    }
+    return try a.dupe(u8, t);
+}
 
 fn summaryItem(a: Allocator, summary: []const u8) ![]u8 {
     const body = try std.fmt.allocPrint(a, "[Summary of the earlier conversation]\n{s}", .{summary});

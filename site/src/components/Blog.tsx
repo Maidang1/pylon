@@ -13,6 +13,8 @@ export type Post = {
   chapters: Chapter[]
   /** The three-sentence version shown above the article. */
   tldr: string[]
+  /** Extra line under the reading time, e.g. the source version a research note was read against. */
+  meta?: ReactNode
   Body: () => ReactNode
 }
 
@@ -81,6 +83,16 @@ export function Analogy({ children }: { children: ReactNode }) {
       <p className="analogy-title">打个比方</p>
       {children}
     </aside>
+  )
+}
+
+/** A line quoted from source code or docs, with an optional translation. */
+export function Quote({ children, zh }: { children: ReactNode; zh?: ReactNode }) {
+  return (
+    <blockquote className="quote">
+      <p>{children}</p>
+      {zh && <p className="quote-zh">{zh}</p>}
+    </blockquote>
   )
 }
 

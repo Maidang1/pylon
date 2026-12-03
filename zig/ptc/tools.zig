@@ -65,6 +65,22 @@ const Ctx = struct {
         return full;
     }
 
+    /// A host write outside the workspace or into `.git` does what the sandboxed kernel cannot.
+    fn escapesSandbox(c: Ctx, rp: *const policy.ResolvedPath) bool {
+        return (!rp.inside or rp.protected_git) and c.s.rt.sandboxProfile(c.s.policy().getMode()) != .none;
+    }
+
+    /// Shows workspace-relative paths inside the workspace, and the resolved
+    /// real target path when escaping outside or entering `.git` via symlink.
+    fn approvalPath(c: Ctx, rp: *const policy.ResolvedPath) []const u8 {
+        if (!rp.inside) return rp.real;
+        const shown = c.displayPath(rp.full);
+        if (rp.protected_git and !std.mem.eql(u8, shown, ".git") and !std.mem.startsWith(u8, shown, ".git/")) {
+            return rp.real;
+        }
+        return shown;
+    }
+
     /// Returns an owned rejection message, or null when allowed. Fails with
     /// error.Interrupted when this call was cancelled while waiting, so an
     /// approval granted after the caller gave up never takes effect.
@@ -135,7 +151,8 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
 // ------------------------------------------------------------------- fs
 
 fn gateRead(c: Ctx, kind: []const u8, rp: *const policy.ResolvedPath) !?Outcome {
-    if (try c.gate(.{ .effect = .read, .inside = rp.inside, .kind = kind, .path = rp.full })) |msg| return .{ .err = msg };
+    const sandboxed = c.s.rt.sandboxProfile(c.s.policy().getMode()) != .none;
+    if (try c.gate(.{ .effect = .read, .inside = rp.inside, .kind = kind, .path = c.approvalPath(rp), .sandboxed = sandboxed })) |msg| return .{ .err = msg };
     return null;
 }
 
@@ -239,9 +256,18 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
 
     const create = std.mem.eql(u8, kind, "edit.create");
     if (create and current != null) return fail(c, "{s} already exists; read it before editing", .{c.displayPath(rp.full)});
-    const d = try diff.unifiedDiff(c.a, c.displayPath(rp.full), current orelse "", content);
+    const shown = c.approvalPath(&rp);
+    const d = try diff.unifiedDiff(c.a, shown, current orelse "", content);
     defer c.a.free(d);
-    if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = kind, .path = c.displayPath(rp.full), .diff = d })) |msg| return .{ .err = msg };
+    if (try c.gate(.{
+        .effect = .write,
+        .inside = rp.inside,
+        .protected = rp.protected_git,
+        .kind = kind,
+        .path = shown,
+        .diff = d,
+        .escalate = c.escapesSandbox(&rp),
+    })) |msg| return .{ .err = msg };
     if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{c.displayPath(rp.full)});
 
     if (create) {
@@ -285,9 +311,18 @@ fn editReplace(c: Ctx) !Outcome {
     };
     defer c.a.free(updated);
 
-    const d = try diff.unifiedDiff(c.a, display, current, updated);
+    const shown = c.approvalPath(&rp);
+    const d = try diff.unifiedDiff(c.a, shown, current, updated);
     defer c.a.free(d);
-    if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = "edit.replace", .path = display, .diff = d })) |msg| return .{ .err = msg };
+    if (try c.gate(.{
+        .effect = .write,
+        .inside = rp.inside,
+        .protected = rp.protected_git,
+        .kind = "edit.replace",
+        .path = shown,
+        .diff = d,
+        .escalate = c.escapesSandbox(&rp),
+    })) |msg| return .{ .err = msg };
     if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{display});
 
     try atomicWriteFile(c.a, c.io, rp.full, updated, permissionsOf(c, rp.full));
@@ -438,10 +473,11 @@ fn planShell(c: Ctx, kind: []const u8, cmd: []const u8, rejected: *?[]u8) !?Shel
         .effect = .exec,
         .inside = cwd.inside,
         .kind = kind,
-        .path = c.displayPath(cwd.full),
+        .path = c.approvalPath(&cwd),
+        .cwd = cwd.real,
         .command = cmd,
         .sandboxed = sandboxed,
-        .escalate = escalate or (mode_profile != .none and !cwd.inside),
+        .escalate = !sandboxed and mode_profile != .none,
         .justification = c.str("justification") orelse "",
     })) |msg| {
         cwd.deinit(c.a);
