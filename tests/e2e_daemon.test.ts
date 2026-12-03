@@ -80,7 +80,14 @@ function respond(body: any): Response {
     return sse(
       textEvents(
         JSON.stringify({
-          proposals: [{ kind: "skill", name: "e2e-skill", reason: "seen in e2e", content: "# E2E Skill\nAlways run the tests.\n" }],
+          proposals: [
+            {
+              kind: "skill",
+              name: "e2e-skill",
+              reason: "seen in e2e",
+              content: "---\nname: e2e-skill\ndescription: Always run the tests.\n---\n# E2E Skill\nAlways run the tests.\n",
+            },
+          ],
         }),
       ),
     )
@@ -103,6 +110,64 @@ function isReview(r: (typeof requests)[number]): boolean {
 }
 
 // ---------------------------------------------------------------------------
+
+const MOCK_MCP_FIXTURE = resolve(REPO_ROOT, "tests/fixtures/mock_mcp_server.ts")
+
+async function withIsolatedDaemon(
+  opts: {
+    mockPort: number
+    configExtra?: Record<string, any>
+    projectMcp?: Record<string, any>
+    setupFiles?: (ctx: { root: string; home: string; ws: string }) => void
+  },
+  fn: (ctx: { root: string; home: string; ws: string; sock: string; client: DaemonClient }) => Promise<void>,
+): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "pylon-sm-e2e-"))
+  const home = join(root, "home")
+  const ws = join(root, "workspace")
+  const sock = join(root, "pylond.sock")
+  mkdirSync(home, { recursive: true })
+  mkdirSync(ws, { recursive: true })
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify(
+      {
+        base_url: `http://127.0.0.1:${opts.mockPort}/v1`,
+        api_key: "sk-test-1234567890abcd",
+        model: "mock-model",
+        ...(opts.configExtra ?? {}),
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  )
+  if (opts.projectMcp) {
+    writeFileSync(join(ws, ".mcp.json"), JSON.stringify(opts.projectMcp, null, 2), "utf8")
+  }
+  opts.setupFiles?.({ root, home, ws })
+
+  const proc = Bun.spawn(
+    [PYLOND_BIN, "--socket", sock, "--home", home, "--workspace", ws, "--python-script", PYTHON_SCRIPT],
+    {
+      cwd: REPO_ROOT,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "inherit",
+      env: { ...process.env, HOME: root },
+    },
+  )
+  const client = new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false })
+  try {
+    await client.connect()
+    await fn({ root, home, ws, sock, client })
+  } finally {
+    client.close()
+    proc.kill("SIGKILL")
+    await proc.exited
+    rmSync(root, { recursive: true, force: true })
+  }
+}
 
 describe("pylond agent daemon E2E", () => {
   let tmpRoot = ""
@@ -151,7 +216,7 @@ describe("pylond agent daemon E2E", () => {
 
     daemonProc = Bun.spawn(
       [PYLOND_BIN, "--socket", sockPath, "--home", homeDir, "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
-      { cwd: REPO_ROOT, stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+      { cwd: REPO_ROOT, stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, HOME: tmpRoot } },
     )
     const probe = newClient()
     await probe.connect()
@@ -516,10 +581,11 @@ describe("pylond agent daemon E2E", () => {
     c.send("refine.apply", { id: "ref-999", target: "/tmp/evil", content: "x" })
     expect(String((await errP).payload.message)).toContain("Unknown")
 
-    const upd = c.waitForEvent((e) => e.type === "harness.skills_update")
+    const upd = c.waitForEvent((e) => e.type === "skills.state")
     c.applyRefine(proposals[0]!.id)
     expect((await upd).payload.skills_count).toBe(1)
     expect(readFileSync(proposals[0]!.target, "utf8")).toContain("Always run the tests")
+    rmSync(join(workspaceDir, ".pylon"), { recursive: true, force: true })
     c.close()
   }, T)
 
@@ -572,7 +638,7 @@ describe("pylond agent daemon E2E", () => {
     const sock = join(root, "pylond.sock")
     const proc = Bun.spawn(
       [PYLOND_BIN, "--socket", sock, "--home", join(root, "home"), "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
-      { stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+      { stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, HOME: root } },
     )
     try {
       const c = new DaemonClient({ socketPath: sock, autoSpawn: false })
@@ -1269,7 +1335,7 @@ describe("pylond agent daemon E2E", () => {
     const sock = join(root, "pylond.sock")
     const proc = Bun.spawn(
       [PYLOND_BIN, "--socket", sock, "--home", join(root, "home"), "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
-      { stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, PYLON_SANDBOX: "off" } },
+      { stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, HOME: root, PYLON_SANDBOX: "off" } },
     )
     try {
       const c = new DaemonClient({ socketPath: sock, autoSpawn: false })
@@ -1365,4 +1431,485 @@ describe("pylond agent daemon E2E", () => {
       rmSync(root, { recursive: true, force: true })
     }
   }, T)
+
+  test("Skills: visibility, invoke injection, session toggle/reattach, /name args, compact, undo, and fork", async () => {
+    await withIsolatedDaemon(
+      {
+        mockPort: Number(mock?.port ?? 0),
+        setupFiles: ({ ws }) => {
+          mkdirSync(join(ws, ".claude/skills/alpha"), { recursive: true })
+          writeFileSync(
+            join(ws, ".claude/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha skill.\n---\nALPHA_DIR=${CLAUDE_SKILL_DIR}\nALPHA_ARGS=$ARGUMENTS\n",
+          )
+          mkdirSync(join(ws, ".pylon/skills/deploy"), { recursive: true })
+          writeFileSync(
+            join(ws, ".pylon/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy only manually.\ndisable-model-invocation: true\n---\nDEPLOY_BODY\n",
+          )
+          mkdirSync(join(ws, ".pylon/skills/fork-helper"), { recursive: true })
+          writeFileSync(
+            join(ws, ".pylon/skills/fork-helper/SKILL.md"),
+            "---\nname: fork-helper\ndescription: Fork subtask.\ncontext: fork\n---\nSUBTASK: fork-dir=${PYLON_SKILL_DIR} arg=$ARGUMENTS\n",
+          )
+        },
+      },
+      async ({ ws, sock, home, client }) => {
+        const snapP = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-skills")
+        const stateP = client.waitForEvent((e) => e.type === "skills.state" && e.session_id === "sess-skills")
+        client.createSession("Skills E2E", "sess-skills")
+        const snap = await snapP
+        const initState = await stateP
+        expect(snap.payload.skills_model_visible).toBe(2)
+        expect(snap.payload.skills_total).toBe(3)
+        expect((initState.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("manual")
+
+        // 1. Model sees alpha & fork-helper in instructions, NOT deploy; manual invoke fails
+        const beforeManual = requests.length
+        const manualResP = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const manualIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt(
+          'RUN: visible = [s["name"] for s in skills.list()]\ntry:\n    await skills.invoke("deploy")\nexcept Exception as e:\n    err = str(e)\nprint(visible, "|", err)',
+        )
+        const manualRes = await manualResP
+        await manualIdle
+        const [visPart, errPart] = String(manualRes.payload.stdout).split("|")
+        expect(visPart).toContain("alpha")
+        expect(visPart).not.toContain("deploy")
+        expect(errPart).toContain("visibility: manual")
+        expect(requests[beforeManual]!.instructions).toContain("alpha")
+        expect(requests[beforeManual]!.instructions).not.toContain("- deploy:")
+
+        // 2. Model invokes alpha -> next LLM request receives <skill name="alpha">
+        const beforeInv = requests.length
+        const invAnswer = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const invIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print(await skills.invoke("alpha", "v1.4.0"))')
+        await invAnswer
+        await invIdle
+        const postInvokeReq = requests.slice(beforeInv + 1).find((r) =>
+          r.input.some((it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"')),
+        )
+        expect(postInvokeReq).toBeDefined()
+        const skillMsg = String(postInvokeReq!.input.find((it) => String(it.content).includes('<skill name="alpha"'))!.content)
+        expect(skillMsg).toContain(`ALPHA_DIR=${join(ws, ".claude/skills/alpha")}`)
+        expect(skillMsg).toContain("ALPHA_ARGS=v1.4.0")
+
+        // 3. Session visibility toggle takes effect on next step & survives reattach
+        const visUpdated = client.waitForEvent((e) => e.type === "skills.state")
+        client.skillsSetVisibility("deploy", "auto", "session")
+        const visSt = await visUpdated
+        expect((visSt.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("auto")
+        const beforeNextStep = requests.length
+        const nextAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const nextIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("check instructions")
+        await nextAns
+        await nextIdle
+        expect(requests[beforeNextStep]!.instructions).toContain("- deploy:")
+
+        const c2 = new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false })
+        await c2.connect()
+        const reattachSkills = c2.waitForEvent((e) => e.type === "skills.state")
+        c2.attachSession("sess-skills")
+        const rs = await reattachSkills
+        expect((rs.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("auto")
+        c2.close()
+
+        // 4. Compact re-injects loaded skill alpha
+        const cmpP = client.waitForEvent((e) => e.type === "compact.summary", 20_000)
+        const cmpIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.runCompact()
+        await cmpP
+        await cmpIdle
+        const beforeAfterCmp = requests.length
+        const afterCmpAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const afterCmpIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("after-compact")
+        await afterCmpAns
+        await afterCmpIdle
+        expect(
+          requests[beforeAfterCmp]!.input.some(
+            (it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"'),
+          ),
+        ).toBe(true)
+
+        // 5. Undo before the alpha invoke turn -> alpha is no longer loaded
+        const turnsP = client.waitForEvent((e) => e.type === "turn.list_result")
+        client.listTurns()
+        const turns = (await turnsP).payload.items as Array<{ id: number; label: string }>
+        const alphaTurn = turns.find((t) => t.label.includes('skills.invoke("alpha"'))
+        expect(alphaTurn).toBeDefined()
+        const undoDone = client.waitForEvent((e) => e.type === "session.restore_result", 20_000)
+        const undoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.undo(alphaTurn!.id, false)
+        await undoDone
+        await undoIdle
+        const cmp2P = client.waitForEvent((e) => e.type === "compact.summary", 20_000)
+        const cmp2Idle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.runCompact()
+        await cmp2P
+        await cmp2Idle
+        const beforePostUndo = requests.length
+        const postUndoAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const postUndoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("after-undo")
+        await postUndoAns
+        await postUndoIdle
+        expect(
+          requests[beforePostUndo]!.input.some(
+            (it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"'),
+          ),
+        ).toBe(false)
+
+        // 6. User /alpha user-run triggers skill.loaded + user turn
+        const beforeUserInv = requests.length
+        const loadedEvP = client.waitForEvent((e) => e.type === "skill.loaded" && e.payload.via === "user")
+        const userInvIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.skillInvoke("alpha", "user-run")
+        const loadedEv = await loadedEvP
+        await userInvIdle
+        expect(loadedEv.payload.name).toBe("alpha")
+        expect(String(requests[beforeUserInv]!.input[requests[beforeUserInv]!.input.length - 1]!.content)).toContain(
+          "ALPHA_ARGS=user-run",
+        )
+
+        // 7. context: fork spawns subagent and returns child result
+        const forkOutP = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const forkIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: res = await skills.invoke("fork-helper", "forkarg")\nprint("FORKRES:", res)')
+        const forkOut = await forkOutP
+        await forkIdle
+        expect(String(forkOut.payload.stdout)).toContain("child-result: SUBTASK: fork-dir=")
+        expect(String(forkOut.payload.stdout)).toContain("arg=forkarg")
+      },
+    )
+  }, 60_000)
+
+  test("MCP stdio: policy modes, McpToolError, interrupt cancel, crash reconnect, list_changed, and undo notice", async () => {
+    let cancelLogPath = ""
+    await withIsolatedDaemon(
+      {
+        mockPort: Number(mock?.port ?? 0),
+        configExtra: {
+          mcpServers: {
+            mock: {
+              command: "bun",
+              args: ["run", MOCK_MCP_FIXTURE],
+              env: {
+                MOCK_MCP_CANCEL_LOG: "${MOCK_MCP_CANCEL_LOG}",
+                MOCK_MCP_CRASH_MARKER: "${MOCK_MCP_CRASH_MARKER}",
+              },
+            },
+            bad: {
+              command: "bun",
+              args: ["run", MOCK_MCP_FIXTURE],
+              env: {
+                MOCK_MCP_FAIL_STARTUP: "1",
+              },
+            },
+          },
+        },
+        setupFiles: ({ root }) => {
+          cancelLogPath = join(root, "cancel.log")
+          process.env.MOCK_MCP_CANCEL_LOG = cancelLogPath
+          process.env.MOCK_MCP_CRASH_MARKER = join(root, "crash.marker")
+        },
+      },
+      async ({ client }) => {
+        const snapP = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-mcp")
+        client.createSession("MCP E2E", "sess-mcp")
+        await snapP
+
+        // Wait until mock is ready and bad is failed
+        const mcpReadyP = client.waitForEvent((e) => {
+          if (e.type !== "mcp.state") return false
+          const srvs = (e.payload.servers ?? []) as Array<any>
+          const m = srvs.find((s) => s.name === "mock")
+          const b = srvs.find((s) => s.name === "bad")
+          return m?.status === "ready" && b?.status === "failed"
+        }, 15_000)
+        client.mcpList()
+        const mcpReadyEv = await mcpReadyP
+        const badSrv = (mcpReadyEv.payload.servers as Array<any>).find((s) => s.name === "bad")
+        expect(String(badSrv.error) + String(badSrv.stderr)).toContain("simulated startup failure")
+
+        // 1. ask mode: read_item auto-runs, fail_tool raises McpToolError
+        const roStart = client.waitForEvent((e) => e.type === "mcp.call_start" && e.payload.tool === "read_item")
+        const roEnd = client.waitForEvent((e) => e.type === "mcp.call_end" && e.payload.tool === "read_item")
+        const execRo = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const idle1 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt(
+          'RUN: r = await mcp.mock.read_item(id="abc")\ntry:\n    await mcp.mock.fail_tool(message="bad-in")\nexcept McpToolError as e:\n    err_txt = str(e)\nprint("RO:", r["id"], "ERR:", err_txt)',
+        )
+        await roStart
+        expect((await roEnd).payload.read_only).toBe(true)
+        const roRes = await execRo
+        await idle1
+        expect(String(roRes.payload.stdout)).toContain("RO: abc ERR: bad-in")
+
+        // 2. ask mode: write_item requires approval; 'always' remembers in session
+        const wrReqP = client.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "mcp.call", 20_000)
+        const idle2 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("W1:", await mcp.mock.write_item(id="k1", value="v1"))')
+        const wrReq = await wrReqP
+        expect(wrReq.payload.mcp_server).toBe("mock")
+        expect(wrReq.payload.mcp_tool).toBe("write_item")
+        client.resolveApproval(String(wrReq.payload.call_id), "always")
+        await idle2
+
+        // Second write_item in same session runs without approval
+        let sawSecondApproval = false
+        const execWr2 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const idle3 = client.waitForEvent((e) => {
+          if (e.type === "approval.request") sawSecondApproval = true
+          return e.type === "daemon.status" && e.payload.state === "idle"
+        }, 20_000)
+        client.submitPrompt('RUN: print("W2:", await mcp.mock.write_item(id="k2", value="v2"))')
+        const wr2Res = await execWr2
+        await idle3
+        expect(sawSecondApproval).toBe(false)
+        expect(String(wr2Res.payload.stdout)).toContain("k2")
+
+        // 3. plan mode rejects write_item (even after always) on a fresh session
+        const snapPlan = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-mcp-plan")
+        client.createSession("MCP Plan", "sess-mcp-plan")
+        await snapPlan
+        client.setMode("plan")
+        await client.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+        const planExec = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const planIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("RO_PLAN:", await mcp.mock.read_item(id="p1"))\nawait mcp.mock.write_item(id="p2", value="x")')
+        const planRes = await planExec
+        await planIdle
+        expect(String(planRes.payload.stdout)).toContain("RO_PLAN:")
+        expect(String(planRes.payload.error)).toContain("Plan mode only allows read-only MCP tools")
+
+        // 4. auto mode invokes reviewer for write_item
+        client.setMode("auto")
+        await client.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+        const revBefore = requests.length
+        const autoExec = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const autoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("AUTO_WR:", await mcp.mock.write_item(id="a1", value="ok"))')
+        const autoRes = await autoExec
+        await autoIdle
+        expect(String(autoRes.payload.stdout)).toContain("AUTO_WR:")
+        const mcpRev = requests.slice(revBefore).find((r) => isReview(r) && String(r.input[0]?.content ?? "").includes("mock.write_item"))
+        expect(mcpRev).toBeDefined()
+        expect(String(mcpRev!.input[0]!.content)).toContain("provided by the MCP server, not user authorization")
+
+        const autoBlk = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const autoBlkIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: await mcp.mock.write_item(id="BLOCKME", value="no")')
+        const blkRes = await autoBlk
+        await autoBlkIdle
+        expect(String(blkRes.payload.error)).toContain("e2e says no")
+
+        // 5. undo across AUTO_WR turn reports mcp_side_effects and puts call in notice
+        const undoP = client.waitForEvent((e) => e.type === "session.restore_result", 20_000)
+        const undoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        const turnsP = client.waitForEvent((e) => e.type === "turn.list_result")
+        client.listTurns()
+        const turns = (await turnsP).payload.items as Array<{ id: number; label: string }>
+        const wrTurn = turns.find((t) => t.label.includes("AUTO_WR"))
+        expect(wrTurn).toBeDefined()
+        client.undo(wrTurn!.id, false)
+        const rstEv = await undoP
+        await undoIdle
+        const effects = (rstEv.payload.mcp_side_effects ?? []) as Array<{ server: string; tool: string }>
+        expect(effects.some((ef) => ef.server === "mock" && ef.tool === "write_item")).toBe(true)
+        const beforeNoticeCheck = requests.length
+        const nAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const nIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("check undo notice")
+        await nAns
+        await nIdle
+        expect(requests[beforeNoticeCheck]!.input.some((it) => String(it.content ?? "").includes("mock.write_item"))).toBe(true)
+
+        // 6. Interrupt slow_tool sends notifications/cancelled
+        const slowStarted = client.waitForEvent((e) => e.type === "mcp.call_start" && e.payload.tool === "slow_tool", 10_000)
+        const slowIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 15_000)
+        client.submitPrompt("RUN: await mcp.mock.slow_tool(delay_ms=10000)")
+        await slowStarted
+        client.interruptStream()
+        await slowIdle
+        await Bun.sleep(150)
+        expect(existsSync(cancelLogPath)).toBe(true)
+        expect(readFileSync(cancelLogPath, "utf8")).toContain("user interrupt")
+
+        // 7. crash_once fails with stderr, next call reconnects once & succeeds
+        const crash1 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const crashIdle1 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("RUN: await mcp.mock.crash_once()")
+        const cr1 = await crash1
+        await crashIdle1
+        expect(cr1.payload.ok).toBe(false)
+        expect(String(cr1.payload.error)).toContain("mock server crashed intentionally")
+
+        const crash2 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const crashIdle2 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("RECOV:", await mcp.mock.crash_once())')
+        const cr2 = await crash2
+        await crashIdle2
+        expect(cr2.payload.ok).toBe(true)
+        expect(String(cr2.payload.stdout)).toContain("RECOV:")
+
+        // 8. tools/list_changed updates tool list and prompt index
+        const listChangedP = client.waitForEvent((e) => {
+          if (e.type !== "mcp.state") return false
+          const m = (e.payload.servers as Array<any>)?.find((s) => s.name === "mock")
+          return Boolean(m?.tools?.some((t: any) => t.name === "dynamic_tool"))
+        }, 15_000)
+        const lcIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print(await mcp.mock.trigger_list_changed())')
+        await listChangedP
+        await lcIdle
+        const beforeDyn = requests.length
+        const dynIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("DYN:", await mcp.mock.dynamic_tool())')
+        await dynIdle
+        expect(requests[beforeDyn]!.instructions).toContain("dynamic_tool")
+      },
+    )
+    delete process.env.MOCK_MCP_CANCEL_LOG
+    delete process.env.MOCK_MCP_CRASH_MARKER
+  }, 60_000)
+
+  test("MCP project .mcp.json requires trust approval and supports Streamable HTTP", async () => {
+    const httpServer = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        if (req.method === "DELETE") {
+          return new Response("", { status: 200 })
+        }
+        const msg = (await req.json()) as { id?: number | string; method: string; params?: any }
+        const hdrs = { "content-type": "application/json", "Mcp-Session-Id": "http-sess-1" }
+        if (msg.method === "initialize") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "http-mock", version: "1.0" } },
+            }),
+            { headers: hdrs },
+          )
+        }
+        if (msg.method === "notifications/initialized") {
+          return new Response("", { status: 202, headers: hdrs })
+        }
+        if (msg.method === "tools/list") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [
+                  {
+                    name: "ping_http",
+                    description: "Ping over Streamable HTTP.",
+                    inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+                    annotations: { readOnlyHint: true },
+                  },
+                ],
+              },
+            }),
+            { headers: hdrs },
+          )
+        }
+        if (msg.method === "tools/call") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                content: [{ type: "text", text: `http-pong:${msg.params?.arguments?.msg ?? ""}` }],
+                structuredContent: { pong: String(msg.params?.arguments?.msg ?? "") },
+              },
+            }),
+            { headers: hdrs },
+          )
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32601, message: "not found" } }), {
+          headers: hdrs,
+        })
+      },
+    })
+
+    try {
+      await withIsolatedDaemon(
+        {
+          mockPort: Number(mock?.port ?? 0),
+          projectMcp: {
+            mcpServers: {
+              proj_http: {
+                url: `http://127.0.0.1:${httpServer.port}/mcp`,
+              },
+              proj_stdio: {
+                command: "bun",
+                args: ["run", MOCK_MCP_FIXTURE],
+              },
+            },
+          },
+        },
+        async ({ home, ws, client }) => {
+          const trustReqs: string[] = []
+          const gotReqs = new Promise<void>((resolve) => {
+            const origWait = client.waitForEvent((e) => {
+              if (e.type === "mcp.trust_request" && typeof e.payload.server === "string") {
+                if (!trustReqs.includes(e.payload.server)) trustReqs.push(e.payload.server)
+              }
+              if (trustReqs.length >= 2) {
+                resolve()
+                return true
+              }
+              return false
+            }, 10_000)
+            origWait.catch(() => {})
+          })
+
+          const snapP = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-proj-mcp")
+          client.createSession("Proj MCP", "sess-proj-mcp")
+          await snapP
+          await gotReqs
+          expect(trustReqs.sort()).toEqual(["proj_http", "proj_stdio"])
+
+          // Untrusted servers are NOT in prompt instructions
+          const beforeUntrusted = requests.length
+          const ans1 = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+          const idle1 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+          client.submitPrompt("check untrusted")
+          await ans1
+          await idle1
+          expect(requests[beforeUntrusted]!.instructions).not.toContain("proj_http")
+          expect(requests[beforeUntrusted]!.instructions).not.toContain("proj_stdio")
+
+          // Reject proj_stdio, allow proj_http
+          client.mcpTrust("proj_stdio", "reject")
+          const httpReady = client.waitForEvent((e) => {
+            if (e.type !== "mcp.state") return false
+            const h = (e.payload.servers as Array<any>)?.find((s) => s.name === "proj_http")
+            return h?.status === "ready"
+          }, 10_000)
+          client.mcpTrust("proj_http", "allow")
+          await httpReady
+
+          const cfg = JSON.parse(readFileSync(join(home, "config.json"), "utf8"))
+          expect(cfg.mcp_trust[`${ws}::proj_http`]).toBeDefined()
+          expect(cfg.mcp_trust[`${ws}::proj_stdio`]).toBeUndefined()
+
+          const httpOut = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+          const idle2 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+          client.submitPrompt('RUN: print("HTTP_RES:", await mcp.proj_http.ping_http(msg="hello"))')
+          const ho = await httpOut
+          await idle2
+          expect(ho.payload.ok).toBe(true)
+          expect(String(ho.payload.stdout)).toContain("HTTP_RES:")
+          expect(String(ho.payload.stdout)).toContain("hello")
+        },
+      )
+    } finally {
+      httpServer.stop(true)
+    }
+  }, 60_000)
 })

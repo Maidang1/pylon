@@ -7,6 +7,7 @@ const atomicWriteFile = @import("session/store.zig").atomicWriteFile;
 const SessionManager = @import("session/manager.zig").SessionManager;
 const ShadowGit = @import("session/shadow_git.zig").ShadowGit;
 const HarnessManager = @import("harness/harness.zig").HarnessManager;
+const McpRegistry = @import("mcp/registry.zig").McpRegistry;
 const RlmScheduler = @import("rlm/scheduler.zig").RlmScheduler;
 const sandbox = @import("sandbox/sandbox.zig");
 
@@ -16,11 +17,16 @@ pub const Paths = struct {
     home_dir: []const u8,
     workspace: []const u8,
     python_script: []const u8,
+    claude_home: ?[]const u8 = null,
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 /// Delivers a frame to clients subscribed to `session_id` (the daemon hub).
 /// Must not block on network I/O.
 pub const PublishFn = *const fn (ctx: ?*anyopaque, session_id: []const u8, frame: []const u8) void;
+
+/// Delivers a frame to every client currently attached to `workspace_path`.
+pub const PublishWorkspaceFn = *const fn (ctx: ?*anyopaque, workspace_path: []const u8, frame: []const u8) void;
 
 /// Owned snapshot of the LLM settings, safe to use outside the config lock.
 pub const LlmSettings = struct {
@@ -45,6 +51,7 @@ pub const Workspace = struct {
     path: []u8,
     harness: HarnessManager,
     shadow: ShadowGit,
+    mcp: *McpRegistry,
 };
 
 /// Process-wide shared state. Every subsystem holds a `*Runtime`.
@@ -66,12 +73,18 @@ pub const Runtime = struct {
 
     publish_ctx: ?*anyopaque = null,
     publish_fn: ?PublishFn = null,
+    publish_ws_fn: ?PublishWorkspaceFn = null,
+
+    environ_map: ?*const std.process.Environ.Map = null,
+    claude_home: ?[]u8 = null,
 
     config_mutex: std.Io.Mutex = .init,
     llm_settings: LlmSettings,
 
     /// Initializes in place (subsystems keep pointers back to the runtime).
     pub fn init(self: *Runtime, allocator: Allocator, io: std.Io, paths: Paths, defaults: llm.Config) !void {
+        const claude_home = if (paths.claude_home) |ch| try allocator.dupe(u8, ch) else null;
+        errdefer if (claude_home) |ch| allocator.free(ch);
         self.* = .{
             .allocator = allocator,
             .io = io,
@@ -80,6 +93,8 @@ pub const Runtime = struct {
             .store = try SessionStore.init(allocator, io, paths.home_dir),
             .sessions = undefined,
             .scheduler = undefined,
+            .environ_map = paths.environ_map,
+            .claude_home = claude_home,
             .llm_settings = undefined,
         };
         errdefer self.store.deinit();
@@ -100,12 +115,14 @@ pub const Runtime = struct {
         self.tasks.close();
         self.sessions.interruptAll();
         self.scheduler.killAll();
+        for (self.workspaces.items) |ws| ws.mcp.shutdown();
         // Kernel reader threads only exit once their processes are gone.
         self.sessions.stopKernels();
         self.tasks.wait();
         self.sessions.deinit();
         self.scheduler.deinit();
         for (self.workspaces.items) |ws| {
+            ws.mcp.deinit();
             ws.harness.deinit();
             ws.shadow.deinit();
             self.allocator.free(ws.path);
@@ -113,7 +130,18 @@ pub const Runtime = struct {
         }
         self.workspaces.deinit(self.allocator);
         self.store.deinit();
+        if (self.claude_home) |ch| self.allocator.free(ch);
         self.llm_settings.deinit(self.allocator);
+    }
+
+    pub fn getEnv(self: *const Runtime, name: []const u8) ?[]const u8 {
+        if (self.environ_map) |m| return m.get(name);
+        if (name.len >= 256) return null;
+        var buf: [256]u8 = undefined;
+        @memcpy(buf[0..name.len], name);
+        buf[name.len] = 0;
+        const ptr = std.c.getenv(@ptrCast(buf[0..name.len :0])) orelse return null;
+        return std.mem.span(ptr);
     }
 
     pub fn workspace(self: *Runtime, path: []const u8) !*Workspace {
@@ -127,12 +155,35 @@ pub const Runtime = struct {
         errdefer a.destroy(ws);
         ws.path = try a.dupe(u8, path);
         errdefer a.free(ws.path);
-        ws.harness = try HarnessManager.init(a, self.io, path, self.paths.home_dir);
+        ws.harness = try HarnessManager.init(a, self.io, path, self.paths.home_dir, self.claude_home);
         errdefer ws.harness.deinit();
         ws.shadow = try ShadowGit.init(a, self.io, self.paths.home_dir, ws.path);
         errdefer ws.shadow.deinit();
+        ws.mcp = try McpRegistry.init(
+            a,
+            self.io,
+            &self.tasks,
+            ws.path,
+            self.paths.home_dir,
+            self.environ_map,
+            .{ .ctx = self, .get_fn = lookupEnvFn },
+            self,
+            broadcastMcpFn,
+        );
+        errdefer ws.mcp.deinit();
         try self.workspaces.append(a, ws);
+        ws.mcp.startAll();
         return ws;
+    }
+
+    fn lookupEnvFn(ctx: ?*const anyopaque, name: []const u8) ?[]const u8 {
+        const self: *const Runtime = @ptrCast(@alignCast(ctx.?));
+        return self.getEnv(name);
+    }
+
+    fn broadcastMcpFn(ctx: ?*const anyopaque, workspace_path: []const u8, msg_type: []const u8, payload_json: []const u8) void {
+        const self: *Runtime = @constCast(@ptrCast(@alignCast(ctx.?)));
+        self.publishWorkspace(workspace_path, msg_type, payload_json);
     }
 
     /// The sandbox `mode` actually gets: `.none` when no backend is available.
@@ -147,6 +198,13 @@ pub const Runtime = struct {
 
     pub fn publish(self: *Runtime, session_id: []const u8, frame: []const u8) void {
         if (self.publish_fn) |f| f(self.publish_ctx, session_id, frame);
+    }
+
+    pub fn publishWorkspace(self: *Runtime, workspace_path: []const u8, msg_type: []const u8, payload_json: []const u8) void {
+        const f = self.publish_ws_fn orelse return;
+        const frame = frames.formatEnvelope(self.allocator, msg_type, null, 0, payload_json) catch return;
+        defer self.allocator.free(frame);
+        f(self.publish_ctx, workspace_path, frame);
     }
 
     pub fn nowMs(self: *Runtime) i64 {
@@ -201,21 +259,134 @@ pub const Runtime = struct {
     }
 
     /// Updates the LLM settings and persists them to `<home>/config.json`
-    /// with owner-only permissions (it holds the API key).
+    /// with owner-only permissions (preserving unrelated keys like skills/mcpServers/mcp_trust).
     pub fn updateLlmConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8) !void {
         self.setLlmMemory(base_url, api_key, model);
         var snap = try self.llmSnapshot();
         defer snap.deinit(self.allocator);
-        var o = try frames.JsonObject.init(self.allocator);
-        defer o.deinit();
-        try o.str("base_url", snap.base_url);
-        try o.str("api_key", snap.api_key);
-        try o.str("model", snap.model);
-        const json = try o.finish();
-        defer self.allocator.free(json);
         const path = try self.configFilePath();
         defer self.allocator.free(path);
-        try atomicWriteFile(self.allocator, self.io, path, json, .fromMode(0o600));
+        const Ctx = struct { base_url: []const u8, api_key: []const u8, model: []const u8 };
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        try patchConfigJson(self.allocator, self.io, path, .fromMode(0o600), Ctx{
+            .base_url = snap.base_url,
+            .api_key = snap.api_key,
+            .model = snap.model,
+        }, struct {
+            fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: Ctx) !void {
+                try root.put(arena, "base_url", .{ .string = try arena.dupe(u8, c.base_url) });
+                try root.put(arena, "api_key", .{ .string = try arena.dupe(u8, c.api_key) });
+                try root.put(arena, "model", .{ .string = try arena.dupe(u8, c.model) });
+            }
+        }.mutate);
+    }
+
+    pub const SkillConfigScope = enum { user, project };
+    pub const McpConfigSource = enum { user, project };
+
+    pub fn setSkillVisibilityConfig(
+        self: *Runtime,
+        scope: SkillConfigScope,
+        workspace_path: []const u8,
+        pattern: []const u8,
+        visibility: []const u8,
+    ) !void {
+        const path = switch (scope) {
+            .user => try self.configFilePath(),
+            .project => try std.fmt.allocPrint(self.allocator, "{s}/.pylon/settings.json", .{workspace_path}),
+        };
+        defer self.allocator.free(path);
+        const perms: std.Io.File.Permissions = if (scope == .user) .fromMode(0o600) else .default_file;
+        const Ctx = struct { pattern: []const u8, visibility: []const u8 };
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        try patchConfigJson(self.allocator, self.io, path, perms, Ctx{
+            .pattern = pattern,
+            .visibility = visibility,
+        }, struct {
+            fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: Ctx) !void {
+                const skills_obj = try ensureObjectField(arena, root, "skills");
+                const vis_obj = try ensureObjectField(arena, skills_obj, "visibility");
+                try vis_obj.put(arena, try arena.dupe(u8, c.pattern), .{ .string = try arena.dupe(u8, c.visibility) });
+            }
+        }.mutate);
+    }
+
+    pub fn saveMcpTrust(
+        self: *Runtime,
+        workspace_path: []const u8,
+        server_name: []const u8,
+        command: ?[]const u8,
+        args: []const []const u8,
+        url: ?[]const u8,
+    ) !void {
+        const path = try self.configFilePath();
+        defer self.allocator.free(path);
+        const key = try std.fmt.allocPrint(self.allocator, "{s}::{s}", .{ workspace_path, server_name });
+        defer self.allocator.free(key);
+        const Ctx = struct {
+            key: []const u8,
+            command: ?[]const u8,
+            args: []const []const u8,
+            url: ?[]const u8,
+            approved_at_ms: i64,
+        };
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        try patchConfigJson(self.allocator, self.io, path, .fromMode(0o600), Ctx{
+            .key = key,
+            .command = command,
+            .args = args,
+            .url = url,
+            .approved_at_ms = self.nowMs(),
+        }, struct {
+            fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: Ctx) !void {
+                const trust_obj = try ensureObjectField(arena, root, "mcp_trust");
+                var entry: std.json.ObjectMap = .empty;
+                if (c.command) |cmd| {
+                    try entry.put(arena, "command", .{ .string = try arena.dupe(u8, cmd) });
+                    var arr = std.json.Array.init(arena);
+                    for (c.args) |a| try arr.append(.{ .string = try arena.dupe(u8, a) });
+                    try entry.put(arena, "args", .{ .array = arr });
+                }
+                if (c.url) |u| {
+                    try entry.put(arena, "url", .{ .string = try arena.dupe(u8, u) });
+                }
+                try entry.put(arena, "approved_at_ms", .{ .integer = c.approved_at_ms });
+                try trust_obj.put(arena, try arena.dupe(u8, c.key), .{ .object = entry });
+            }
+        }.mutate);
+    }
+
+    pub fn setMcpServerEnabledConfig(
+        self: *Runtime,
+        source: McpConfigSource,
+        workspace_path: []const u8,
+        server_name: []const u8,
+        enabled: bool,
+    ) !void {
+        const path = switch (source) {
+            .user => try self.configFilePath(),
+            .project => try std.fmt.allocPrint(self.allocator, "{s}/.mcp.json", .{workspace_path}),
+        };
+        defer self.allocator.free(path);
+        const perms: std.Io.File.Permissions = if (source == .user) .fromMode(0o600) else .default_file;
+        const Ctx = struct { server_name: []const u8, enabled: bool };
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        try patchConfigJson(self.allocator, self.io, path, perms, Ctx{
+            .server_name = server_name,
+            .enabled = enabled,
+        }, struct {
+            fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: Ctx) !void {
+                const servers_v = root.getPtr("mcpServers") orelse return error.ServerNotFound;
+                if (servers_v.* != .object) return error.InvalidConfigJson;
+                const srv_v = servers_v.object.getPtr(c.server_name) orelse return error.ServerNotFound;
+                if (srv_v.* != .object) return error.InvalidConfigJson;
+                try srv_v.object.put(arena, "enabled", .{ .bool = c.enabled });
+            }
+        }.mutate);
     }
 
     /// Public view of the config (API key masked).
@@ -239,3 +410,91 @@ pub const Runtime = struct {
         return o.finish();
     }
 };
+
+fn ensureObjectField(arena: Allocator, parent: *std.json.ObjectMap, key: []const u8) !*std.json.ObjectMap {
+    if (parent.getPtr(key)) |ptr| {
+        if (ptr.* != .object) return error.InvalidConfigJson;
+        return &ptr.object;
+    }
+    try parent.put(arena, try arena.dupe(u8, key), .{ .object = .empty });
+    return &parent.getPtr(key).?.object;
+}
+
+/// Atomically reads, mutates, and writes a JSON config file, preserving unrelated keys.
+pub fn patchConfigJson(
+    allocator: Allocator,
+    io: std.Io,
+    path: []const u8,
+    permissions: std.Io.File.Permissions,
+    ctx: anytype,
+    comptime mutateFn: fn (arena: Allocator, root: *std.json.ObjectMap, ctx: @TypeOf(ctx)) anyerror!void,
+) !void {
+    var arena_impl = std.heap.ArenaAllocator.init(allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var root_obj = blk: {
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => break :blk std.json.ObjectMap.empty,
+            else => return err,
+        };
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return error.InvalidConfigJson;
+        if (parsed != .object) return error.InvalidConfigJson;
+        break :blk parsed.object;
+    };
+
+    try mutateFn(arena, &root_obj, ctx);
+
+    const out = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = root_obj }, .{ .whitespace = .indent_2 });
+    defer allocator.free(out);
+    try atomicWriteFile(allocator, io, path, out, permissions);
+}
+
+test "updateLlmConfig and config mutators preserve unrelated keys in config.json" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const home = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_rt_cfg_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, home) catch {};
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{home});
+    defer a.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{home});
+    defer a.free(cfg_path);
+    try atomicWriteFile(a, io, cfg_path,
+        \\{"skills":{"claude_compat":false},"mcpServers":{"sqlite":{"command":"uvx"}}}
+    , .fromMode(0o600));
+
+    var rt: Runtime = undefined;
+    try rt.init(a, io, .{ .home_dir = home, .workspace = ws, .python_script = "runtime.py" }, .{
+        .base_url = "https://api.openai.com/v1",
+        .api_key = "sk-old",
+        .model = "gpt-5.2-codex",
+    });
+    defer rt.deinit();
+
+    try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4");
+    try rt.setSkillVisibilityConfig(.user, ws, "deploy", "manual");
+    try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, null);
+    try rt.setMcpServerEnabledConfig(.user, ws, "sqlite", false);
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(64 * 1024));
+    defer a.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("sk-new", frames.getStringField(obj, "api_key").?);
+    try std.testing.expectEqualStrings("claude-sonnet-4", frames.getStringField(obj, "model").?);
+    const skills = frames.getObjectField(obj, "skills").?;
+    try std.testing.expectEqual(false, frames.getBoolField(skills, "claude_compat").?);
+    const vis = frames.getObjectField(skills, "visibility").?;
+    try std.testing.expectEqualStrings("manual", frames.getStringField(vis, "deploy").?);
+    const servers = frames.getObjectField(obj, "mcpServers").?;
+    const sqlite = frames.getObjectField(servers, "sqlite").?;
+    try std.testing.expectEqual(false, frames.getBoolField(sqlite, "enabled").?);
+    const trust = frames.getObjectField(obj, "mcp_trust").?;
+    const trust_key = try std.fmt.allocPrint(a, "{s}::proj", .{ws});
+    defer a.free(trust_key);
+    try std.testing.expect(frames.getObjectField(trust, trust_key) != null);
+}

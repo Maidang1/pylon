@@ -144,6 +144,26 @@ pub const RlmScheduler = struct {
         return self.rt.allocator.dupe(u8, t.id);
     }
 
+    /// Runs a `context: fork` skill inside a foreground child session and waits for its result JSON.
+    pub fn spawnSkillFork(
+        self: *RlmScheduler,
+        owner: *Session,
+        skill_name: []const u8,
+        skill_dir: []const u8,
+        rendered_body: []const u8,
+    ) ![]u8 {
+        const t = try self.newTask(owner, .subagent, "rlm", skill_name, rendered_body, false);
+        errdefer t.deinit(self.rt.allocator);
+        t.child = try self.rt.sessions.createChild(owner, t.name);
+        t.child.?.skill_dir_note = try std.fmt.allocPrint(self.rt.allocator, "Skill directory: {s}", .{skill_dir});
+        try self.register(t);
+        self.rt.tasks.spawn(runSubagent, .{ self, t }) catch {
+            self.complete(t, .failed, "daemon is shutting down");
+        };
+        self.emitUpdates(owner);
+        return self.wait(owner, t.id);
+    }
+
     fn runSubagent(self: *RlmScheduler, t: *Task) void {
         const child = t.child.?;
         // Bounded parallelism across the whole daemon.

@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
 
-from ptc_worker.rpc import RpcTransport
+from ptc_worker.rpc import HostCallError, McpToolError, RpcTransport
 from ptc_worker.runtime import MAX_STREAM_BYTES, PtcRuntime
 
 
@@ -192,6 +192,138 @@ class TestPtcRuntime(unittest.TestCase):
             self.assertEqual([c["id"] for c in cancels], [call["id"]])
         finally:
             signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    def _make_bridged_runtime(self, handler) -> tuple[PtcRuntime, list[dict]]:
+        r_fd, w_fd = os.pipe()
+        pipe_in = os.fdopen(r_fd, "r", encoding="utf-8")
+        pipe_w = os.fdopen(w_fd, "w", encoding="utf-8")
+        calls: list[dict] = []
+
+        class ResponderOut:
+            def write(self, data: str) -> int:
+                for line in data.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if msg.get("type") == "host_call":
+                        calls.append(msg)
+                        resp = handler(msg)
+                        pipe_w.write(json.dumps({"type": "host_result", "id": msg["id"], **resp}) + "\n")
+                        pipe_w.flush()
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+        rpc = RpcTransport(proto_in=pipe_in, proto_out=ResponderOut())
+        rpc.start_reader(lambda _: None)
+        rt = PtcRuntime(rpc=rpc)
+
+        def cleanup() -> None:
+            rpc.close()
+            try:
+                pipe_w.close()
+            except Exception:
+                pass
+            try:
+                pipe_in.close()
+            except Exception:
+                pass
+            rt._loop.close()
+
+        self.addCleanup(cleanup)
+        return rt, calls
+
+    def test_mcp_proxy_mapping_conflict_and_errors(self) -> None:
+        def handler(msg: dict) -> dict:
+            tool = msg["tool"]
+            args = msg["args"]
+            if tool == "mcp.tools":
+                if args["server"] == "demo":
+                    return {
+                        "ok": True,
+                        "result": [
+                            {"name": "get-issue", "description": "Get issue", "read_only": True},
+                            {"name": "v2.get-item", "description": "Get item", "read_only": True},
+                            {"name": "foo-bar", "description": "A", "read_only": True, "attr_conflict": True},
+                            {"name": "foo.bar", "description": "B", "read_only": True, "attr_conflict": True},
+                        ],
+                    }
+                return {"ok": False, "error": f"Unknown MCP server: {args['server']}"}
+            if tool == "mcp.call":
+                if args["tool"] == "fail":
+                    return {"ok": False, "error": "boom from server", "error_type": "McpToolError"}
+                if args["tool"] == "denied":
+                    return {"ok": False, "error": "User rejected mcp.call"}
+                return {"ok": True, "result": {"tool": args["tool"], "args": args["arguments"]}}
+            if tool == "skills.list":
+                return {"ok": True, "result": [{"name": "release-notes", "description": "Notes", "source": "project"}]}
+            if tool == "skills.invoke":
+                return {"ok": True, "result": f"invoked:{args['name']}:{args.get('args', '')}"}
+            return {"ok": False, "error": f"unhandled {tool}"}
+
+        rt, calls = self._make_bridged_runtime(handler)
+
+        # Proxy maps '-' and '.' to '_' and forwards kwargs to mcp.call
+        res = rt.execute_turn(
+            "t1",
+            "a = await mcp.demo.get_issue(number=7)\nb = await mcp.demo.v2_get_item(id='x')",
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(rt.namespace["a"], {"tool": "get-issue", "args": {"number": 7}})
+        self.assertEqual(rt.namespace["b"], {"tool": "v2.get-item", "args": {"id": "x"}})
+
+        # Conflict raises AttributeError instructing caller to use mcp.call
+        res_conf = rt.execute_turn("t2", "mcp.demo.foo_bar")
+        self.assertFalse(res_conf["ok"])
+        self.assertIn("AttributeError", res_conf["error"])
+        self.assertIn("mcp.call", res_conf["error"])
+
+        # Unknown tool or underscore attribute raises AttributeError
+        res_missing = rt.execute_turn("t3", "mcp.demo.does_not_exist")
+        self.assertFalse(res_missing["ok"])
+        self.assertIn("AttributeError", res_missing["error"])
+        res_dunder = rt.execute_turn("t4", "mcp.demo._private")
+        self.assertFalse(res_dunder["ok"])
+        self.assertIn("AttributeError", res_dunder["error"])
+
+        # McpToolError vs plain HostCallError
+        res_err = rt.execute_turn(
+            "t5",
+            "\n".join(
+                [
+                    "try:",
+                    "    await mcp.call('demo', 'fail')",
+                    "except McpToolError as e:",
+                    "    is_mcp_err = isinstance(e, HostCallError if 'HostCallError' in globals() else McpToolError)",
+                    "    mcp_msg = str(e)",
+                    "try:",
+                    "    await mcp.call('demo', 'denied')",
+                    "except Exception as e2:",
+                    "    denied_is_mcp = isinstance(e2, McpToolError)",
+                    "    denied_type = type(e2).__name__",
+                ]
+            ),
+        )
+        self.assertTrue(res_err["ok"], res_err)
+        self.assertEqual(rt.namespace["mcp_msg"], "boom from server")
+        self.assertFalse(rt.namespace["denied_is_mcp"])
+        self.assertEqual(rt.namespace["denied_type"], "HostCallError")
+        self.assertIs(rt.namespace["McpToolError"], McpToolError)
+        self.assertTrue(issubclass(McpToolError, HostCallError))
+
+        # Skills SDK & harness cleanup
+        res_skills = rt.execute_turn(
+            "t6",
+            "listed = skills.list()\ninv = await skills.invoke('release-notes', 'v1.0')\nhas_old = hasattr(harness, 'load_skill') or hasattr(harness, 'list_skills')",
+        )
+        self.assertTrue(res_skills["ok"], res_skills)
+        self.assertEqual(rt.namespace["listed"][0]["name"], "release-notes")
+        self.assertEqual(rt.namespace["inv"], "invoked:release-notes:v1.0")
+        self.assertFalse(rt.namespace["has_old"])
+        self.assertTrue(any(c["tool"] == "skills.list" for c in calls))
+        self.assertTrue(any(c["tool"] == "skills.invoke" for c in calls))
 
 
 if __name__ == "__main__":

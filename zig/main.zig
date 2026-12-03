@@ -4,6 +4,7 @@ const DaemonServer = @import("daemon/server.zig").DaemonServer;
 const sandbox = @import("sandbox/sandbox.zig");
 
 comptime {
+    _ = @import("runtime.zig");
     _ = @import("protocol/frames.zig");
     _ = @import("util/tasks.zig");
     _ = @import("llm/sse.zig");
@@ -14,6 +15,12 @@ comptime {
     _ = @import("session/journal.zig");
     _ = @import("session/shadow_git.zig");
     _ = @import("harness/harness.zig");
+    _ = @import("harness/skills.zig");
+    _ = @import("mcp/jsonrpc.zig");
+    _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/http.zig");
+    _ = @import("mcp/client.zig");
+    _ = @import("mcp/registry.zig");
     _ = @import("ptc/diff.zig");
     _ = @import("ptc/shell.zig");
     _ = @import("ptc/tools.zig");
@@ -62,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(cwd);
 
     const env_home = init.environ_map.get("HOME") orelse "/tmp";
+    const claude_home = try std.fmt.allocPrint(alloc, "{s}/.claude", .{env_home});
+    defer alloc.free(claude_home);
     var home_dir: []const u8 = if (init.environ_map.get("PYLON_HOME")) |h|
         try alloc.dupe(u8, h)
     else
@@ -113,6 +122,8 @@ pub fn main(init: std.process.Init) !void {
         .home_dir = home_dir,
         .workspace = workspace,
         .python_script = python_script.?,
+        .claude_home = claude_home,
+        .environ_map = init.environ_map,
     }, .{
         .base_url = init.environ_map.get("OPENAI_BASE_URL") orelse "https://api.openai.com/v1",
         .api_key = init.environ_map.get("OPENAI_API_KEY") orelse "",

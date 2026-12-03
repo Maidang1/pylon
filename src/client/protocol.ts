@@ -16,6 +16,98 @@ export function modeUsesSandbox(mode: PermissionMode): boolean {
 }
 export type ApprovalDecision = "allow" | "always" | "reject"
 
+export type SkillVisibility = "auto" | "manual" | "model" | "off"
+export type SkillSource = "user" | "claude_user" | "project" | "claude_project"
+export type SkillVisibilityScope = "session" | "project" | "user"
+
+export interface SkillSummary {
+  name: string
+  source: SkillSource | string
+  dir: string
+  path: string
+  description: string
+  argument_hint: string | null
+  context: "inline" | "fork" | string
+  visibility: SkillVisibility
+  visibility_origin: string
+  valid: boolean
+  error: string | null
+  shadowed_by: string | null
+  body: string
+  ignored_fields: string[]
+}
+
+export interface SkillsState {
+  model_visible: number
+  total: number
+  skills_count: number
+  index_truncated: boolean
+  applied?: string
+  diagnostics: string[]
+  skills: SkillSummary[]
+}
+
+export type McpServerStatus = "connecting" | "ready" | "failed" | "disabled" | "untrusted"
+
+export interface McpToolInfo {
+  name: string
+  description: string
+  read_only: boolean
+  disabled: boolean
+}
+
+export interface McpServerInfo {
+  name: string
+  source: "user" | "project" | string
+  transport: "stdio" | "http" | string
+  status: McpServerStatus
+  enabled: boolean
+  trusted: boolean
+  trust_pending: boolean
+  error: string | null
+  command: string | null
+  url: string | null
+  stderr: string
+  logs: string
+  tools_count: number
+  tools: McpToolInfo[]
+}
+
+export interface McpState {
+  ready: number
+  enabled: number
+  failed: number
+  diagnostics: string[]
+  servers: McpServerInfo[]
+}
+
+export interface McpTrustRequest {
+  server: string
+  transport: "stdio" | "http" | string
+  command?: string
+  url?: string
+}
+
+export interface SessionSnapshot {
+  session_id: string
+  workspace: string
+  title: string
+  parent_id: string | null
+  mode: PermissionMode
+  sandbox: SandboxBackend
+  model: string
+  skills_count: number
+  skills_model_visible?: number
+  skills_total?: number
+  mcp_ready?: number
+  mcp_enabled?: number
+  mcp_failed?: number
+  history_bytes: number
+  compact_threshold: number
+  busy: boolean
+  kernel_alive: boolean
+}
+
 export interface PyVarInfo {
   name: string
   type: string
@@ -50,6 +142,7 @@ export interface RestoreResult {
   redo_available: boolean
   files: { restored: string[]; deleted: string[]; note?: string }
   kernel: { reset: boolean; has_snapshot: boolean }
+  mcp_side_effects?: Array<{ server: string; tool: string; ts_ms: number }>
 }
 
 export interface RlmNode {
@@ -94,10 +187,13 @@ export interface PendingApproval {
   call_id: string
   session_id: string
   /** `ptc.exec`: a model-written Python cell that would run outside the sandbox (`command` holds the code). */
-  kind: "edit.replace" | "edit.create" | "fs.write" | "sh.run" | "sh.bg" | "fs.read" | "ptc.exec" | string
+  kind: "edit.replace" | "edit.create" | "fs.write" | "sh.run" | "sh.bg" | "fs.read" | "ptc.exec" | "mcp.call" | string
   path: string
   diff: string
   command: string
+  mcp_server?: string
+  mcp_tool?: string
+  mcp_description?: string
   outside_workspace: boolean
   /** The model asked to run this shell command outside the sandbox. */
   escalate: boolean
@@ -142,4 +238,17 @@ export type TimelineEntry =
       truncated: boolean
     }
   | { id: string; kind: "compact"; summary: string }
+  | { id: string; kind: "skill"; name: string; source: string; via: string }
+  | {
+      id: string
+      kind: "mcp"
+      callId: string
+      server: string
+      tool: string
+      argsSummary: string
+      readOnly: boolean
+      durationMs: number | null
+      ok: boolean | null
+      error: string
+    }
   | { id: string; kind: "system"; text: string; tone?: "info" | "error" | "success" | "warn" }

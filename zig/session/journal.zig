@@ -1,5 +1,6 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
+const skills_mod = @import("../harness/skills.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -67,6 +68,7 @@ pub const Meta = struct {
     title_auto: bool = true,
     first_prompt: ?[]u8 = null,
     mode: ?frames.PermissionMode = null,
+    skill_visibility: std.StringHashMapUnmanaged(skills_mod.Visibility) = .empty,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
     updated_at_ms: i64 = 0,
@@ -74,6 +76,9 @@ pub const Meta = struct {
     pub fn deinit(self: *Meta, a: Allocator) void {
         if (self.title) |t| a.free(t);
         if (self.first_prompt) |f| a.free(f);
+        var it = self.skill_visibility.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        self.skill_visibility.deinit(a);
         self.* = undefined;
     }
 };
@@ -359,6 +364,20 @@ pub const Journal = struct {
                 }
                 if (frames.getStringField(obj, "mode")) |m| {
                     if (frames.PermissionMode.fromString(m)) |mode| meta.mode = mode;
+                }
+                if (frames.getObjectField(obj, "skill_visibility")) |sv| {
+                    var sit = sv.iterator();
+                    while (sit.next()) |entry| {
+                        if (entry.value_ptr.* != .string) continue;
+                        const vis = skills_mod.Visibility.fromString(entry.value_ptr.string) orelse continue;
+                        if (meta.skill_visibility.getPtr(entry.key_ptr.*)) |vp| {
+                            vp.* = vis;
+                        } else {
+                            const k = try a.dupe(u8, entry.key_ptr.*);
+                            errdefer a.free(k);
+                            try meta.skill_visibility.put(a, k, vis);
+                        }
+                    }
                 }
             },
             .usage => {

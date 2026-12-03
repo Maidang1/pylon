@@ -10,6 +10,10 @@ export interface StatusBarProps {
   varsCount: number
   bgRunningCount: number
   skillsCount: number
+  skillsTotal?: number
+  mcpReady?: number
+  mcpEnabled?: number
+  mcpFailed?: number
   mode: PermissionMode
   /** null until the first session.snapshot arrives. */
   sandbox?: SandboxBackend | null
@@ -42,6 +46,10 @@ export function StatusBar({
   varsCount,
   bgRunningCount,
   skillsCount,
+  skillsTotal,
+  mcpReady = 0,
+  mcpEnabled = 0,
+  mcpFailed = 0,
   mode,
   sandbox = null,
   ctxPercent,
@@ -100,8 +108,15 @@ export function StatusBar({
         {bgRunningCount > 0 ? (
           <text fg={TUI_COLORS.cyan} flexShrink={0}>{`⟳ ${bgRunningCount} bg`}</text>
         ) : null}
-        {skillsCount > 0 ? (
-          <text fg={TUI_COLORS.purple} flexShrink={0}>{`✦ ${skillsCount} skills`}</text>
+        {skillsCount > 0 || (skillsTotal ?? 0) > 0 ? (
+          <text fg={TUI_COLORS.purple} flexShrink={0}>
+            {skillsTotal !== undefined ? `✦ ${skillsCount}/${skillsTotal} skills` : `✦ ${skillsCount} skills`}
+          </text>
+        ) : null}
+        {mcpEnabled > 0 || mcpFailed > 0 ? (
+          <text fg={mcpFailed > 0 ? TUI_COLORS.red : TUI_COLORS.cyan} flexShrink={0}>
+            {`⚡ ${mcpReady}/${mcpEnabled} MCP`}
+          </text>
         ) : null}
       </box>
 

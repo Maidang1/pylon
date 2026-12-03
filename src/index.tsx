@@ -14,6 +14,8 @@ import type {
   BackgroundTaskInfo,
   ConfigSnapshot,
   DaemonEnvelope,
+  McpState,
+  McpTrustRequest,
   PendingApproval,
   PermissionMode,
   PyVarInfo,
@@ -22,6 +24,8 @@ import type {
   RestoreResult,
   SandboxBackend,
   SessionInfo,
+  SkillsState,
+  SkillVisibilityScope,
   TurnInfo,
   TimelineEntry,
 } from "./client/protocol"
@@ -30,16 +34,20 @@ import { BackgroundTasksPanel } from "./components/BackgroundTasksPanel"
 import { ConfigModal } from "./components/ConfigModal"
 import {
   DiffApprovalModal,
+  McpTrustModal,
   getApprovalOptionCount,
   isCellApproval,
+  isMcpApproval,
   isReadApproval,
   isShellApproval,
 } from "./components/DiffApprovalModal"
 import { HelpOverlay } from "./components/HelpOverlay"
+import { McpPanel } from "./components/McpPanel"
 import { type PaletteOption, PromptBox } from "./components/PromptBox"
 import { RefineModal } from "./components/RefineModal"
 import { RewindModal } from "./components/RewindModal"
 import { SessionsModal } from "./components/SessionsModal"
+import { SkillsPanel, nextSkillScope, nextSkillVisibility } from "./components/SkillsPanel"
 import { StatusBar } from "./components/StatusBar"
 import { SubagentPanel } from "./components/SubagentPanel"
 import { createTuiSyntaxStyle, TUI_COLORS } from "./components/theme"
@@ -51,6 +59,8 @@ export const SLASH_COMMANDS: PaletteOption[] = [
   { cmd: "/vars", desc: "Toggle Python 3.12 persistent namespace inspector" },
   { cmd: "/tasks", desc: "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
   { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
+  { cmd: "/skills", desc: "Inspect & toggle discovered Skills (auto/manual/model/off)" },
+  { cmd: "/mcp", desc: "Inspect & manage MCP servers, tools, and trust" },
   { cmd: "/refine", desc: "Propose Continual Harness Skills / Memory diffs" },
   { cmd: "/compact", desc: "Compact earlier conversation (preserves Python vars)" },
   { cmd: "/undo", desc: "Undo the last turn: conversation, Python vars and workspace files" },
@@ -82,6 +92,14 @@ export function App() {
   const [sandbox, setSandbox] = useState<SandboxBackend | null>(null)
   const [modelName, setModelName] = useState<string>(MODELS[0])
   const [skillsCount, setSkillsCount] = useState(0)
+  const [skillsTotal, setSkillsTotal] = useState(0)
+  const [skillsState, setSkillsState] = useState<SkillsState | null>(null)
+  const [mcpReady, setMcpReady] = useState(0)
+  const [mcpEnabled, setMcpEnabled] = useState(0)
+  const [mcpFailed, setMcpFailed] = useState(0)
+  const [mcpState, setMcpState] = useState<McpState | null>(null)
+  const [trustQueue, setTrustQueue] = useState<McpTrustRequest[]>([])
+  const [trustChoice, setTrustChoice] = useState<0 | 1>(0)
   const [ctxPercent, setCtxPercent] = useState(0)
   const [streaming, setStreaming] = useState(false)
   const [spinnerIdx, setSpinnerIdx] = useState(0)
@@ -106,6 +124,13 @@ export function App() {
   const [showRlm, setShowRlm] = useState(false)
   const [selectedRlmId, setSelectedRlmId] = useState<string | null>(null)
   const [showRefine, setShowRefine] = useState(false)
+  const [showSkills, setShowSkills] = useState(false)
+  const [skillsIdx, setSkillsIdx] = useState(0)
+  const [skillsScope, setSkillsScope] = useState<SkillVisibilityScope>("session")
+  const [skillsExpanded, setSkillsExpanded] = useState(false)
+  const [showMcp, setShowMcp] = useState(false)
+  const [mcpIdx, setMcpIdx] = useState(0)
+  const [mcpToolsExpanded, setMcpToolsExpanded] = useState(false)
   const [showConfig, setShowConfig] = useState(false)
   const [showHelp, setShowHelp] = useState(false)
 
@@ -164,6 +189,7 @@ export function App() {
         setEntries([])
         setVars([])
         setApprovals([])
+        setTrustQueue([])
         setRlmNodes([])
         setSelectedRlmId(null)
         break
@@ -174,7 +200,12 @@ export function App() {
         if (typeof p.mode === "string") setMode(p.mode as PermissionMode)
         if (typeof p.sandbox === "string") setSandbox(p.sandbox as SandboxBackend)
         if (typeof p.model === "string") setModelName(p.model)
-        if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
+        if (typeof p.skills_model_visible === "number") setSkillsCount(p.skills_model_visible)
+        else if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
+        if (typeof p.skills_total === "number") setSkillsTotal(p.skills_total)
+        if (typeof p.mcp_ready === "number") setMcpReady(p.mcp_ready)
+        if (typeof p.mcp_enabled === "number") setMcpEnabled(p.mcp_enabled)
+        if (typeof p.mcp_failed === "number") setMcpFailed(p.mcp_failed)
         if (typeof p.busy === "boolean") setStreaming(p.busy)
         if (p.kernel_alive === true) clientRef.current?.requestVars()
         updateCtx(p)
@@ -426,6 +457,9 @@ export function App() {
           path: String(p.path ?? ""),
           diff: String(p.diff ?? ""),
           command: String(p.command ?? ""),
+          mcp_server: typeof p.mcp_server === "string" ? p.mcp_server : undefined,
+          mcp_tool: typeof p.mcp_tool === "string" ? p.mcp_tool : undefined,
+          mcp_description: typeof p.description === "string" ? p.description : undefined,
           outside_workspace: Boolean(p.outside_workspace),
           escalate: Boolean(p.escalate),
           review_fallback: Boolean(p.review_fallback),
@@ -457,13 +491,16 @@ export function App() {
         const deleted = r.files?.deleted?.length ?? 0
         const files = r.files?.note ? r.files.note : `${restored} file(s) restored, ${deleted} deleted`
         const kernel = r.kernel?.has_snapshot ? "Python vars come back on the next run" : "Python kernel starts empty"
+        const mcpEffects = Array.isArray(r.mcp_side_effects) && r.mcp_side_effects.length > 0
+          ? ` Non-read-only MCP calls were NOT rolled back: ${r.mcp_side_effects.map((e) => `${e.server}.${e.tool}`).join(", ")}.`
+          : ""
         setEntries((prev) => [
           ...prev,
           {
             id: `rst-${ev.seq}-${Date.now()}`,
             kind: "system",
-            text: `${r.op === "redo" ? "Redo" : "Undo"} done — ${files}; ${kernel}.${r.redo_available ? " /redo is available." : ""}`,
-            tone: "success",
+            text: `${r.op === "redo" ? "Redo" : "Undo"} done — ${files}; ${kernel}.${r.redo_available ? " /redo is available." : ""}${mcpEffects}`,
+            tone: mcpEffects ? "warn" : "success",
           },
         ])
         break
@@ -511,14 +548,97 @@ export function App() {
         }
         break
       }
-      case "harness.skills_update": {
-        if (typeof p.skills_count === "number") setSkillsCount(p.skills_count)
-        if (typeof p.applied === "string") {
+      case "skills.state": {
+        const st = p as SkillsState
+        setSkillsState(st)
+        if (typeof st.model_visible === "number") setSkillsCount(st.model_visible)
+        if (typeof st.total === "number") setSkillsTotal(st.total)
+        if (typeof st.applied === "string") {
           setEntries((prev) => [
             ...prev,
-            { id: `ref-${ev.seq}-${Date.now()}`, kind: "system", text: `Applied harness proposal → ${p.applied}`, tone: "success" },
+            { id: `ref-${ev.seq}-${Date.now()}`, kind: "system", text: `Applied harness proposal → ${st.applied}`, tone: "success" },
           ])
         }
+        break
+      }
+      case "skill.loaded": {
+        const name = String(p.name ?? "")
+        const source = String(p.source ?? "")
+        const via = String(p.via ?? "model")
+        setEntries((prev) => [
+          ...prev,
+          { id: `sk-${ev.seq}-${Date.now()}`, kind: "skill", name, source, via },
+        ])
+        break
+      }
+      case "mcp.state": {
+        const st = p as McpState
+        setMcpState(st)
+        setMcpReady(Number(st.ready ?? 0))
+        setMcpEnabled(Number(st.enabled ?? 0))
+        setMcpFailed(Number(st.failed ?? 0))
+        break
+      }
+      case "mcp.trust_request": {
+        const req: McpTrustRequest = {
+          server: String(p.server ?? ""),
+          transport: String(p.transport ?? "stdio"),
+          command: typeof p.command === "string" ? p.command : undefined,
+          url: typeof p.url === "string" ? p.url : undefined,
+        }
+        if (req.server) {
+          setTrustChoice(0)
+          setTrustQueue((prev) => [...prev.filter((t) => t.server !== req.server), req])
+        }
+        break
+      }
+      case "mcp.call_start": {
+        const callId = String(p.id ?? `mcp-${ev.seq}`)
+        setEntries((prev) => [
+          ...prev,
+          {
+            id: `mcp-${callId}`,
+            kind: "mcp",
+            callId,
+            server: String(p.server ?? ""),
+            tool: String(p.tool ?? ""),
+            argsSummary: String(p.args_summary ?? ""),
+            readOnly: Boolean(p.read_only),
+            durationMs: null,
+            ok: null,
+            error: "",
+          },
+        ])
+        break
+      }
+      case "mcp.call_end": {
+        const callId = String(p.id ?? "")
+        const durationMs = Number(p.duration_ms ?? 0)
+        const ok = Boolean(p.ok)
+        const error = String(p.error ?? "")
+        setEntries((prev) => {
+          const idx = prev.findIndex((e) => e.kind === "mcp" && e.callId === callId)
+          if (idx >= 0) {
+            return prev.map((e, i) =>
+              i === idx && e.kind === "mcp" ? { ...e, durationMs, ok, error } : e,
+            )
+          }
+          return [
+            ...prev,
+            {
+              id: `mcp-${callId || ev.seq}-${Date.now()}`,
+              kind: "mcp",
+              callId: callId || `mcp-${ev.seq}`,
+              server: String(p.server ?? ""),
+              tool: String(p.tool ?? ""),
+              argsSummary: String(p.args_summary ?? ""),
+              readOnly: Boolean(p.read_only),
+              durationMs,
+              ok,
+              error,
+            },
+          ]
+        })
         break
       }
       case "config.snapshot": {
@@ -609,7 +729,17 @@ export function App() {
   }, [activeApprovalCallId])
 
   const promptFocused =
-    approvals.length === 0 && !showBgPanel && !showSessions && !showRewind && !showRefine && !showRlm && !showConfig && !rejectMode
+    approvals.length === 0 &&
+    trustQueue.length === 0 &&
+    !showBgPanel &&
+    !showSessions &&
+    !showRewind &&
+    !showRefine &&
+    !showSkills &&
+    !showMcp &&
+    !showRlm &&
+    !showConfig &&
+    !rejectMode
 
   function focusPromptIfActive() {
     if (!promptFocused) return
@@ -679,6 +809,18 @@ export function App() {
       client?.listSessions()
       return
     }
+    if (cmd === "/skills") {
+      setShowSkills((v) => !v)
+      setSkillsExpanded(false)
+      client?.skillsList()
+      return
+    }
+    if (cmd === "/mcp") {
+      setShowMcp((v) => !v)
+      setMcpToolsExpanded(false)
+      client?.mcpList()
+      return
+    }
     if (cmd === "/refine") {
       client?.runRefine()
       return
@@ -739,11 +881,34 @@ export function App() {
 
   function submitText(raw: string) {
     const text = raw.trim()
-    if (!shellMode && SLASH_COMMANDS.some((c) => c.cmd === text)) {
-      textareaRef.current?.clear()
-      setPaletteMode(null)
-      runSlashCommand(text)
-      return
+    if (!shellMode && text.startsWith("/")) {
+      const spaceIdx = text.search(/\s/)
+      const head = spaceIdx === -1 ? text : text.slice(0, spaceIdx)
+      const restArgs = spaceIdx === -1 ? "" : text.slice(spaceIdx + 1).trim()
+      if (SLASH_COMMANDS.some((c) => c.cmd === text)) {
+        textareaRef.current?.clear()
+        setPaletteMode(null)
+        runSlashCommand(text)
+        return
+      }
+      if (head.startsWith("/skill:") && head.length > 7) {
+        if (streaming || pendingDraft.current || connState !== "connected") return
+        const skillName = head.slice(7)
+        pendingDraft.current = { text: raw, chips: pasteChips, shell: false }
+        setPaletteMode(null)
+        clientRef.current?.skillInvoke(skillName, restArgs)
+        return
+      }
+      if (!SLASH_COMMANDS.some((c) => c.cmd === head)) {
+        const matchedSkill = userVisibleSkills.find((sk) => `/${sk.name}` === head)
+        if (matchedSkill) {
+          if (streaming || pendingDraft.current || connState !== "connected") return
+          pendingDraft.current = { text: raw, chips: pasteChips, shell: false }
+          setPaletteMode(null)
+          clientRef.current?.skillInvoke(matchedSkill.name, restArgs)
+          return
+        }
+      }
     }
     if (!text && (shellMode || pasteChips.length === 0)) return
     if (streaming || pendingDraft.current || connState !== "connected") return
@@ -838,12 +1003,22 @@ export function App() {
         setRejectReason("")
         return
       }
+      if (trustQueue[0]) {
+        key.preventDefault()
+        const req = trustQueue[0]
+        clientRef.current?.mcpTrust(req.server, "reject")
+        setTrustQueue((prev) => prev.slice(1))
+        setTrustChoice(0)
+        return
+      }
       if (showHelp) return setShowHelp(false)
       if (selectedRlmId) return setSelectedRlmId(null)
       if (showRlm) return setShowRlm(false)
       if (showSessions) return setShowSessions(false)
       if (showRewind) return setShowRewind(false)
       if (showRefine) return setShowRefine(false)
+      if (showSkills) return setShowSkills(false)
+      if (showMcp) return setShowMcp(false)
       if (showBgPanel) return setShowBgPanel(false)
       if (showVars) return setShowVars(false)
       if (bgToast) return setBgToast(null)
@@ -907,7 +1082,7 @@ export function App() {
         return
       }
 
-      if (isCellApproval(activeApproval.kind) && key.name === "e") {
+      if ((isCellApproval(activeApproval.kind) || isMcpApproval(activeApproval.kind)) && key.name === "e") {
         setCellExpanded((v) => !v)
         return
       }
@@ -935,7 +1110,7 @@ export function App() {
           clientRef.current?.resolveApproval(activeApproval.call_id, "allow")
           return
         }
-        if (key.name === "a" && activeApproval.diff.length > 0 && optCount === 3) {
+        if (key.name === "a" && (activeApproval.diff.length > 0 || isMcpApproval(activeApproval.kind)) && optCount === 3) {
           clientRef.current?.resolveApproval(activeApproval.call_id, "always")
           return
         }
@@ -944,6 +1119,109 @@ export function App() {
           setRejectReason("")
           return
         }
+      }
+    }
+
+    // 5b. Project MCP trust prompt modal
+    if (!activeApproval && trustQueue[0]) {
+      const req = trustQueue[0]
+      const resolveTrust = (allow: boolean) => {
+        clientRef.current?.mcpTrust(req.server, allow ? "allow" : "reject")
+        setTrustQueue((prev) => prev.slice(1))
+        setTrustChoice(0)
+      }
+      if (key.name === "up" || key.name === "down") {
+        key.preventDefault()
+        setTrustChoice((c) => (c === 0 ? 1 : 0))
+        return
+      }
+      if (key.name === "return" || key.name === "enter") {
+        key.preventDefault()
+        resolveTrust(trustChoice === 0)
+        return
+      }
+      if (key.sequence === "1") {
+        key.preventDefault()
+        resolveTrust(true)
+        return
+      }
+      if (key.sequence === "2") {
+        key.preventDefault()
+        resolveTrust(false)
+        return
+      }
+      return
+    }
+
+    // 5c. Skills & MCP panel navigation
+    if (showSkills) {
+      const list = skillsState?.skills ?? []
+      if (key.name === "up") {
+        key.preventDefault()
+        if (list.length > 0) setSkillsIdx((i) => (i - 1 + list.length) % list.length)
+        return
+      }
+      if (key.name === "down") {
+        key.preventDefault()
+        if (list.length > 0) setSkillsIdx((i) => (i + 1) % list.length)
+        return
+      }
+      if (key.name === "s") {
+        setSkillsScope((sc) => nextSkillScope(sc))
+        return
+      }
+      if (key.name === "d") {
+        setSkillsExpanded((v) => !v)
+        return
+      }
+      if (key.sequence === "*") {
+        const allManualOrOff = list.length > 0 && list.every((sk) => sk.visibility === "manual" || sk.visibility === "off")
+        clientRef.current?.skillsSetVisibility("*", allManualOrOff ? "auto" : "manual", skillsScope)
+        return
+      }
+      if (key.name === "v" || key.name === "return" || key.name === "enter") {
+        key.preventDefault()
+        const sk = list[Math.min(skillsIdx, Math.max(0, list.length - 1))]
+        if (sk) clientRef.current?.skillsSetVisibility(sk.name, nextSkillVisibility(sk.visibility), skillsScope)
+        return
+      }
+    }
+
+    if (showMcp) {
+      const srvs = mcpState?.servers ?? []
+      const cur = srvs[Math.min(mcpIdx, Math.max(0, srvs.length - 1))]
+      if (key.name === "up") {
+        key.preventDefault()
+        if (srvs.length > 0) setMcpIdx((i) => (i - 1 + srvs.length) % srvs.length)
+        return
+      }
+      if (key.name === "down") {
+        key.preventDefault()
+        if (srvs.length > 0) setMcpIdx((i) => (i + 1) % srvs.length)
+        return
+      }
+      if (key.name === "t" || key.name === "return" || key.name === "enter") {
+        key.preventDefault()
+        setMcpToolsExpanded((v) => !v)
+        return
+      }
+      if (cur && key.name === "e") {
+        clientRef.current?.mcpSetEnabled(cur.name, !cur.enabled)
+        return
+      }
+      if (cur && key.name === "r") {
+        clientRef.current?.mcpReconnect(cur.name)
+        return
+      }
+      if (cur && cur.source === "project" && key.name === "a") {
+        clientRef.current?.mcpTrust(cur.name, "allow")
+        setTrustQueue((prev) => prev.filter((t) => t.server !== cur.name))
+        return
+      }
+      if (cur && cur.source === "project" && key.name === "x") {
+        clientRef.current?.mcpTrust(cur.name, "reject")
+        setTrustQueue((prev) => prev.filter((t) => t.server !== cur.name))
+        return
       }
     }
 
@@ -986,9 +1264,14 @@ export function App() {
       const selected = paletteOptions[paletteIndex]
       if (selected) {
         if (paletteMode === "slash") {
-          textareaRef.current?.clear()
-          setPaletteMode(null)
-          runSlashCommand(selected.cmd)
+          if (SLASH_COMMANDS.some((c) => c.cmd === selected.cmd)) {
+            textareaRef.current?.clear()
+            setPaletteMode(null)
+            runSlashCommand(selected.cmd)
+          } else {
+            textareaRef.current?.setText(`${selected.cmd} `)
+            setPaletteMode(null)
+          }
         } else {
           const nextText = curVal.replace(/@\S*$/, selected.cmd + " ")
           textareaRef.current?.setText(nextText)
@@ -1016,9 +1299,25 @@ export function App() {
     }
   })
 
+  const userVisibleSkills = useMemo(
+    () =>
+      (skillsState?.skills ?? []).filter(
+        (sk) => sk.valid && !sk.shadowed_by && (sk.visibility === "auto" || sk.visibility === "manual"),
+      ),
+    [skillsState],
+  )
+
+  const slashSkillOptions: PaletteOption[] = useMemo(() => {
+    const builtinCmds = new Set(SLASH_COMMANDS.map((c) => c.cmd))
+    return userVisibleSkills.map((sk) => ({
+      cmd: builtinCmds.has(`/${sk.name}`) ? `/skill:${sk.name}` : `/${sk.name}`,
+      desc: `${sk.argument_hint ? `${sk.argument_hint} · ` : ""}${sk.description || sk.source}`,
+    }))
+  }, [userVisibleSkills])
+
   const paletteOptions: PaletteOption[] =
     paletteMode === "slash"
-      ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(paletteQuery))
+      ? [...SLASH_COMMANDS, ...slashSkillOptions].filter((c) => c.cmd.startsWith(paletteQuery))
       : paletteMode === "file"
         ? [
             { cmd: "@zig/llm/responses.zig", desc: "Responses API streaming client" },
@@ -1154,6 +1453,21 @@ export function App() {
         onApply={(p) => clientRef.current?.applyRefine(p.id)}
       />
 
+      <SkillsPanel
+        visible={showSkills}
+        skillsState={skillsState}
+        selectedIndex={skillsIdx}
+        scope={skillsScope}
+        expanded={skillsExpanded}
+      />
+
+      <McpPanel
+        visible={showMcp}
+        mcpState={mcpState}
+        selectedIndex={mcpIdx}
+        expandedTools={mcpToolsExpanded}
+      />
+
       <ConfigModal
         visible={showConfig}
         config={configSnap}
@@ -1177,9 +1491,14 @@ export function App() {
         syntaxStyle={syntaxStyle}
       />
 
+      <McpTrustModal
+        queue={approvals.length === 0 ? trustQueue : []}
+        selectedChoice={trustChoice}
+      />
+
       <BackgroundTasksPanel
         visible={showBgPanel}
-        focused={approvals.length === 0 && !showConfig && !showRefine && !showSessions && !showRewind && !showRlm}
+        focused={approvals.length === 0 && trustQueue.length === 0 && !showConfig && !showRefine && !showSkills && !showMcp && !showSessions && !showRewind && !showRlm}
         tasks={bgTasks}
         toast={bgToast}
         onKill={(id) => clientRef.current?.killBgTask(id)}
@@ -1187,7 +1506,7 @@ export function App() {
 
       <HelpOverlay visible={showHelp} />
 
-      {approvals.length === 0 ? (
+      {approvals.length === 0 && trustQueue.length === 0 ? (
         <PromptBox
           textareaRef={textareaRef}
           focused={promptFocused}
@@ -1202,9 +1521,14 @@ export function App() {
           onSubmitText={submitText}
           onSelectPalette={(cmd) => {
             if (paletteMode === "slash") {
-              textareaRef.current?.clear()
-              setPaletteMode(null)
-              runSlashCommand(cmd)
+              if (SLASH_COMMANDS.some((c) => c.cmd === cmd)) {
+                textareaRef.current?.clear()
+                setPaletteMode(null)
+                runSlashCommand(cmd)
+              } else {
+                textareaRef.current?.setText(`${cmd} `)
+                setPaletteMode(null)
+              }
             } else {
               const cur = textareaRef.current?.plainText ?? ""
               const nextText = cur.replace(/@\S*$/, cmd + " ")
@@ -1223,6 +1547,10 @@ export function App() {
         varsCount={vars.length}
         bgRunningCount={bgRunningCount}
         skillsCount={skillsCount}
+        skillsTotal={skillsTotal}
+        mcpReady={mcpReady}
+        mcpEnabled={mcpEnabled}
+        mcpFailed={mcpFailed}
         mode={mode}
         sandbox={sandbox}
         ctxPercent={ctxPercent}

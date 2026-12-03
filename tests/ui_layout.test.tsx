@@ -4,12 +4,14 @@ import { useKeyboard, usePaste, useRenderer } from "@opentui/react"
 import { testRender } from "@opentui/react/test-utils"
 import { describe, expect, test } from "bun:test"
 import { act, useMemo, useState } from "react"
-import type { PendingApproval, TimelineEntry } from "../src/client/protocol"
+import type { McpState, McpTrustRequest, PendingApproval, SkillsState, TimelineEntry } from "../src/client/protocol"
 import { nextPermissionMode, PERMISSION_MODE_CYCLE } from "../src/client/protocol"
 import { ConfigModal } from "../src/components/ConfigModal"
-import { DiffApprovalModal, getApprovalOptionCount } from "../src/components/DiffApprovalModal"
+import { DiffApprovalModal, McpTrustModal, getApprovalOptionCount } from "../src/components/DiffApprovalModal"
 import { HelpOverlay } from "../src/components/HelpOverlay"
+import { McpPanel } from "../src/components/McpPanel"
 import { PromptBox } from "../src/components/PromptBox"
+import { SkillsPanel } from "../src/components/SkillsPanel"
 import { StatusBar } from "../src/components/StatusBar"
 import { createTuiSyntaxStyle } from "../src/components/theme"
 import { type PtcViewMode, Timeline } from "../src/components/Timeline"
@@ -1377,6 +1379,170 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       })
       await setup.renderOnce()
       expect(textareaRef.current?.focused).toBe(true)
+    } finally {
+      setup.renderer.destroy()
+    }
+  })
+
+  test("StatusBar, SkillsPanel, McpPanel, MCP Approval & McpTrustModal render cleanly", async () => {
+    const skillsState: SkillsState = {
+      model_visible: 1,
+      total: 2,
+      skills_count: 1,
+      index_truncated: true,
+      diagnostics: ["Duplicate ignored"],
+      skills: [
+        {
+          name: "alpha",
+          source: "claude_project",
+          dir: "/ws/.claude/skills/alpha",
+          path: "/ws/.claude/skills/alpha/SKILL.md",
+          description: "Alpha workflow",
+          argument_hint: "<tag>",
+          context: "fork",
+          visibility: "auto",
+          visibility_origin: "default",
+          valid: true,
+          error: null,
+          shadowed_by: null,
+          body: "Alpha body",
+          ignored_fields: [],
+        },
+        {
+          name: "deploy",
+          source: "project",
+          dir: "/ws/.pylon/skills/deploy",
+          path: "/ws/.pylon/skills/deploy/SKILL.md",
+          description: "Deploy safely",
+          argument_hint: null,
+          context: "inline",
+          visibility: "manual",
+          visibility_origin: "project",
+          valid: true,
+          error: null,
+          shadowed_by: null,
+          body: "Deploy body",
+          ignored_fields: ["hooks"],
+        },
+      ],
+    }
+
+    const mcpState: McpState = {
+      ready: 1,
+      enabled: 2,
+      failed: 1,
+      diagnostics: [],
+      servers: [
+        {
+          name: "sqlite",
+          source: "user",
+          transport: "stdio",
+          status: "ready",
+          enabled: true,
+          trusted: true,
+          trust_pending: false,
+          error: null,
+          command: "uvx mcp-server-sqlite",
+          url: null,
+          stderr: "",
+          logs: "",
+          tools_count: 1,
+          tools: [{ name: "read_query", description: "Run SQL SELECT", read_only: true, disabled: false }],
+        },
+        {
+          name: "broken",
+          source: "user",
+          transport: "stdio",
+          status: "failed",
+          enabled: true,
+          trusted: true,
+          trust_pending: false,
+          error: "exited 1",
+          command: "bad-cmd",
+          url: null,
+          stderr: "boom on startup",
+          logs: "",
+          tools_count: 0,
+          tools: [],
+        },
+      ],
+    }
+
+    const mcpApproval: PendingApproval = {
+      call_id: "appr-mcp-1",
+      session_id: "sess-1",
+      kind: "mcp.call",
+      path: "",
+      diff: "",
+      command: 'sqlite.write_row({"id": 1})',
+      mcp_server: "sqlite",
+      mcp_tool: "write_row",
+      mcp_description: "Write a row",
+      outside_workspace: false,
+      escalate: false,
+      justification: "",
+    }
+    expect(getApprovalOptionCount(mcpApproval)).toBe(3)
+
+    const trustReq: McpTrustRequest = {
+      server: "proj_db",
+      transport: "stdio",
+      command: "bun run server.ts --port 3000",
+    }
+
+    function Harness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <box flexDirection="column" height="100%">
+          <box flexGrow={1} />
+          <SkillsPanel visible skillsState={skillsState} selectedIndex={1} scope="project" expanded />
+          <McpPanel visible mcpState={mcpState} selectedIndex={0} expandedTools />
+          <DiffApprovalModal
+            queue={[mcpApproval]}
+            diffView="unified"
+            selectedChoice={0}
+            rejectMode={false}
+            rejectReason=""
+            syntaxStyle={syntaxStyle}
+          />
+          <McpTrustModal queue={[trustReq]} selectedChoice={0} />
+          <StatusBar
+            modelName="gpt-5.2-codex"
+            projectName="zig-agent"
+            connState="connected"
+            varsCount={2}
+            bgRunningCount={0}
+            skillsCount={1}
+            skillsTotal={2}
+            mcpReady={1}
+            mcpEnabled={2}
+            mcpFailed={1}
+            mode="ask"
+            ctxPercent={20}
+            width={110}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<Harness />, { width: 110, height: 42 })
+    try {
+      await setup.renderOnce()
+      const frame = setup.captureCharFrame()
+      expect(frame).toContain("✦ 1/2 skills")
+      expect(frame).toContain("⚡ 1/2 MCP")
+      expect(frame).toContain("8KB")
+      expect(frame).toContain("[manual@project]")
+      expect(frame).toContain("uvx mcp-server-sqlite")
+      expect(frame).toContain("[ro]")
+      expect(frame).toContain("read_query")
+      expect(frame).toContain("MCP call")
+      expect(frame).toContain("sqlite.write_row")
+      expect(frame).toContain("不构成用户授权")
+      expect(frame).toContain("Project MCP Server Approval")
+      expect(frame).toContain("proj_db")
+      expect(frame).toContain("bun run server.ts --port 3000")
     } finally {
       setup.renderer.destroy()
     }

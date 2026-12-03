@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import type { ApprovalDecision, DaemonEnvelope, PermissionMode } from "./protocol"
+import type { ApprovalDecision, DaemonEnvelope, PermissionMode, SkillVisibility, SkillVisibilityScope } from "./protocol"
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected"
 
@@ -329,6 +329,38 @@ export class DaemonClient {
 
   applyRefine(proposalId: string): void {
     this.send("refine.apply", { id: proposalId })
+  }
+
+  skillsList(): void {
+    this.send("skills.list", {})
+  }
+
+  skillsSetVisibility(
+    name: string,
+    visibility: SkillVisibility,
+    scope: SkillVisibilityScope = "session",
+  ): void {
+    this.send("skills.set_visibility", { name, visibility, scope })
+  }
+
+  skillInvoke(name: string, args = ""): void {
+    this.send("skill.invoke", { name, args })
+  }
+
+  mcpList(): void {
+    this.send("mcp.list", {})
+  }
+
+  mcpSetEnabled(server: string, enabled: boolean): void {
+    this.send("mcp.set_enabled", { server, enabled })
+  }
+
+  mcpReconnect(server: string): void {
+    this.send("mcp.reconnect", { server })
+  }
+
+  mcpTrust(server: string, decision: "allow" | "reject"): void {
+    this.send("mcp.trust", { server, decision })
   }
 
   getConfig(): void {

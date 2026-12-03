@@ -61,12 +61,17 @@ class TestKernelState(unittest.TestCase):
             self.assertTrue(snap["ok"], snap)
             self.assertEqual(snap["skipped"], [])
             self.assertEqual(set(snap["saved_names"]), {"x", "items", "add_k", "Box", "box"})
+            for sdk_key in ("skills", "mcp", "McpToolError"):
+                self.assertIn(sdk_key, rt1._reserved_keys)
+                self.assertNotIn(sdk_key, snap["saved_names"])
 
             rt2 = self.make_runtime()
             rest = restore_namespace(rt2.namespace, path, manifest)
             self.assertTrue(rest["ok"], rest)
             self.assertEqual(rest["failed"], [])
             self.assertEqual(set(rest["restored"]), {"x", "items", "add_k", "Box", "box"})
+            for sdk_key in ("skills", "mcp", "McpToolError"):
+                self.assertIn(sdk_key, rt2.namespace)
 
             check = rt2.execute_turn("t2", "add_k(box.read())")
             self.assertTrue(check["ok"], check)

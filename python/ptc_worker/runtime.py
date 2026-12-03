@@ -21,13 +21,15 @@ _PACKAGE_PARENT = _THIS_DIR.parent
 if str(_PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_PARENT))
 
-from ptc_worker.rpc import RpcTransport
+from ptc_worker.rpc import McpToolError, RpcTransport
 from ptc_worker.sdk.edit import EditSDK
 from ptc_worker.sdk.fs import FsSDK
 from ptc_worker.sdk.harness import HarnessSDK
+from ptc_worker.sdk.mcp import McpSDK
 from ptc_worker.sdk.rlm import RlmSDK
 from ptc_worker.sdk.search import SearchSDK
 from ptc_worker.sdk.sh import ShSDK
+from ptc_worker.sdk.skills import SkillsSDK
 from ptc_worker.state import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_VARIABLE_BYTES,
@@ -176,6 +178,9 @@ class PtcRuntime:
             "sh",
             "rlm",
             "harness",
+            "skills",
+            "mcp",
+            "McpToolError",
             "_last_overflow_output",
         }
         self.namespace: dict[str, Any] = {
@@ -186,6 +191,9 @@ class PtcRuntime:
             "sh": ShSDK(rpc),
             "rlm": RlmSDK(rpc),
             "harness": HarnessSDK(rpc),
+            "skills": SkillsSDK(rpc),
+            "mcp": McpSDK(rpc),
+            "McpToolError": McpToolError,
             "_last_overflow_output": "",
         }
 

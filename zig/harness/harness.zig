@@ -3,21 +3,9 @@ const frames = @import("../protocol/frames.zig");
 const diff = @import("../ptc/diff.zig");
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const sandbox = @import("../sandbox/sandbox.zig");
+pub const skills = @import("skills.zig");
 
 const Allocator = std.mem.Allocator;
-
-pub const SkillInfo = struct {
-    name: []u8,
-    path: []u8,
-    description: []u8,
-
-    pub fn deinit(self: *SkillInfo, allocator: Allocator) void {
-        allocator.free(self.name);
-        allocator.free(self.path);
-        allocator.free(self.description);
-        self.* = undefined;
-    }
-};
 
 pub const ProposalKind = enum {
     skill,
@@ -61,7 +49,9 @@ const BASE_INSTRUCTIONS =
     \\- edit.replace(path, old, new, replace_all=False) (old must match exactly once unless replace_all); edit.create(path, content)
     \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}]
     \\- sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None, escalate=False, justification=None) -> {'id'}; sh.bg_status(id)
-    \\- harness.list_skills(); harness.load_skill(name) -> str; harness.read_memory() -> str
+    \\- skills.list() -> list[{'name','description','source'}]; await skills.invoke(name, args=None)
+    \\- mcp.servers(); mcp.tools(server); mcp.describe(server, tool); mcp.search(query); await mcp.call(server, tool, arguments=None) (or await mcp.<server>.<tool>(**kwargs))
+    \\- harness.read_memory() -> str
     \\
 ;
 
@@ -126,21 +116,43 @@ fn writeModeInstructions(w: *std.Io.Writer, mode: frames.PermissionMode, profile
     }
 }
 
+pub const InstructionsResult = struct {
+    text: []u8,
+    diagnostics: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *InstructionsResult, a: Allocator) void {
+        a.free(self.text);
+        for (self.diagnostics.items) |d| a.free(d);
+        self.diagnostics.deinit(a);
+        self.* = undefined;
+    }
+};
+
+pub const SkillCounts = struct {
+    model_visible: usize,
+    total: usize,
+};
+
 pub const HarnessManager = struct {
     allocator: Allocator,
     io: std.Io,
     workspace: []u8,
     home_dir: []u8,
+    claude_home: ?[]u8,
 
-    pub fn init(allocator: Allocator, io: std.Io, workspace: []const u8, home_dir: []const u8) !HarnessManager {
+    pub fn init(allocator: Allocator, io: std.Io, workspace: []const u8, home_dir: []const u8, claude_home: ?[]const u8) !HarnessManager {
         const ws = try allocator.dupe(u8, workspace);
         errdefer allocator.free(ws);
-        return .{ .allocator = allocator, .io = io, .workspace = ws, .home_dir = try allocator.dupe(u8, home_dir) };
+        const hm = try allocator.dupe(u8, home_dir);
+        errdefer allocator.free(hm);
+        const ch = if (claude_home) |c| try allocator.dupe(u8, c) else null;
+        return .{ .allocator = allocator, .io = io, .workspace = ws, .home_dir = hm, .claude_home = ch };
     }
 
     pub fn deinit(self: *HarnessManager) void {
         self.allocator.free(self.workspace);
         self.allocator.free(self.home_dir);
+        if (self.claude_home) |c| self.allocator.free(c);
         self.* = undefined;
     }
 
@@ -149,7 +161,7 @@ pub const HarnessManager = struct {
     }
 
     pub fn skillPath(self: *HarnessManager, name: []const u8) ![]u8 {
-        if (!frames.isValidSessionId(name)) return error.InvalidSkillName;
+        if (!skills.isValidSkillName(name)) return error.InvalidSkillName;
         return std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills/{s}/SKILL.md", .{ self.workspace, name });
     }
 
@@ -157,66 +169,22 @@ pub const HarnessManager = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/memory.md", .{self.home_dir});
     }
 
-    /// Discovers skills under `<workspace>/.pylon/skills/*/SKILL.md`.
-    pub fn discoverSkills(self: *HarnessManager) !std.ArrayList(SkillInfo) {
-        var out: std.ArrayList(SkillInfo) = .empty;
-        errdefer {
-            for (out.items) |*s| s.deinit(self.allocator);
-            out.deinit(self.allocator);
-        }
-        const skills_root = try self.skillsRoot();
-        defer self.allocator.free(skills_root);
-        var dir = std.Io.Dir.cwd().openDir(self.io, skills_root, .{ .iterate = true }) catch return out;
-        defer dir.close(self.io);
-
-        var it = dir.iterate();
-        while (try it.next(self.io)) |entry| {
-            if (entry.kind != .directory or !frames.isValidSessionId(entry.name)) continue;
-            const skill_path = try self.skillPath(entry.name);
-            errdefer self.allocator.free(skill_path);
-            const content = std.Io.Dir.cwd().readFileAlloc(self.io, skill_path, self.allocator, .limited(64 * 1024)) catch {
-                self.allocator.free(skill_path);
-                continue;
-            };
-            defer self.allocator.free(content);
-            const first_line = blk: {
-                var line_it = std.mem.splitScalar(u8, content, '\n');
-                while (line_it.next()) |line| {
-                    const tr = std.mem.trim(u8, line, " \r\t#");
-                    if (tr.len > 0) break :blk tr;
-                }
-                break :blk entry.name;
-            };
-            try out.append(self.allocator, .{
-                .name = try self.allocator.dupe(u8, entry.name),
-                .path = skill_path,
-                .description = try self.allocator.dupe(u8, first_line[0..@min(first_line.len, 200)]),
-            });
-        }
-        std.mem.sort(SkillInfo, out.items, {}, struct {
-            fn lt(_: void, a: SkillInfo, b: SkillInfo) bool {
-                return std.mem.lessThan(u8, a.name, b.name);
-            }
-        }.lt);
-        return out;
+    pub fn discoverSkills(self: *HarnessManager, session_rules: []const skills.VisibilityRule) !skills.DiscoveryResult {
+        return skills.discover(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home, session_rules);
     }
 
-    pub fn skillsCount(self: *HarnessManager) usize {
-        var skills = self.discoverSkills() catch return 0;
-        defer {
-            for (skills.items) |*s| s.deinit(self.allocator);
-            skills.deinit(self.allocator);
+    pub fn skillsCounts(self: *HarnessManager, session_rules: []const skills.VisibilityRule) SkillCounts {
+        var disc = self.discoverSkills(session_rules) catch return .{ .model_visible = 0, .total = 0 };
+        defer disc.deinit(self.allocator);
+        var total: usize = 0;
+        for (disc.skills.items) |sk| {
+            if (sk.shadowed_by == null) total += 1;
         }
-        return skills.items.len;
+        return .{ .model_visible = disc.modelVisibleCount(), .total = total };
     }
 
-    pub fn loadSkill(self: *HarnessManager, name: []const u8) ![]u8 {
-        const path = try self.skillPath(name);
-        defer self.allocator.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(256 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => error.SkillNotFound,
-            else => err,
-        };
+    pub fn isInsideSkillDir(self: *HarnessManager, real_path: []const u8) bool {
+        return skills.isInsideDiscoveredSkillDir(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home, real_path);
     }
 
     pub fn readAgentsMd(self: *HarnessManager) ?[]u8 {
@@ -235,10 +203,16 @@ pub const HarnessManager = struct {
     }
 
     /// System prompt for one model call: base SDK guide + AGENTS.md + memory +
-    /// the skill index (skill bodies are loaded on demand).
-    /// `profile` is the sandbox the mode actually gets (`.none` when no
-    /// sandbox backend is available).
-    pub fn buildInstructions(self: *HarnessManager, allow_rlm: bool, mode: frames.PermissionMode, profile: sandbox.Profile) ![]u8 {
+    /// the skill index + MCP index.
+    pub fn buildInstructions(
+        self: *HarnessManager,
+        allow_rlm: bool,
+        mode: frames.PermissionMode,
+        profile: sandbox.Profile,
+        session_rules: []const skills.VisibilityRule,
+        mcp_index: []const u8,
+        extra_note: ?[]const u8,
+    ) !InstructionsResult {
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer aw.deinit();
         const w = &aw.writer;
@@ -247,6 +221,9 @@ pub const HarnessManager = struct {
         try w.writeAll(TAIL_INSTRUCTIONS);
         try writeModeInstructions(w, mode, profile);
         try w.print("\nWorkspace root: {s}\n", .{self.workspace});
+        if (extra_note) |note| {
+            if (note.len > 0) try w.print("{s}\n", .{note});
+        }
 
         if (self.readAgentsMd()) |agents| {
             defer self.allocator.free(agents);
@@ -257,21 +234,52 @@ pub const HarnessManager = struct {
         if (std.mem.trim(u8, memory, " \r\n\t").len > 0) {
             try w.print("\n## User memory\n{s}\n", .{memory});
         }
-        var skills = self.discoverSkills() catch std.ArrayList(SkillInfo).empty;
-        defer {
-            for (skills.items) |*s| s.deinit(self.allocator);
-            skills.deinit(self.allocator);
+
+        var diags: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (diags.items) |d| self.allocator.free(d);
+            diags.deinit(self.allocator);
         }
-        if (skills.items.len > 0) {
-            try w.writeAll("\n## Skills (load with harness.load_skill(name) when relevant)\n");
-            for (skills.items) |s| try w.print("- {s}: {s}\n", .{ s.name, s.description });
+
+        var disc = self.discoverSkills(session_rules) catch skills.DiscoveryResult{};
+        defer disc.deinit(self.allocator);
+        std.mem.swap(std.ArrayList([]u8), &diags, &disc.diagnostics);
+
+        var idx_res = try skills.formatPromptIndex(self.allocator, &disc);
+        defer idx_res.deinit(self.allocator);
+        if (idx_res.text.len > 0) {
+            try w.writeByte('\n');
+            try w.writeAll(idx_res.text);
         }
-        return aw.toOwnedSlice();
+        if (mcp_index.len > 0) {
+            try w.writeByte('\n');
+            try w.writeAll(mcp_index);
+        }
+        return .{ .text = try aw.toOwnedSlice(), .diagnostics = diags };
+    }
+
+    /// Validates a skill proposal's frontmatter (returns null when valid, or an owned reason).
+    pub fn validateSkillProposal(self: *HarnessManager, name: []const u8, content: []const u8) !?[]u8 {
+        if (!skills.isValidSkillName(name)) {
+            return try self.allocator.dupe(u8, "invalid skill name (must match [a-z0-9-]{1,64})");
+        }
+        var parsed = skills.parseSkillDocument(self.allocator, name, content, .{ .require_frontmatter = true });
+        defer parsed.deinit(self.allocator);
+        switch (parsed) {
+            .ok => return null,
+            .err => |msg| return try self.allocator.dupe(u8, msg),
+        }
     }
 
     /// Turns a model-suggested change into a proposal with a daemon-chosen
     /// target path and a diff against the current file.
     pub fn makeProposal(self: *HarnessManager, id: []const u8, kind: ProposalKind, name: []const u8, reason: []const u8, content: []const u8) !RefineProposal {
+        if (kind == .skill) {
+            if (try self.validateSkillProposal(name, content)) |err_reason| {
+                self.allocator.free(err_reason);
+                return error.InvalidSkillFrontmatter;
+            }
+        }
         const target = switch (kind) {
             .skill => try self.skillPath(name),
             .memory => try self.memoryPath(),
@@ -323,7 +331,7 @@ pub const HarnessManager = struct {
     }
 };
 
-test "HarnessManager applies a skill proposal and injects it into instructions" {
+test "HarnessManager applies a skill proposal with frontmatter and injects it into instructions" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var ws_buf: [128]u8 = undefined;
@@ -334,21 +342,30 @@ test "HarnessManager applies a skill proposal and injects it into instructions" 
     defer std.Io.Dir.cwd().deleteTree(io, tmp_ws) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_hm) catch {};
 
-    var hm = try HarnessManager.init(alloc, io, tmp_ws, tmp_hm);
+    var hm = try HarnessManager.init(alloc, io, tmp_ws, tmp_hm, null);
     defer hm.deinit();
 
-    var p = try hm.makeProposal("ref-1", .skill, "zig-tips", "observed", "# Zig tips\nUse zig build test.\n");
+    // Missing frontmatter is rejected for /refine proposals
+    try std.testing.expectError(error.InvalidSkillFrontmatter, hm.makeProposal("ref-0", .skill, "zig-tips", "observed", "# Zig tips\nUse zig build test.\n"));
+
+    const content =
+        \\---
+        \\name: zig-tips
+        \\description: Use zig build test when verifying Zig code.
+        \\---
+        \\# Zig tips
+        \\Run `zig build test`.
+        \\
+    ;
+    var p = try hm.makeProposal("ref-1", .skill, "zig-tips", "observed", content);
     defer p.deinit(alloc);
-    try std.testing.expect(std.mem.indexOf(u8, p.diff, "+# Zig tips") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p.diff, "+name: zig-tips") != null);
     try hm.applyProposal(&p);
-    try std.testing.expectEqual(@as(usize, 1), hm.skillsCount());
+    const counts = hm.skillsCounts(&.{});
+    try std.testing.expectEqual(@as(usize, 1), counts.model_visible);
+    try std.testing.expectEqual(@as(usize, 1), counts.total);
 
-    const skill = try hm.loadSkill("zig-tips");
-    defer alloc.free(skill);
-    try std.testing.expect(std.mem.startsWith(u8, skill, "# Zig tips"));
-    try std.testing.expectError(error.InvalidSkillName, hm.loadSkill("../x"));
-
-    const instr = try hm.buildInstructions(true, .ask, .workspace_write);
-    defer alloc.free(instr);
-    try std.testing.expect(std.mem.indexOf(u8, instr, "- zig-tips: Zig tips") != null);
+    var instr = try hm.buildInstructions(true, .ask, .workspace_write, &.{}, "", null);
+    defer instr.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, instr.text, "- zig-tips: Use zig build test when verifying Zig code.") != null);
 }

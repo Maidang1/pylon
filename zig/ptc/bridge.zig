@@ -929,10 +929,10 @@ pub const PtcBridge = struct {
     /// Host calls run on their own threads so the reader keeps serving
     /// streams, results and cancellations while a call waits for approval.
     fn startHostCall(self: *PtcBridge, id: []const u8, line: []const u8) void {
-        const call = self.allocator.create(InflightCall) catch return self.sendHostError(id, "OutOfMemory");
+        const call = self.allocator.create(InflightCall) catch return self.sendHostError(id, "OutOfMemory", null);
         call.* = .{ .id = self.allocator.dupe(u8, id) catch {
             self.allocator.destroy(call);
-            return self.sendHostError(id, "OutOfMemory");
+            return self.sendHostError(id, "OutOfMemory", null);
         } };
         const registered = blk: {
             self.state_mutex.lockUncancelable(self.io);
@@ -943,16 +943,16 @@ pub const PtcBridge = struct {
         };
         if (!registered) {
             self.freeCall(call);
-            return self.sendHostError(id, "Too many concurrent host calls");
+            return self.sendHostError(id, "Too many concurrent host calls", null);
         }
         const raw = self.allocator.dupe(u8, line) catch {
             self.unregister(call);
-            return self.sendHostError(id, "OutOfMemory");
+            return self.sendHostError(id, "OutOfMemory", null);
         };
         self.session.rt.tasks.spawn(hostCallThread, .{ self, call, raw }) catch {
             self.allocator.free(raw);
             self.unregister(call);
-            self.sendHostError(id, "Daemon is shutting down");
+            self.sendHostError(id, "Daemon is shutting down", null);
         };
     }
 
@@ -979,11 +979,11 @@ pub const PtcBridge = struct {
         defer self.allocator.free(raw);
         defer self.unregister(call);
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{}) catch
-            return self.sendHostError(call.id, "Invalid host_call frame");
+            return self.sendHostError(call.id, "Invalid host_call frame", null);
         defer parsed.deinit();
         const obj = parsed.value.object;
-        const tool = frames.getStringField(obj, "tool") orelse return self.sendHostError(call.id, "Missing tool");
-        const args = frames.getObjectField(obj, "args") orelse return self.sendHostError(call.id, "Missing args");
+        const tool = frames.getStringField(obj, "tool") orelse return self.sendHostError(call.id, "Missing tool", null);
+        const args = frames.getObjectField(obj, "args") orelse return self.sendHostError(call.id, "Missing args", null);
 
         var outcome = tools.dispatch(self.session, &call.token, tool, args);
         defer outcome.deinit(self.allocator);
@@ -999,17 +999,19 @@ pub const PtcBridge = struct {
                 defer self.allocator.free(line);
                 self.sendRawLine(line) catch {};
             },
-            .err => |msg| self.sendHostError(call.id, msg),
+            .err => |msg| self.sendHostError(call.id, msg, null),
+            .mcp_err => |msg| self.sendHostError(call.id, msg, "McpToolError"),
         }
     }
 
-    fn sendHostError(self: *PtcBridge, id: []const u8, msg: []const u8) void {
+    fn sendHostError(self: *PtcBridge, id: []const u8, msg: []const u8, err_type: ?[]const u8) void {
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
         o.str("type", "host_result") catch return;
         o.str("id", id) catch return;
         o.boolean("ok", false) catch return;
         o.str("error", msg) catch return;
+        if (err_type) |et| o.str("error_type", et) catch return;
         const line = o.finish() catch return;
         defer self.allocator.free(line);
         self.sendRawLine(line) catch {};

@@ -18,6 +18,10 @@ class HostCallError(RuntimeError):
     """Raised when a host-bridged SDK call fails or is rejected by user policy."""
 
 
+class McpToolError(HostCallError):
+    """Raised when an MCP tool call fails (execution/protocol/result error)."""
+
+
 class RpcTransport:
     """Thread-safe NDJSON transport over the protocol pipes."""
 
@@ -76,7 +80,10 @@ class RpcTransport:
                         fut.set_result(msg.get("result"))
                     else:
                         err_msg = str(msg.get("error", "Host call failed"))
-                        fut.set_exception(HostCallError(err_msg))
+                        if msg.get("error_type") == "McpToolError":
+                            fut.set_exception(McpToolError(err_msg))
+                        else:
+                            fut.set_exception(HostCallError(err_msg))
             elif self._on_command is not None:
                 try:
                     self._on_command(msg)

@@ -202,7 +202,15 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
         "The Python kernel restarts on the next run with the variables it had when that turn started."
     else
         "No Python kernel snapshot was available for that turn, so the Python kernel starts empty on the next run.";
-    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s} External side effects (network requests, writes outside the workspace) were not undone.", .{ target.id, target.label, if (!restore_files) "were left as they are" else if (files_to != null) "were reverted for the selected turns, preserving later edits" else "could not be restored", kernel_note });
+    var mcp_effects: std.ArrayList(McpSideEffect) = .empty;
+    defer {
+        for (mcp_effects.items) |*se| se.deinit(a);
+        mcp_effects.deinit(a);
+    }
+    try collectUndoneMcpSideEffects(s, from_leaf, target.parent, &mcp_effects);
+    const mcp_note = try formatMcpSideEffectsNote(a, mcp_effects.items);
+    defer a.free(mcp_note);
+    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s} External side effects (network requests, writes outside the workspace) were not undone.{s}", .{ target.id, target.label, if (!restore_files) "were left as they are" else if (files_to != null) "were reverted for the selected turns, preserving later edits" else "could not be restored", kernel_note, mcp_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -229,6 +237,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
 
     // 3. Make files and the kernel match the new leaf.
     var res = apply(s, files_to, files_from, restore_files, if (target_has_kernel) target.id else null);
+    res.mcp_side_effects = mcp_effects.items;
     defer res.deinit(a);
     deletePending(s);
     finish(s, "undo", u, target.id, &res);
@@ -294,16 +303,91 @@ fn redo(s: *Session) !void {
     finish(s, "redo", r, turn_id, &res);
 }
 
+const McpSideEffect = struct {
+    server: []const u8,
+    tool: []const u8,
+    ts_ms: i64,
+
+    fn deinit(self: *const McpSideEffect, a: Allocator) void {
+        a.free(self.server);
+        a.free(self.tool);
+    }
+};
+
 const Applied = struct {
     files: ?@import("shadow_git.zig").Restored = null,
     files_note: ?[]const u8 = null,
     files_failed: bool = false,
     has_kernel: bool = false,
+    mcp_side_effects: []const McpSideEffect = &.{},
 
     fn deinit(self: *Applied, a: Allocator) void {
         if (self.files) |*f| f.deinit(a);
     }
 };
+
+fn collectUndoneMcpSideEffects(
+    s: *Session,
+    from_leaf: ?u64,
+    stop_at: ?u64,
+    out: *std.ArrayList(McpSideEffect),
+) !void {
+    const a = s.allocator;
+    var undone: journal_mod.IdSet = .empty;
+    defer undone.deinit(a);
+    s.file_mutex.lockUncancelable(s.rt.io);
+    defer s.file_mutex.unlock(s.rt.io);
+    var cur = from_leaf;
+    var guard: usize = 0;
+    while (cur) |id| : (guard += 1) {
+        if (stop_at != null and id == stop_at.?) break;
+        if (guard > s.journal.nodes.items.len) break;
+        try undone.put(a, id, {});
+        const n = s.journal.get(id) orelse break;
+        cur = n.parent;
+    }
+    if (undone.count() == 0) return;
+    const Ctx = struct {
+        a: Allocator,
+        out: *std.ArrayList(McpSideEffect),
+        fn onEntry(ctx: *@This(), _: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
+            if (kind != .event) return;
+            const ev = frames.getStringField(obj, "event") orelse return;
+            if (!std.mem.eql(u8, ev, "mcp.call_end")) return;
+            const payload = frames.getObjectField(obj, "payload") orelse return;
+            const read_only = frames.getBoolField(payload, "read_only") orelse true;
+            if (read_only) return;
+            const server = frames.getStringField(payload, "server") orelse return;
+            const tool = frames.getStringField(payload, "tool") orelse return;
+            const ts_ms = frames.getIntField(payload, "ts_ms") orelse frames.getIntField(obj, "ts_ms") orelse 0;
+            const s_dup = ctx.a.dupe(u8, server) catch return;
+            const t_dup = ctx.a.dupe(u8, tool) catch {
+                ctx.a.free(s_dup);
+                return;
+            };
+            ctx.out.append(ctx.a, .{ .server = s_dup, .tool = t_dup, .ts_ms = ts_ms }) catch {
+                ctx.a.free(s_dup);
+                ctx.a.free(t_dup);
+            };
+        }
+    };
+    var ctx: Ctx = .{ .a = a, .out = out };
+    try s.journal.forEachIn(&undone, &ctx, Ctx.onEntry);
+}
+
+fn formatMcpSideEffectsNote(a: Allocator, items: []const McpSideEffect) ![]u8 {
+    if (items.len == 0) return try a.dupe(u8, "");
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(" Non-read-only MCP calls executed during the undone turns were NOT rolled back: ");
+    for (items, 0..) |se, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{s}.{s} (ts_ms={d})", .{ se.server, se.tool, se.ts_ms });
+    }
+    try w.writeByte('.');
+    return aw.toOwnedSlice();
+}
 
 /// Restores files (`files_from` → `files_to`) and the kernel snapshot of
 /// entry `kernel_src`. Idempotent: crash recovery runs it again.
@@ -374,7 +458,16 @@ fn restoreResultJson(s: *Session, op: []const u8, entry_id: u64, turn_id: u64, r
         try w.writeAll(",\"note\":");
         try frames.writeJsonString(w, note);
     }
-    try w.print("}},\"kernel\":{{\"reset\":true,\"has_snapshot\":{s}}}}}", .{if (res.has_kernel) "true" else "false"});
+    try w.print("}},\"kernel\":{{\"reset\":true,\"has_snapshot\":{s}}},\"mcp_side_effects\":[", .{if (res.has_kernel) "true" else "false"});
+    for (res.mcp_side_effects, 0..) |se, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"server\":");
+        try frames.writeJsonString(w, se.server);
+        try w.writeAll(",\"tool\":");
+        try frames.writeJsonString(w, se.tool);
+        try w.print(",\"ts_ms\":{d}}}", .{se.ts_ms});
+    }
+    try w.writeAll("]}");
     return aw.toOwnedSlice();
 }
 

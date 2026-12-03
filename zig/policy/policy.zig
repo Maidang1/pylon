@@ -13,6 +13,8 @@ pub const Effect = enum {
     exec,
     /// Runs a model-written Python cell.
     cell,
+    /// Calls an MCP server tool (outside the OS sandbox).
+    mcp,
 };
 
 /// `review`: ask the auto-mode reviewer model instead of the user.
@@ -26,10 +28,17 @@ pub const AllowedCommand = struct {
     command: []u8,
 };
 
+pub const AllowedMcpTool = struct {
+    server: []u8,
+    tool: []u8,
+};
+
 pub const Query = struct {
     effect: Effect,
     /// The target path (read/write) stays inside the workspace.
     inside: bool = true,
+    /// Target stays inside a discovered valid skill directory (readable by `.read`).
+    skill_root: bool = false,
     /// Target stays inside a read-only protected area of the workspace (`.git`).
     protected: bool = false,
     /// Canonical cwd for `.exec` `allowed_commands` matching.
@@ -41,6 +50,13 @@ pub const Query = struct {
     /// The action reaches past the OS sandbox the session's Python runs in
     /// (an escalated command, a host write outside the workspace or to `.git`).
     escalate: bool = false,
+    /// MCP tool self-declared `annotations.readOnlyHint`.
+    read_only: bool = false,
+    /// MCP tool listed in server's `always_allow`.
+    always_allowed: bool = false,
+    /// MCP server & tool name for `.mcp` session "always" matching.
+    mcp_server: []const u8 = "",
+    mcp_tool: []const u8 = "",
 };
 
 /// Single permission gate shared by every side-effecting host tool of a
@@ -56,6 +72,8 @@ pub const Policy = struct {
     review_blocks: u8 = 0,
     /// Exact `(cwd, command)` pairs approved with "always".
     allowed_commands: std.ArrayList(AllowedCommand) = .empty,
+    /// `(server, tool)` pairs approved with "always" in this session.
+    allowed_mcp_tools: std.ArrayList(AllowedMcpTool) = .empty,
 
     pub fn init(allocator: Allocator, io: std.Io, mode: frames.PermissionMode) Policy {
         return .{ .allocator = allocator, .io = io, .mode = mode };
@@ -67,6 +85,11 @@ pub const Policy = struct {
             self.allocator.free(c.command);
         }
         self.allowed_commands.deinit(self.allocator);
+        for (self.allowed_mcp_tools.items) |m| {
+            self.allocator.free(m.server);
+            self.allocator.free(m.tool);
+        }
+        self.allowed_mcp_tools.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -91,7 +114,7 @@ pub const Policy = struct {
         switch (q.effect) {
             // Sandboxed Python can read anything too; without a sandbox the
             // auto-reviewed cell could read it natively.
-            .read => return if (q.inside or q.sandboxed or mode == .auto) .allow else .ask,
+            .read => return if (q.inside or q.skill_root or q.sandboxed or mode == .auto) .allow else .ask,
             .write => {
                 if (mode == .plan) return .deny;
                 // Auto: the reviewer stands in for the user wherever the
@@ -118,6 +141,16 @@ pub const Policy = struct {
                 if (self.always_cell) return .allow;
                 return .ask;
             },
+            .mcp => {
+                if (q.read_only) return .allow;
+                if (mode == .plan) return .deny;
+                if (q.always_allowed) return .allow;
+                if (mode == .auto) return self.reviewOrAsk();
+                for (self.allowed_mcp_tools.items) |m| {
+                    if (std.mem.eql(u8, m.server, q.mcp_server) and std.mem.eql(u8, m.tool, q.mcp_tool)) return .allow;
+                }
+                return .ask;
+            },
         }
     }
 
@@ -135,7 +168,7 @@ pub const Policy = struct {
         defer self.mutex.unlock(self.io);
         if (self.mode == .auto) return;
         switch (effect) {
-            .read, .write => {},
+            .read, .write, .mcp => {},
             .exec => {
                 for (self.allowed_commands.items) |c| {
                     if (std.mem.eql(u8, c.cwd, cwd) and std.mem.eql(u8, c.command, command)) return;
@@ -152,6 +185,24 @@ pub const Policy = struct {
             },
             .cell => self.always_cell = true,
         }
+    }
+
+    pub fn rememberMcp(self: *Policy, server: []const u8, tool: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.mode == .auto) return;
+        for (self.allowed_mcp_tools.items) |m| {
+            if (std.mem.eql(u8, m.server, server) and std.mem.eql(u8, m.tool, tool)) return;
+        }
+        const dup_s = self.allocator.dupe(u8, server) catch return;
+        const dup_t = self.allocator.dupe(u8, tool) catch {
+            self.allocator.free(dup_s);
+            return;
+        };
+        self.allowed_mcp_tools.append(self.allocator, .{ .server = dup_s, .tool = dup_t }) catch {
+            self.allocator.free(dup_s);
+            self.allocator.free(dup_t);
+        };
     }
 
     /// Counts consecutive reviewer blocks; an allow (by the reviewer or the
@@ -387,4 +438,40 @@ test "resolvePath detects escapes, real symlink targets, and protected .git" {
     defer gh.deinit(alloc);
     try std.testing.expect(gh.inside);
     try std.testing.expect(!gh.protected_git);
+}
+
+test "Policy gates .mcp across all five modes and respects read_only, always_allowed, and rememberMcp" {
+    var p = Policy.init(std.testing.allocator, std.testing.io, .plan);
+    defer p.deinit();
+
+    // plan: read_only allowed; side-effecting denied even if always_allowed
+    try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .read_only = true, .mcp_server = "s", .mcp_tool = "r" }));
+    try std.testing.expectEqual(Verdict.deny, p.check(.{ .effect = .mcp, .read_only = false, .always_allowed = true, .mcp_server = "s", .mcp_tool = "w" }));
+
+    // ask & auto_edit: read_only allow, always_allowed allow, others ask until rememberMcp
+    inline for (.{ frames.PermissionMode.ask, frames.PermissionMode.auto_edit }) |m| {
+        p.setMode(m);
+        try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .read_only = true, .mcp_server = "s", .mcp_tool = "r" }));
+        try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .always_allowed = true, .mcp_server = "s", .mcp_tool = "w" }));
+        try std.testing.expectEqual(Verdict.ask, p.check(.{ .effect = .mcp, .mcp_server = "s", .mcp_tool = "w" }));
+    }
+    p.setMode(.ask);
+    p.rememberMcp("s", "w");
+    try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .mcp_server = "s", .mcp_tool = "w" }));
+    try std.testing.expectEqual(Verdict.ask, p.check(.{ .effect = .mcp, .mcp_server = "s", .mcp_tool = "other" }));
+
+    // auto: read_only allow, always_allowed allow, others review (even if remembered earlier? Wait: rememberMcp is checked after auto)
+    p.setMode(.auto);
+    try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .read_only = true, .mcp_server = "s", .mcp_tool = "r" }));
+    try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .always_allowed = true, .mcp_server = "s", .mcp_tool = "w" }));
+    try std.testing.expectEqual(Verdict.review, p.check(.{ .effect = .mcp, .mcp_server = "s", .mcp_tool = "w" }));
+
+    // full_access: allow everything
+    p.setMode(.full_access);
+    try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .mcp, .mcp_server = "s", .mcp_tool = "w" }));
+
+    // skill_root lets .read outside workspace pass without asking
+    p.setMode(.ask);
+    try std.testing.expectEqual(Verdict.ask, p.check(.{ .effect = .read, .inside = false }));
+    try std.testing.expectEqual(Verdict.allow, p.check(.{ .effect = .read, .inside = false, .skill_root = true }));
 }

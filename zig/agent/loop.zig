@@ -4,7 +4,9 @@ const llm = @import("../llm/responses.zig");
 const tools = @import("../ptc/tools.zig");
 const shell = @import("../ptc/shell.zig");
 const harness_mod = @import("../harness/harness.zig");
-const Session = @import("../session/session.zig").Session;
+const skills_mod = @import("../harness/skills.zig");
+const session_mod = @import("../session/session.zig");
+const Session = session_mod.Session;
 const rewind = @import("../session/rewind.zig");
 
 const Allocator = std.mem.Allocator;
@@ -15,6 +17,38 @@ pub const MAX_STEPS = 40;
 pub const AUTO_COMPACT_BYTES = 400 * 1024;
 /// Upper bound of a single tool output fed back to the model.
 const MAX_TOOL_OUTPUT = 24 * 1024;
+const MAX_SKILL_REINJECT_EACH = 20 * 1024;
+const MAX_SKILL_REINJECT_TOTAL = 60 * 1024;
+
+pub const SkillInvokePayload = struct {
+    name: []u8,
+    args: []u8,
+
+    pub fn deinit(self: *SkillInvokePayload, a: Allocator) void {
+        a.free(self.name);
+        a.free(self.args);
+        self.* = undefined;
+    }
+};
+
+pub fn runSkillThread(s: *Session, payload_ptr: *SkillInvokePayload) void {
+    const a = s.allocator;
+    defer {
+        payload_ptr.deinit(a);
+        a.destroy(payload_ptr);
+        s.end();
+    }
+    const trimmed_args = std.mem.trim(u8, payload_ptr.args, " \r\n\t");
+    const display = if (trimmed_args.len > 0)
+        std.fmt.allocPrint(a, "/{s} {s}", .{ payload_ptr.name, trimmed_args }) catch return
+    else
+        std.fmt.allocPrint(a, "/{s}", .{payload_ptr.name}) catch return;
+    defer a.free(display);
+
+    const checkpoint = rewind.beginTurn(s, "skill", display);
+    defer rewind.endTurn(s, checkpoint);
+    _ = runSkillBody(s, payload_ptr.name, trimmed_args, display);
+}
 
 pub const TurnOutcome = enum { completed, interrupted, failed };
 
@@ -273,6 +307,101 @@ pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
     return runModelLoop(s);
 }
 
+fn freeVisibilityRules(a: Allocator, rules: []skills_mod.VisibilityRule) void {
+    for (rules) |*r| {
+        var rr = r.*;
+        rr.deinit(a);
+    }
+    a.free(rules);
+}
+
+fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []const u8) TurnOutcome {
+    const a = s.allocator;
+    s.emitMessage("user.message", "text", display, true);
+
+    const rules = s.copySkillVisibility(a) catch return .failed;
+    defer freeVisibilityRules(a, rules);
+    var disc = s.workspace.harness.discoverSkills(rules) catch return .failed;
+    defer disc.deinit(a);
+
+    const sk = disc.findActive(name) orelse {
+        s.emitError("Skill '{s}' not found.", .{name});
+        return .failed;
+    };
+    if (!sk.valid) {
+        s.emitError("Skill '{s}' is invalid: {s}", .{ name, sk.error_msg orelse "parse error" });
+        return .failed;
+    }
+    if (!sk.visibility.userVisible()) {
+        if (sk.visibility == .model) {
+            s.emitError("该 Skill '{s}' 只供模型使用。", .{name});
+        } else {
+            s.emitError("Skill '{s}' is disabled (visibility: {s}).", .{ name, sk.visibility.toString() });
+        }
+        return .failed;
+    }
+
+    const rendered = skills_mod.renderBody(a, sk.body, args, sk.dir, s.id) catch return .failed;
+    defer a.free(rendered);
+
+    {
+        var o = frames.JsonObject.init(a) catch return .failed;
+        defer o.deinit();
+        o.str("name", sk.name) catch return .failed;
+        o.str("source", sk.source.toString()) catch return .failed;
+        o.str("via", "user") catch return .failed;
+        const json = o.finish() catch return .failed;
+        defer a.free(json);
+        s.emit("skill.loaded", json, true);
+    }
+
+    if (sk.context == .fork) {
+        const user_item = messageItem(a, "user", display) catch return .failed;
+        defer a.free(user_item);
+        s.appendHistory(user_item) catch return .failed;
+
+        const fork_json = s.rt.scheduler.spawnSkillFork(s, sk.name, sk.dir, rendered) catch |err| {
+            if (err == error.Interrupted) return interrupted(s);
+            s.emitError("Skill fork failed: {s}", .{@errorName(err)});
+            return .failed;
+        };
+        defer a.free(fork_json);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, a, fork_json, .{}) catch return .failed;
+        defer parsed.deinit();
+        if (parsed.value != .object) return .failed;
+        const ok = frames.getBoolField(parsed.value.object, "ok") orelse false;
+        const result_text = frames.getStringField(parsed.value.object, "result") orelse "";
+        if (result_text.len > 0) {
+            const asst_item = messageItem(a, "assistant", result_text) catch return .failed;
+            defer a.free(asst_item);
+            s.appendHistory(asst_item) catch return .failed;
+            s.setLastText(result_text);
+            s.emitMessage("llm.text_done", "text", result_text, true);
+        }
+        return if (ok) .completed else if (s.isCancelled()) .interrupted else .failed;
+    }
+
+    var msg_w: std.Io.Writer.Allocating = .init(a);
+    defer msg_w.deinit();
+    msg_w.writer.print("<skill name=\"{s}\" source=\"{s}\" dir=\"{s}\" via=\"user\" invoke=\"", .{
+        sk.name,
+        sk.source.toString(),
+        sk.dir,
+    }) catch return .failed;
+    session_mod.writeEscapedAttr(&msg_w.writer, display) catch return .failed;
+    msg_w.writer.print("\">\n{s}\n</skill>", .{rendered}) catch return .failed;
+
+    const user_item = messageItem(a, "user", msg_w.written()) catch return .failed;
+    defer a.free(user_item);
+    s.appendHistory(user_item) catch |err| {
+        s.emitError("Failed to record skill prompt: {s}", .{@errorName(err)});
+        return .failed;
+    };
+
+    return runModelLoop(s);
+}
+
 fn runModelLoop(s: *Session) TurnOutcome {
     var step: usize = 0;
     while (step < MAX_STEPS) : (step += 1) {
@@ -295,6 +424,7 @@ fn runModelLoop(s: *Session) TurnOutcome {
 }
 
 fn interrupted(s: *Session) TurnOutcome {
+    s.flushNotices();
     s.emitMessage("system.notice", "text", "Interrupted by user.", true);
     return .interrupted;
 }
@@ -306,11 +436,33 @@ fn modelStep(s: *Session) StepResult {
     var settings = s.rt.llmSnapshot() catch return .failed;
     defer settings.deinit(a);
     const mode = s.policy().getMode();
-    const instructions = s.workspace.harness.buildInstructions(s.depth < tools.MAX_RLM_DEPTH, mode, s.rt.sandboxProfile(mode)) catch return .failed;
-    defer a.free(instructions);
+    const rules = s.copySkillVisibility(a) catch return .failed;
+    defer freeVisibilityRules(a, rules);
+    const mcp_index = s.workspace.mcp.formatPromptIndex(a) catch return .failed;
+    defer a.free(mcp_index);
+    var instr_res = s.workspace.harness.buildInstructions(
+        s.depth < tools.MAX_RLM_DEPTH,
+        mode,
+        s.rt.sandboxProfile(mode),
+        rules,
+        mcp_index,
+        s.skill_dir_note,
+    ) catch return .failed;
+    defer instr_res.deinit(a);
+
+    var mcp_diags = s.workspace.mcp.copyDiagnostics(a) catch std.ArrayList([]u8).empty;
+    defer {
+        for (mcp_diags.items) |d| a.free(d);
+        mcp_diags.deinit(a);
+    }
+    var all_diags: std.ArrayList([]const u8) = .empty;
+    defer all_diags.deinit(a);
+    for (instr_res.diagnostics.items) |d| all_diags.append(a, d) catch {};
+    for (mcp_diags.items) |d| all_diags.append(a, d) catch {};
+    s.syncDiagnostics(all_diags.items);
 
     var outcome = llm.stream(a, s.rt.io, settings.config(), .{
-        .instructions = instructions,
+        .instructions = instr_res.text,
         .items = s.historyItems(),
     }, .{
         .ctx = s,
@@ -362,6 +514,7 @@ fn modelStep(s: *Session) StepResult {
         defer a.free(item);
         s.appendHistory(item) catch return .failed;
     }
+    s.flushSkillInjections();
     return if (was_interrupted or s.isCancelled()) .interrupted else .more;
 }
 
@@ -512,11 +665,73 @@ fn complete(s: *Session, instructions: []const u8, items: []const []const u8) ![
 }
 
 /// Appends a model-written summary as a `compaction` entry; the history then
-/// starts over from it. Caller holds the turn.
+/// starts over from it, re-injecting recently invoked still-visible skills.
+/// Caller holds the turn.
 pub fn compactHistory(s: *Session) !void {
     const a = s.allocator;
     const history = s.historyItems();
     if (history.len == 0) return;
+
+    const rules = try s.copySkillVisibility(a);
+    defer freeVisibilityRules(a, rules);
+    var disc = s.workspace.harness.discoverSkills(rules) catch skills_mod.DiscoveryResult{};
+    defer disc.deinit(a);
+
+    // Collect invoked skills (most-recent first), filtering to currently valid & model-visible.
+    var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen_names.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        seen_names.deinit(a);
+    }
+    var reinject: std.ArrayList([]u8) = .empty;
+    defer {
+        for (reinject.items) |m| a.free(m);
+        reinject.deinit(a);
+    }
+    var omitted: std.ArrayList([]u8) = .empty;
+    defer {
+        for (omitted.items) |n| a.free(n);
+        omitted.deinit(a);
+    }
+
+    var total_reinject_bytes: usize = 0;
+    var i = history.len;
+    while (i > 0) : (i -= 1) {
+        const item_json = history[i - 1];
+        if (std.mem.indexOf(u8, item_json, "\"role\":\"user\"") == null) continue;
+        var p = std.json.parseFromSlice(std.json.Value, a, item_json, .{}) catch continue;
+        defer p.deinit();
+        if (p.value != .object) continue;
+        const c = frames.getStringField(p.value.object, "content") orelse continue;
+        const sm = session_mod.parseSkillMessage(c) orelse continue;
+        if (seen_names.contains(sm.name)) continue;
+        try seen_names.put(a, try a.dupe(u8, sm.name), {});
+
+        const sk = disc.findActive(sm.name) orelse continue;
+        if (!sk.valid or !sk.visibility.modelVisible()) continue;
+
+        const body_slice = if (sm.body.len > MAX_SKILL_REINJECT_EACH)
+            sm.body[0..utf8Floor(sm.body, MAX_SKILL_REINJECT_EACH)]
+        else
+            sm.body;
+        const trunc_note = if (sm.body.len > MAX_SKILL_REINJECT_EACH) "\n...(truncated)" else "";
+        const msg = try std.fmt.allocPrint(a, "<skill name=\"{s}\" source=\"{s}\" dir=\"{s}\">\n{s}{s}\n</skill>", .{
+            sk.name,
+            sk.source.toString(),
+            sk.dir,
+            body_slice,
+            trunc_note,
+        });
+        if (total_reinject_bytes + msg.len <= MAX_SKILL_REINJECT_TOTAL) {
+            total_reinject_bytes += msg.len;
+            try reinject.append(a, msg);
+        } else {
+            a.free(msg);
+            try omitted.append(a, try a.dupe(u8, sm.name));
+        }
+    }
+
     const request = try messageItem(a, "user", "Summarize the conversation above for your own continuation.");
     defer a.free(request);
     const items = try std.mem.concat(a, []const u8, &.{ history, &.{request} });
@@ -526,7 +741,27 @@ pub fn compactHistory(s: *Session) !void {
     defer a.free(summary);
     if (std.mem.trim(u8, summary, " \r\n\t").len == 0) return error.EmptySummary;
 
-    try s.appendCompaction(summary);
+    var final_summary_w: std.Io.Writer.Allocating = .init(a);
+    defer final_summary_w.deinit();
+    try final_summary_w.writer.writeAll(summary);
+    if (omitted.items.len > 0) {
+        try final_summary_w.writer.writeAll("\n\n以下 Skill 已调用但未重新加载：");
+        var idx = omitted.items.len;
+        while (idx > 0) : (idx -= 1) {
+            if (idx < omitted.items.len) try final_summary_w.writer.writeAll(", ");
+            try final_summary_w.writer.writeAll(omitted.items[idx - 1]);
+        }
+        try final_summary_w.writer.writeAll("，需要时重新 invoke");
+    }
+
+    try s.appendCompaction(final_summary_w.written());
+
+    var r_idx = reinject.items.len;
+    while (r_idx > 0) : (r_idx -= 1) {
+        const msg_item = try messageItem(a, "user", reinject.items[r_idx - 1]);
+        defer a.free(msg_item);
+        try s.appendHistory(msg_item);
+    }
 }
 
 /// Thread entry for `/compact`; caller holds `s.tryBegin()`.
@@ -550,7 +785,7 @@ const REFINE_INSTRUCTIONS =
     \\repeated corrections from the user, recurring failures and their fixes, project conventions, useful commands.
     \\Respond with JSON only, no prose and no code fences:
     \\{"proposals":[{"kind":"skill"|"memory","name":"kebab-case-skill-name (skills only)","reason":"why","content":"full new file content in Markdown"}]}
-    \\A skill's content must start with a '# Title' line followed by instructions. Memory content replaces the whole user memory file,
+    \\A skill's content MUST start with YAML frontmatter (---, `name` matching [a-z0-9-]{1,64}, and `description` <=1024 chars explaining what it does and when to use it, ---) followed by Markdown instructions. Memory content replaces the whole user memory file,
     \\so merge it with the current memory shown below. Return {"proposals":[]} if nothing is worth keeping.
 ;
 
@@ -588,23 +823,39 @@ fn refine(s: *Session) !void {
     const memory = try s.workspace.harness.readMemory();
     defer a.free(memory);
     try transcript.writer.print("\nCurrent user memory:\n{s}\n", .{memory});
-    var skills = try s.workspace.harness.discoverSkills();
-    defer {
-        for (skills.items) |*sk| sk.deinit(a);
-        skills.deinit(a);
-    }
+    const rules = try s.copySkillVisibility(a);
+    defer freeVisibilityRules(a, rules);
+    var disc = try s.workspace.harness.discoverSkills(rules);
+    defer disc.deinit(a);
     try transcript.writer.writeAll("\nExisting skills:\n");
-    for (skills.items) |sk| try transcript.writer.print("- {s}: {s}\n", .{ sk.name, sk.description });
+    for (disc.skills.items) |sk| {
+        if (sk.shadowed_by == null) try transcript.writer.print("- {s}: {s}\n", .{ sk.name, sk.description });
+    }
 
     const request = try messageItem(a, "user", transcript.written());
     defer a.free(request);
     const answer = try complete(s, REFINE_INSTRUCTIONS, &.{request});
     defer a.free(answer);
 
-    var props = try parseProposals(s, answer);
+    var dropped: std.ArrayList([]u8) = .empty;
+    defer {
+        for (dropped.items) |d| a.free(d);
+        dropped.deinit(a);
+    }
+    var props = try parseProposals(s, answer, &dropped);
     errdefer {
         for (props.items) |*p| p.deinit(a);
         props.deinit(a);
+    }
+    if (dropped.items.len > 0) {
+        var msg_w: std.Io.Writer.Allocating = .init(a);
+        defer msg_w.deinit();
+        try msg_w.writer.writeAll("Dropped invalid /refine skill proposal(s): ");
+        for (dropped.items, 0..) |d, idx| {
+            if (idx > 0) try msg_w.writer.writeAll("; ");
+            try msg_w.writer.writeAll(d);
+        }
+        s.emitMessage("system.notice", "text", msg_w.written(), false);
     }
     const json = try s.workspace.harness.proposalsToJson(props.items);
     defer a.free(json);
@@ -612,7 +863,7 @@ fn refine(s: *Session) !void {
     s.emit("harness.refine_proposal", json, false);
 }
 
-fn parseProposals(s: *Session, answer: []const u8) !std.ArrayList(harness_mod.RefineProposal) {
+fn parseProposals(s: *Session, answer: []const u8, dropped: *std.ArrayList([]u8)) !std.ArrayList(harness_mod.RefineProposal) {
     const a = s.allocator;
     var out: std.ArrayList(harness_mod.RefineProposal) = .empty;
     errdefer {
@@ -635,7 +886,13 @@ fn parseProposals(s: *Session, answer: []const u8) !std.ArrayList(harness_mod.Re
         const content = frames.getStringField(o, "content") orelse continue;
         const kind: harness_mod.ProposalKind = if (std.ascii.eqlIgnoreCase(kind_s, "skill")) .skill else if (std.ascii.eqlIgnoreCase(kind_s, "memory")) .memory else continue;
         const name = frames.getStringField(o, "name") orelse "";
-        if (kind == .skill and !frames.isValidSessionId(name)) continue;
+        if (kind == .skill) {
+            if (try s.workspace.harness.validateSkillProposal(name, content)) |reason| {
+                defer a.free(reason);
+                try dropped.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ if (name.len > 0) name else "(unnamed)", reason }));
+                continue;
+            }
+        }
         var id_buf: [32]u8 = undefined;
         const id = try std.fmt.bufPrint(&id_buf, "ref-{d}", .{idx + 1});
         try out.append(a, try s.workspace.harness.makeProposal(id, kind, name, frames.getStringField(o, "reason") orelse "", content));
