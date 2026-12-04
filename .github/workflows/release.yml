@@ -132,8 +132,9 @@ jobs:
           npm install --global --prefix "$install_dir" --offline --ignore-scripts --no-audit --no-fund \
             "$PWD/dist/npm/tarballs/madinah-pylon-agent-$VERSION.tgz" \
             "$PWD/dist/npm/tarballs/madinah-pylon-agent-linux-x64-$VERSION.tgz"
-          "$install_dir/bin/pylon-agent" --version | grep -Fx "pylon $VERSION"
-          PYLON_HOME="$install_dir/pylon-home" "$install_dir/bin/pylon-agent" doctor
+          cd "$install_dir"
+          bin/pylon-agent --version | grep -Fx "pylon $VERSION"
+          PYLON_HOME="$install_dir/pylon-home" bin/pylon-agent doctor
 
       - uses: actions/upload-artifact@v4
         with:

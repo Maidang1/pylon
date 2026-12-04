@@ -84,7 +84,7 @@ async function main(): Promise<void> {
 
   const zigDir = resolve(repoRoot, "zig")
   if (!opts.skipZig) {
-    const zigBuild = Bun.spawnSync(["zig", "build", `-Doptimize=${opts.optimize}`], {
+    const zigBuild = Bun.spawnSync(["zig", "build", "-Dcpu=baseline", `-Doptimize=${opts.optimize}`], {
       cwd: zigDir,
       stdin: "inherit",
       stdout: "inherit",
