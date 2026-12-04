@@ -20,6 +20,7 @@ if [[ "$tarballs" == --run ]]; then
   tarballs="$scratch/tarballs"
   gh run download "$run_id" --repo Maidang1/pylon --name npm-tarballs --dir "$tarballs"
 fi
+tarballs=$(cd -- "$tarballs" && pwd -P)
 
 dist_tag=latest
 if [[ "$version" == *-* ]]; then
