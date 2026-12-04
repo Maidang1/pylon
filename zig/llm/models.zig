@@ -12,8 +12,15 @@ pub const Endpoint = struct {
     }
 };
 
+pub const LevelsByModel = std.json.ArrayHashMap([]const []const u8);
+
+pub const Catalog = struct {
+    ids: []const []const u8,
+    levels: LevelsByModel,
+};
+
 /// The caller owns the arena for the duration of the lookup and reply.
-pub fn list(arena: std.mem.Allocator, io: std.Io, endpoint: Endpoint) ![]const []const u8 {
+pub fn list(arena: std.mem.Allocator, io: std.Io, endpoint: Endpoint) !Catalog {
     const uri = std.Uri.parse(endpoint.base_url) catch return error.InvalidUrl;
     if ((!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) or
         uri.host == null or uri.user != null or uri.password != null or uri.fragment != null or uri.query != null or
@@ -47,12 +54,31 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, endpoint: Endpoint) ![]const [
     return parseModels(arena, output[0 .. output.len - 3]);
 }
 
-fn parseModels(arena: std.mem.Allocator, body: []const u8) ![]const []const u8 {
-    const Response = struct { data: []const struct { id: []const u8 } };
+fn parseModels(arena: std.mem.Allocator, body: []const u8) !Catalog {
+    const Entry = struct {
+        id: []const u8,
+        reasoning: std.json.Value = .null,
+        reasoning_levels: ?[]const []const u8 = null,
+        supported_reasoning_levels: ?[]const struct { effort: []const u8 } = null,
+
+        fn levels(self: @This(), allocator: std.mem.Allocator) !?[]const []const u8 {
+            if (self.reasoning == .bool and !self.reasoning.bool) return &.{};
+            if (self.reasoning_levels) |names| return names;
+            const supported = self.supported_reasoning_levels orelse return null;
+            const names = try allocator.alloc([]const u8, supported.len);
+            for (supported, names) |level, *name| name.* = level.effort;
+            return names;
+        }
+    };
+    const Response = struct { data: []const Entry };
     const response = std.json.parseFromSliceLeaky(Response, arena, body, .{ .ignore_unknown_fields = true }) catch return error.InvalidResponse;
     const ids = try arena.alloc([]const u8, response.data.len);
-    for (response.data, ids) |entry, *id| id.* = entry.id;
-    return ids;
+    var levels: LevelsByModel = .{};
+    for (response.data, ids) |entry, *id| {
+        id.* = entry.id;
+        if (try entry.levels(arena)) |names| try levels.map.put(arena, entry.id, names);
+    }
+    return .{ .ids = ids, .levels = levels };
 }
 
 pub fn message(err: anyerror) []const u8 {
@@ -78,8 +104,8 @@ test "saved credential is scoped to the normalized provider base URL" {
 test "parse OpenAI model IDs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const ids = try parseModels(arena.allocator(), "{\"data\":[{\"id\":\"model-1\",\"object\":\"model\"}]}");
-    try std.testing.expectEqual(@as(usize, 1), ids.len);
-    try std.testing.expectEqualStrings("model-1", ids[0]);
+    const catalog = try parseModels(arena.allocator(), "{\"data\":[{\"id\":\"model-1\",\"object\":\"model\"}]}");
+    try std.testing.expectEqual(@as(usize, 1), catalog.ids.len);
+    try std.testing.expectEqualStrings("model-1", catalog.ids[0]);
     try std.testing.expectError(error.InvalidResponse, parseModels(arena.allocator(), "{}"));
 }

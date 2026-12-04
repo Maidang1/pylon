@@ -17,7 +17,6 @@ export function RewindModal({ visible, turns, restoreFiles, onRewind }: RewindMo
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}
@@ -36,6 +35,8 @@ export function RewindModal({ visible, turns, restoreFiles, onRewind }: RewindMo
         <text fg={TUI_COLORS.dim}>No turns to rewind yet.</text>
       ) : (
         <select
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
           focused
           options={turns.map((t) => ({
             name: `#${t.id} ${t.label || "(empty)"}`,

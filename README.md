@@ -8,6 +8,8 @@ pylon-agent doctor
 pylon-agent
 ```
 
+Run `pylon-agent update` to install the latest global npm release and restart the daemon. Finish active tasks and close open TUI clients before updating. The command respects `PYLON_HOME` and `PYLON_SOCK`.
+
 For a one-off run, use `npx @madinah/pylon-agent`. npm installs the binary for your architecture on macOS or glibc-based Linux, with arm64 and x64 builds available. Keep `python3` on `PATH` for the embedded PTC kernel.
 
 ## Develop

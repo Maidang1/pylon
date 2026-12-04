@@ -9,6 +9,8 @@ function printHelp(): void {
 
 Usage:
   pylon-agent              Launch the interactive TUI
+  pylon-agent update       Install the latest npm release globally and restart pylond
+  pylon-agent daemon restart  Restart pylond using this installation
   pylon-agent doctor       Verify embedded/local runtime, python3, and pylond startup
   pylon-agent --version    Print version
   pylon-agent --help       Print this help
@@ -122,10 +124,20 @@ async function runDoctor(): Promise<number> {
   return 0
 }
 
-/**
- * Handles standalone CLI flags (`--version`, `--help`, `doctor`) before
- * initializing the TUI renderer. Returns `true` if a command was handled.
- */
+function runUpdate(): void {
+  const prefix = Bun.spawnSync(["npm", "prefix", "-g"], { stdout: "pipe", stderr: "inherit" })
+  if (prefix.exitCode !== 0) throw new Error("Could not locate the global npm prefix")
+  const install = Bun.spawnSync(["npm", "install", "-g", "--include=optional", "@madinah/pylon-agent@latest"], { stdio: ["inherit", "inherit", "inherit"] })
+  if (install.exitCode !== 0) throw new Error("npm install failed")
+  const binary = join(prefix.stdout.toString().trim(), "bin", "pylon-agent")
+  const help = Bun.spawnSync([binary, "--help"])
+  if (help.exitCode !== 0 || !help.stdout.toString().includes("pylon-agent daemon restart")) {
+    throw new Error("The installed npm release does not support daemon restart")
+  }
+  const restart = Bun.spawnSync([binary, "daemon", "restart"], { stdio: ["inherit", "inherit", "inherit"] })
+  if (restart.exitCode !== 0) throw new Error("Installed the npm release, but daemon restart failed")
+}
+
 export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Promise<boolean> {
   const arg = argv[0]
   if (arg === "-v" || arg === "--version") {
@@ -135,6 +147,25 @@ export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Pro
   if (arg === "-h" || arg === "--help") {
     printHelp()
     return true
+  }
+  if (arg === "update" || (arg === "daemon" && argv[1] === "restart")) {
+    try {
+      if (arg === "update") {
+        runUpdate()
+      } else {
+        const client = new DaemonClient({ autoSpawn: false, workspace: process.cwd() })
+        try {
+          await client.restartDaemon()
+          console.log(`pylon ${getPylonVersion()} daemon ready at ${client.socketPath}`)
+        } finally {
+          client.close()
+        }
+      }
+      return true
+    } catch (error) {
+      console.error(`pylon ${argv.join(" ")} failed: ${error instanceof Error ? error.message : error}`)
+      process.exit(1)
+    }
   }
   if (arg === "doctor") {
     const code = await runDoctor()

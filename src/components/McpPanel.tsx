@@ -33,7 +33,6 @@ export function McpPanel({
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}
@@ -114,7 +113,6 @@ export function McpPanel({
 
       {expandedTools && selectedServer ? (
         <box
-          backgroundColor={TUI_COLORS.bg}
           paddingLeft={1}
           paddingRight={1}
           marginTop={0}

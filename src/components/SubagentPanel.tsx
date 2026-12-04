@@ -44,7 +44,6 @@ export function SubagentPanel({
         <scrollbox
           flexGrow={1}
           marginTop={1}
-          backgroundColor={TUI_COLORS.surface}
           paddingLeft={1}
           paddingRight={1}
           paddingTop={0}
@@ -77,6 +76,8 @@ export function SubagentPanel({
         <text fg={TUI_COLORS.dim}>  (no subagents yet)</text>
       ) : (
         <select
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
           options={nodes.map((n) => ({
             name: `${STATUS_ICON[n.status] ?? "?"} ${n.name} (${n.status} · ${n.duration} · ${n.tokens})`,
             description: n.task,

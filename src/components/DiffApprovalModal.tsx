@@ -162,7 +162,6 @@ export function DiffApprovalModal({
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}
@@ -206,7 +205,6 @@ export function DiffApprovalModal({
 
       {/* Preview block */}
       <box
-        backgroundColor={TUI_COLORS.bg}
         paddingLeft={1}
         paddingRight={1}
         marginTop={0}
@@ -338,7 +336,6 @@ export function McpTrustModal({ queue, selectedChoice = 0 }: McpTrustModalProps)
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}
@@ -356,7 +353,6 @@ export function McpTrustModal({ queue, selectedChoice = 0 }: McpTrustModalProps)
       </box>
 
       <box
-        backgroundColor={TUI_COLORS.bg}
         paddingLeft={1}
         paddingRight={1}
         flexDirection="column"

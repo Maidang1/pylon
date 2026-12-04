@@ -4,6 +4,7 @@ import {
   type KeyBinding,
   type TextareaRenderable,
 } from "@opentui/core"
+import { useTerminalDimensions } from "@opentui/react"
 import type { RefObject } from "react"
 import { TUI_COLORS } from "./theme"
 
@@ -26,13 +27,43 @@ export interface PaletteOption {
   desc: string
 }
 
+function SlashPalette({ options, index, onSelect }: {
+  options: PaletteOption[]
+  index: number
+  onSelect: (cmd: string) => void
+}) {
+  const { width, height } = useTerminalDimensions()
+  const visibleRows = Math.max(1, Math.min(28, height - 10))
+  const start = Math.max(0, index - visibleRows + 1)
+  const remaining = Math.max(0, options.length - start - visibleRows)
+  const commandWidth = Math.max(8, Math.min(38, Math.floor(width / 4)))
+
+  return (
+    <box flexDirection="column" paddingLeft={2} paddingRight={1} flexShrink={0}>
+      {options.slice(start, start + visibleRows).map((option, offset) => {
+        const selected = start + offset === index
+        const color = selected ? TUI_COLORS.accent : TUI_COLORS.muted
+        return (
+          <box key={`${option.cmd}-${start + offset}`} flexDirection="row" height={1}
+            onMouseDown={(event) => { if (event.button === 0) onSelect(option.cmd) }}>
+            <text width={2} fg={color}>{selected ? "❯" : " "}</text>
+            <text width={commandWidth} truncate fg={color}>{option.cmd}</text>
+            <text flexGrow={1} minWidth={0} marginLeft={1} truncate fg={color}>{option.desc.replace(/\s+/g, " ")}</text>
+          </box>
+        )
+      })}
+      {remaining > 0 && <text fg={TUI_COLORS.dim}>    ↓ {remaining} more</text>}
+    </box>
+  )
+}
+
 export interface PromptBoxProps {
   textareaRef: RefObject<TextareaRenderable | null>
   focused: boolean
   streaming: boolean
   spinnerChar: string
   shellMode?: boolean
-  pasteChips: Array<{ id: number; lines: number; bytes: number }>
+  pasteChips: Array<{ id: number; lines?: number; bytes: number }>
   paletteMode: "slash" | "file" | null
   paletteOptions: PaletteOption[]
   paletteIndex: number
@@ -71,19 +102,20 @@ export function PromptBox({
         </box>
       ) : null}
 
-      {showPalette ? (
+      {showPalette && paletteMode === "file" ? (
         <box
-          backgroundColor={TUI_COLORS.panel}
           paddingLeft={1}
           paddingRight={1}
           flexDirection="column"
           flexShrink={0}
         >
           <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
-            <text fg={TUI_COLORS.accent}>{paletteMode === "slash" ? "/ 命令" : "@ 文件"}</text>
+            <text fg={TUI_COLORS.accent}>@ 文件</text>
             <text fg={TUI_COLORS.dim}>↑/↓ 选择 · Tab 补全 · Esc 关闭</text>
           </box>
           <select
+            backgroundColor="transparent"
+            focusedBackgroundColor="transparent"
             ref={(el) => {
               if (el) el.focusable = false
             }}
@@ -118,7 +150,7 @@ export function PromptBox({
       >
         {pasteChips.length > 0 ? (
           <text fg={TUI_COLORS.cyan}>
-            {pasteChips.map((p) => `[Pasted #${p.id}: ${p.lines} lines, ${p.bytes}B]`).join("  ")}
+            {pasteChips.map((p) => p.lines === undefined ? `[Image #${p.id}: ${p.bytes}B]` : `[Pasted #${p.id}: ${p.lines} lines, ${p.bytes}B]`).join("  ")}
           </text>
         ) : null}
 
@@ -141,7 +173,7 @@ export function PromptBox({
             placeholder={
               shellMode
                 ? "输入 shell 命令 (Esc / Backspace 退出)..."
-                : "输入任务，/ 命令，@ 文件，! Shell..."
+                : "输入任务，/ 命令，@ 文件，! Shell，Ctrl+V 贴图..."
             }
             onContentChange={() => {
               onContentChange(textareaRef.current?.plainText ?? "")
@@ -158,6 +190,9 @@ export function PromptBox({
           />
         </box>
       </box>
+      {showPalette && paletteMode === "slash" && (
+        <SlashPalette options={paletteOptions} index={paletteIndex} onSelect={onSelectPalette} />
+      )}
     </box>
   )
 }

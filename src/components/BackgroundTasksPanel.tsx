@@ -28,7 +28,6 @@ export function BackgroundTasksPanel({ visible, focused = true, tasks, toast, on
 
       {visible ? (
         <box
-          backgroundColor={TUI_COLORS.panel}
           marginLeft={0}
           marginRight={0}
           marginBottom={0}
@@ -47,6 +46,8 @@ export function BackgroundTasksPanel({ visible, focused = true, tasks, toast, on
             <text fg={TUI_COLORS.dim}>No background tasks running.</text>
           ) : (
             <select
+              backgroundColor="transparent"
+              focusedBackgroundColor="transparent"
               focused={focused}
               keyBindings={[{ name: "k", action: "select-current" }]}
               options={tasks.map((t) => ({

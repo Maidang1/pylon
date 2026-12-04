@@ -45,7 +45,6 @@ export function SkillsPanel({
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}
@@ -126,7 +125,6 @@ export function SkillsPanel({
 
       {expanded && selectedSkill ? (
         <box
-          backgroundColor={TUI_COLORS.bg}
           paddingLeft={1}
           paddingRight={1}
           marginTop={0}

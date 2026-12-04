@@ -9,6 +9,7 @@ import {
 } from "@opentui/react"
 import { basename } from "node:path"
 import { useEffect, useMemo, useRef, useState } from "react"
+import { clipboardImage, imageFromPaste, type PastedImage } from "./client/image-paste"
 import { handleCliArgs } from "./client/cli"
 import { DaemonClient, type ConnectionState } from "./client/daemon-client"
 import type {
@@ -32,6 +33,7 @@ import type {
 } from "./client/protocol"
 import { nextPermissionMode } from "./client/protocol"
 import { BackgroundTasksPanel } from "./components/BackgroundTasksPanel"
+import { ModelPicker } from "./components/ModelPicker"
 import { ConfigModal } from "./components/ConfigModal"
 import {
   DiffApprovalModal,
@@ -56,7 +58,8 @@ import { type PtcViewMode, Timeline } from "./components/Timeline"
 import { VarsDrawer } from "./components/VarsDrawer"
 
 export const SLASH_COMMANDS: PaletteOption[] = [
-  { cmd: "/config", desc: "Configure API credentials, model & reasoning effort" },
+  { cmd: "/config", desc: "Configure Base URL and API key" },
+  { cmd: "/models", desc: "Browse and select a model" },
   { cmd: "/vars", desc: "Toggle Python 3.12 persistent namespace inspector" },
   { cmd: "/tasks", desc: "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
   { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
@@ -131,7 +134,7 @@ export function App() {
   const [showMcp, setShowMcp] = useState(false)
   const [mcpIdx, setMcpIdx] = useState(0)
   const [mcpToolsExpanded, setMcpToolsExpanded] = useState(false)
-  const [showConfig, setShowConfig] = useState(false)
+  const [configCommand, setConfigCommand] = useState<"/config" | "/models" | null>(null)
   const [showHelp, setShowHelp] = useState(false)
 
   const [configSnap, setConfigSnap] = useState<ConfigSnapshot>({
@@ -142,6 +145,7 @@ export function App() {
   })
   const modelRequest = useRef<string | null>(null)
   const [models, setModels] = useState<string[]>([])
+  const [reasoningLevels, setReasoningLevels] = useState<Record<string, string[]>>({})
   const [modelStatus, setModelStatus] = useState("")
 
   const [diffView, setDiffView] = useState<"unified" | "split">("unified")
@@ -150,7 +154,7 @@ export function App() {
   const [rejectMode, setRejectMode] = useState(false)
   const [rejectReason, setRejectReason] = useState("")
 
-  const [pasteChips, setPasteChips] = useState<Array<{ id: number; lines: number; bytes: number; text: string }>>([])
+  const [pasteChips, setPasteChips] = useState<Array<{ id: number; lines?: number; bytes: number; text?: string; imageUrl?: string }>>([])
   const pendingDraft = useRef<{ text: string; chips: typeof pasteChips; shell: boolean } | null>(null)
   const [shellMode, setShellMode] = useState(false)
   const [paletteMode, setPaletteMode] = useState<"slash" | "file" | null>(null)
@@ -644,6 +648,7 @@ export function App() {
         if (!modelRequest.current || p.request_id !== modelRequest.current) break
         modelRequest.current = null
         setModels(p.error ? [] : p.models)
+        setReasoningLevels(p.reasoning_levels ?? {})
         setModelStatus(p.error ? `${p.error} · Ctrl+R to retry` : p.models.length ? "" : "No models returned · enter a model ID")
         break
       }
@@ -687,6 +692,11 @@ export function App() {
         break
       }
       case "error": {
+        if (p.message === "Unknown command: config.models.list" && modelRequest.current) {
+          modelRequest.current = null
+          setModelStatus("Restart with the current pylond to load models, or enter a model ID.")
+          break
+        }
         pendingDraft.current = null
         setEntries((prev) => [
           ...prev,
@@ -745,7 +755,7 @@ export function App() {
     !showSkills &&
     !showMcp &&
     !showRlm &&
-    !showConfig &&
+    !configCommand &&
     !rejectMode
 
   function focusPromptIfActive() {
@@ -763,8 +773,18 @@ export function App() {
     }
   }, [renderer, promptFocused])
 
+  function attachImage(image: PastedImage) {
+    setPasteChips((prev) => [...prev, { ...image, id: (prev.at(-1)?.id ?? 0) + 1 }])
+  }
+
   usePaste((event) => {
     if (!promptFocused || shellMode) return
+    const image = imageFromPaste(event.bytes)
+    if (image) {
+      event.preventDefault()
+      attachImage(image)
+      return
+    }
     const pastedText = Buffer.from(event.bytes).toString("utf8")
     const lineCount = pastedText.split("\n").length
     if (lineCount > 4) {
@@ -772,7 +792,7 @@ export function App() {
       setPasteChips((prev) => [
         ...prev,
         {
-          id: prev.length + 1,
+          id: (prev.at(-1)?.id ?? 0) + 1,
           lines: lineCount,
           bytes: event.bytes.byteLength,
           text: pastedText,
@@ -792,10 +812,10 @@ export function App() {
 
   function runSlashCommand(cmd: string) {
     const client = clientRef.current
-    if (cmd === "/config") {
+    if (cmd === "/config" || cmd === "/models") {
       if (connState === "connected") client?.getConfig()
-      refreshModels()
-      setShowConfig(true)
+      if (cmd === "/models") refreshModels()
+      setConfigCommand(cmd)
       return
     }
     if (cmd === "/vars") {
@@ -885,7 +905,7 @@ export function App() {
 
   function submitText(raw: string) {
     const text = raw.trim()
-    if (!shellMode && text.startsWith("/")) {
+    if (!shellMode && !pasteChips.some((p) => p.imageUrl) && text.startsWith("/")) {
       const spaceIdx = text.search(/\s/)
       const head = spaceIdx === -1 ? text : text.slice(0, spaceIdx)
       const restArgs = spaceIdx === -1 ? "" : text.slice(spaceIdx + 1).trim()
@@ -922,14 +942,23 @@ export function App() {
     if (shellMode) clientRef.current?.execShell(text)
     else {
       const combined = [...pasteChips.map((p) => p.text), text].filter(Boolean).join("\n\n")
-      clientRef.current?.submitPrompt(combined)
+      clientRef.current?.submitPrompt(combined, pasteChips.flatMap((p) => p.imageUrl ? [p.imageUrl] : []))
     }
   }
 
   useKeyboard((key) => {
     const activeApproval = approvals[0]
 
-    if (showConfig) return
+    if (promptFocused && !shellMode && key.ctrl && key.name === "v") {
+      key.preventDefault()
+      try {
+        attachImage(clipboardImage())
+      } catch (err) {
+        setEntries((prev) => [...prev, { id: `clipboard-${Date.now()}`, kind: "system", text: String(err), tone: "warn" }])
+      }
+      return
+    }
+    if (configCommand) return
 
     // 1. Handle inline reject feedback typing
     if (rejectMode && activeApproval) {
@@ -1273,6 +1302,12 @@ export function App() {
       return
     }
 
+    if (promptFocused && !shellMode && !curVal && pasteChips.at(-1)?.imageUrl && key.name === "backspace") {
+      key.preventDefault()
+      setPasteChips((prev) => prev.slice(0, -1))
+      return
+    }
+
     if (promptFocused && shellMode && curVal.length === 0 && key.name === "backspace") {
       key.preventDefault()
       setShellMode(false)
@@ -1316,27 +1351,22 @@ export function App() {
 
   const bgRunningCount = bgTasks.filter((t) => t.status === "running").length
 
-  function invalidateModels() {
-    modelRequest.current = null
-    setModels([])
-    setModelStatus("Credentials edited · Ctrl+R to refresh")
-  }
-
-  function refreshModels(base_url?: string, api_key?: string) {
+  function refreshModels() {
     const request_id = crypto.randomUUID()
     modelRequest.current = request_id
     setModels([])
+    setReasoningLevels({})
     if (connState !== "connected" || !clientRef.current) {
       setModelStatus("Daemon disconnected · Ctrl+R to retry")
       return
     }
     setModelStatus("Loading models…")
-    clientRef.current.listModels({ request_id, base_url, api_key })
+    clientRef.current.listModels({ request_id })
   }
 
   function closeConfig() {
     modelRequest.current = null
-    setShowConfig(false)
+    setConfigCommand(null)
   }
 
   async function saveConfigFromModal(cfg: Parameters<DaemonClient["setConfig"]>[0]) {
@@ -1472,12 +1502,17 @@ export function App() {
         expandedTools={mcpToolsExpanded}
       />
 
-      {showConfig && <ConfigModal
+      {configCommand === "/models" && <ModelPicker
         config={configSnap}
         models={models}
+        reasoningLevels={reasoningLevels}
         modelStatus={modelStatus}
-        onCredentialsChange={invalidateModels}
         onRefresh={refreshModels}
+        onSave={saveConfigFromModal}
+        onClose={closeConfig}
+      />}
+      {configCommand === "/config" && <ConfigModal
+        config={configSnap}
         onSave={saveConfigFromModal}
         onClose={closeConfig}
       />}
@@ -1499,7 +1534,7 @@ export function App() {
 
       <BackgroundTasksPanel
         visible={showBgPanel}
-        focused={approvals.length === 0 && trustQueue.length === 0 && !showConfig && !showRefine && !showSkills && !showMcp && !showSessions && !showRewind && !showRlm}
+        focused={approvals.length === 0 && trustQueue.length === 0 && !configCommand && !showRefine && !showSkills && !showMcp && !showSessions && !showRewind && !showRlm}
         tasks={bgTasks}
         toast={bgToast}
         onKill={(id) => clientRef.current?.killBgTask(id)}
@@ -1507,7 +1542,7 @@ export function App() {
 
       <HelpOverlay visible={showHelp} />
 
-      {approvals.length === 0 && trustQueue.length === 0 ? (
+      {!configCommand && approvals.length === 0 && trustQueue.length === 0 ? (
         <PromptBox
           textareaRef={textareaRef}
           focused={promptFocused}

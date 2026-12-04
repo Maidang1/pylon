@@ -16,7 +16,6 @@ export function SessionsModal({ visible, sessions, onAttach }: SessionsModalProp
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}
@@ -33,6 +32,8 @@ export function SessionsModal({ visible, sessions, onAttach }: SessionsModalProp
         <text fg={TUI_COLORS.dim}>No persisted sessions found.</text>
       ) : (
         <select
+          backgroundColor="transparent"
+          focusedBackgroundColor="transparent"
           focused
           options={sessions.map((s) => ({
             name: `${s.attached ? "❯ " : "  "}${s.id} (${s.attached ? "attached" : "detached"})`,

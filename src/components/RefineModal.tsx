@@ -18,7 +18,6 @@ export function RefineModal({ visible, proposals, syntaxStyle }: RefineModalProp
     <box
       border={["top"]}
       borderColor={TUI_COLORS.dimBorder}
-      backgroundColor={TUI_COLORS.dock}
       paddingLeft={1}
       paddingRight={1}
       paddingTop={0}

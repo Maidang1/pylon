@@ -19,13 +19,11 @@ pub const PTC_TOOL_SCHEMA_JSON =
     \\}]
 ;
 
-pub const ReasoningEffort = enum { default, none, minimal, low, medium, high, xhigh };
-
 pub const Config = struct {
     base_url: []const u8,
     api_key: []const u8,
     model: []const u8,
-    reasoning_effort: ReasoningEffort = .default,
+    reasoning_effort: []const u8 = "default",
 };
 
 pub const FunctionCall = struct {
@@ -216,9 +214,9 @@ fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
     const w = &out.writer;
     try w.writeAll("{\"model\":");
     try frames.writeJsonString(w, cfg.model);
-    if (cfg.reasoning_effort != .default) {
+    if (!std.mem.eql(u8, cfg.reasoning_effort, "default")) {
         try w.writeAll(",\"reasoning\":{\"effort\":");
-        try frames.writeJsonString(w, @tagName(cfg.reasoning_effort));
+        try frames.writeJsonString(w, cfg.reasoning_effort);
         try w.writeByte('}');
     }
     try w.writeAll(",\"instructions\":");
@@ -409,18 +407,18 @@ const Collector = struct {
 test "Responses payload encodes configured reasoning effort" {
     const a = std.testing.allocator;
     var cfg: Config = .{ .model = "model", .base_url = "", .api_key = "" };
-    inline for (std.meta.tags(ReasoningEffort)) |effort| {
+    for ([_][]const u8{ "default", "none", "xhigh", "max", "ultra" }) |effort| {
         cfg.reasoning_effort = effort;
         const payload = try buildPayload(a, cfg, .{ .instructions = "", .items = &.{} });
         defer a.free(payload);
         var parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
         defer parsed.deinit();
         const obj = parsed.value.object;
-        if (effort == .default) {
+        if (std.mem.eql(u8, effort, "default")) {
             try std.testing.expect(!obj.contains("reasoning"));
         } else {
             const reasoning = frames.getObjectField(obj, "reasoning").?;
-            try std.testing.expectEqualStrings(@tagName(effort), frames.getStringField(reasoning, "effort").?);
+            try std.testing.expectEqualStrings(effort, frames.getStringField(reasoning, "effort").?);
         }
     }
 }

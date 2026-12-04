@@ -53,12 +53,13 @@ pub fn runSkillThread(s: *Session, payload_ptr: *SkillInvokePayload) void {
 pub const TurnOutcome = enum { completed, interrupted, failed };
 
 /// Thread entry for a user turn; the caller already holds `s.tryBegin()`.
-pub fn runTurnThread(s: *Session, prompt: []u8) void {
+pub fn runTurnThread(s: *Session, prompt: []u8, image_item: ?[]u8) void {
+    defer if (image_item) |item| s.allocator.free(item);
     defer s.allocator.free(prompt);
     defer s.end();
     const checkpoint = rewind.beginTurn(s, "prompt", prompt);
     defer rewind.endTurn(s, checkpoint);
-    _ = runTurnBody(s, prompt);
+    _ = runPrompt(s, prompt, image_item);
 }
 
 /// Thread entry for a direct `!` shell execution; the caller already holds `s.tryBegin()`.
@@ -282,6 +283,29 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
 /// Runs one user turn to completion: model → tool calls → tool outputs →
 /// model ... until the model answers without calling a tool.
 pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
+    return runPrompt(s, prompt, null);
+}
+
+pub fn imageMessageItem(a: Allocator, text: []const u8, images: std.json.Value) ![]u8 {
+    if (images != .array or images.array.items.len == 0) return error.InvalidImages;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\"role\":\"user\",\"content\":[");
+    if (text.len > 0) {
+        try std.json.Stringify.value(.{ .type = "input_text", .text = text }, .{}, w);
+        try w.writeByte(',');
+    }
+    for (images.array.items, 0..) |image, i| {
+        if (image != .string or !std.mem.startsWith(u8, image.string, "data:image/")) return error.InvalidImage;
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.value(.{ .type = "input_image", .image_url = image.string }, .{}, w);
+    }
+    try w.writeAll("]}");
+    return out.toOwnedSlice();
+}
+
+fn runPrompt(s: *Session, prompt: []const u8, image_item: ?[]const u8) TurnOutcome {
     s.emitMessage("user.message", "text", prompt, true);
 
     const trimmed = std.mem.trim(u8, prompt, " \r\n\t");
@@ -297,8 +321,8 @@ pub fn runTurnBody(s: *Session, prompt: []const u8) TurnOutcome {
         return .completed;
     }
 
-    const user_item = messageItem(s.allocator, "user", prompt) catch return .failed;
-    defer s.allocator.free(user_item);
+    const user_item = image_item orelse (messageItem(s.allocator, "user", prompt) catch return .failed);
+    defer if (image_item == null) s.allocator.free(user_item);
     s.appendHistory(user_item) catch |err| {
         s.emitError("Failed to record prompt: {s}", .{@errorName(err)});
         return .failed;

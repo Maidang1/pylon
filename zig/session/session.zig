@@ -594,7 +594,7 @@ pub const Session = struct {
         }
         if (ctx.failed) return error.OutOfMemory;
         var bytes: usize = 0;
-        for (ctx.list.items) |h| bytes += h.len;
+        for (ctx.list.items) |h| bytes += contextBytes(h);
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         for (self.history.items) |h| a.free(h);
@@ -836,7 +836,7 @@ pub const Session = struct {
         try self.history.ensureUnusedCapacity(a, 1);
         if (umsg != null) try self.user_messages.ensureUnusedCapacity(a, 1);
         self.history.appendAssumeCapacity(dup);
-        self.history_bytes += dup.len;
+        self.history_bytes += contextBytes(dup);
         if (umsg) |m| self.user_messages.appendAssumeCapacity(m);
     }
 
@@ -1520,6 +1520,20 @@ fn unescapeAttrAlloc(a: Allocator, s: []const u8) ![]u8 {
     return aw.toOwnedSlice();
 }
 
+// Base64 is transport encoding. Count image metadata toward the text compaction budget.
+fn contextBytes(item: []const u8) usize {
+    const prefix = "\"image_url\":\"data:image/";
+    var rest = item;
+    var size = item.len;
+    while (std.mem.indexOf(u8, rest, prefix)) |start| {
+        rest = rest[start + prefix.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+        size -= end;
+        rest = rest[end + 1 ..];
+    }
+    return size;
+}
+
 /// Extracts the text of a real user message item, skipping daemon notices,
 /// compaction summaries, direct `!` shell transcripts, and model-loaded skills.
 /// User-invoked `/skill args` messages yield only the command line the user typed.
@@ -1530,7 +1544,15 @@ pub fn extractRealUserMessage(a: Allocator, item_json: []const u8) !?[]u8 {
     if (p.value != .object) return null;
     const is_user = std.mem.eql(u8, frames.getStringField(p.value.object, "role") orelse "", "user");
     if (!is_user) return null;
-    const t = frames.getStringField(p.value.object, "content") orelse return null;
+    const content = p.value.object.get("content") orelse return null;
+    if (content == .array) {
+        for (content.array.items) |part| {
+            if (part == .object) if (frames.getStringField(part.object, "text")) |text| return try a.dupe(u8, text);
+        }
+        return try a.dupe(u8, "[Image]");
+    }
+    if (content != .string) return null;
+    const t = content.string;
     if (std.mem.startsWith(u8, t, "[pylon]") or
         std.mem.startsWith(u8, t, "[Summary of the earlier conversation]") or
         std.mem.startsWith(u8, t, "[User ran shell command]"))

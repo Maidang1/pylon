@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { ensureEmbeddedRuntime, getEmbeddedRuntimePaths } from "./embedded-runtime"
 import type { ApprovalDecision, DaemonEnvelope, PermissionMode, SkillVisibility, SkillVisibilityScope } from "./protocol"
 
@@ -28,6 +28,7 @@ export class DaemonClient {
   private readonly autoSpawn: boolean
 
   private socket: Bun.Socket<undefined> | null = null
+  private unsent: Buffer[] = []
   private recvBuf = ""
   private state: ConnectionState = "disconnected"
   private disposed = false
@@ -135,7 +136,11 @@ export class DaemonClient {
       } catch {
         if (attempt === 0 && this.autoSpawn && !this.spawnedDaemon) {
           this.spawnedDaemon = true
-          this.spawnPylond()
+          try {
+            this.spawnPylond()
+          } catch {
+            // The connect loop reports an unreachable daemon.
+          }
         }
         await Bun.sleep(100)
         continue
@@ -158,32 +163,65 @@ export class DaemonClient {
     throw new Error(`Failed to connect to pylond at ${this.socketPath}`)
   }
 
-  private spawnPylond(): void {
-    try {
-      const proc = Bun.spawn(
-        [
-          this.daemonBin,
-          "--socket",
-          this.socketPath,
-          "--home",
-          this.homeDir,
-          "--python-script",
-          this.pythonScript,
-          "--workspace",
-          this.workspace,
-        ],
-        {
-          cwd: this.workspace,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
-          detached: true,
-        },
-      )
-      proc.unref()
-    } catch {
-      // Ignore spawn failures; caller connect loop will report timeout if unreachable
+  async restartDaemon(): Promise<void> {
+    if (this.useEmbeddedRuntime) await ensureEmbeddedRuntime(this.homeDir)
+    if (!existsSync(this.daemonBin)) throw new Error(`Missing daemon binary at ${this.daemonBin}`)
+    const pidPath = `${this.socketPath}.pid`
+    function readPid(): number | undefined {
+      try {
+        return Number(readFileSync(pidPath, "utf8").trim())
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+        throw error
+      }
     }
+    const pid = readPid()
+    if (existsSync(this.socketPath) && pid !== undefined) {
+      if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error(`Invalid daemon PID in ${pidPath}`)
+      const owner = Bun.spawnSync(["ps", "-p", String(pid), "-o", "comm="])
+      if (owner.exitCode === 0) {
+        if (basename(owner.stdout.toString().trim()) !== "pylond") throw new Error(`PID ${pid} is not pylond`)
+        process.kill(pid, "SIGTERM")
+        const deadline = Date.now() + 10000
+        while (readPid() === pid) {
+          if (Date.now() >= deadline) throw new Error(`Timed out stopping pylond (PID ${pid})`)
+          await Bun.sleep(50)
+        }
+      }
+    }
+    const started = this.spawnPylond()
+    const deadline = Date.now() + 5000
+    while (readPid() !== started.pid) {
+      if (started.exitCode !== null) throw new Error(`pylond exited during startup (exit ${started.exitCode})`)
+      if (Date.now() >= deadline) throw new Error("Timed out starting the updated pylond")
+      await Bun.sleep(50)
+    }
+    await this.connect()
+  }
+
+  private spawnPylond() {
+    const proc = Bun.spawn(
+      [
+        this.daemonBin,
+        "--socket",
+        this.socketPath,
+        "--home",
+        this.homeDir,
+        "--python-script",
+        this.pythonScript,
+        "--workspace",
+        this.workspace,
+      ],
+      {
+        cwd: this.workspace,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+        detached: true,
+      },
+    )
+    proc.unref()
+    return proc
   }
 
   private async openUnixSocket(): Promise<void> {
@@ -195,7 +233,11 @@ export class DaemonClient {
         data(_socket, data) {
           self.handleChunk(Buffer.from(data).toString("utf8"))
         },
+        drain(socket) {
+          self.flushWrites(socket)
+        },
         close() {
+          self.unsent = []
           self.socket = null
           if (!self.disposed) {
             self.scheduleReconnect()
@@ -254,7 +296,20 @@ export class DaemonClient {
       throw new Error("Daemon socket not connected")
     }
     const line = JSON.stringify({ type, payload }) + "\n"
-    this.socket.write(line)
+    this.unsent.push(Buffer.from(line))
+    this.flushWrites(this.socket)
+  }
+
+  private flushWrites(socket: Bun.Socket<undefined>): void {
+    while (this.unsent.length) {
+      const frame = this.unsent[0]!
+      const written = socket.write(frame)
+      if (written < frame.length) {
+        this.unsent[0] = frame.subarray(Math.max(written, 0))
+        return
+      }
+      this.unsent.shift()
+    }
   }
 
   waitForEvent<T = Record<string, any>>(
@@ -302,8 +357,8 @@ export class DaemonClient {
     this.send("turn.list", {})
   }
 
-  submitPrompt(text: string): void {
-    this.send("prompt.submit", { text })
+  submitPrompt(text: string, images: string[] = []): void {
+    this.send("prompt.submit", images.length ? { text, images } : { text })
   }
 
   execShell(command: string): void {

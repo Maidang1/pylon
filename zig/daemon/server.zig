@@ -371,6 +371,7 @@ pub const DaemonServer = struct {
     const ModelResult = struct {
         request_id: []const u8,
         models: []const []const u8 = &.{},
+        reasoning_levels: models.LevelsByModel = .{},
         @"error": ?[]const u8 = null,
     };
 
@@ -399,10 +400,10 @@ pub const DaemonServer = struct {
     fn modelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, endpoint: models.Endpoint, owned_arena: std.heap.ArenaAllocator) void {
         var arena = owned_arena;
         defer arena.deinit();
-        const ids = models.list(arena.allocator(), self.rt.io, endpoint) catch |err| {
+        const catalog = models.list(arena.allocator(), self.rt.io, endpoint) catch |err| {
             return self.replyModels(client_id, .{ .request_id = request_id, .@"error" = models.message(err) });
         };
-        self.replyModels(client_id, .{ .request_id = request_id, .models = ids });
+        self.replyModels(client_id, .{ .request_id = request_id, .models = catalog.ids, .reasoning_levels = catalog.levels });
     }
 
     fn dispatch(self: *DaemonServer, conn: *ClientConn, cmd: []const u8, p: std.json.ObjectMap) !void {
@@ -476,15 +477,16 @@ pub const DaemonServer = struct {
         if (eql(u8, cmd, "prompt.submit")) {
             const text = frames.getStringField(p, "text") orelse return error.MissingText;
             if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
-            const owned = self.allocator.dupe(u8, text) catch |err| {
-                s.end();
-                return err;
-            };
-            rt.tasks.spawn(loop.runTurnThread, .{ s, owned }) catch |err| {
-                self.allocator.free(owned);
-                s.end();
-                return err;
-            };
+            errdefer s.end();
+            const images = p.get("images");
+            const image_item = if (images) |v| try loop.imageMessageItem(self.allocator, text, v) else null;
+            errdefer if (image_item) |item| self.allocator.free(item);
+            const owned = if (images) |v|
+                try std.fmt.allocPrint(self.allocator, "[Images: {d}] {s}", .{ v.array.items.len, text })
+            else
+                try self.allocator.dupe(u8, text);
+            errdefer self.allocator.free(owned);
+            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item });
             return self.reply(conn, s.id, "turn.accepted", "{}");
         }
         if (eql(u8, cmd, "shell.exec")) {

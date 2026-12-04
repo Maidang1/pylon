@@ -49,10 +49,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
               has_api_key: false,
               api_key_masked: "",
             }}
-            models={[]}
-            modelStatus=""
-            onCredentialsChange={() => {}}
-            onRefresh={() => {}}
             onClose={() => {}}
             onSave={() => {}}
           />
@@ -95,8 +91,9 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       const lines = frame.split("\n")
 
       expect(frame).toContain("Base URL:")
-      expect(frame).toContain("API Key :")
-      expect(frame).toContain("Model   :")
+      expect(frame).toContain("API Key:")
+      expect(frame).not.toContain("Model:")
+      expect(frame).not.toContain("Effort:")
       expect(frame).toContain("sk-...")
       expect(frame).toContain("❯ q")
 
@@ -249,10 +246,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
               has_api_key: false,
               api_key_masked: "",
             }}
-            models={[]}
-            modelStatus=""
-            onCredentialsChange={() => {}}
-            onRefresh={() => {}}
             onClose={() => {}}
             onSave={(draft) => { latestApiKey = draft.api_key ?? "" }}
           />}
@@ -315,7 +308,64 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     }
   })
 
-  test("/config opens from the prompt and palette, refreshes drafts explicitly, and saves keyboard selections", async () => {
+  test("pasted image can be removed or sent without a caption", async () => {
+    const url = "data:image/png;base64,iVBORw0KGgo="
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      this["setState"]("connected")
+    })
+    const send = spyOn(DaemonClient.prototype, "send").mockImplementation(() => {})
+    const setup = await testRender(<App />, { width: 100, height: 32 })
+    try {
+      await setup.renderOnce()
+      const paste = async () => {
+        await act(async () => { await setup.mockInput.pasteBracketedText(url) })
+        await setup.renderOnce()
+      }
+      await paste()
+      expect(setup.captureCharFrame()).toContain("[Image #1: 8B]")
+      expect(setup.captureCharFrame()).not.toContain("base64")
+      act(() => setup.mockInput.pressBackspace())
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).not.toContain("[Image #1")
+      await paste()
+      act(() => setup.mockInput.pressEnter())
+      expect(send.mock.calls).toContainEqual(["prompt.submit", { text: "", images: [url] }])
+    } finally {
+      setup.renderer.destroy()
+      send.mockRestore()
+      connect.mockRestore()
+    }
+  })
+
+  test("slash commands stay below the prompt and scroll in aligned rows on a narrow terminal", async () => {
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async () => {})
+    const setup = await testRender(<App />, { width: 46, height: 18 })
+    try {
+      await setup.renderOnce()
+      await act(async () => { await setup.mockInput.typeText("/") })
+      await setup.renderOnce()
+      const rows = setup.captureCharFrame().split("\n")
+      const prompt = rows.findIndex((row) => row.includes("❯ /"))
+      const first = rows.findIndex((row) => row.includes("❯ /config"))
+      expect(prompt).toBeGreaterThanOrEqual(0)
+      expect(first).toBeGreaterThan(prompt)
+      expect(rows[first]).toContain("Configure")
+      expect(rows[first]?.indexOf("Configure")).toBe(rows[first + 1]?.indexOf("Browse"))
+      expect(rows.join("\n")).toContain("↓ 8 more")
+      act(() => setup.mockInput.pressArrow("up"))
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("❯ /detach")
+      await act(async () => { await setup.mockInput.typeText("mod") })
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("❯ /models")
+      expect(setup.captureCharFrame()).not.toContain("↓ 8 more")
+    } finally {
+      setup.renderer.destroy()
+      connect.mockRestore()
+    }
+  })
+
+  test("/config saves only credentials and /models selects a provider model", async () => {
     let client!: DaemonClient
     const snapshot = { model: "saved-model", base_url: "https://saved.example", reasoning_effort: "xhigh" }
     const emit = (type: string, payload: Record<string, unknown>) => {
@@ -339,47 +389,50 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       await setup.renderOnce()
       await input(() => keys.typeText("/config"))
       await input(() => keys.pressEnter())
-      expect(requests()).toHaveLength(1)
-      expect(requests()[0]?.base_url).toBeUndefined()
-      expect(requests()[0]?.api_key).toBeUndefined()
-      expect(setup.captureCharFrame()).toContain("saved-model")
+      expect(requests()).toHaveLength(0)
       await input(() => keys.typeText("draft-key"))
       await input(() => keys.pressTab({ shift: true }))
       await input(() => keys.typeText("https://draft.example"))
-      expect(requests()).toHaveLength(1)
-      await input(() => keys.pressKey("r", { ctrl: true }))
-      expect(requests()).toHaveLength(2)
-      expect(requests()[1]).toMatchObject({ base_url: "https://draft.example", api_key: "draft-key" })
-      await input(() => emit("config.models.result", { request_id: requests()[1]?.request_id, models: ["alpha", "beta"] }))
-      await input(() => emit("config.models.result", { request_id: requests()[0]?.request_id, models: ["obsolete"] }))
-      expect(setup.captureCharFrame()).not.toContain("obsolete")
       expect(setup.captureCharFrame()).not.toContain("draft-key")
-      await input(() => keys.pressTab())
-      await input(() => keys.pressTab())
-      await input(() => keys.pressArrow("down"))
-      await input(() => keys.pressArrow("down"))
-      await input(() => keys.pressTab())
-      await input(() => keys.pressArrow("down"))
       await input(() => keys.pressEnter())
       expect(send.mock.calls.filter(([type]) => type === "config.set")).toEqual([["config.set", {
-        base_url: "https://draft.example", api_key: "draft-key", model: "beta", reasoning_effort: "default",
+        base_url: "https://draft.example", api_key: "draft-key",
       }]])
       await input(() => keys.typeText("/conf"))
       await input(() => keys.pressTab())
-      expect(requests()).toHaveLength(3)
-      expect(requests()[2]?.api_key).toBeUndefined()
-      await input(() => keys.typeText("new-key"))
-      await input(() => emit("config.models.result", { request_id: requests()[2]?.request_id, models: ["stale-draft"] }))
-      expect(setup.captureCharFrame()).not.toContain("stale-draft")
-      await input(() => keys.pressKey("r", { ctrl: true }))
-      await input(() => emit("config.models.result", { request_id: requests()[3]?.request_id, models: [], error: "Model lookup timed out." }))
-      expect(setup.captureCharFrame()).toContain("Model lookup timed out.")
-      expect(setup.captureCharFrame()).not.toContain("new-key")
+      expect(setup.captureCharFrame()).toContain("API Config (/config)")
+      expect(requests()).toHaveLength(0)
       await input(async () => {
         keys.pressEscape()
         await Bun.sleep(60)
       })
       expect(setup.captureCharFrame()).not.toContain("API Config (/config)")
+      await input(() => keys.typeText("/models"))
+      await input(() => keys.pressEnter())
+      const modelRequest = requests().at(-1)!
+      const catalog = ["alpha", ...Array.from({ length: 15 }, (_, i) => `model-${i}`)]
+      await input(() => emit("config.models.result", {
+        request_id: modelRequest.request_id, models: catalog, reasoning_levels: { alpha: ["max", "ultra"], "model-0": [] },
+      }))
+      const picker = setup.captureCharFrame()
+      expect(picker).toContain("Select model")
+      expect(picker).toContain("↓")
+      expect(picker).not.toContain("API Key")
+      expect(picker).not.toContain("model-14")
+      await input(() => keys.pressArrow("up"))
+      expect(setup.captureCharFrame()).toContain("model-14")
+      await input(() => keys.pressArrow("down"))
+      await input(() => keys.pressArrow("down"))
+      expect(setup.captureCharFrame()).toContain("Effort: default")
+      await input(() => keys.pressArrow("right"))
+      expect(setup.captureCharFrame()).toContain("Effort: max")
+      await input(() => keys.pressArrow("right"))
+      expect(setup.captureCharFrame()).toContain("Effort: ultra")
+      await input(() => keys.pressArrow("down"))
+      expect(setup.captureCharFrame()).not.toContain("Effort:")
+      await input(() => keys.pressArrow("up"))
+      await input(() => keys.pressEnter())
+      expect(send.mock.calls.filter(([type]) => type === "config.set").at(-1)?.[1]).toEqual({ model: "alpha", reasoning_effort: "ultra" })
     } finally {
       setup.renderer.destroy()
       send.mockRestore()

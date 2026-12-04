@@ -13,7 +13,6 @@ export function VarsDrawer({ visible, vars, compact }: VarsDrawerProps) {
 
   return (
     <box
-      backgroundColor={TUI_COLORS.panel}
       width={compact ? "100%" : 30}
       maxHeight={compact ? 10 : undefined}
       marginLeft={0}

@@ -756,6 +756,22 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
     c.close()
   }, T)
 
+  test("pasted images reach the model with their caption before compaction", async () => {
+    const client = await freshSession("sess-image")
+    try {
+      const image = `data:image/png;base64,${"AAAA".repeat(110_000)}`
+      const done = waitIdle(client)
+      client.submitPrompt("Describe the screenshot", [image])
+      await done
+      expect(requests.at(-1)?.input.at(-1)?.content).toEqual([
+        { type: "input_text", text: "Describe the screenshot" },
+        { type: "input_image", image_url: image },
+      ])
+    } finally {
+      client.close()
+    }
+  }, T)
+
   test("/clear starts a new session and keeps the old one on disk", async () => {
     const c = await freshSession("sess-clear")
     const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
@@ -780,7 +796,11 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
       if (path === "/redirect/models") return Response.redirect(new URL("/draft/models", req.url))
       if (path === "/v1/models" && req.method === "GET") {
         if (req.headers.get("authorization") !== "Bearer fixture-key") return new Response(null, { status: 401 })
-        return Response.json({ data: [{ id: "fixture-model-1" }, { id: "fixture-model-2" }] })
+        return Response.json({ data: [
+          { id: "fixture-model-1", reasoning_levels: ["low", "high"] },
+          { id: "fixture-model-2", supported_reasoning_levels: [{ effort: "max" }, { effort: "ultra" }] },
+          { id: "no-reasoning", reasoning: false },
+        ] })
       }
       if (path === "/v1/responses" && req.method === "POST") {
         submitted.push(await req.json() as Item)
@@ -796,7 +816,10 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
           return (await reply).payload
         }
         const listing = await discover("saved-key")
-        expect(listing.models).toEqual(["fixture-model-1", "fixture-model-2"])
+        expect(listing.models).toEqual(["fixture-model-1", "fixture-model-2", "no-reasoning"])
+        expect(listing.reasoning_levels).toEqual({
+          "fixture-model-1": ["low", "high"], "fixture-model-2": ["max", "ultra"], "no-reasoning": [],
+        })
         const root = `http://127.0.0.1:${provider.port}`
         expect((await discover("public", undefined, `${root}/draft`)).models).toEqual(["public-model"])
         expect((await discover("redirect", "draft-key", `${root}/redirect`)).error).toBeTruthy()
@@ -806,7 +829,7 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
         const attached = client.waitForEvent((e) => e.type === "session.snapshot")
         client.createSession("Model picker", "model-picker-test")
         await attached
-        for (const effort of ["high", "default"]) {
+        for (const effort of ["max", "ultra", "default"]) {
           const ack = client.waitForEvent((e) => e.type === "config.snapshot")
           client.setConfig({ model: "fixture-model-2", reasoning_effort: effort })
           expect((await ack).payload.reasoning_effort).toBe(effort)
@@ -824,6 +847,44 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
       })
     } finally {
       provider.stop(true)
+    }
+  }, T)
+
+  test("update installs latest before restarting the daemon from the npm prefix", async () => {
+    const root = mkdtempSync("/tmp/pylon-update-")
+    const bin = join(root, "bin")
+    mkdirSync(bin)
+    const sock = join(root, "custom.sock")
+    const pidPath = `${sock}.pid`
+    const entry = join(REPO_ROOT, "src/index.tsx")
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, PYLON_HOME: root, PYLON_SOCK: sock, TEST_ENTRY: entry }
+    const run = (args: string[], fail = false) => Bun.spawnSync([process.execPath, entry, ...args], {
+      env: { ...env, FAIL_INSTALL: fail ? "1" : "0" }, stdout: "pipe", stderr: "pipe",
+    })
+    writeFileSync(join(bin, "npm"), `#!/bin/sh
+case "$*" in
+  'prefix -g') echo "$PYLON_HOME" ;;
+  'install -g --include=optional @madinah/pylon-agent@latest') exit "$FAIL_INSTALL" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 })
+    writeFileSync(join(bin, "pylon-agent"), '#!/bin/sh\nexec bun "$TEST_ENTRY" "$@"\n', { mode: 0o755 })
+    try {
+      expect(run(["daemon", "restart"]).exitCode).toBe(0)
+      const oldPid = readFileSync(pidPath, "utf8")
+      expect(run(["update"], true).exitCode).toBe(1)
+      expect(readFileSync(pidPath, "utf8")).toBe(oldPid)
+      const update = run(["update"])
+      expect(update.stderr.toString()).toBe("")
+      expect(update.exitCode).toBe(0)
+      expect(update.stdout.toString()).toContain(`daemon ready at ${sock}`)
+      expect(readFileSync(pidPath, "utf8")).not.toBe(oldPid)
+    } finally {
+      if (existsSync(pidPath)) {
+        process.kill(Number(readFileSync(pidPath, "utf8")), "SIGTERM")
+        for (let i = 0; i < 100 && existsSync(pidPath); i++) await Bun.sleep(50)
+      }
+      rmSync(root, { recursive: true, force: true })
     }
   }, T)
 

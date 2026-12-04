@@ -33,7 +33,17 @@ pub const LlmSettings = struct {
     base_url: []u8,
     api_key: []u8,
     model: []u8,
-    reasoning_effort: llm.ReasoningEffort,
+    reasoning_effort: []u8,
+
+    fn init(allocator: Allocator, cfg: llm.Config) !LlmSettings {
+        const base_url = try allocator.dupe(u8, cfg.base_url);
+        errdefer allocator.free(base_url);
+        const api_key = try allocator.dupe(u8, cfg.api_key);
+        errdefer allocator.free(api_key);
+        const model = try allocator.dupe(u8, cfg.model);
+        errdefer allocator.free(model);
+        return .{ .base_url = base_url, .api_key = api_key, .model = model, .reasoning_effort = try allocator.dupe(u8, cfg.reasoning_effort) };
+    }
 
     pub fn config(self: *const LlmSettings) llm.Config {
         return .{ .base_url = self.base_url, .api_key = self.api_key, .model = self.model, .reasoning_effort = self.reasoning_effort };
@@ -43,6 +53,7 @@ pub const LlmSettings = struct {
         allocator.free(self.base_url);
         allocator.free(self.api_key);
         allocator.free(self.model);
+        allocator.free(self.reasoning_effort);
         self.* = undefined;
     }
 };
@@ -99,12 +110,7 @@ pub const Runtime = struct {
             .llm_settings = undefined,
         };
         errdefer self.store.deinit();
-        self.llm_settings = .{
-            .base_url = try allocator.dupe(u8, defaults.base_url),
-            .api_key = try allocator.dupe(u8, defaults.api_key),
-            .model = try allocator.dupe(u8, defaults.model),
-            .reasoning_effort = defaults.reasoning_effort,
-        };
+        self.llm_settings = try LlmSettings.init(allocator, defaults);
         errdefer self.llm_settings.deinit(allocator);
         self.scheduler = RlmScheduler.init(self);
         self.sessions = SessionManager.init(self);
@@ -216,12 +222,7 @@ pub const Runtime = struct {
     pub fn llmSnapshot(self: *Runtime) !LlmSettings {
         self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
-        const s = &self.llm_settings;
-        const base_url = try self.allocator.dupe(u8, s.base_url);
-        errdefer self.allocator.free(base_url);
-        const api_key = try self.allocator.dupe(u8, s.api_key);
-        errdefer self.allocator.free(api_key);
-        return .{ .base_url = base_url, .api_key = api_key, .model = try self.allocator.dupe(u8, s.model), .reasoning_effort = s.reasoning_effort };
+        return LlmSettings.init(self.allocator, self.llm_settings.config());
     }
 
     fn configFilePath(self: *Runtime) ![]u8 {
@@ -248,30 +249,25 @@ pub const Runtime = struct {
         self.llm_settings = restored;
     }
 
-    pub fn parseReasoningEffort(obj: std.json.ObjectMap) !?llm.ReasoningEffort {
+    pub fn parseReasoningEffort(obj: std.json.ObjectMap) !?[]const u8 {
         const value = obj.get("reasoning_effort") orelse return null;
-        if (value != .string) return error.InvalidReasoningEffort;
-        return std.meta.stringToEnum(llm.ReasoningEffort, value.string) orelse return error.InvalidReasoningEffort;
+        if (value != .string or trimmedSetting(value.string) == null) return error.InvalidReasoningEffort;
+        return value.string;
     }
 
-    fn updatedSettings(self: *Runtime, base_url: ?[]const u8, api_key: []const u8, model: ?[]const u8, effort: ?llm.ReasoningEffort) !LlmSettings {
+    fn updatedSettings(self: *Runtime, base_url: ?[]const u8, api_key: []const u8, model: ?[]const u8, effort: ?[]const u8) !LlmSettings {
         const current = self.llm_settings;
-        var next = LlmSettings{
-            .base_url = try self.allocator.dupe(u8, trimmedSetting(base_url) orelse current.base_url),
-            .api_key = undefined,
-            .model = undefined,
+        return LlmSettings.init(self.allocator, .{
+            .base_url = trimmedSetting(base_url) orelse current.base_url,
+            .api_key = api_key,
+            .model = trimmedSetting(model) orelse current.model,
             .reasoning_effort = effort orelse current.reasoning_effort,
-        };
-        errdefer self.allocator.free(next.base_url);
-        next.api_key = try self.allocator.dupe(u8, api_key);
-        errdefer self.allocator.free(next.api_key);
-        next.model = try self.allocator.dupe(u8, trimmedSetting(model) orelse current.model);
-        return next;
+        });
     }
 
     /// Updates the LLM settings and persists them to `<home>/config.json`
     /// with owner-only permissions (preserving unrelated keys like skills/mcpServers/mcp_trust).
-    pub fn updateLlmConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?llm.ReasoningEffort) !void {
+    pub fn updateLlmConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8) !void {
         const path = try self.configFilePath();
         defer self.allocator.free(path);
         self.config_mutex.lockUncancelable(self.io);
@@ -284,7 +280,7 @@ pub const Runtime = struct {
             fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: LlmSettings) !void {
                 try root.put(arena, "base_url", .{ .string = try arena.dupe(u8, c.base_url) });
                 try root.put(arena, "api_key", .{ .string = try arena.dupe(u8, c.api_key) });
-                try root.put(arena, "reasoning_effort", .{ .string = @tagName(c.reasoning_effort) });
+                try root.put(arena, "reasoning_effort", .{ .string = c.reasoning_effort });
                 try root.put(arena, "model", .{ .string = try arena.dupe(u8, c.model) });
             }
         }.mutate);
@@ -420,7 +416,7 @@ pub const Runtime = struct {
         defer o.deinit();
         try o.str("base_url", snap.base_url);
         try o.str("model", snap.model);
-        try o.str("reasoning_effort", @tagName(snap.reasoning_effort));
+        try o.str("reasoning_effort", snap.reasoning_effort);
         try o.boolean("has_api_key", key.len > 0);
         try o.str("api_key_masked", masked);
         return o.finish();
@@ -467,7 +463,7 @@ pub fn patchConfigJson(
 }
 
 test "config rejects invalid reasoning effort strings and types" {
-    for ([_][]const u8{ "\"auto\"", "\"\"", "null", "false", "42" }) |value| {
+    for ([_][]const u8{ "\"\"", "null", "false", "42" }) |value| {
         const a = std.testing.allocator;
         const json = try std.fmt.allocPrint(a, "{{\"reasoning_effort\":{s}}}", .{value});
         defer a.free(json);
@@ -501,8 +497,8 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     });
     defer rt.deinit();
 
-    try std.testing.expectEqual(llm.ReasoningEffort.default, rt.llm_settings.reasoning_effort);
-    try rt.updateLlmConfig(null, null, null, .xhigh);
+    try std.testing.expectEqualStrings("default", rt.llm_settings.reasoning_effort);
+    try rt.updateLlmConfig(null, null, null, "xhigh");
     try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4", null);
     try rt.setSkillVisibilityConfig(.user, ws, "deploy", "manual");
     try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, null);
@@ -522,7 +518,7 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     defer restored.deinit();
     var snap = try restored.llmSnapshot();
     defer snap.deinit(a);
-    try std.testing.expectEqual(llm.ReasoningEffort.xhigh, snap.config().reasoning_effort);
+    try std.testing.expectEqualStrings("xhigh", snap.config().reasoning_effort);
     const public_json = try restored.configSnapshotJson();
     defer a.free(public_json);
     var public = try std.json.parseFromSlice(std.json.Value, a, public_json, .{});
