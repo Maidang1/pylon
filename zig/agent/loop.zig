@@ -11,8 +11,6 @@ const rewind = @import("../session/rewind.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Hard cap on model round-trips per user turn.
-pub const MAX_STEPS = 40;
 /// History size (bytes of JSON items) that triggers automatic compaction.
 pub const AUTO_COMPACT_BYTES = 400 * 1024;
 /// Upper bound of a single tool output fed back to the model.
@@ -427,8 +425,7 @@ fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []cons
 }
 
 fn runModelLoop(s: *Session) TurnOutcome {
-    var step: usize = 0;
-    while (step < MAX_STEPS) : (step += 1) {
+    while (true) {
         // Between steps every function call has its output, so queued
         // notices (e.g. a kernel revive) can be added.
         s.flushNotices();
@@ -443,8 +440,6 @@ fn runModelLoop(s: *Session) TurnOutcome {
             .failed => return .failed,
         }
     }
-    s.emitError("Stopped after {d} model steps without a final answer.", .{MAX_STEPS});
-    return .failed;
 }
 
 fn interrupted(s: *Session) TurnOutcome {

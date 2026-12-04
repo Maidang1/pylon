@@ -40,7 +40,6 @@ const SOURCE: { path: string; lines: number; role: string }[] = [
 ]
 
 const LIMITS: [string, string, string][] = [
-  ["MAX_STEPS", "40", "每个 turn 最多的模型步数"],
   ["AUTO_COMPACT_BYTES", "400 KB", "超过即自动压缩上下文"],
   ["MAX_TOOL_OUTPUT", "24 KB", "单次 function_call_output 上限"],
   ["MAX_STREAM_BYTES", "16 KB", "每个 cell 每路输出回传给模型的上限"],
@@ -169,7 +168,7 @@ export function Tech() {
               <li>
                 所有 function call 先写入 history，再逐个执行并写入对应输出。中断时剩余调用写入“未执行”输出，保证每个调用都有配对。
               </li>
-              <li>本步没有调用工具即结束；否则回到第 2 步，最多 40 步。</li>
+              <li>本步还有工具调用就回到第 2 步。模型结束工具调用、用户中断或请求失败时，本轮结束。</li>
             </ol>
             <h3>中断（Esc / stream.interrupt）</h3>
             <p>

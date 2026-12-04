@@ -8,7 +8,7 @@ import { prefersReducedMotion, useInView } from "./Motion"
  * never changes height while it plays.
  */
 
-const PROMPT = "把 MAX_STEPS 提到 60，然后跑一下 zig 单测"
+const PROMPT = "把自动压缩阈值调到 512 KB，然后跑一下 Zig 单测"
 
 type Row = { node: ReactNode; wait: number }
 
@@ -17,7 +17,7 @@ const ROWS: Row[] = [
   {
     node: (
       <>
-        <span className="t-kw">hits</span> = search.rg(<span className="t-str">"MAX_STEPS ="</span>, <span className="t-str">"zig"</span>)
+        <span className="t-kw">hits</span> = search.rg(<span className="t-str">"AUTO_COMPACT_BYTES ="</span>, <span className="t-str">"zig"</span>)
       </>
     ),
     wait: 160,
@@ -33,7 +33,7 @@ const ROWS: Row[] = [
   {
     node: (
       <>
-        edit.replace(path, <span className="t-str">"MAX_STEPS = 40"</span>, <span className="t-str">"MAX_STEPS = 60"</span>)
+        edit.replace(path, <span className="t-str">"400 * 1024"</span>, <span className="t-str">"512 * 1024"</span>)
       </>
     ),
     wait: 160,
@@ -59,7 +59,7 @@ const ROWS: Row[] = [
   {
     node: (
       <>
-        <span className="t-box">│</span> <span className="t-del">- pub const MAX_STEPS = 40;</span>
+        <span className="t-box">│</span> <span className="t-del">- pub const AUTO_COMPACT_BYTES = 400 * 1024;</span>
       </>
     ),
     wait: 90,
@@ -67,7 +67,7 @@ const ROWS: Row[] = [
   {
     node: (
       <>
-        <span className="t-box">│</span> <span className="t-add">+ pub const MAX_STEPS = 60;</span>
+        <span className="t-box">│</span> <span className="t-add">+ pub const AUTO_COMPACT_BYTES = 512 * 1024;</span>
       </>
     ),
     wait: 90,

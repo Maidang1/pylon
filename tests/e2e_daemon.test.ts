@@ -92,6 +92,11 @@ function respond(body: any): Response {
       ),
     )
   }
+  if (input[0]?.content === "LONG_TOOL_TURN") {
+    const outputs = input.filter((item) => item.type === "function_call_output")
+    if (outputs.length < 41) return sse(callEvents([`print(${outputs.length + 1})`]))
+    return sse(textEvents(`Finished after ${outputs.length} tool calls`))
+  }
   if (last.type === "function_call_output") {
     const outputs = input.filter((i) => i.type === "function_call_output").slice(-2)
     return sse(textEvents(`DONE: ${outputs.map((o) => String(o.output).replace(/\n/g, " | ")).join(" || ")}`))
@@ -269,6 +274,20 @@ describe("pylond agent daemon E2E", () => {
     expect(String((await echo).payload.text)).toContain("history=5")
     await waitIdle(c)
     c.close()
+  }, T)
+
+  test("a turn continues past 40 model steps and delivers its final answer", async () => {
+    const c = await freshSession("sess-long-loop")
+    try {
+      const result = c.waitForEvent((e) => e.type === "llm.text_done" || e.type === "error", 20_000)
+      const idle = waitIdle(c)
+      c.submitPrompt("LONG_TOOL_TURN")
+      const [event] = await Promise.all([result, idle])
+      expect(event.payload.text ?? event.payload.message).toBe("Finished after 41 tool calls")
+      expect(event.type).toBe("llm.text_done")
+    } finally {
+      c.close()
+    }
   }, T)
 
   test("parallel function calls are executed separately", async () => {

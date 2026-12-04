@@ -335,7 +335,7 @@ const MODULES = [
     cc: { s: "query 循环，只读并发", how: "单进程里的 query 循环：采样，执行这一批 tool_use，追加 tool_result，再采样。只读工具并发、写入串行。运行中用户的新输入排队，在下一步插入。Stop hook 可以要求继续。", why: "循环保持很薄，复杂度放到工具执行与上下文管理里。“只读并发、写入串行”不需要锁就能拿到大部分并行收益。", src: "官方文档；理由为推断" },
     cx: { s: "Op / EventMsg 提交队列", how: "所有输入是 Op，所有输出是 EventMsg。submission_loop 串行处理提交，run_turn 内每个采样 step 有自己的 StepContext，模型、审批人等设置可以在 step 之间变化。", why: "SQ/EQ 模型让 TUI、IDE、子 Agent、审批回复走同一个入口，天然可序列化、可回放。turn_context.rs 注释：turn 级设置冻结，step 级设置从 StepContext 读，所以 turn 中途改设置不会破坏已开始的 step。", src: "session/submission.rs · session/turn_context.rs 注释" },
     pa: { s: "薄循环 + 回合边界策略", how: "pa-agent 是零依赖、与 provider 无关的循环，工具通过 ToolDispatcher 注入。worker 在每个回合边界决定是否续写（goal、autonomous）、压缩、refine。模型用 rlm.end_turn() 显式交还回合，后台任务继续跑。", why: "循环与工具、provider、持久化解耦，print、daemon、ACP 几种模式都能复用。“显式结束回合 + 后台继续”适合长任务：回合结束不等于工作结束。", src: "crates/pa-agent/README.md · core.md" },
-    py: { s: "40 步上限，调用必配对", how: "agent/loop.zig：每个 turn 最多 40 步。先把本步所有 function_call 写进 history，再逐个执行；中断时给剩下的调用补上“未执行”的输出。", why: "保证每个 call 都有配对的 output，history 在任何中断点都是合法的 Responses 输入，可以直接续跑或压缩。", src: "docs/DESIGN.md §4" },
+    py: { s: "工具调用与输出配对", how: "agent/loop.zig：先把本步所有 function_call 写进 history，再逐个执行；中断时给剩下的调用补上“未执行”的输出。", why: "保证每个 call 都有配对的 output，history 在任何中断点都是合法的 Responses 输入，可以直接续跑或压缩。", src: "docs/DESIGN.md §4" },
     hint: "Codex 的 step 级上下文和 Prime 的回合边界钩子，都是 pylon 目前没有的扩展点。" },
 
   { id: "session", name: "会话与持久化", q: "会话状态存在哪里，怎么恢复。",

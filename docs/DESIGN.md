@@ -69,7 +69,7 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 ## 4. Agent Loop（`agent/loop.zig`）
 
 1. 写入 `user.message` 事件，把 user item 追加到 history。
-2. 循环（最多 `MAX_STEPS=40` 步）：
+2. 每轮模型调用按以下顺序执行，直到模型结束工具调用、用户中断或请求失败。
    * history 超过 `AUTO_COMPACT_BYTES`（400KB）时先自动 compact；
    * 用 AGENTS.md + Memory + Skills 索引构建 instructions，发起流式请求（`store:false`，`parallel_tool_calls:true`）；
    * 文本 / 推理增量实时推送；最终文本写入 history 并发出 `llm.text_done`，同时发出 `llm.usage`；

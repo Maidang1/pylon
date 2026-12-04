@@ -463,7 +463,6 @@ footer { color: var(--muted); font-size: 13px; }
   <div class="tbl-wrap"><table>
     <thead><tr><th>常量</th><th>值</th><th>位置</th><th>含义</th></tr></thead>
     <tbody>
-      <tr><td><code>MAX_STEPS</code></td><td class="num">40</td><td class="mono">agent/loop.zig:12</td><td>一个 turn 内模型最多调用多少步</td></tr>
       <tr><td><code>AUTO_COMPACT_BYTES</code></td><td class="num">400 KB</td><td class="mono">agent/loop.zig:14</td><td>history 超过时先自动压缩</td></tr>
       <tr><td><code>MAX_HOST_CALLS</code></td><td class="num">16</td><td class="mono">ptc/bridge.zig:9</td><td>每个内核并发 host call 上限</td></tr>
       <tr><td><code>MAX_RLM_DEPTH</code></td><td class="num">2</td><td class="mono">ptc/tools.zig:11</td><td>子 Agent 深度上限</td></tr>
@@ -547,7 +546,7 @@ const NODES = [
     api: ["BASE_INSTRUCTIONS · harness.zig:54", "buildInstructions(allow_rlm) · :189", "discoverSkills · :111", "makeProposal / applyProposal · :221 / :246"],
     ext: "每个新 SDK 函数都要在 BASE_INSTRUCTIONS 写一行，模型才知道它存在。" },
   { id: "loop", layer: "zig", x: C2, y: RC, w: W, title: "agent/loop.zig", sub: "主循环 · 压缩 · refine", file: "zig/agent/loop.zig", lines: 644,
-    desc: "turn 主循环：写 history → 调 LLM → 记录所有 function_call → 逐个在内核执行 → 写回 output，直到模型不再调用工具或达到 40 步。也负责自动 / 手动 compact、/refine、用户 shell。",
+    desc: "turn 主循环：写 history → 调 LLM → 记录所有 function_call → 逐个在内核执行 → 写回 output，直到模型结束工具调用、用户中断或请求失败。也负责自动 / 手动 compact、/refine、用户 shell。",
     api: ["runTurnBody · loop.zig:232", "modelStep · :281", "executeCall（只认 python_repl）· :368", "compactHistory · :482", "refineThread · :529"],
     ext: "改变循环策略（步数、压缩阈值、多工具）才需要动这里。" },
   { id: "llm", layer: "zig", x: C3, y: RC, w: W, title: "llm/responses.zig", sub: "流式客户端 + sse.zig", file: "zig/llm/responses.zig · sse.zig", lines: 550,
