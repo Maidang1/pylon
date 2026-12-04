@@ -1,0 +1,544 @@
+const std = @import("std");
+const frames = @import("../protocol/frames.zig");
+const shell = @import("../ptc/shell.zig");
+const TaskGroup = @import("../util/tasks.zig").TaskGroup;
+const jsonrpc = @import("jsonrpc.zig");
+const stdio_mod = @import("stdio.zig");
+const http_mod = @import("http.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const MAX_RESULT_BYTES = 8 * 1024 * 1024;
+pub const HANDSHAKE_TIMEOUT_MS = 30_000;
+pub const CANCEL_NOTIFY_TIMEOUT_MS = 2_000;
+
+pub const ToolInfo = struct {
+    name: []u8,
+    description: []u8,
+    input_schema_json: []u8,
+    output_schema_json: ?[]u8 = null,
+    read_only: bool = false,
+
+    pub fn deinit(self: *ToolInfo, a: Allocator) void {
+        a.free(self.name);
+        a.free(self.description);
+        a.free(self.input_schema_json);
+        if (self.output_schema_json) |o| a.free(o);
+        self.* = undefined;
+    }
+
+    pub fn dupe(self: *const ToolInfo, a: Allocator) !ToolInfo {
+        const name = try a.dupe(u8, self.name);
+        errdefer a.free(name);
+        const desc = try a.dupe(u8, self.description);
+        errdefer a.free(desc);
+        const in_schema = try a.dupe(u8, self.input_schema_json);
+        errdefer a.free(in_schema);
+        const out_schema = if (self.output_schema_json) |o| try a.dupe(u8, o) else null;
+        return .{
+            .name = name,
+            .description = desc,
+            .input_schema_json = in_schema,
+            .output_schema_json = out_schema,
+            .read_only = self.read_only,
+        };
+    }
+};
+
+pub const TransportConfig = union(enum) {
+    stdio: struct {
+        argv: []const []const u8,
+        cwd: []const u8,
+        base_env: ?*const std.process.Environ.Map = null,
+        env: []const stdio_mod.EnvPair = &.{},
+    },
+    http: struct {
+        url: []const u8,
+        headers: []const http_mod.Header = &.{},
+    },
+};
+
+pub const Callbacks = struct {
+    ctx: ?*anyopaque = null,
+    on_tools_changed: *const fn (ctx: ?*anyopaque) void,
+    on_log: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+    on_transport_exit: *const fn (ctx: ?*anyopaque, exit_code: i64, stderr_tail: []const u8) void,
+};
+
+pub const ConnectResult = union(enum) {
+    ok: struct {
+        client: *McpClient,
+        tools: std.ArrayList(ToolInfo),
+    },
+    err: []u8,
+
+    pub fn deinit(self: *ConnectResult, a: Allocator) void {
+        switch (self.*) {
+            .ok => |*o| {
+                for (o.tools.items) |*t| t.deinit(a);
+                o.tools.deinit(a);
+            },
+            .err => |m| a.free(m),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const CallOutcome = union(enum) {
+    ok: []u8,
+    err: []u8,
+
+    pub fn deinit(self: *CallOutcome, a: Allocator) void {
+        switch (self.*) {
+            .ok, .err => |m| a.free(m),
+        }
+        self.* = undefined;
+    }
+};
+
+pub const McpClient = struct {
+    allocator: Allocator,
+    io: std.Io,
+    tasks: *TaskGroup,
+    workspace_uri: []u8,
+    callbacks: Callbacks,
+
+    next_id: std.atomic.Value(u64) = .init(1),
+    pending: jsonrpc.PendingTable,
+    stdio: ?*stdio_mod.StdioTransport = null,
+    http: ?*http_mod.HttpTransport = null,
+    closed: std.atomic.Value(bool) = .init(false),
+
+    pub fn connect(
+        allocator: Allocator,
+        io: std.Io,
+        tasks: *TaskGroup,
+        workspace_path: []const u8,
+        cfg: TransportConfig,
+        callbacks: Callbacks,
+    ) !ConnectResult {
+        const self = try allocator.create(McpClient);
+        var transferred = false;
+        defer if (!transferred) allocator.destroy(self);
+
+        const ws_uri = try std.fmt.allocPrint(allocator, "file://{s}", .{workspace_path});
+        defer if (!transferred) allocator.free(ws_uri);
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .tasks = tasks,
+            .workspace_uri = ws_uri,
+            .callbacks = callbacks,
+            .pending = jsonrpc.PendingTable.init(allocator, io),
+        };
+        defer if (!transferred) self.pending.deinit();
+
+        switch (cfg) {
+            .stdio => |s| {
+                self.stdio = stdio_mod.StdioTransport.spawn(
+                    allocator,
+                    io,
+                    tasks,
+                    s.argv,
+                    s.cwd,
+                    s.base_env,
+                    s.env,
+                    .{
+                        .ctx = self,
+                        .on_line = onStdioLine,
+                        .on_exit = onStdioExit,
+                    },
+                ) catch |err| {
+                    const msg = if (err == error.FileNotFound)
+                        try std.fmt.allocPrint(allocator, "command `{s}` not found", .{s.argv[0]})
+                    else
+                        try std.fmt.allocPrint(allocator, "failed to spawn `{s}`: {s}", .{ s.argv[0], @errorName(err) });
+                    return .{ .err = msg };
+                };
+            },
+            .http => |h| {
+                self.http = http_mod.HttpTransport.init(allocator, io, tasks, h.url, h.headers) catch |err| {
+                    return .{ .err = try std.fmt.allocPrint(allocator, "HTTP init failed: {s}", .{@errorName(err)}) };
+                };
+            },
+        }
+        errdefer self.destroyTransport();
+
+        // Handshake: initialize -> notifications/initialized -> tools/list
+        const init_params =
+            \\{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"pylon","version":"0.1.0"}}
+        ;
+        var init_res = self.sendRpc("initialize", init_params, HANDSHAKE_TIMEOUT_MS, null) catch |err| {
+            const msg = self.formatTransportError("initialize", err) catch try allocator.dupe(u8, @errorName(err));
+            self.destroyTransport();
+            return .{ .err = msg };
+        };
+        defer init_res.deinit(allocator);
+        switch (init_res) {
+            .result => |res_json| {
+                if (self.http) |http| {
+                    if (std.json.parseFromSlice(std.json.Value, allocator, res_json, .{})) |parsed| {
+                        defer parsed.deinit();
+                        if (parsed.value == .object) {
+                            if (frames.getStringField(parsed.value.object, "protocolVersion")) |ver| {
+                                http.setProtocolVersion(ver);
+                            }
+                        }
+                    } else |_| {}
+                }
+            },
+            .rpc_err => |e| {
+                const msg = try std.fmt.allocPrint(allocator, "initialize failed ({d}): {s}", .{ e.code, e.message });
+                self.destroyTransport();
+                return .{ .err = msg };
+            },
+            .transport_err => |m| {
+                const msg = try allocator.dupe(u8, m);
+                self.destroyTransport();
+                return .{ .err = msg };
+            },
+        }
+
+        self.sendNotification("notifications/initialized", "{}") catch |err| {
+            const msg = self.formatTransportError("notifications/initialized", err) catch try allocator.dupe(u8, @errorName(err));
+            self.destroyTransport();
+            return .{ .err = msg };
+        };
+
+        var tools_list = self.listTools() catch |err| {
+            const msg = self.formatTransportError("tools/list", err) catch try allocator.dupe(u8, @errorName(err));
+            self.destroyTransport();
+            return .{ .err = msg };
+        };
+        errdefer {
+            for (tools_list.items) |*t| t.deinit(allocator);
+            tools_list.deinit(allocator);
+        }
+
+        transferred = true;
+        return .{ .ok = .{ .client = self, .tools = tools_list } };
+    }
+
+    fn formatTransportError(self: *McpClient, stage: []const u8, err: anyerror) ![]u8 {
+        if (self.stdio) |st| {
+            const tail = st.stderrTailDup() catch try self.allocator.dupe(u8, "");
+            defer self.allocator.free(tail);
+            const tr = std.mem.trim(u8, tail, " \r\n\t");
+            if (tr.len > 0) {
+                return std.fmt.allocPrint(self.allocator, "{s} failed ({s}): {s}", .{ stage, @errorName(err), tr });
+            }
+        }
+        return std.fmt.allocPrint(self.allocator, "{s} failed: {s}", .{ stage, @errorName(err) });
+    }
+
+    fn destroyTransport(self: *McpClient) void {
+        self.pending.failAll("MCP client closed");
+        if (self.stdio) |st| {
+            self.stdio = null;
+            st.closeAndDestroy();
+        }
+        if (self.http) |h| {
+            self.http = null;
+            h.closeSession();
+            h.deinit();
+        }
+    }
+
+    pub fn closeAndDestroy(self: *McpClient) void {
+        self.closed.store(true, .release);
+        self.destroyTransport();
+        self.pending.deinit();
+        self.allocator.free(self.workspace_uri);
+        self.allocator.destroy(self);
+    }
+
+    pub fn stderrTailDup(self: *McpClient) ![]u8 {
+        if (self.stdio) |st| return st.stderrTailDup();
+        return self.allocator.dupe(u8, "");
+    }
+
+    pub fn listTools(self: *McpClient) !std.ArrayList(ToolInfo) {
+        const a = self.allocator;
+        var out: std.ArrayList(ToolInfo) = .empty;
+        errdefer {
+            for (out.items) |*t| t.deinit(a);
+            out.deinit(a);
+        }
+        var cursor: ?[]u8 = null;
+        defer if (cursor) |c| a.free(c);
+
+        var page_guard: usize = 0;
+        while (page_guard < 128) : (page_guard += 1) {
+            const params = if (cursor) |c| blk: {
+                var o = try frames.JsonObject.init(a);
+                defer o.deinit();
+                try o.str("cursor", c);
+                break :blk try o.finish();
+            } else try a.dupe(u8, "{}");
+            defer a.free(params);
+
+            var res = try self.sendRpc("tools/list", params, HANDSHAKE_TIMEOUT_MS, null);
+            defer res.deinit(a);
+            const res_json = switch (res) {
+                .result => |s| s,
+                .rpc_err => |e| {
+                    std.log.warn("MCP tools/list RPC error {d}: {s}", .{ e.code, e.message });
+                    return error.RpcError;
+                },
+                .transport_err => return error.TransportFailed,
+            };
+
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, res_json, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidToolsResponse;
+            const obj = parsed.value.object;
+            if (obj.get("tools")) |tv| {
+                if (tv == .array) {
+                    for (tv.array.items) |item| {
+                        if (item != .object) continue;
+                        const to = item.object;
+                        const name = frames.getStringField(to, "name") orelse continue;
+                        const desc = frames.getStringField(to, "description") orelse "";
+                        const in_schema = if (to.get("inputSchema")) |sv|
+                            try frames.stringifyValue(a, sv)
+                        else
+                            try a.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
+                        errdefer a.free(in_schema);
+
+                        const out_schema: ?[]u8 = if (to.get("outputSchema")) |ov|
+                            try frames.stringifyValue(a, ov)
+                        else
+                            null;
+                        errdefer if (out_schema) |os| a.free(os);
+
+                        var read_only = false;
+                        if (frames.getObjectField(to, "annotations")) |ann| {
+                            read_only = frames.getBoolField(ann, "readOnlyHint") orelse false;
+                        }
+
+                        const name_dup = try a.dupe(u8, name);
+                        errdefer a.free(name_dup);
+                        const desc_dup = try a.dupe(u8, desc);
+                        try out.append(a, .{
+                            .name = name_dup,
+                            .description = desc_dup,
+                            .input_schema_json = in_schema,
+                            .output_schema_json = out_schema,
+                            .read_only = read_only,
+                        });
+                    }
+                }
+            }
+
+            if (cursor) |c| {
+                a.free(c);
+                cursor = null;
+            }
+            if (frames.getStringField(obj, "nextCursor")) |next_c| {
+                if (next_c.len == 0) break;
+                cursor = try a.dupe(u8, next_c);
+            } else break;
+        }
+        return out;
+    }
+
+    pub fn callTool(
+        self: *McpClient,
+        tool_name: []const u8,
+        args_json: []const u8,
+        timeout_ms: u64,
+        cancel_token: ?*shell.CancelToken,
+    ) !CallOutcome {
+        const a = self.allocator;
+        var o = try frames.JsonObject.init(a);
+        defer o.deinit();
+        try o.str("name", tool_name);
+        try o.raw("arguments", if (args_json.len > 0) args_json else "{}");
+        const params = try o.finish();
+        defer a.free(params);
+
+        var res = self.sendRpc("tools/call", params, timeout_ms, cancel_token) catch |err| switch (err) {
+            error.Cancelled => return .{ .err = try a.dupe(u8, "Interrupted by user") },
+            error.TimedOut => {
+                const secs = @max(timeout_ms / 1000, 1);
+                return .{ .err = try std.fmt.allocPrint(a, "timed out after {d}s", .{secs}) };
+            },
+            error.InvalidSession => return error.InvalidSession,
+            else => return .{ .err = try std.fmt.allocPrint(a, "MCP call failed: {s}", .{@errorName(err)}) },
+        };
+        defer res.deinit(a);
+
+        switch (res) {
+            .result => |raw| {
+                if (raw.len > MAX_RESULT_BYTES) {
+                    return .{ .err = try std.fmt.allocPrint(a, "MCP tool result exceeds 8MB limit ({d} bytes)", .{raw.len}) };
+                }
+                return .{ .ok = try a.dupe(u8, raw) };
+            },
+            .rpc_err => |e| return .{ .err = try std.fmt.allocPrint(a, "MCP error ({d}): {s}", .{ e.code, e.message }) },
+            .transport_err => |m| return .{ .err = try a.dupe(u8, m) },
+        }
+    }
+
+    fn sendRpc(
+        self: *McpClient,
+        method: []const u8,
+        params_json: ?[]const u8,
+        timeout_ms: u64,
+        cancel_token: ?*shell.CancelToken,
+    ) !jsonrpc.Outcome {
+        const a = self.allocator;
+        const id = self.next_id.fetchAdd(1, .monotonic);
+        const req = try jsonrpc.buildRequest(a, id, method, params_json);
+        defer a.free(req);
+
+        try self.pending.register(id);
+        errdefer self.pending.remove(id);
+
+        if (self.stdio) |st| {
+            st.sendLine(req) catch |err| {
+                self.pending.remove(id);
+                return err;
+            };
+            return self.pending.wait(id, timeout_ms, cancel_token) catch |err| {
+                if (err == error.Cancelled or err == error.TimedOut) {
+                    self.sendCancelledNotification(id, if (err == error.Cancelled) "user interrupted" else "timed out");
+                }
+                return err;
+            };
+        }
+
+        if (self.http) |http| {
+            http.post(req, timeout_ms, cancel_token, .{ .ctx = self, .on_message = onHttpMessage }) catch |err| {
+                if (err == error.Cancelled or err == error.TimedOut) {
+                    self.sendCancelledNotification(id, if (err == error.Cancelled) "user interrupted" else "timed out");
+                }
+                return err;
+            };
+            return self.pending.wait(id, 50, cancel_token);
+        }
+
+        return error.NotConnected;
+    }
+
+    fn sendNotification(self: *McpClient, method: []const u8, params_json: ?[]const u8) !void {
+        const msg = try jsonrpc.buildNotification(self.allocator, method, params_json);
+        defer self.allocator.free(msg);
+        if (self.stdio) |st| return st.sendLine(msg);
+        if (self.http) |http| return http.post(msg, HANDSHAKE_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage });
+    }
+
+    fn sendCancelledNotification(self: *McpClient, id: u64, reason: []const u8) void {
+        var o = frames.JsonObject.init(self.allocator) catch return;
+        defer o.deinit();
+        o.int("requestId", @intCast(id)) catch return;
+        o.str("reason", reason) catch return;
+        const params = o.finish() catch return;
+        defer self.allocator.free(params);
+        const msg = jsonrpc.buildNotification(self.allocator, "notifications/cancelled", params) catch return;
+        defer self.allocator.free(msg);
+        if (self.stdio) |st| {
+            st.sendLine(msg) catch {};
+        } else if (self.http) |http| {
+            http.post(msg, CANCEL_NOTIFY_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }) catch {};
+        }
+    }
+
+    fn onStdioLine(ctx: ?*anyopaque, line: []const u8) void {
+        const self: *McpClient = @ptrCast(@alignCast(ctx.?));
+        self.handleMessage(line);
+    }
+
+    fn onHttpMessage(ctx: ?*anyopaque, line: []const u8) void {
+        const self: *McpClient = @ptrCast(@alignCast(ctx.?));
+        self.handleMessage(line);
+    }
+
+    fn onStdioExit(ctx: ?*anyopaque, exit_code: i64, stderr_tail: []const u8) void {
+        const self: *McpClient = @ptrCast(@alignCast(ctx.?));
+        const tr = std.mem.trim(u8, stderr_tail, " \r\n\t");
+        const reason = if (tr.len > 0)
+            std.fmt.allocPrint(self.allocator, "server exited (code {d}): {s}", .{ exit_code, tr }) catch null
+        else
+            std.fmt.allocPrint(self.allocator, "server exited (code {d})", .{exit_code}) catch null;
+        defer if (reason) |r| self.allocator.free(r);
+        self.pending.failAll(reason orelse "server exited");
+        if (!self.closed.load(.acquire)) {
+            self.callbacks.on_transport_exit(self.callbacks.ctx, exit_code, stderr_tail);
+        }
+    }
+
+    fn handleMessage(self: *McpClient, line: []const u8) void {
+        const a = self.allocator;
+        var inc = (jsonrpc.parseMessage(a, line) catch return) orelse return;
+        switch (inc) {
+            .response => |*r| {
+                const id = r.id;
+                const outcome = r.outcome;
+                // Transfer ownership of outcome to pending table.
+                r.outcome = .{ .result = &.{} };
+                self.pending.resolve(id, outcome);
+            },
+            .notification => |*n| {
+                defer inc.deinit(a);
+                if (std.mem.eql(u8, n.method, "notifications/tools/list_changed")) {
+                    if (!self.closed.load(.acquire)) {
+                        self.callbacks.on_tools_changed(self.callbacks.ctx);
+                    }
+                } else if (std.mem.eql(u8, n.method, "notifications/message")) {
+                    const log_line = formatLogNotification(a, n.params_json) catch return;
+                    defer a.free(log_line);
+                    self.callbacks.on_log(self.callbacks.ctx, log_line);
+                }
+            },
+            .request => |*q| {
+                defer inc.deinit(a);
+                self.handleServerRequest(q.raw_id_json, q.method);
+            },
+        }
+    }
+
+    fn handleServerRequest(self: *McpClient, raw_id_json: []const u8, method: []const u8) void {
+        const a = self.allocator;
+        const reply = if (std.mem.eql(u8, method, "ping"))
+            jsonrpc.buildResponse(a, raw_id_json, "{}")
+        else if (std.mem.eql(u8, method, "roots/list")) blk: {
+            var root_o = frames.JsonObject.init(a) catch return;
+            defer root_o.deinit();
+            root_o.str("uri", self.workspace_uri) catch return;
+            root_o.str("name", "workspace") catch return;
+            const root_json = root_o.finish() catch return;
+            defer a.free(root_json);
+            const params = std.fmt.allocPrint(a, "{{\"roots\":[{s}]}}", .{root_json}) catch return;
+            defer a.free(params);
+            break :blk jsonrpc.buildResponse(a, raw_id_json, params);
+        } else jsonrpc.buildErrorResponse(a, raw_id_json, -32601, "Method not supported by client");
+
+        const line = reply catch return;
+        defer a.free(line);
+        if (self.stdio) |st| {
+            st.sendLine(line) catch {};
+        } else if (self.http) |http| {
+            http.post(line, CANCEL_NOTIFY_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }) catch {};
+        }
+    }
+};
+
+fn formatLogNotification(a: Allocator, params_json: []const u8) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, a, params_json, .{}) catch return a.dupe(u8, params_json);
+    defer parsed.deinit();
+    if (parsed.value != .object) return a.dupe(u8, params_json);
+    const obj = parsed.value.object;
+    const level = frames.getStringField(obj, "level") orelse "info";
+    const logger = frames.getStringField(obj, "logger") orelse "";
+    const data_str = if (obj.get("data")) |dv| switch (dv) {
+        .string => |s| try a.dupe(u8, s),
+        else => try frames.stringifyValue(a, dv),
+    } else try a.dupe(u8, "");
+    defer a.free(data_str);
+    if (logger.len > 0) {
+        return std.fmt.allocPrint(a, "[{s}] {s}: {s}\n", .{ level, logger, data_str });
+    }
+    return std.fmt.allocPrint(a, "[{s}] {s}\n", .{ level, data_str });
+}

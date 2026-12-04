@@ -3,8 +3,11 @@ const frames = @import("../protocol/frames.zig");
 const policy = @import("../policy/policy.zig");
 const diff = @import("diff.zig");
 const shell = @import("shell.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const atomicCreateFile = @import("../session/store.zig").atomicCreateFile;
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const Session = @import("../session/session.zig").Session;
+const skills_mod = @import("../harness/skills.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -18,10 +21,12 @@ pub const Outcome = union(enum) {
     ok: []u8,
     /// Owned error message (raised as HostCallError in Python).
     err: []u8,
+    /// Owned MCP tool error message (raised as McpToolError in Python).
+    mcp_err: []u8,
 
     pub fn deinit(self: *Outcome, allocator: Allocator) void {
         switch (self.*) {
-            .ok, .err => |s| allocator.free(s),
+            .ok, .err, .mcp_err => |s| allocator.free(s),
         }
     }
 };
@@ -50,7 +55,7 @@ const Ctx = struct {
     }
 
     fn workspace(c: Ctx) []const u8 {
-        return c.s.rt.paths.workspace;
+        return c.s.workspace.path;
     }
 
     fn resolve(c: Ctx, rel: []const u8) !policy.ResolvedPath {
@@ -63,12 +68,35 @@ const Ctx = struct {
         return full;
     }
 
-    /// Returns an owned rejection message, or null when allowed.
+    /// A host write outside the workspace or into `.git` does what the sandboxed kernel cannot.
+    fn escapesSandbox(c: Ctx, rp: *const policy.ResolvedPath) bool {
+        return (!rp.inside or rp.protected_git) and c.s.rt.sandboxProfile(c.s.policy().getMode()) != .none;
+    }
+
+    /// Shows workspace-relative paths inside the workspace, and the resolved
+    /// real target path when escaping outside or entering `.git` via symlink.
+    fn approvalPath(c: Ctx, rp: *const policy.ResolvedPath) []const u8 {
+        if (!rp.inside) return rp.real;
+        const shown = c.displayPath(rp.full);
+        if (rp.protected_git and !std.mem.eql(u8, shown, ".git") and !std.mem.startsWith(u8, shown, ".git/")) {
+            return rp.real;
+        }
+        return shown;
+    }
+
+    /// Returns an owned rejection message, or null when allowed. Fails with
+    /// error.Interrupted when this call was cancelled while waiting, so an
+    /// approval granted after the caller gave up never takes effect.
     fn gate(c: Ctx, req: @import("../session/session.zig").ApprovalRequest) !?[]u8 {
-        return switch (try c.s.requestApproval(req)) {
-            .allowed => null,
-            .rejected => |msg| msg,
-        };
+        var r = req;
+        r.token = c.token;
+        switch (try c.s.requestApproval(r)) {
+            .allowed => {
+                if (c.token.isCancelled()) return error.Interrupted;
+                return null;
+            },
+            .rejected => |msg| return msg,
+        }
     }
 
     fn jsonString(c: Ctx, s: []const u8) ![]u8 {
@@ -109,14 +137,15 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "rlm.gather")) return rlmGather(c);
     if (eql(u8, tool, "rlm.spawn")) return rlmSpawn(c);
     if (eql(u8, tool, "rlm.wait")) return .{ .ok = try c.s.rt.scheduler.wait(c.s, try c.need("id")) };
-    if (eql(u8, tool, "harness.list_skills")) return harnessListSkills(c);
-    if (eql(u8, tool, "harness.load_skill")) {
-        const body = c.s.rt.harness.loadSkill(try c.need("name")) catch |err| return fail(c, "load_skill: {s}", .{@errorName(err)});
-        defer c.a.free(body);
-        return .{ .ok = try c.jsonString(body) };
-    }
+    if (eql(u8, tool, "skills.list")) return skillsList(c);
+    if (eql(u8, tool, "skills.invoke")) return skillsInvoke(c);
+    if (eql(u8, tool, "mcp.servers")) return .{ .ok = try c.s.workspace.mcp.serversJson(c.a) };
+    if (eql(u8, tool, "mcp.tools")) return mcpTools(c);
+    if (eql(u8, tool, "mcp.describe")) return mcpDescribe(c);
+    if (eql(u8, tool, "mcp.search")) return .{ .ok = try c.s.workspace.mcp.searchJson(c.a, c.str("query") orelse "") };
+    if (eql(u8, tool, "mcp.call")) return mcpCall(c);
     if (eql(u8, tool, "harness.read_memory")) {
-        const mem = try c.s.rt.harness.readMemory();
+        const mem = try c.s.workspace.harness.readMemory();
         defer c.a.free(mem);
         return .{ .ok = try c.jsonString(mem) };
     }
@@ -126,7 +155,9 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
 // ------------------------------------------------------------------- fs
 
 fn gateRead(c: Ctx, kind: []const u8, rp: *const policy.ResolvedPath) !?Outcome {
-    if (try c.gate(.{ .effect = .read, .inside = rp.inside, .kind = kind, .path = rp.full })) |msg| return .{ .err = msg };
+    const sandboxed = c.s.rt.sandboxProfile(c.s.policy().getMode()) != .none;
+    const skill_root = if (!rp.inside) c.s.workspace.harness.isInsideSkillDir(rp.real) else false;
+    if (try c.gate(.{ .effect = .read, .inside = rp.inside, .skill_root = skill_root, .kind = kind, .path = c.approvalPath(rp), .sandboxed = sandboxed })) |msg| return .{ .err = msg };
     return null;
 }
 
@@ -134,35 +165,46 @@ fn fsRead(c: Ctx) !Outcome {
     var rp = try c.resolve(try c.need("path"));
     defer rp.deinit(c.a);
     if (try gateRead(c, "fs.read", &rp)) |o| return o;
+    const start = c.int("start_line");
+    const end = c.int("end_line");
+    if (start != null or end != null) {
+        const first = @max(start orelse 1, 1);
+        const last = end orelse std.math.maxInt(i64);
+        var file = try std.Io.Dir.cwd().openFile(c.io, rp.full, .{});
+        defer file.close(c.io);
+        var buf: [16 * 1024]u8 = undefined;
+        var reader = file.reader(c.io, &buf);
+        var line: i64 = 1;
+        while (line < first) : (line += 1) {
+            _ = reader.interface.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => return .{ .ok = try c.jsonString("") },
+                else => return err,
+            };
+        }
+        var out: std.Io.Writer.Allocating = .init(c.a);
+        defer out.deinit();
+        while (line <= last) {
+            const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            const newline = std.mem.indexOfScalar(u8, chunk, '\n');
+            const count = if (newline) |at| at + 1 else chunk.len;
+            if (count > MAX_READ_BYTES - out.written().len)
+                return fail(c, "Selected lines exceed {d} bytes; read fewer lines", .{MAX_READ_BYTES});
+            try out.writer.writeAll(chunk[0..count]);
+            reader.interface.toss(count);
+            if (newline != null) line += 1;
+        }
+        return .{ .ok = try c.jsonString(out.written()) };
+    }
     const content = std.Io.Dir.cwd().readFileAlloc(c.io, rp.full, c.a, .limited(MAX_READ_BYTES)) catch |err| switch (err) {
         error.StreamTooLong => return fail(c, "{s} is larger than {d} bytes; read a line range or use sh.run", .{ c.displayPath(rp.full), MAX_READ_BYTES }),
         else => return fail(c, "fs.read {s}: {s}", .{ c.displayPath(rp.full), @errorName(err) }),
     };
     defer c.a.free(content);
 
-    const start = c.int("start_line");
-    const end = c.int("end_line");
-    if (start == null and end == null) return .{ .ok = try c.jsonString(content) };
-    // 1-based, inclusive line range.
-    const first: usize = @intCast(@max(start orelse 1, 1));
-    const last: usize = if (end) |e| @intCast(@max(e, 0)) else std.math.maxInt(usize);
-    var line_no: usize = 1;
-    var begin: ?usize = null;
-    var stop: usize = content.len;
-    var i: usize = 0;
-    while (i <= content.len) : (i += 1) {
-        if (line_no == first and begin == null) begin = i;
-        if (i == content.len) break;
-        if (content[i] == '\n') {
-            if (line_no == last) {
-                stop = i + 1;
-                break;
-            }
-            line_no += 1;
-        }
-    }
-    const b = begin orelse content.len;
-    return .{ .ok = try c.jsonString(content[b..@max(b, stop)]) };
+    return .{ .ok = try c.jsonString(content) };
 }
 
 fn fsList(c: Ctx) !Outcome {
@@ -217,12 +259,28 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
     const current = try readExisting(c, rp.full);
     defer if (current) |cur| c.a.free(cur);
 
-    const d = try diff.unifiedDiff(c.a, c.displayPath(rp.full), current orelse "", content);
+    const create = std.mem.eql(u8, kind, "edit.create");
+    if (create and current != null) return fail(c, "{s} already exists; read it before editing", .{c.displayPath(rp.full)});
+    const shown = c.approvalPath(&rp);
+    const d = try diff.unifiedDiff(c.a, shown, current orelse "", content);
     defer c.a.free(d);
-    if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = kind, .path = c.displayPath(rp.full), .diff = d })) |msg| return .{ .err = msg };
+    if (try c.gate(.{
+        .effect = .write,
+        .inside = rp.inside,
+        .protected = rp.protected_git,
+        .kind = kind,
+        .path = shown,
+        .diff = d,
+        .escalate = c.escapesSandbox(&rp),
+    })) |msg| return .{ .err = msg };
     if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{c.displayPath(rp.full)});
 
-    try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
+    if (create) {
+        atomicCreateFile(c.a, c.io, rp.full, content, .default_file) catch |err| switch (err) {
+            error.PathAlreadyExists => return fail(c, "{s} already exists; read it before editing", .{c.displayPath(rp.full)}),
+            else => return err,
+        };
+    } else try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
     return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"bytes\":{d},\"created\":{s}}}", .{ content.len, if (current == null) "true" else "false" }) };
 }
 
@@ -258,9 +316,18 @@ fn editReplace(c: Ctx) !Outcome {
     };
     defer c.a.free(updated);
 
-    const d = try diff.unifiedDiff(c.a, display, current, updated);
+    const shown = c.approvalPath(&rp);
+    const d = try diff.unifiedDiff(c.a, shown, current, updated);
     defer c.a.free(d);
-    if (try c.gate(.{ .effect = .write, .inside = rp.inside, .kind = "edit.replace", .path = display, .diff = d })) |msg| return .{ .err = msg };
+    if (try c.gate(.{
+        .effect = .write,
+        .inside = rp.inside,
+        .protected = rp.protected_git,
+        .kind = "edit.replace",
+        .path = shown,
+        .diff = d,
+        .escalate = c.escapesSandbox(&rp),
+    })) |msg| return .{ .err = msg };
     if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{display});
 
     try atomicWriteFile(c.a, c.io, rp.full, updated, permissionsOf(c, rp.full));
@@ -270,7 +337,10 @@ fn editReplace(c: Ctx) !Outcome {
 // --------------------------------------------------------------- search
 
 fn searchGlob(c: Ctx) !Outcome {
-    const pattern = std.mem.trimStart(u8, c.str("pattern") orelse "*", "./");
+    // Strip leading "./" prefixes only; trimStart would also eat the dot of
+    // hidden paths such as ".github/**".
+    var pattern = c.str("pattern") orelse "*";
+    while (std.mem.startsWith(u8, pattern, "./")) pattern = pattern[2..];
     var root = try std.Io.Dir.cwd().openDir(c.io, c.workspace(), .{ .iterate = true });
     defer root.close(c.io);
     var walker = try root.walkSelectively(c.a);
@@ -377,16 +447,68 @@ fn resolveCwd(c: Ctx) !policy.ResolvedPath {
     return c.resolve(c.str("cwd") orelse ".");
 }
 
+/// A shell command after the policy gate: the argv to spawn (inside the
+/// sandbox unless escalated) and its resolved cwd.
+const ShellPlan = struct {
+    arena: std.heap.ArenaAllocator,
+    argv: []const []const u8,
+    cwd: policy.ResolvedPath,
+
+    fn deinit(self: *ShellPlan, a: Allocator) void {
+        self.cwd.deinit(a);
+        self.arena.deinit();
+    }
+};
+
+/// Gates `cmd` and builds its argv. In sandboxed modes commands run inside
+/// the kernel's sandbox without asking; `escalate=True` asks to run outside it.
+/// Returns an owned rejection message in `rejected`.
+fn planShell(c: Ctx, kind: []const u8, cmd: []const u8, rejected: *?[]u8) !?ShellPlan {
+    var cwd = try resolveCwd(c);
+    errdefer cwd.deinit(c.a);
+    const escalate = c.flag("escalate") orelse false;
+    const rt = c.s.rt;
+    // Read the mode once so the gate and the argv agree.
+    const mode_profile = rt.sandboxProfile(c.s.policy().getMode());
+    const profile = if (escalate) .none else mode_profile;
+    // The sandbox's writable root is the session workspace, never the
+    // model's cwd; a cwd outside it still asks and runs outside the sandbox.
+    const sandboxed = profile != .none and cwd.inside;
+    if (try c.gate(.{
+        .effect = .exec,
+        .inside = cwd.inside,
+        .kind = kind,
+        .path = c.approvalPath(&cwd),
+        .cwd = cwd.real,
+        .command = cmd,
+        .sandboxed = sandboxed,
+        .escalate = !sandboxed and mode_profile != .none,
+        .justification = c.str("justification") orelse "",
+    })) |msg| {
+        cwd.deinit(c.a);
+        rejected.* = msg;
+        return null;
+    }
+    var arena: std.heap.ArenaAllocator = .init(c.a);
+    errdefer arena.deinit();
+    const inner: []const []const u8 = &.{ "/bin/sh", "-c", cmd };
+    const argv = if (sandboxed)
+        try sandbox.wrap(arena.allocator(), c.io, rt.sandbox, .{ .profile = profile, .workspace = c.workspace() }, inner)
+    else
+        try arena.allocator().dupe([]const u8, inner);
+    return .{ .arena = arena, .argv = argv, .cwd = cwd };
+}
+
 fn shRun(c: Ctx) !Outcome {
     const cmd = try c.need("cmd");
-    var cwd = try resolveCwd(c);
-    defer cwd.deinit(c.a);
-    if (try c.gate(.{ .effect = .exec, .inside = cwd.inside, .kind = "sh.run", .path = c.displayPath(cwd.full), .command = cmd })) |msg| return .{ .err = msg };
+    var rejected: ?[]u8 = null;
+    var plan = (try planShell(c, "sh.run", cmd, &rejected)) orelse return .{ .err = rejected.? };
+    defer plan.deinit(c.a);
 
     const timeout_s: u64 = @intCast(std.math.clamp(c.int("timeout") orelse 120, 1, 1800));
     var res = try shell.run(c.a, c.io, .{
-        .argv = &.{ "/bin/sh", "-c", cmd },
-        .cwd = cwd.full,
+        .argv = plan.argv,
+        .cwd = plan.cwd.full,
         .timeout_ms = timeout_s * 1000,
         .token = c.token,
     });
@@ -405,10 +527,10 @@ fn shRun(c: Ctx) !Outcome {
 
 fn shBg(c: Ctx) !Outcome {
     const cmd = try c.need("cmd");
-    var cwd = try resolveCwd(c);
-    defer cwd.deinit(c.a);
-    if (try c.gate(.{ .effect = .exec, .inside = cwd.inside, .kind = "sh.bg", .path = c.displayPath(cwd.full), .command = cmd })) |msg| return .{ .err = msg };
-    return .{ .ok = try c.s.rt.scheduler.spawnShell(c.s, cmd, cwd.full, c.str("name")) };
+    var rejected: ?[]u8 = null;
+    var plan = (try planShell(c, "sh.bg", cmd, &rejected)) orelse return .{ .err = rejected.? };
+    defer plan.deinit(c.a);
+    return .{ .ok = try c.s.rt.scheduler.spawnShell(c.s, cmd, plan.argv, plan.cwd.full, c.str("name")) };
 }
 
 // ------------------------------------------------------------------ rlm
@@ -435,29 +557,228 @@ fn rlmSpawn(c: Ctx) !Outcome {
     return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, id) };
 }
 
-// -------------------------------------------------------------- harness
+// --------------------------------------------------------- skills & mcp
 
-fn harnessListSkills(c: Ctx) !Outcome {
-    var skills = try c.s.rt.harness.discoverSkills();
-    defer {
-        for (skills.items) |*sk| sk.deinit(c.a);
-        skills.deinit(c.a);
+fn freeRules(a: Allocator, rules: []skills_mod.VisibilityRule) void {
+    for (rules) |*r| {
+        var rr = r.*;
+        rr.deinit(a);
     }
+    a.free(rules);
+}
+
+fn skillsList(c: Ctx) !Outcome {
+    const rules = try c.s.copySkillVisibility(c.a);
+    defer freeRules(c.a, rules);
+    var disc = try c.s.workspace.harness.discoverSkills(rules);
+    defer disc.deinit(c.a);
+
     var aw: std.Io.Writer.Allocating = .init(c.a);
     errdefer aw.deinit();
     try aw.writer.writeByte('[');
-    for (skills.items, 0..) |sk, idx| {
-        if (idx > 0) try aw.writer.writeByte(',');
+    var first = true;
+    for (disc.skills.items) |sk| {
+        if (!sk.valid or sk.shadowed_by != null or !sk.visibility.modelVisible()) continue;
+        if (!first) try aw.writer.writeByte(',');
+        first = false;
         var o = try frames.JsonObject.init(c.a);
         defer o.deinit();
         try o.str("name", sk.name);
         try o.str("description", sk.description);
+        try o.str("source", sk.source.toString());
         const obj = try o.finish();
         defer c.a.free(obj);
         try aw.writer.writeAll(obj);
     }
     try aw.writer.writeByte(']');
     return .{ .ok = try aw.toOwnedSlice() };
+}
+
+fn skillsInvoke(c: Ctx) !Outcome {
+    const name = try c.need("name");
+    const raw_args = c.str("args") orelse "";
+
+    const rules = try c.s.copySkillVisibility(c.a);
+    defer freeRules(c.a, rules);
+    var disc = try c.s.workspace.harness.discoverSkills(rules);
+    defer disc.deinit(c.a);
+
+    const sk = disc.findActive(name) orelse return fail(c, "Skill '{s}' not found", .{name});
+    if (!sk.valid) {
+        return fail(c, "Skill '{s}' is invalid: {s}", .{ name, sk.error_msg orelse "parse error" });
+    }
+    if (!sk.visibility.modelVisible()) {
+        return fail(c, "Skill '{s}' is not available to the model (visibility: {s})", .{ name, sk.visibility.toString() });
+    }
+
+    const rendered = try skills_mod.renderBody(c.a, sk.body, raw_args, sk.dir, c.s.id);
+    defer c.a.free(rendered);
+
+    if (sk.context == .fork) {
+        if (c.s.depth >= MAX_RLM_DEPTH) {
+            return fail(c, "Cannot fork skill '{s}' at maximum subagent depth ({d}); execute it inline instead", .{ name, MAX_RLM_DEPTH });
+        }
+        const fork_json = c.s.rt.scheduler.spawnSkillFork(c.s, sk.name, sk.dir, rendered) catch |err| switch (err) {
+            error.Interrupted => return error.Interrupted,
+            else => return fail(c, "skills.invoke fork '{s}' failed: {s}", .{ name, @errorName(err) }),
+        };
+        return .{ .ok = fork_json };
+    }
+
+    if (c.s.hasLoadedSkill(sk.name, rendered)) {
+        var o = try frames.JsonObject.init(c.a);
+        defer o.deinit();
+        try o.str("name", sk.name);
+        try o.str("dir", sk.dir);
+        try o.boolean("injected", false);
+        try o.str("reason", "already loaded");
+        return .{ .ok = try o.finish() };
+    }
+
+    const wrapped = try std.fmt.allocPrint(c.a, "<skill name=\"{s}\" source=\"{s}\" dir=\"{s}\">\n{s}\n</skill>", .{
+        sk.name,
+        sk.source.toString(),
+        sk.dir,
+        rendered,
+    });
+    defer c.a.free(wrapped);
+    try c.s.queueSkillInjection(sk.name, sk.source.toString(), wrapped, rendered);
+
+    var o = try frames.JsonObject.init(c.a);
+    defer o.deinit();
+    try o.str("name", sk.name);
+    try o.str("dir", sk.dir);
+    try o.boolean("injected", true);
+    return .{ .ok = try o.finish() };
+}
+
+fn mcpTools(c: Ctx) !Outcome {
+    const server = try c.need("server");
+    const json = c.s.workspace.mcp.toolsJson(c.a, server) catch |err| switch (err) {
+        error.UnknownServer => return fail(c, "Unknown MCP server '{s}'", .{server}),
+        error.ServerNotReady => {
+            const err_s = try c.s.workspace.mcp.lastErrorDup(server);
+            defer c.a.free(err_s);
+            return fail(c, "MCP server '{s}' is not ready: {s}", .{ server, err_s });
+        },
+        else => return err,
+    };
+    return .{ .ok = json };
+}
+
+fn mcpDescribe(c: Ctx) !Outcome {
+    const server = try c.need("server");
+    const tool = try c.need("tool");
+    const json = c.s.workspace.mcp.describeJson(c.a, server, tool) catch |err| switch (err) {
+        error.UnknownServer => return fail(c, "Unknown MCP server '{s}'", .{server}),
+        error.ServerNotReady => {
+            const err_s = try c.s.workspace.mcp.lastErrorDup(server);
+            defer c.a.free(err_s);
+            return fail(c, "MCP server '{s}' is not ready: {s}", .{ server, err_s });
+        },
+        error.ToolDisabled => return fail(c, "MCP tool '{s}.{s}' is disabled", .{ server, tool }),
+        error.UnknownTool => return fail(c, "Unknown MCP tool '{s}.{s}'", .{ server, tool }),
+        else => return err,
+    };
+    return .{ .ok = json };
+}
+
+fn mcpCall(c: Ctx) !Outcome {
+    const server = try c.need("server");
+    const tool = try c.need("tool");
+
+    const args_val = c.args.get("arguments");
+    const min_args = if (args_val) |v| blk: {
+        if (v == .null) break :blk try c.a.dupe(u8, "{}");
+        break :blk try frames.stringifyValue(c.a, v);
+    } else try c.a.dupe(u8, "{}");
+    defer c.a.free(min_args);
+
+    const pretty_args = if (args_val) |v| blk: {
+        if (v == .null) break :blk try c.a.dupe(u8, "{}");
+        break :blk try std.json.Stringify.valueAlloc(c.a, v, .{ .whitespace = .indent_2 });
+    } else try c.a.dupe(u8, "{}");
+    defer c.a.free(pretty_args);
+
+    var meta = c.s.workspace.mcp.prepareCall(server, tool, c.token) catch |err| switch (err) {
+        error.Interrupted => return error.Interrupted,
+        error.UnknownServer => return fail(c, "Unknown MCP server '{s}'", .{server}),
+        error.ServerDisabled => return fail(c, "MCP server '{s}' is disabled", .{server}),
+        error.ServerUntrusted => return fail(c, "MCP server '{s}' is untrusted (awaiting user approval in /mcp)", .{server}),
+        error.ToolDisabled => return fail(c, "MCP tool '{s}.{s}' is disabled", .{ server, tool }),
+        error.UnknownTool => return fail(c, "Unknown MCP tool '{s}.{s}'", .{ server, tool }),
+        error.ServerFailed => {
+            const err_s = try c.s.workspace.mcp.lastErrorDup(server);
+            defer c.a.free(err_s);
+            return fail(c, "MCP server '{s}' failed: {s}", .{ server, err_s });
+        },
+        else => return err,
+    };
+    defer meta.deinit(c.a);
+
+    const display_cmd = try std.fmt.allocPrint(c.a, "{s}.{s}({s})", .{ meta.server, meta.tool, pretty_args });
+    defer c.a.free(display_cmd);
+
+    if (try c.gate(.{
+        .effect = .mcp,
+        .inside = true,
+        .read_only = meta.read_only,
+        .always_allowed = meta.always_allowed,
+        .mcp_server = meta.server,
+        .mcp_tool = meta.tool,
+        .mcp_description = meta.description,
+        .kind = "mcp.call",
+        .command = display_cmd,
+    })) |msg| return .{ .err = msg };
+
+    const call_id = try std.fmt.allocPrint(c.a, "mcp-{x}-{d}", .{ @as(u64, @intCast(@max(c.s.rt.nowMs(), 0))), c.s.takeShellExecId() });
+    defer c.a.free(call_id);
+    const args_summary = min_args[0..@min(min_args.len, 240)];
+
+    {
+        var o = try frames.JsonObject.init(c.a);
+        defer o.deinit();
+        try o.str("id", call_id);
+        try o.str("server", meta.server);
+        try o.str("tool", meta.tool);
+        try o.str("args_summary", args_summary);
+        try o.boolean("read_only", meta.read_only);
+        const json = try o.finish();
+        defer c.a.free(json);
+        c.s.emit("mcp.call_start", json, true);
+    }
+
+    const start = std.Io.Clock.awake.now(c.io);
+    var mapped = c.s.workspace.mcp.callTool(meta.server, meta.tool, min_args, c.s.root().artifact_dir, c.token) catch |err| blk: {
+        const msg = try std.fmt.allocPrint(c.a, "MCP call failed: {s}", .{@errorName(err)});
+        break :blk @import("../mcp/registry.zig").MappedResult{ .mcp_err = msg };
+    };
+    defer mapped.deinit(c.a);
+    const duration_ms: i64 = @max(start.durationTo(std.Io.Clock.awake.now(c.io)).toMilliseconds(), 0);
+
+    const is_ok = mapped == .ok;
+    const err_text = if (mapped == .mcp_err) mapped.mcp_err else "";
+    {
+        var o = try frames.JsonObject.init(c.a);
+        defer o.deinit();
+        try o.str("id", call_id);
+        try o.str("server", meta.server);
+        try o.str("tool", meta.tool);
+        try o.str("args_summary", args_summary);
+        try o.int("duration_ms", duration_ms);
+        try o.boolean("ok", is_ok);
+        try o.str("error", err_text);
+        try o.boolean("read_only", meta.read_only);
+        try o.int("ts_ms", c.s.rt.nowMs());
+        const json = try o.finish();
+        defer c.a.free(json);
+        c.s.emit("mcp.call_end", json, true);
+    }
+
+    return switch (mapped) {
+        .ok => |json| .{ .ok = try c.a.dupe(u8, json) },
+        .mcp_err => |msg| .{ .mcp_err = try c.a.dupe(u8, msg) },
+    };
 }
 
 fn jsonStringArray(a: Allocator, items: []const []const u8) ![]u8 {

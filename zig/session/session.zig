@@ -2,29 +2,65 @@ const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const llm = @import("../llm/responses.zig");
 const policy_mod = @import("../policy/policy.zig");
-const store_mod = @import("store.zig");
+const journal_mod = @import("journal.zig");
+const LastCommit = @import("shadow_git.zig").LastCommit;
 const Runtime = @import("../runtime.zig").Runtime;
 const PtcBridge = @import("../ptc/bridge.zig").PtcBridge;
 const shell = @import("../ptc/shell.zig");
 const RefineProposal = @import("../harness/harness.zig").RefineProposal;
+const skills_mod = @import("../harness/skills.zig");
+const reviewer = @import("../agent/reviewer.zig");
+
+pub const PendingSkill = struct {
+    name: []u8,
+    source: []u8,
+    content: []u8,
+    body: []u8,
+
+    pub fn deinit(self: *PendingSkill, a: Allocator) void {
+        a.free(self.name);
+        a.free(self.source);
+        a.free(self.content);
+        a.free(self.body);
+        self.* = undefined;
+    }
+};
 
 const Allocator = std.mem.Allocator;
 const Policy = policy_mod.Policy;
+const Journal = journal_mod.Journal;
+const Node = journal_mod.Node;
+
+/// Parent of a new entry: the current leaf, or an explicit entry (undo/redo).
+pub const ParentRef = union(enum) {
+    leaf,
+    at: ?u64,
+};
 
 pub const Approval = struct {
     id: []u8,
     origin: *Session,
     effect: policy_mod.Effect,
     inside: bool,
+    protected: bool = false,
+    cwd: []u8,
     command: []u8,
+    mcp_server: []u8,
+    mcp_tool: []u8,
     /// Payload of the `approval.request` frame, re-sent to clients that attach later.
     request_json: []u8,
+    /// Asked because the auto-mode reviewer gave no decision; the answer
+    /// counts toward the reviewer's block streak.
+    review_fallback: bool = false,
     decision: ?frames.ApprovalDecision = null,
     feedback: ?[]u8 = null,
 
     fn deinit(self: *Approval, allocator: Allocator) void {
         allocator.free(self.id);
+        allocator.free(self.cwd);
         allocator.free(self.command);
+        allocator.free(self.mcp_server);
+        allocator.free(self.mcp_tool);
         allocator.free(self.request_json);
         if (self.feedback) |f| allocator.free(f);
         self.* = undefined;
@@ -34,10 +70,31 @@ pub const Approval = struct {
 pub const ApprovalRequest = struct {
     effect: policy_mod.Effect,
     inside: bool,
+    skill_root: bool = false,
+    protected: bool = false,
     kind: []const u8,
     path: []const u8 = "",
     diff: []const u8 = "",
+    /// Canonical cwd for `.exec` `allowed_commands` matching.
+    cwd: []const u8 = "",
+    /// Shell command (`.exec`), Python code (`.cell`), or formatted MCP call (`.mcp`).
     command: []const u8 = "",
+    /// Runs inside the OS sandbox.
+    sandboxed: bool = false,
+    /// Reaches past the OS sandbox: a command the model asked to run outside
+    /// it, or a host write outside the workspace while the kernel is sandboxed.
+    escalate: bool = false,
+    /// The model's reason for an escalation, shown to the user and the reviewer.
+    justification: []const u8 = "",
+    /// MCP-specific fields.
+    read_only: bool = false,
+    always_allowed: bool = false,
+    mcp_server: []const u8 = "",
+    mcp_tool: []const u8 = "",
+    mcp_description: []const u8 = "",
+    /// The host call's own token: a per-call cancel (Python timeout or task
+    /// cancellation) withdraws the pending approval, not only a session interrupt.
+    token: ?*shell.CancelToken = null,
 };
 
 pub const Gate = union(enum) {
@@ -49,8 +106,13 @@ pub const Gate = union(enum) {
 /// One conversation: model history, Python kernel, permission state and the
 /// ordered event stream clients subscribe to. Subagents are child sessions
 /// that share their root's policy and approval queue.
+///
+/// Everything durable lives in one append-only session file (`journal`):
+/// UI events and model items are entries of the same tree, and the model
+/// history is rebuilt from the entries on the current path.
 pub const Session = struct {
     rt: *Runtime,
+    workspace: *@import("../runtime.zig").Workspace,
     allocator: Allocator,
     id: []u8,
     title: []u8,
@@ -64,10 +126,20 @@ pub const Session = struct {
     cancel: llm.Cancel,
     shell_cancel: shell.CancelToken = .{},
 
+    /// `session-artifacts/<id>`: kernel snapshots and pending.json.
+    artifact_dir: []u8,
+    /// Last shadow git commit written for this session (turn owner only).
+    git_last: LastCommit = .{},
+    /// Set by a root turn only when it executes Python or a shell.
+    executed_code: bool = false,
+
     /// Guards the fields below.
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
+    /// Model items on the current path (compaction and notices applied).
     history: std.ArrayList([]u8) = .empty,
+    /// Real user message texts on the current path (survive compaction for reviewer).
+    user_messages: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
     busy: bool = false,
     approvals: std.ArrayList(Approval) = .empty,
@@ -77,22 +149,39 @@ pub const Session = struct {
     last_text: []u8,
     next_approval: u64 = 1,
     next_shell_exec: u64 = 1,
+    title_auto: bool = true,
+    first_prompt: ?[]u8 = null,
+    updated_at_ms: i64,
+    /// Messages for the model, appended at the next point where the history
+    /// may take a message (never between a function call and its output).
+    notices: std.ArrayList([]u8) = .empty,
+    /// Session-scoped skill visibility overrides (root session only).
+    skill_visibility: std.StringHashMapUnmanaged(skills_mod.Visibility) = .empty,
+    /// Inline skill bodies queued by `skills.invoke` to be appended after all
+    /// `function_call_output` items of the current model step.
+    pending_skills: std.ArrayList(PendingSkill) = .empty,
+    /// Config diagnostics already emitted as `system.notice` in this session.
+    reported_diagnostics: std.ArrayList([]u8) = .empty,
+    /// Extra note injected into system prompt for `context: fork` child sessions.
+    skill_dir_note: ?[]u8 = null,
 
-    /// Serializes seq assignment, log writes and publishing, so every client
-    /// observes events in seq order and replay+subscribe can be made atomic.
+    /// Serializes seq assignment, session-file writes and publishing, so every
+    /// client observes events in seq order and replay+subscribe is atomic.
     file_mutex: std.Io.Mutex = .init,
     seq: u64 = 0,
-    event_count: u64 = 0,
+    journal: Journal,
 
     pub const Init = struct {
+        workspace: *@import("../runtime.zig").Workspace,
         id: []const u8,
         title: []const u8,
         parent: ?*Session = null,
         mode: frames.PermissionMode = .ask,
         created_at_ms: i64,
+        title_auto: bool = true,
     };
 
-    fn alloc(rt: *Runtime, opts: Init) !*Session {
+    fn alloc(rt: *Runtime, opts: Init, path: []const u8) !*Session {
         const allocator = rt.allocator;
         const self = try allocator.create(Session);
         errdefer allocator.destroy(self);
@@ -100,8 +189,13 @@ pub const Session = struct {
         errdefer allocator.free(id);
         const title = try allocator.dupe(u8, opts.title);
         errdefer allocator.free(title);
+        const artifact_dir = try rt.store.artifactDir(opts.id);
+        errdefer allocator.free(artifact_dir);
+        var journal = try Journal.init(allocator, rt.io, path);
+        errdefer journal.deinit();
         self.* = .{
             .rt = rt,
+            .workspace = opts.workspace,
             .allocator = allocator,
             .id = id,
             .title = title,
@@ -112,34 +206,60 @@ pub const Session = struct {
             .kernel = undefined,
             .cancel = llm.Cancel.init(rt.io),
             .last_text = try allocator.dupe(u8, ""),
+            .artifact_dir = artifact_dir,
+            .title_auto = opts.title_auto,
+            .updated_at_ms = opts.created_at_ms,
+            .journal = journal,
         };
         self.kernel = PtcBridge.init(self);
         return self;
     }
 
-    /// Creates a brand-new session on disk.
+    /// Creates a new session in memory; its file is written by the first entry.
     pub fn create(rt: *Runtime, opts: Init) !*Session {
-        const self = try alloc(rt, opts);
-        errdefer self.destroy();
-        var meta = self.metaView(opts.created_at_ms);
-        try rt.store.createSession(&meta);
-        return self;
+        const path = if (opts.parent) |p| try rt.store.childFile(p.id, opts.id) else try rt.store.rootFile(opts.id);
+        defer rt.allocator.free(path);
+        return alloc(rt, opts, path);
     }
 
-    /// Reopens a persisted session: restores history and the seq counter.
-    pub fn load(rt: *Runtime, meta: *const store_mod.SessionMeta, parent: ?*Session) !*Session {
+    /// Reopens a session file: rebuilds the index, folds the metadata,
+    /// finishes an interrupted undo/redo and rebuilds the model history.
+    pub fn open(rt: *Runtime, path: []const u8, parent: ?*Session) !*Session {
+        const a = rt.allocator;
+        var header = try journal_mod.readHeader(a, rt.io, path);
+        defer header.deinit(a);
         const self = try alloc(rt, .{
-            .id = meta.id,
-            .title = meta.title,
+            .workspace = try rt.workspace(header.workspace),
+            .id = header.id,
+            .title = "",
             .parent = parent,
-            .mode = meta.mode,
-            .created_at_ms = meta.created_at_ms,
-        });
+            .created_at_ms = header.created_at_ms,
+        }, path);
         errdefer self.destroy();
-        self.history = try rt.store.loadLines(meta.id, .history);
-        for (self.history.items) |h| self.history_bytes += h.len;
-        self.seq = rt.store.lastSeq(meta.id);
-        self.event_count = meta.event_count;
+
+        var loaded = try self.journal.load();
+        loaded.header.deinit(a);
+        defer loaded.meta.deinit(a);
+        const m = &loaded.meta;
+        if (m.title) |t| self.setTitle(t);
+        self.title_auto = m.title_auto;
+        if (m.first_prompt) |f| self.first_prompt = try a.dupe(u8, f);
+        if (m.mode) |mode| self.policy_storage.setMode(mode);
+        {
+            var sv_it = m.skill_visibility.iterator();
+            while (sv_it.next()) |entry| {
+                const k = try a.dupe(u8, entry.key_ptr.*);
+                errdefer a.free(k);
+                try self.skill_visibility.put(a, k, entry.value_ptr.*);
+            }
+        }
+        self.input_tokens = m.input_tokens;
+        self.output_tokens = m.output_tokens;
+        self.updated_at_ms = @max(m.updated_at_ms, header.created_at_ms);
+        self.seq = self.journal.max_id;
+
+        if (parent == null) @import("rewind.zig").recoverPending(self);
+        try self.rebuildContext();
         return self;
     }
 
@@ -149,11 +269,27 @@ pub const Session = struct {
         self.kernel.deinit();
         for (self.history.items) |h| a.free(h);
         self.history.deinit(a);
+        for (self.user_messages.items) |m| a.free(m);
+        self.user_messages.deinit(a);
         for (self.approvals.items) |*ap| ap.deinit(a);
         self.approvals.deinit(a);
         for (self.proposals.items) |*p| p.deinit(a);
         self.proposals.deinit(a);
+        for (self.notices.items) |n| a.free(n);
+        self.notices.deinit(a);
+        var sv_it = self.skill_visibility.keyIterator();
+        while (sv_it.next()) |k| a.free(k.*);
+        self.skill_visibility.deinit(a);
+        for (self.pending_skills.items) |*ps| ps.deinit(a);
+        self.pending_skills.deinit(a);
+        for (self.reported_diagnostics.items) |d| a.free(d);
+        self.reported_diagnostics.deinit(a);
+        if (self.skill_dir_note) |note| a.free(note);
         self.policy_storage.deinit();
+        self.journal.deinit();
+        self.git_last.deinit(a);
+        if (self.first_prompt) |f| a.free(f);
+        a.free(self.artifact_dir);
         a.free(self.last_text);
         a.free(self.id);
         a.free(self.title);
@@ -170,46 +306,462 @@ pub const Session = struct {
         return &self.root().policy_storage;
     }
 
-    fn metaView(self: *Session, updated_at_ms: i64) store_mod.SessionMeta {
-        return .{
-            .id = self.id,
-            .title = self.title,
-            .workspace = @constCast(self.rt.paths.workspace),
-            .parent_id = if (self.parent) |p| p.id else null,
-            .mode = self.policy().getMode(),
-            .event_count = self.event_count,
-            .created_at_ms = self.created_at_ms,
-            .updated_at_ms = updated_at_ms,
-        };
+    // ------------------------------------------------------------- metadata
+
+    fn setTitle(self: *Session, title: []const u8) void {
+        const dup = self.allocator.dupe(u8, title) catch return;
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        self.allocator.free(self.title);
+        self.title = dup;
     }
 
-    pub fn saveMeta(self: *Session) void {
+    pub fn titleDup(self: *Session) ![]u8 {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return self.allocator.dupe(u8, self.title);
+    }
+
+    pub fn firstPromptDup(self: *Session) ![]u8 {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return self.allocator.dupe(u8, self.first_prompt orelse "");
+    }
+
+    pub fn updatedAtMs(self: *Session) i64 {
         self.file_mutex.lockUncancelable(self.rt.io);
         defer self.file_mutex.unlock(self.rt.io);
-        var meta = self.metaView(self.rt.nowMs());
-        self.rt.store.writeMeta(&meta) catch |err| std.log.warn("meta write failed for {s}: {s}", .{ self.id, @errorName(err) });
+        return self.updated_at_ms;
+    }
+
+    /// First prompt of a session whose title was never set by hand: becomes
+    /// the title (first line, 60 bytes) and the searchable first prompt.
+    pub fn recordFirstPrompt(self: *Session, prompt: []const u8) void {
+        const trimmed = std.mem.trim(u8, prompt, " \r\n\t");
+        if (trimmed.len == 0) return;
+        const first_line = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
+        const title = journal_mod.utf8Prefix(std.mem.trim(u8, first_line, " \r\t"), 60);
+        const first = journal_mod.utf8Prefix(trimmed, 200);
+        const first_dup = self.allocator.dupe(u8, first) catch return;
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            if (!self.title_auto or self.first_prompt != null) {
+                self.allocator.free(first_dup);
+                return;
+            }
+            self.first_prompt = first_dup;
+        }
+        self.setTitle(title);
+        var o = frames.JsonObject.init(self.allocator) catch return;
+        defer o.deinit();
+        o.str("title", title) catch return;
+        o.boolean("title_auto", true) catch return;
+        o.str("first_prompt", first) catch return;
+        const extra = o.finish() catch return;
+        defer self.allocator.free(extra);
+        _ = self.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err|
+            std.log.warn("session_info append failed for {s}: {s}", .{ self.id, @errorName(err) });
+    }
+
+    /// Records a permission-mode change (root sessions only).
+    pub fn setMode(self: *Session, mode: frames.PermissionMode) void {
+        const r = self.root();
+        {
+            r.mutex.lockUncancelable(r.rt.io);
+            defer r.mutex.unlock(r.rt.io);
+            if (r.policy_storage.getMode() == mode) return;
+            r.policy_storage.setMode(mode);
+            for (r.approvals.items) |*pending| {
+                if (pending.decision != null) continue;
+                pending.decision = .reject;
+                pending.feedback = r.allocator.dupe(u8, "Permission mode changed; request approval under the new mode.") catch null;
+                r.emitResolved(r, pending.id, "cancelled");
+            }
+            r.cond.broadcast(r.rt.io);
+        }
+        persistModeChange(r, mode);
+    }
+
+    fn persistModeChange(r: *Session, mode: frames.PermissionMode) void {
+        var o = frames.JsonObject.init(r.allocator) catch return;
+        defer o.deinit();
+        o.str("mode", mode.toString()) catch return;
+        const extra = o.finish() catch return;
+        defer r.allocator.free(extra);
+        _ = r.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err|
+            std.log.warn("session_info append failed for {s}: {s}", .{ r.id, @errorName(err) });
+        r.updateIndex();
+    }
+
+    pub fn turnCount(self: *Session) u64 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return self.journal.turnCount();
+    }
+
+    pub fn redoAvailable(self: *Session) bool {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return self.journal.redoTarget() != null;
+    }
+
+    /// Refreshes this root session's row in `sessions/index.json`.
+    pub fn updateIndex(self: *Session) void {
+        if (self.parent != null) return;
+        const title = self.titleDup() catch return;
+        defer self.allocator.free(title);
+        const first = self.firstPromptDup() catch return;
+        defer self.allocator.free(first);
+        var exists: bool = undefined;
+        var turns: u64 = undefined;
+        var updated: i64 = undefined;
+        {
+            self.file_mutex.lockUncancelable(self.rt.io);
+            defer self.file_mutex.unlock(self.rt.io);
+            exists = self.journal.exists;
+            turns = self.journal.turnCount();
+            updated = self.updated_at_ms;
+        }
+        if (!exists) return;
+        self.rt.store.upsertIndex(.{
+            .id = self.id,
+            .title = title,
+            .workspace = @constCast(self.workspace.path),
+            .first_prompt = first,
+            .mode = self.policy().getMode(),
+            .turn_count = turns,
+            .created_at_ms = self.created_at_ms,
+            .updated_at_ms = updated,
+        });
+    }
+
+    /// `kernel-state.<ext>` (latest snapshot) or `kernel/<entry>.<ext>`.
+    pub fn kernelFile(self: *Session, a: Allocator, entry: ?u64, ext: []const u8) ![]u8 {
+        if (entry) |id| return std.fmt.allocPrint(a, "{s}/kernel/{d}.{s}", .{ self.artifact_dir, id, ext });
+        return std.fmt.allocPrint(a, "{s}/kernel-state.{s}", .{ self.artifact_dir, ext });
+    }
+
+    // ---------------------------------------------------------- session file
+
+    /// Writes the header line the first time anything is recorded.
+    /// Caller holds file_mutex.
+    fn ensureFileLocked(self: *Session) !void {
+        if (self.journal.exists) return;
+        var o = try frames.JsonObject.init(self.allocator);
+        defer o.deinit();
+        try o.str("type", "session");
+        try o.str("id", self.id);
+        try o.int("created_at_ms", self.created_at_ms);
+        try o.str("workspace", self.workspace.path);
+        try o.optStr("parent_id", if (self.parent) |p| p.id else null);
+        try o.int("rlm_depth", self.depth);
+        const line = try o.finish();
+        defer self.allocator.free(line);
+        try self.journal.appendLine(line);
+        self.journal.exists = true;
+    }
+
+    /// Reserves the next id (= seq) for an entry written later with `.id` set.
+    pub fn reserveId(self: *Session) u64 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        self.seq += 1;
+        return self.seq;
+    }
+
+    pub fn leafId(self: *Session) ?u64 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return self.journal.leaf();
+    }
+
+    pub fn appendEntry(self: *Session, node: Node, extra: []const u8, parent: ParentRef) !u64 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return self.appendEntryLocked(node, extra, parent);
+    }
+
+    /// Appends one entry: `{"type","id","parent_id","ts_ms"}` followed by the
+    /// members of `extra` (a JSON object). Takes ownership of the node's
+    /// strings. Uses `node.id` when set, else the next seq. Caller holds file_mutex.
+    fn appendEntryLocked(self: *Session, node: Node, extra: []const u8, parent: ParentRef) !u64 {
+        const a = self.allocator;
+        var n = node;
+        var transferred = false;
+        errdefer if (!transferred) n.deinit(a);
+        try self.ensureFileLocked();
+        if (n.id == 0) {
+            self.seq += 1;
+            n.id = self.seq;
+        }
+        n.parent = switch (parent) {
+            .leaf => self.journal.leaf(),
+            .at => |p| p,
+        };
+        const now = self.rt.nowMs();
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        const w = &aw.writer;
+        try w.writeAll("{\"type\":");
+        try frames.writeJsonString(w, @tagName(n.kind));
+        try w.print(",\"id\":{d},\"parent_id\":", .{n.id});
+        if (n.parent) |p| try w.print("{d}", .{p}) else try w.writeAll("null");
+        try w.print(",\"ts_ms\":{d}", .{now});
+        const inner = std.mem.trim(u8, extra, " \t\r\n");
+        if (inner.len > 2) {
+            try w.writeByte(',');
+            try w.writeAll(inner[1 .. inner.len - 1]);
+        }
+        try w.writeByte('}');
+        try self.journal.appendLine(aw.written());
+
+        const id = n.id;
+        transferred = true;
+        try self.journal.add(n);
+        self.updated_at_ms = now;
+        return id;
+    }
+
+    /// Rebuilds the model history from the entries on the current path.
+    pub fn rebuildContext(self: *Session) !void {
+        const a = self.allocator;
+        const Ctx = struct {
+            a: Allocator,
+            list: std.ArrayList([]u8) = .empty,
+            user_msgs: std.ArrayList([]u8) = .empty,
+            failed: bool = false,
+
+            fn push(c: *@This(), item: []u8) void {
+                c.list.append(c.a, item) catch {
+                    c.a.free(item);
+                    c.failed = true;
+                };
+            }
+
+            fn each(c: *@This(), _: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
+                switch (kind) {
+                    .item => {
+                        const v = obj.get("item") orelse return;
+                        const item_str = frames.stringifyValue(c.a, v) catch {
+                            c.failed = true;
+                            return;
+                        };
+                        c.push(item_str);
+                        if (extractRealUserMessage(c.a, item_str) catch {
+                            c.failed = true;
+                            return;
+                        }) |msg| {
+                            c.user_msgs.append(c.a, msg) catch {
+                                c.a.free(msg);
+                                c.failed = true;
+                            };
+                        }
+                    },
+                    .compaction => {
+                        for (c.list.items) |h| c.a.free(h);
+                        c.list.clearRetainingCapacity();
+                        c.push(summaryItem(c.a, frames.getStringField(obj, "summary") orelse "") catch {
+                            c.failed = true;
+                            return;
+                        });
+                    },
+                    .undo, .redo => {
+                        const text = frames.getStringField(obj, "notice") orelse return;
+                        c.push(journal_mod.messageItem(c.a, "developer", text) catch {
+                            c.failed = true;
+                            return;
+                        });
+                    },
+                    else => {},
+                }
+            }
+        };
+        var ctx = Ctx{ .a = a };
+        errdefer {
+            for (ctx.list.items) |h| a.free(h);
+            ctx.list.deinit(a);
+            for (ctx.user_msgs.items) |m| a.free(m);
+            ctx.user_msgs.deinit(a);
+        }
+        {
+            self.file_mutex.lockUncancelable(self.rt.io);
+            defer self.file_mutex.unlock(self.rt.io);
+            var set = try self.journal.pathSet(a);
+            defer set.deinit(a);
+            try self.journal.forEachIn(&set, &ctx, Ctx.each);
+        }
+        if (ctx.failed) return error.OutOfMemory;
+        var bytes: usize = 0;
+        for (ctx.list.items) |h| bytes += h.len;
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        for (self.history.items) |h| a.free(h);
+        self.history.deinit(a);
+        self.history = ctx.list;
+        for (self.user_messages.items) |m| a.free(m);
+        self.user_messages.deinit(a);
+        self.user_messages = ctx.user_msgs;
+        self.history_bytes = bytes;
+    }
+
+    /// Calls `cb` with the frame of every replayable entry on the current
+    /// path, in order. Caller holds file_mutex (so no event interleaves).
+    pub fn replayLocked(self: *Session, ctx: anytype, comptime cb: fn (@TypeOf(ctx), []const u8) void) !void {
+        var set = try self.journal.pathSet(self.allocator);
+        defer set.deinit(self.allocator);
+        const Inner = @TypeOf(ctx);
+        const Replay = struct {
+            s: *Session,
+            inner: Inner,
+            fn each(r: *@This(), id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
+                const frame = (r.s.replayFrame(id, kind, obj) catch return) orelse return;
+                defer r.s.allocator.free(frame);
+                cb(r.inner, frame);
+            }
+        };
+        var r = Replay{ .s = self, .inner = ctx };
+        try self.journal.forEachIn(&set, &r, Replay.each);
+    }
+
+    fn replayFrame(self: *Session, id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) !?[]u8 {
+        const a = self.allocator;
+        switch (kind) {
+            .event => {
+                const event_type = frames.getStringField(obj, "event") orelse return null;
+                // Approvals are live state, re-sent separately.
+                if (std.mem.startsWith(u8, event_type, "approval.")) return null;
+                const payload = if (obj.get("payload")) |v| try frames.stringifyValue(a, v) else try a.dupe(u8, "{}");
+                defer a.free(payload);
+                return try frames.formatEnvelope(a, event_type, self.id, id, payload);
+            },
+            .compaction => {
+                var o = try frames.JsonObject.init(a);
+                defer o.deinit();
+                try o.str("summary", frames.getStringField(obj, "summary") orelse "");
+                const payload = try o.finish();
+                defer a.free(payload);
+                return try frames.formatEnvelope(a, "compact.summary", self.id, id, payload);
+            },
+            .undo, .redo => {
+                var o = try frames.JsonObject.init(a);
+                defer o.deinit();
+                try o.str("text", frames.getStringField(obj, "notice") orelse "");
+                const payload = try o.finish();
+                defer a.free(payload);
+                return try frames.formatEnvelope(a, "system.notice", self.id, id, payload);
+            },
+            else => return null,
+        }
+    }
+
+    /// Current session metadata snapshot payload for `session.snapshot`.
+    pub fn snapshotJson(self: *Session) ![]u8 {
+        var settings = try self.rt.llmSnapshot();
+        defer settings.deinit(self.allocator);
+        const title = try self.titleDup();
+        defer self.allocator.free(title);
+        const rules = try self.copySkillVisibility(self.allocator);
+        defer {
+            for (rules) |*r| {
+                var rr = r.*;
+                rr.deinit(self.allocator);
+            }
+            self.allocator.free(rules);
+        }
+        const sc = self.workspace.harness.skillsCounts(rules);
+        const mc = self.workspace.mcp.counts();
+        var o = try frames.JsonObject.init(self.allocator);
+        defer o.deinit();
+        try o.str("session_id", self.id);
+        try o.str("workspace", self.workspace.path);
+        try o.str("title", title);
+        try o.optStr("parent_id", if (self.parent) |p| p.id else null);
+        try o.str("mode", self.policy().getMode().toString());
+        try o.str("sandbox", self.rt.sandbox.toString());
+        try o.str("model", settings.model);
+        try o.int("skills_count", @intCast(sc.model_visible));
+        try o.int("skills_model_visible", @intCast(sc.model_visible));
+        try o.int("skills_total", @intCast(sc.total));
+        try o.int("mcp_ready", @intCast(mc.ready));
+        try o.int("mcp_enabled", @intCast(mc.enabled));
+        try o.int("mcp_failed", @intCast(mc.failed));
+        try o.boolean("busy", self.isBusy());
+        try o.boolean("kernel_alive", self.kernel.isAlive());
+        try o.int("total_tokens", @intCast(self.totalTokens()));
+        try o.int("history_bytes", @intCast(self.historyBytes()));
+        try o.int("compact_threshold", @import("../agent/loop.zig").AUTO_COMPACT_BYTES);
+        try o.int("turn_count", @intCast(self.root().turnCount()));
+        try o.boolean("redo_available", self.root().redoAvailable());
+        return o.finish();
+    }
+
+    /// Re-sends the whole path to every subscribed client, as on attach
+    /// (`session.attached` first, so clients start from a clean slate),
+    /// followed by `session.snapshot`.
+    pub fn republish(self: *Session) void {
+        {
+            self.file_mutex.lockUncancelable(self.rt.io);
+            defer self.file_mutex.unlock(self.rt.io);
+            var o = frames.JsonObject.init(self.allocator) catch return;
+            defer o.deinit();
+            o.str("session_id", self.id) catch return;
+            const json = o.finish() catch return;
+            defer self.allocator.free(json);
+            const frame = frames.formatEnvelope(self.allocator, "session.attached", self.id, 0, json) catch return;
+            defer self.allocator.free(frame);
+            self.rt.publish(self.id, frame);
+            self.replayLocked(self, publishFrame) catch |err|
+                std.log.warn("republish failed for {s}: {s}", .{ self.id, @errorName(err) });
+        }
+        const snap = self.snapshotJson() catch return;
+        defer self.allocator.free(snap);
+        const snap_frame = frames.formatEnvelope(self.allocator, "session.snapshot", self.id, 0, snap) catch return;
+        defer self.allocator.free(snap_frame);
+        self.rt.publish(self.id, snap_frame);
+    }
+
+    fn publishFrame(self: *Session, frame: []const u8) void {
+        self.rt.publish(self.id, frame);
     }
 
     // ---------------------------------------------------------------- events
 
-    /// Assigns the next seq, optionally appends to events.jsonl, and publishes
-    /// to subscribed clients. Child sessions also forward a one-line summary
-    /// of notable events to their parent as `rlm.child_event`.
+    /// Assigns the next seq, optionally records the event as an entry of the
+    /// session file (its id is the seq), and publishes to subscribed clients.
+    /// Child sessions also forward a one-line summary of notable events to
+    /// their parent as `rlm.child_event`.
     pub fn emit(self: *Session, event_type: []const u8, payload_json: []const u8, persist: bool) void {
         {
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
-            self.seq += 1;
-            const frame = frames.formatEnvelope(self.allocator, event_type, self.id, self.seq, payload_json) catch return;
-            defer self.allocator.free(frame);
+            var seq: u64 = undefined;
             if (persist) {
-                if (self.rt.store.append(self.id, .events, frame)) {
-                    self.event_count += 1;
-                } else |err| std.log.warn("event append failed for {s}: {s}", .{ self.id, @errorName(err) });
+                seq = self.appendEventLocked(event_type, payload_json) catch |err| blk: {
+                    std.log.warn("event append failed for {s}: {s}", .{ self.id, @errorName(err) });
+                    self.seq += 1;
+                    break :blk self.seq;
+                };
+            } else {
+                self.seq += 1;
+                seq = self.seq;
             }
+            const frame = frames.formatEnvelope(self.allocator, event_type, self.id, seq, payload_json) catch return;
+            defer self.allocator.free(frame);
             self.rt.publish(self.id, frame);
         }
         if (self.parent) |p| self.forwardToParent(p, event_type, payload_json);
+    }
+
+    fn appendEventLocked(self: *Session, event_type: []const u8, payload_json: []const u8) !u64 {
+        var o = try frames.JsonObject.init(self.allocator);
+        defer o.deinit();
+        try o.str("event", event_type);
+        try o.raw("payload", payload_json);
+        const extra = try o.finish();
+        defer self.allocator.free(extra);
+        return self.appendEntryLocked(.{ .kind = .event, .flag = std.mem.eql(u8, event_type, "mode.changed") }, extra, .leaf);
     }
 
     pub fn emitMessage(self: *Session, event_type: []const u8, key: []const u8, text: []const u8, persist: bool) void {
@@ -260,45 +812,60 @@ pub const Session = struct {
 
     // --------------------------------------------------------------- history
 
-    /// Appends one Responses API input item (owned copy) and persists it.
+    /// Appends one Responses API input item: an `item` entry plus the
+    /// in-memory history.
     pub fn appendHistory(self: *Session, item_json: []const u8) !void {
-        const dup = try self.allocator.dupe(u8, item_json);
-        errdefer self.allocator.free(dup);
-        {
-            self.mutex.lockUncancelable(self.rt.io);
-            defer self.mutex.unlock(self.rt.io);
-            try self.history.append(self.allocator, dup);
-            self.history_bytes += dup.len;
-        }
-        self.file_mutex.lockUncancelable(self.rt.io);
-        defer self.file_mutex.unlock(self.rt.io);
-        self.rt.store.append(self.id, .history, dup) catch |err|
-            std.log.warn("history append failed for {s}: {s}", .{ self.id, @errorName(err) });
-    }
-
-    /// Replaces the whole history (compaction / clear). Caller holds the turn.
-    pub fn replaceHistory(self: *Session, items: []const []const u8) !void {
-        var fresh: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (fresh.items) |h| self.allocator.free(h);
-            fresh.deinit(self.allocator);
-        }
-        var bytes: usize = 0;
-        for (items) |it| {
-            try fresh.append(self.allocator, try self.allocator.dupe(u8, it));
-            bytes += it.len;
-        }
+        const a = self.allocator;
+        const dup = try a.dupe(u8, item_json);
+        errdefer a.free(dup);
+        const umsg = try extractRealUserMessage(a, item_json);
+        errdefer if (umsg) |m| a.free(m);
         {
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
-            try self.rt.store.rewrite(self.id, .history, items);
+            var o = try frames.JsonObject.init(a);
+            defer o.deinit();
+            try o.raw("item", item_json);
+            const extra = try o.finish();
+            defer a.free(extra);
+            _ = self.appendEntryLocked(.{ .kind = .item }, extra, .leaf) catch |err|
+                std.log.warn("history append failed for {s}: {s}", .{ self.id, @errorName(err) });
         }
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
-        for (self.history.items) |h| self.allocator.free(h);
-        self.history.deinit(self.allocator);
-        self.history = fresh;
-        self.history_bytes = bytes;
+        try self.history.ensureUnusedCapacity(a, 1);
+        if (umsg != null) try self.user_messages.ensureUnusedCapacity(a, 1);
+        self.history.appendAssumeCapacity(dup);
+        self.history_bytes += dup.len;
+        if (umsg) |m| self.user_messages.appendAssumeCapacity(m);
+    }
+
+    /// Records a compaction: a `compaction` entry (the file is never
+    /// rewritten) and a history that starts over from the summary.
+    /// Caller holds the turn.
+    pub fn appendCompaction(self: *Session, summary: []const u8) !void {
+        const a = self.allocator;
+        const item = try summaryItem(a, summary);
+        errdefer a.free(item);
+        {
+            self.file_mutex.lockUncancelable(self.rt.io);
+            defer self.file_mutex.unlock(self.rt.io);
+            var o = try frames.JsonObject.init(a);
+            defer o.deinit();
+            try o.str("summary", summary);
+            const payload = try o.finish();
+            defer a.free(payload);
+            const id = try self.appendEntryLocked(.{ .kind = .compaction }, payload, .leaf);
+            const frame = try frames.formatEnvelope(a, "compact.summary", self.id, id, payload);
+            defer a.free(frame);
+            self.rt.publish(self.id, frame);
+        }
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        for (self.history.items) |h| a.free(h);
+        self.history.clearRetainingCapacity();
+        try self.history.append(a, item);
+        self.history_bytes = item.len;
     }
 
     /// History items for an LLM request. Valid while the caller holds the turn
@@ -309,19 +876,55 @@ pub const Session = struct {
         return self.history.items;
     }
 
+    /// Copies real user message texts under `self.mutex`, preserving order
+    /// across compactions. Safe to call on a root session from a subagent thread.
+    pub fn copyUserHistory(self: *Session, a: Allocator) !std.ArrayList([]u8) {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |item| a.free(item);
+            out.deinit(a);
+        }
+        for (self.user_messages.items) |msg| {
+            try out.append(a, try a.dupe(u8, msg));
+        }
+        return out;
+    }
+
     pub fn historyBytes(self: *Session) usize {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         return self.history_bytes;
     }
 
-    /// Truncates the UI log and the model history. Python variables survive.
-    pub fn clear(self: *Session) !void {
-        try self.replaceHistory(&.{});
-        self.file_mutex.lockUncancelable(self.rt.io);
-        defer self.file_mutex.unlock(self.rt.io);
-        try self.rt.store.rewrite(self.id, .events, &.{});
-        self.event_count = 0;
+    /// Queues a message for the model (e.g. "the kernel was revived").
+    pub fn queueNotice(self: *Session, text: []const u8) void {
+        const dup = self.allocator.dupe(u8, text) catch return;
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        self.notices.append(self.allocator, dup) catch self.allocator.free(dup);
+    }
+
+    /// Appends queued notices to the history. Call only where a message may
+    /// follow (not between a function call and its output). Turn owner only.
+    pub fn flushNotices(self: *Session) void {
+        var pending: std.ArrayList([]u8) = .empty;
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            std.mem.swap(std.ArrayList([]u8), &pending, &self.notices);
+        }
+        defer {
+            for (pending.items) |n| self.allocator.free(n);
+            pending.deinit(self.allocator);
+        }
+        for (pending.items) |text| {
+            const item = journal_mod.messageItem(self.allocator, "developer", text) catch continue;
+            defer self.allocator.free(item);
+            self.appendHistory(item) catch |err|
+                std.log.warn("notice append failed for {s}: {s}", .{ self.id, @errorName(err) });
+        }
     }
 
     pub fn setLastText(self: *Session, text: []const u8) void {
@@ -338,11 +941,23 @@ pub const Session = struct {
         return self.allocator.dupe(u8, self.last_text);
     }
 
+    /// Adds model usage to the totals and records a `usage` entry.
     pub fn addUsage(self: *Session, input: u64, output: u64) void {
-        self.mutex.lockUncancelable(self.rt.io);
-        defer self.mutex.unlock(self.rt.io);
-        self.input_tokens += input;
-        self.output_tokens += output;
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            self.input_tokens += input;
+            self.output_tokens += output;
+        }
+        if (input == 0 and output == 0) return;
+        var o = frames.JsonObject.init(self.allocator) catch return;
+        defer o.deinit();
+        o.int("input_tokens", @intCast(input)) catch return;
+        o.int("output_tokens", @intCast(output)) catch return;
+        const extra = o.finish() catch return;
+        defer self.allocator.free(extra);
+        _ = self.appendEntry(.{ .kind = .usage }, extra, .leaf) catch |err|
+            std.log.warn("usage append failed for {s}: {s}", .{ self.id, @errorName(err) });
     }
 
     pub fn totalTokens(self: *Session) u64 {
@@ -383,7 +998,11 @@ pub const Session = struct {
             self.busy = false;
             self.cond.broadcast(self.rt.io);
         }
-        self.saveMeta();
+        if (self.parent == null) {
+            // Asynchronous: the next turn waits for it before using the snapshot.
+            self.kernel.scheduleSnapshot();
+            self.updateIndex();
+        }
         self.emit("daemon.status", "{\"state\":\"idle\"}", false);
     }
 
@@ -404,10 +1023,7 @@ pub const Session = struct {
         self.cancel.trigger();
         self.shell_cancel.cancel();
         self.kernel.interrupt();
-        const r = self.root();
-        r.mutex.lockUncancelable(self.rt.io);
-        r.cond.broadcast(self.rt.io);
-        r.mutex.unlock(self.rt.io);
+        self.wakeApprovals();
         self.rt.sessions.interruptChildren(self);
         self.rt.scheduler.notify();
     }
@@ -418,12 +1034,38 @@ pub const Session = struct {
     /// request is shown to clients attached to the root session).
     pub fn requestApproval(self: *Session, req: ApprovalRequest) !Gate {
         const pol = self.policy();
-        switch (pol.check(req.effect, req.inside, req.command)) {
+        const requested_mode = pol.getMode();
+        const verdict = pol.check(.{
+            .effect = req.effect,
+            .inside = req.inside,
+            .skill_root = req.skill_root,
+            .protected = req.protected,
+            .cwd = req.cwd,
+            .command = req.command,
+            .sandboxed = req.sandboxed,
+            .escalate = req.escalate,
+            .read_only = req.read_only,
+            .always_allowed = req.always_allowed,
+            .mcp_server = req.mcp_server,
+            .mcp_tool = req.mcp_tool,
+        });
+        switch (verdict) {
             .allow => return .allowed,
-            .deny => return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by permission mode '{s}' ({s} is not allowed)", .{ pol.getMode().toString(), req.kind }) },
+            .deny => {
+                if (req.effect == .mcp) {
+                    return .{ .rejected = try self.allocator.dupe(u8, "Plan mode only allows read-only MCP tools") };
+                }
+                return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by permission mode '{s}' ({s}{s} is not allowed)", .{ pol.getMode().toString(), req.kind, if (req.escalate) " outside the sandbox" else "" }) };
+            },
+            .review => if (try self.reviewAction(req)) |gate| {
+                if (gate == .allowed and pol.getMode() != requested_mode) {
+                    return .{ .rejected = try self.allocator.dupe(u8, "Permission mode changed during review; request approval under the new mode.") };
+                }
+                return gate;
+            },
             .ask => {},
         }
-        if (self.isCancelled()) return error.Interrupted;
+        if (self.isCancelled() or callCancelled(req.token)) return error.Interrupted;
 
         const r = self.root();
         r.mutex.lockUncancelable(self.rt.io);
@@ -444,30 +1086,107 @@ pub const Session = struct {
         try o.str("diff", req.diff);
         try o.str("command", req.command);
         try o.boolean("outside_workspace", !req.inside);
+        try o.boolean("escalate", req.escalate);
+        // In auto mode the user is only asked when the reviewer did not decide.
+        const review_fallback = requested_mode == .auto;
+        try o.boolean("review_fallback", review_fallback);
+        try o.str("justification", req.justification);
+        if (req.effect == .mcp) {
+            try o.str("mcp_server", req.mcp_server);
+            try o.str("mcp_tool", req.mcp_tool);
+            try o.str("description", req.mcp_description);
+        }
         const request_json = try o.finish();
         errdefer if (!transferred) self.allocator.free(request_json);
+        const cwd = try self.allocator.dupe(u8, req.cwd);
+        errdefer if (!transferred) self.allocator.free(cwd);
         const command = try self.allocator.dupe(u8, req.command);
         errdefer if (!transferred) self.allocator.free(command);
+        const mcp_server = try self.allocator.dupe(u8, req.mcp_server);
+        errdefer if (!transferred) self.allocator.free(mcp_server);
+        const mcp_tool = try self.allocator.dupe(u8, req.mcp_tool);
+        errdefer if (!transferred) self.allocator.free(mcp_tool);
 
         {
             r.mutex.lockUncancelable(self.rt.io);
             defer r.mutex.unlock(self.rt.io);
+            if (pol.getMode() != requested_mode) return error.PermissionModeChanged;
             try r.approvals.append(self.allocator, .{
                 .id = id,
                 .origin = self,
                 .effect = req.effect,
                 .inside = req.inside,
+                .protected = req.protected,
+                .cwd = cwd,
                 .command = command,
+                .mcp_server = mcp_server,
+                .mcp_tool = mcp_tool,
                 .request_json = request_json,
+                .review_fallback = review_fallback,
             });
             transferred = true;
+            r.emit("approval.request", request_json, false);
         }
-        return self.awaitDecision(r, id, request_json);
+        return self.awaitDecision(r, id, req.token);
     }
 
-    fn awaitDecision(self: *Session, r: *Session, id: []const u8, request_json: []const u8) !Gate {
-        r.emit("approval.request", request_json, false);
+    /// Auto mode: lets the reviewer model decide in place of the user.
+    /// Returns null when the reviewer is unavailable, so the user decides.
+    fn reviewAction(self: *Session, req: ApprovalRequest) !?Gate {
+        const pol = self.policy();
+        var result = try reviewer.review(self, .{
+            .kind = req.kind,
+            .path = req.path,
+            .diff = req.diff,
+            .command = req.command,
+            .justification = req.justification,
+            .description = req.mcp_description,
+            .protected = req.protected,
+        });
+        defer result.deinit(self.allocator);
+        switch (result) {
+            .allow => {
+                pol.recordReview(true);
+                return .allowed;
+            },
+            .block => |reason| {
+                pol.recordReview(false);
+                const ui = try std.fmt.allocPrint(self.allocator, "Auto mode blocked {s}: {s}", .{ describe(req.kind, req.protected), reason });
+                defer self.allocator.free(ui);
+                self.root().emitMessage("system.notice", "text", ui, true);
+                return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Blocked by the auto-mode safety reviewer: {s}. Do not try to reach the same outcome through a workaround or indirect execution. Take a safer approach, or ask the user if this step is really needed.", .{reason}) };
+            },
+            .unavailable => |why| {
+                const ui = try std.fmt.allocPrint(self.allocator, "Auto-mode reviewer unavailable ({s}); asking you instead.", .{why});
+                defer self.allocator.free(ui);
+                self.root().emitMessage("system.notice", "text", ui, true);
+                return null;
+            },
+        }
+    }
 
+    /// What the user reads in a block notice.
+    fn describe(kind: []const u8, protected: bool) []const u8 {
+        if (protected) return "a write to protected .git";
+        if (std.mem.eql(u8, kind, "mcp.call")) return "an MCP tool call";
+        if (std.mem.eql(u8, kind, "ptc.exec")) return "a Python cell";
+        if (std.mem.startsWith(u8, kind, "sh.")) return "a command outside the sandbox";
+        return "a write outside the workspace";
+    }
+
+    fn callCancelled(token: ?*shell.CancelToken) bool {
+        return if (token) |t| t.isCancelled() else false;
+    }
+
+    /// Wakes approval waiters of this session tree so they re-check cancellation.
+    pub fn wakeApprovals(self: *Session) void {
+        const r = self.root();
+        r.mutex.lockUncancelable(self.rt.io);
+        r.cond.broadcast(self.rt.io);
+        r.mutex.unlock(self.rt.io);
+    }
+
+    fn awaitDecision(self: *Session, r: *Session, id: []const u8, token: ?*shell.CancelToken) !Gate {
         r.mutex.lockUncancelable(self.rt.io);
         defer r.mutex.unlock(self.rt.io);
         while (true) {
@@ -482,7 +1201,7 @@ pub const Session = struct {
                 const fb = taken.feedback orelse "no reason given";
                 return .{ .rejected = try std.fmt.allocPrint(self.allocator, "Rejected by user: {s}", .{fb}) };
             }
-            if (self.isCancelled()) {
+            if (self.isCancelled() or callCancelled(token)) {
                 var taken = r.approvals.orderedRemove(idx);
                 defer taken.deinit(self.allocator);
                 self.emitResolved(r, taken.id, "cancelled");
@@ -507,22 +1226,41 @@ pub const Session = struct {
     /// Resolves an approval of this session tree (call on the root).
     pub fn resolveApproval(self: *Session, call_id: []const u8, decision: frames.ApprovalDecision, feedback: ?[]const u8) bool {
         const r = self.root();
-        r.mutex.lockUncancelable(self.rt.io);
-        defer r.mutex.unlock(self.rt.io);
-        for (r.approvals.items) |*a| {
-            if (!std.mem.eql(u8, a.id, call_id) or a.decision != null) continue;
-            a.decision = decision;
-            if (feedback) |fb| a.feedback = self.allocator.dupe(u8, fb) catch null;
-            if (decision == .always) r.policy_storage.remember(a.effect, a.inside, a.command);
-            r.cond.broadcast(self.rt.io);
-            self.emitResolved(r, call_id, switch (decision) {
-                .allow => "allow",
-                .always => "always",
-                .reject => "reject",
-            });
-            return true;
+        var upgraded = false;
+        var found = false;
+        {
+            r.mutex.lockUncancelable(self.rt.io);
+            defer r.mutex.unlock(self.rt.io);
+            for (r.approvals.items) |*a| {
+                if (!std.mem.eql(u8, a.id, call_id) or a.decision != null) continue;
+                found = true;
+                a.decision = decision;
+                if (feedback) |fb| a.feedback = self.allocator.dupe(u8, fb) catch null;
+                if (decision == .always) {
+                    if (a.effect == .write and a.inside and !a.protected and r.policy_storage.getMode() == .ask) {
+                        r.policy_storage.setMode(.auto_edit);
+                        upgraded = true;
+                    } else if (a.effect == .mcp) {
+                        r.policy_storage.rememberMcp(a.mcp_server, a.mcp_tool);
+                    } else {
+                        r.policy_storage.remember(a.effect, a.inside, a.cwd, a.command);
+                    }
+                }
+                if (a.review_fallback) r.policy_storage.recordReview(decision != .reject);
+                r.cond.broadcast(self.rt.io);
+                self.emitResolved(r, call_id, switch (decision) {
+                    .allow => "allow",
+                    .always => "always",
+                    .reject => "reject",
+                });
+                break;
+            }
         }
-        return false;
+        if (upgraded) {
+            persistModeChange(r, .auto_edit);
+            r.emitMessage("mode.changed", "mode", "auto_edit", true);
+        }
+        return found;
     }
 
     /// Calls `cb` with every still-pending approval request payload.
@@ -554,4 +1292,256 @@ pub const Session = struct {
         }
         return null;
     }
+
+    // -------------------------------------------------------------- skills
+
+    pub fn setSkillVisibility(self: *Session, pattern: []const u8, vis: skills_mod.Visibility) !void {
+        const r = self.root();
+        {
+            r.mutex.lockUncancelable(r.rt.io);
+            defer r.mutex.unlock(r.rt.io);
+            if (r.skill_visibility.getPtr(pattern)) |vp| {
+                vp.* = vis;
+            } else {
+                const k = try r.allocator.dupe(u8, pattern);
+                errdefer r.allocator.free(k);
+                try r.skill_visibility.put(r.allocator, k, vis);
+            }
+        }
+        var sv_obj = try frames.JsonObject.init(r.allocator);
+        defer sv_obj.deinit();
+        try sv_obj.str(pattern, vis.toString());
+        const sv_json = try sv_obj.finish();
+        defer r.allocator.free(sv_json);
+
+        var o = try frames.JsonObject.init(r.allocator);
+        defer o.deinit();
+        try o.raw("skill_visibility", sv_json);
+        const extra = try o.finish();
+        defer r.allocator.free(extra);
+        _ = r.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err|
+            std.log.warn("skill_visibility append failed for {s}: {s}", .{ r.id, @errorName(err) });
+    }
+
+    pub fn copySkillVisibility(self: *Session, a: Allocator) ![]skills_mod.VisibilityRule {
+        const r = self.root();
+        r.mutex.lockUncancelable(r.rt.io);
+        defer r.mutex.unlock(r.rt.io);
+        var out: std.ArrayList(skills_mod.VisibilityRule) = .empty;
+        errdefer {
+            for (out.items) |*item| item.deinit(a);
+            out.deinit(a);
+        }
+        var it = r.skill_visibility.iterator();
+        while (it.next()) |entry| {
+            try out.append(a, .{
+                .pattern = try a.dupe(u8, entry.key_ptr.*),
+                .value = entry.value_ptr.*,
+            });
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    pub fn hasLoadedSkill(self: *Session, name: []const u8, body: []const u8) bool {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        for (self.pending_skills.items) |ps| {
+            if (std.mem.eql(u8, ps.name, name) and std.mem.eql(u8, ps.body, body)) return true;
+        }
+        for (self.history.items) |item_json| {
+            if (std.mem.indexOf(u8, item_json, "\"role\":\"user\"") == null) continue;
+            var p = std.json.parseFromSlice(std.json.Value, self.allocator, item_json, .{}) catch continue;
+            defer p.deinit();
+            if (p.value != .object) continue;
+            const c = frames.getStringField(p.value.object, "content") orelse continue;
+            if (parseSkillMessage(c)) |parsed| {
+                if (std.mem.eql(u8, parsed.name, name) and std.mem.eql(u8, parsed.body, body)) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn queueSkillInjection(self: *Session, name: []const u8, source: []const u8, content: []const u8, body: []const u8) !void {
+        const a = self.allocator;
+        const n_dup = try a.dupe(u8, name);
+        errdefer a.free(n_dup);
+        const s_dup = try a.dupe(u8, source);
+        errdefer a.free(s_dup);
+        const c_dup = try a.dupe(u8, content);
+        errdefer a.free(c_dup);
+        const b_dup = try a.dupe(u8, body);
+        errdefer a.free(b_dup);
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        try self.pending_skills.append(a, .{ .name = n_dup, .source = s_dup, .content = c_dup, .body = b_dup });
+    }
+
+    pub fn flushSkillInjections(self: *Session) void {
+        var pending: std.ArrayList(PendingSkill) = .empty;
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            std.mem.swap(std.ArrayList(PendingSkill), &pending, &self.pending_skills);
+        }
+        defer {
+            for (pending.items) |*ps| ps.deinit(self.allocator);
+            pending.deinit(self.allocator);
+        }
+        for (pending.items) |ps| {
+            const item = journal_mod.messageItem(self.allocator, "user", ps.content) catch continue;
+            defer self.allocator.free(item);
+            self.appendHistory(item) catch |err| {
+                std.log.warn("skill append failed for {s}: {s}", .{ self.id, @errorName(err) });
+                continue;
+            };
+            var o = frames.JsonObject.init(self.allocator) catch continue;
+            defer o.deinit();
+            o.str("name", ps.name) catch continue;
+            o.str("source", ps.source) catch continue;
+            o.str("via", "model") catch continue;
+            const json = o.finish() catch continue;
+            defer self.allocator.free(json);
+            self.emit("skill.loaded", json, true);
+        }
+    }
+
+    pub fn syncDiagnostics(self: *Session, diags: []const []const u8) void {
+        const a = self.allocator;
+        var to_emit: std.ArrayList([]u8) = .empty;
+        defer {
+            for (to_emit.items) |d| a.free(d);
+            to_emit.deinit(a);
+        }
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            if (diags.len == 0) {
+                for (self.reported_diagnostics.items) |d| a.free(d);
+                self.reported_diagnostics.clearRetainingCapacity();
+                return;
+            }
+            for (diags) |d| {
+                const seen = for (self.reported_diagnostics.items) |old| {
+                    if (std.mem.eql(u8, old, d)) break true;
+                } else false;
+                if (!seen) {
+                    const dup1 = a.dupe(u8, d) catch continue;
+                    self.reported_diagnostics.append(a, dup1) catch {
+                        a.free(dup1);
+                        continue;
+                    };
+                    const dup2 = a.dupe(u8, d) catch continue;
+                    to_emit.append(a, dup2) catch a.free(dup2);
+                }
+            }
+        }
+        for (to_emit.items) |d| {
+            self.emitMessage("system.notice", "text", d, false);
+        }
+    }
 };
+
+pub const ParsedSkillMsg = struct {
+    name: []const u8,
+    body: []const u8,
+    via_user: bool,
+    invoke_raw: ?[]const u8,
+};
+
+pub fn parseSkillMessage(content: []const u8) ?ParsedSkillMsg {
+    if (!std.mem.startsWith(u8, content, "<skill ")) return null;
+    const tag_end = std.mem.indexOf(u8, content, ">\n") orelse return null;
+    const header = content[0..tag_end];
+    const body_start = tag_end + 2;
+    const suffix = "\n</skill>";
+    if (body_start > content.len or !std.mem.endsWith(u8, content[body_start..], suffix)) return null;
+    const body = content[body_start .. content.len - suffix.len];
+    const name = findXmlAttr(header, "name") orelse return null;
+    const via = findXmlAttr(header, "via");
+    const via_user = if (via) |v| std.mem.eql(u8, v, "user") else false;
+    const invoke_raw = findXmlAttr(header, "invoke");
+    return .{ .name = name, .body = body, .via_user = via_user, .invoke_raw = invoke_raw };
+}
+
+fn findXmlAttr(tag: []const u8, attr: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < tag.len) : (i += 1) {
+        if (i > 0 and tag[i - 1] != ' ') continue;
+        if (!std.mem.startsWith(u8, tag[i..], attr)) continue;
+        const eq = i + attr.len;
+        if (eq + 1 >= tag.len or tag[eq] != '=' or tag[eq + 1] != '"') continue;
+        var j = eq + 2;
+        while (j < tag.len) : (j += 1) {
+            if (tag[j] == '\\' and j + 1 < tag.len) {
+                j += 1;
+                continue;
+            }
+            if (tag[j] == '"') return tag[eq + 2 .. j];
+        }
+        return null;
+    }
+    return null;
+}
+
+pub fn writeEscapedAttr(w: *std.Io.Writer, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            else => try w.writeByte(c),
+        }
+    }
+}
+
+fn unescapeAttrAlloc(a: Allocator, s: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            switch (s[i]) {
+                'n' => try aw.writer.writeByte('\n'),
+                'r' => try aw.writer.writeByte('\r'),
+                else => |c| try aw.writer.writeByte(c),
+            }
+        } else {
+            try aw.writer.writeByte(s[i]);
+        }
+    }
+    return aw.toOwnedSlice();
+}
+
+/// Extracts the text of a real user message item, skipping daemon notices,
+/// compaction summaries, direct `!` shell transcripts, and model-loaded skills.
+/// User-invoked `/skill args` messages yield only the command line the user typed.
+pub fn extractRealUserMessage(a: Allocator, item_json: []const u8) !?[]u8 {
+    if (std.mem.indexOf(u8, item_json, "\"role\":\"user\"") == null) return null;
+    var p = std.json.parseFromSlice(std.json.Value, a, item_json, .{}) catch return null;
+    defer p.deinit();
+    if (p.value != .object) return null;
+    const is_user = std.mem.eql(u8, frames.getStringField(p.value.object, "role") orelse "", "user");
+    if (!is_user) return null;
+    const t = frames.getStringField(p.value.object, "content") orelse return null;
+    if (std.mem.startsWith(u8, t, "[pylon]") or
+        std.mem.startsWith(u8, t, "[Summary of the earlier conversation]") or
+        std.mem.startsWith(u8, t, "[User ran shell command]"))
+    {
+        return null;
+    }
+    if (parseSkillMessage(t)) |sm| {
+        if (!sm.via_user) return null;
+        if (sm.invoke_raw) |inv| return try unescapeAttrAlloc(a, inv);
+        return null;
+    }
+    if (std.mem.startsWith(u8, t, "<skill ")) return null;
+    return try a.dupe(u8, t);
+}
+
+fn summaryItem(a: Allocator, summary: []const u8) ![]u8 {
+    const body = try std.fmt.allocPrint(a, "[Summary of the earlier conversation]\n{s}", .{summary});
+    defer a.free(body);
+    return journal_mod.messageItem(a, "user", body);
+}

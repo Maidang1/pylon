@@ -2,23 +2,23 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const PermissionMode = enum {
-    ask,
-    auto_edit,
+    /// Read-only: the kernel runs in a read-only sandbox, SDK writes are blocked.
     plan,
+    /// Sandboxed kernel; SDK edits and sandbox escalations ask the user.
+    ask,
+    /// Like `ask`, but SDK edits inside the workspace are applied without asking.
+    auto_edit,
+    /// Sandboxed kernel; a model reviewer approves actions that leave the sandbox (or whole cells when no sandbox is available).
+    auto,
+    /// No sandbox, no approvals.
+    full_access,
 
     pub fn toString(self: PermissionMode) []const u8 {
-        return switch (self) {
-            .ask => "ask",
-            .auto_edit => "auto_edit",
-            .plan => "plan",
-        };
+        return @tagName(self);
     }
 
     pub fn fromString(s: []const u8) ?PermissionMode {
-        if (std.mem.eql(u8, s, "ask")) return .ask;
-        if (std.mem.eql(u8, s, "auto_edit")) return .auto_edit;
-        if (std.mem.eql(u8, s, "plan")) return .plan;
-        return null;
+        return std.meta.stringToEnum(PermissionMode, s);
     }
 };
 
@@ -36,9 +36,25 @@ pub const ApprovalDecision = enum {
 };
 
 /// Appends a JSON-escaped quoted string (including surrounding quotes) to an allocating writer.
+/// Invalid UTF-8 (binary file contents, output cut mid-character) becomes U+FFFD,
+/// so every frame and history item stays valid UTF-8 JSON.
 pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
     try writer.writeByte('"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+            if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+                try writer.writeAll(s[i .. i + n]);
+                i += n;
+            } else {
+                try writer.writeAll("\u{FFFD}");
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
         switch (c) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
@@ -227,4 +243,13 @@ test "writeJsonString and formatEnvelope escape special chars" {
     defer aw.deinit();
     try writeJsonString(&aw.writer, "a\"b\\c\nd");
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\"", aw.written());
+}
+
+test "writeJsonString replaces invalid UTF-8 and keeps valid multibyte text" {
+    const alloc = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    // "中" followed by a truncated "文" (first two of three bytes) and a lone 0xff.
+    try writeJsonString(&aw.writer, "\xe4\xb8\xad\xe6\x96\xff");
+    try std.testing.expectEqualStrings("\"中\u{FFFD}\u{FFFD}\u{FFFD}\"", aw.written());
 }

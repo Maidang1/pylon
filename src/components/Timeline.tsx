@@ -35,7 +35,7 @@ function formatDisplayCwd(cwd: string): string {
 }
 
 export function summarizePtcCode(code: string): string {
-  const regex = /\b((?:fs|edit|search|sh|rlm|harness)\.[a-z_]+\([^)\n]*\)?)/g
+  const regex = /\b((?:fs|edit|search|sh|rlm|harness|skills|mcp)\.[a-z_]+(?:\.[a-z_]+)?\([^)\n]*\)?)/g
   const matches: string[] = []
   let match: RegExpExecArray | null
   while ((match = regex.exec(code)) !== null && matches.length < 2) {
@@ -473,6 +473,38 @@ export function Timeline({
                     fg={TUI_COLORS.dim}
                   />
                 </box>
+              ) : null}
+            </box>
+          )
+        }
+
+        if (entry.kind === "skill") {
+          return (
+            <box key={entry.id} paddingLeft={2} paddingRight={1} marginBottom={1} flexShrink={0}>
+              <text fg={TUI_COLORS.purple} wrapMode="word">
+                {`✦ Skill loaded: ${entry.name} [${entry.source}, via ${entry.via}]`}
+              </text>
+            </box>
+          )
+        }
+
+        if (entry.kind === "mcp") {
+          const running = entry.ok === null
+          const icon = running ? spinnerChar : entry.ok ? "⚡" : "✗"
+          const color = running ? TUI_COLORS.cyan : entry.ok ? TUI_COLORS.green : TUI_COLORS.red
+          const durText = entry.durationMs !== null ? ` · ${(entry.durationMs / 1000).toFixed(2)}s` : " · running..."
+          const roTag = entry.readOnly ? "ro" : "rw"
+          return (
+            <box key={entry.id} paddingLeft={2} paddingRight={1} marginBottom={1} flexDirection="column" flexShrink={0}>
+              <box flexDirection="row" gap={1} flexShrink={0}>
+                <text fg={color} flexShrink={0}>{`${icon} mcp.${entry.server}.${entry.tool}`}</text>
+                <text fg={TUI_COLORS.dim} flexShrink={0}>{`[${roTag}]${durText}`}</text>
+              </box>
+              {entry.argsSummary ? (
+                <text fg={TUI_COLORS.muted} wrapMode="none">{`  args: ${truncateText(entry.argsSummary, 100)}`}</text>
+              ) : null}
+              {entry.error ? (
+                <text fg={TUI_COLORS.red} wrapMode="word">{`  error: ${entry.error}`}</text>
               ) : null}
             </box>
           )

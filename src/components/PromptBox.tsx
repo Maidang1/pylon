@@ -67,7 +67,7 @@ export function PromptBox({
           flexShrink={0}
         >
           <text fg={TUI_COLORS.amber}>{`${spinnerChar} Working...`}</text>
-          <text fg={TUI_COLORS.dim}>esc to interrupt</text>
+          <text fg={TUI_COLORS.dim}>send your draft when idle · esc to interrupt</text>
         </box>
       ) : null}
 

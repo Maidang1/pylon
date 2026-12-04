@@ -48,11 +48,15 @@ pub const RunOptions = struct {
     argv: []const []const u8,
     cwd: []const u8,
     timeout_ms: u64 = 120_000,
-    /// Per stream; the command is killed once exceeded.
+    /// Per stream; output beyond this is drained and dropped (the command keeps running).
     max_output: usize = 256 * 1024,
     token: ?*CancelToken = null,
     output: OutputCallback = .{},
 };
+
+/// After the group is killed, how long to keep reading for EOF. A process that
+/// left the group (setsid, daemonizing tools) can hold the pipes open forever.
+const KILL_GRACE_MS = 2_000;
 
 pub const RunResult = struct {
     exit_code: i64,
@@ -70,7 +74,8 @@ pub const RunResult = struct {
 };
 
 /// Runs a command in its own process group with a deadline, an output cap
-/// and cooperative cancellation; the whole group is killed on any of them.
+/// and cooperative cancellation. Timeout and cancellation kill the whole
+/// group; hitting the output cap only stops capturing.
 pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     var child = try std.process.spawn(io, .{
         .argv = opts.argv,
@@ -81,6 +86,7 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
         .pgid = 0,
     });
     const pid = child.id.?;
+    errdefer killGroup(pid);
     if (opts.token) |t| t.attach(pid);
     defer if (opts.token) |t| t.pgid.store(0, .release);
 
@@ -89,77 +95,72 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     mr.init(allocator, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer mr.deinit();
 
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(allocator);
+
     const start = std.Io.Clock.awake.now(io);
     var result: RunResult = .{ .exit_code = -1, .stdout = &.{}, .stderr = &.{} };
-    var killed = false;
-    var sent_out: usize = 0;
-    var sent_err: usize = 0;
+    var killed_at: ?u64 = null;
     while (true) {
         const fill_res = mr.fill(64, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } });
-        emitBuffered(&mr, 0, .stdout, opts.max_output, &sent_out, opts.output);
-        emitBuffered(&mr, 1, .stderr, opts.max_output, &sent_err, opts.output);
+        try drain(allocator, &mr, 0, .stdout, &out, opts, &result.truncated);
+        try drain(allocator, &mr, 1, .stderr, &err_out, opts, &result.truncated);
         fill_res catch |err| switch (err) {
             error.EndOfStream => break,
             error.Timeout => {},
-            else => {
-                killGroup(pid);
-                return err;
-            },
+            else => return err,
         };
-        if (!killed) {
-            const elapsed: u64 = @intCast(@max(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(), 0));
-            if (opts.token != null and opts.token.?.isCancelled()) {
-                result.cancelled = true;
-            } else if (elapsed > opts.timeout_ms) {
-                result.timed_out = true;
-            } else if (mr.reader(0).buffered().len > opts.max_output or mr.reader(1).buffered().len > opts.max_output) {
-                result.truncated = true;
-            }
-            if (result.cancelled or result.timed_out or result.truncated) {
-                killGroup(pid);
-                killed = true;
-            }
+        const elapsed: u64 = @intCast(@max(start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(), 0));
+        if (killed_at) |t| {
+            if (elapsed -| t > KILL_GRACE_MS) break;
+            continue;
+        }
+        if (opts.token != null and opts.token.?.isCancelled()) {
+            result.cancelled = true;
+        } else if (elapsed > opts.timeout_ms) {
+            result.timed_out = true;
+        }
+        if (result.cancelled or result.timed_out) {
+            killGroup(pid);
+            killed_at = elapsed;
         }
     }
-    emitBuffered(&mr, 0, .stdout, opts.max_output, &sent_out, opts.output);
-    emitBuffered(&mr, 1, .stderr, opts.max_output, &sent_err, opts.output);
 
-    const term = child.wait(io) catch |err| {
-        killGroup(pid);
-        return err;
-    };
+    const term = try child.wait(io);
     result.exit_code = switch (term) {
         .exited => |c| c,
-        .signal => |s| -@as(i64, @intCast(@intFromEnum(s))),
+        .signal => |sig| -@as(i64, @intCast(@intFromEnum(sig))),
         else => -1,
     };
-    const out = try mr.toOwnedSlice(0);
-    errdefer allocator.free(out);
-    const err_out = try mr.toOwnedSlice(1);
-    result.stdout = clampOwned(allocator, out, opts.max_output);
-    result.stderr = clampOwned(allocator, err_out, opts.max_output);
+    result.stdout = try out.toOwnedSlice(allocator);
+    errdefer allocator.free(result.stdout);
+    result.stderr = try err_out.toOwnedSlice(allocator);
     return result;
 }
 
-fn emitBuffered(
+/// Moves newly read bytes of one stream into `dest` (up to `max_output`),
+/// streams the kept part, and empties the reader so its buffer stays small.
+fn drain(
+    allocator: Allocator,
     mr: *std.Io.File.MultiReader,
     comptime index: usize,
     stream: StreamKind,
-    max_output: usize,
-    sent: *usize,
-    output: OutputCallback,
-) void {
-    const buf = mr.reader(index).buffered();
-    const capped = @min(buf.len, max_output);
-    if (capped > sent.*) {
-        output.emit(stream, buf[sent.*..capped]);
-        sent.* = capped;
+    dest: *std.ArrayList(u8),
+    opts: RunOptions,
+    truncated: *bool,
+) !void {
+    const r = mr.reader(index);
+    const buf = r.buffered();
+    if (buf.len == 0) return;
+    const keep = buf[0..@min(buf.len, opts.max_output -| dest.items.len)];
+    if (keep.len > 0) {
+        try dest.appendSlice(allocator, keep);
+        opts.output.emit(stream, keep);
     }
-}
-
-fn clampOwned(allocator: Allocator, buf: []u8, max: usize) []u8 {
-    if (buf.len <= max) return buf;
-    return allocator.realloc(buf, max) catch buf;
+    if (keep.len < buf.len) truncated.* = true;
+    r.toss(buf.len);
 }
 
 test "run captures output and exit code" {
@@ -174,6 +175,31 @@ test "run captures output and exit code" {
 test "run kills the process group on timeout" {
     const alloc = std.testing.allocator;
     var r = try run(alloc, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30 & sleep 30" }, .cwd = "/tmp", .timeout_ms = 300 });
+    defer r.deinit(alloc);
+    try std.testing.expect(r.timed_out);
+}
+
+test "run keeps the command alive past the output cap" {
+    const alloc = std.testing.allocator;
+    var r = try run(alloc, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "head -c 5000 /dev/zero; echo done >&2" },
+        .cwd = "/tmp",
+        .max_output = 1024,
+    });
+    defer r.deinit(alloc);
+    try std.testing.expect(r.truncated);
+    try std.testing.expectEqual(@as(i64, 0), r.exit_code);
+    try std.testing.expectEqual(@as(usize, 1024), r.stdout.len);
+    try std.testing.expectEqualStrings("done\n", r.stderr);
+}
+
+test "run returns after a timeout even if an escaped process holds the pipe" {
+    const alloc = std.testing.allocator;
+    var r = try run(alloc, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "setsid sleep 30 & sleep 30" },
+        .cwd = "/tmp",
+        .timeout_ms = 300,
+    });
     defer r.deinit(alloc);
     try std.testing.expect(r.timed_out);
 }

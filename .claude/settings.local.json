@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__magpie-artifacts__publish_artifact"
+    ]
+  }
+}

@@ -1,0 +1,776 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pylon 持久化机制</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* 布局：左侧逐步解说（sticky），右侧会话文件（树 + 行）与派生出的各类状态；每一步都是完整状态快照，变化处高亮 */
+:root {
+  --bg: #f2f4f6;
+  --panel: #ffffff;
+  --panel-2: #eef1f4;
+  --ink: #18212b;
+  --muted: #5a6571;
+  --line: #d5dbe2;
+  --accent: #0e6a87;
+  --accent-soft: #dcebf1;
+  --ok: #1d7448;
+  --ok-soft: #e0f1e7;
+  --warn: #9a5800;
+  --warn-soft: #fbecd5;
+  --danger: #b0323b;
+  --danger-soft: #f8e2e4;
+  --c-hist: #4656b0;
+  --c-ev: #56616d;
+  --c-kern: #7448ad;
+  --c-file: #1d7448;
+  --font-sans: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", "SF Mono", Menlo, Consolas, "PingFang SC", monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1418; --panel: #161d23; --panel-2: #1c252d; --ink: #e2e8ee; --muted: #94a0ac; --line: #2a3540;
+    --accent: #4db1cf; --accent-soft: #15333f; --ok: #5cc490; --ok-soft: #163428; --warn: #e3a54d; --warn-soft: #3a2b15;
+    --danger: #ee7b83; --danger-soft: #3c1d22; --c-hist: #8f9cf0; --c-ev: #9aa6b2; --c-kern: #b896ec; --c-file: #5cc490;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1418; --panel: #161d23; --panel-2: #1c252d; --ink: #e2e8ee; --muted: #94a0ac; --line: #2a3540;
+  --accent: #4db1cf; --accent-soft: #15333f; --ok: #5cc490; --ok-soft: #163428; --warn: #e3a54d; --warn-soft: #3a2b15;
+  --danger: #ee7b83; --danger-soft: #3c1d22; --c-hist: #8f9cf0; --c-ev: #9aa6b2; --c-kern: #b896ec; --c-file: #5cc490;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg); color: var(--ink); font: 14px/1.55 var(--font-sans);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0 48px;
+}
+.wrap { max-width: 1440px; margin: 0 auto; }
+header.top { padding-block: 24px 12px; display: grid; gap: 6px; }
+h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: .01em; text-wrap: balance; }
+.sub { margin: 0; color: var(--muted); max-width: 80ch; }
+code, .mono { font-family: var(--font-mono); font-size: 12.5px; }
+
+/* controls */
+.controls {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5;
+  background: var(--bg); padding-block: 10px; border-bottom: 1px solid var(--line);
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+}
+button { font: inherit; color: inherit; }
+.btn {
+  border: 1px solid var(--line); background: var(--panel); border-radius: 6px;
+  padding: 6px 12px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center;
+}
+.btn:hover { border-color: var(--accent); }
+.btn:focus-visible, .dot:focus-visible, .node:focus-visible, .frow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); }
+.btn:disabled { opacity: .4; cursor: default; }
+.counter { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted); min-width: 60px; }
+.dots { display: flex; flex-wrap: wrap; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.dot {
+  width: 26px; height: 26px; border-radius: 5px; border: 1px solid var(--line); background: var(--panel);
+  font: 500 11px var(--font-mono); color: var(--muted); cursor: pointer; position: relative; padding: 0;
+}
+.dot.on { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+.dot.q::after { content: ""; position: absolute; top: -3px; right: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+.hint { color: var(--muted); font-size: 12px; margin-left: auto; }
+
+/* layout */
+.layout { display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
+@media (max-width: 960px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+.narr { position: sticky; top: 72px; display: grid; gap: 12px; min-width: 0; }
+@media (max-width: 960px) { .narr { position: static; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+.phase { display: inline-block; font: 500 11px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent); background: var(--accent-soft); padding: 2px 8px; border-radius: 4px; }
+.narr h2 { margin: 8px 0 10px; font-size: 17px; font-weight: 600; line-height: 1.4; text-wrap: balance; }
+.ops { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; counter-reset: op; }
+.ops li {
+  font: 12.5px/1.5 var(--font-mono); padding: 5px 8px 5px 30px; border-radius: 4px; background: var(--panel-2);
+  position: relative; counter-increment: op; animation: slide .35s ease both; overflow-wrap: anywhere;
+}
+.ops li::before { content: counter(op); position: absolute; left: 8px; top: 5px; color: var(--muted); font-size: 11px; }
+@keyframes slide { from { opacity: 0; transform: translateX(-6px); } to { opacity: 1; transform: none; } }
+.review { border-radius: 8px; padding: 12px 14px; border: 1px solid; font-size: 13.5px; }
+.review b { display: block; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; margin-bottom: 4px; }
+.review.check { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+.review.check b { color: var(--ok); }
+.review.question { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.review.question b { color: var(--warn); }
+.touched { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+.touched span.t { border: 1px solid var(--accent); color: var(--accent); border-radius: 4px; padding: 0 6px; }
+
+/* right side */
+.right { display: grid; gap: 12px; min-width: 0; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; position: relative; }
+.panel.changed { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); animation: glow 1.2s ease 1; }
+@keyframes glow { 0% { box-shadow: 0 0 0 4px var(--accent-soft); } 100% { box-shadow: 0 0 0 1px var(--accent); } }
+.panel h3 { margin: 0 0 10px; font-size: 13px; font-weight: 600; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.panel h3 .sw { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.panel h3 .path { font: 400 12px var(--font-mono); color: var(--muted); }
+.panel h3 .badge { margin-left: auto; font: 500 10.5px var(--font-mono); color: var(--accent); letter-spacing: .05em; visibility: hidden; }
+.panel.changed h3 .badge { visibility: visible; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 720px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
+.sub-h { font: 500 11px var(--font-mono); color: var(--muted); letter-spacing: .05em; text-transform: uppercase; margin: 12px 0 6px; }
+
+/* chips */
+.chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.chip {
+  font: 12px/1.4 var(--font-mono); border: 1px solid var(--line); background: var(--panel-2);
+  border-radius: 4px; padding: 2px 7px; display: inline-flex; gap: 6px; align-items: baseline; max-width: 100%;
+}
+.chip small { color: var(--muted); font-size: 11px; }
+.chip.user { border-color: color-mix(in srgb, var(--c-hist) 45%, transparent); }
+.chip.summary { background: var(--accent-soft); border-color: var(--accent); }
+.chip.notice { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.chip.gap { background: transparent; border-style: dashed; color: var(--muted); }
+.chip.bad { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.chip.reuse small { color: var(--ok); }
+.enter { animation: pop .5s ease both; box-shadow: 0 0 0 1px var(--accent); }
+@keyframes pop { from { opacity: 0; transform: translateY(4px) scale(.95); } to { opacity: 1; transform: none; } }
+.leave { opacity: .5; text-decoration: line-through; border-style: dashed !important; background: transparent !important; }
+.marker {
+  font: 500 11px var(--font-mono); color: var(--accent); border-left: 2px solid var(--accent);
+  padding: 0 4px; align-self: stretch; display: inline-flex; align-items: center;
+}
+.kv { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.pill { font: 500 11.5px var(--font-mono); border-radius: 999px; padding: 1px 9px; border: 1px solid var(--line); }
+.pill.run { color: var(--ok); border-color: var(--ok); }
+.pill.stop { color: var(--danger); border-color: var(--danger); }
+.pill.dirty { color: var(--warn); border-color: var(--warn); }
+.pill.ptr { color: var(--accent); border-color: var(--accent); }
+.list { display: grid; gap: 4px; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font: 12px/1.5 var(--font-mono); padding: 3px 0; border-bottom: 1px dashed var(--line); }
+.row:last-child { border-bottom: 0; }
+.row .k { font-weight: 500; min-width: 28px; }
+.row .dim { color: var(--muted); }
+table.files { width: 100%; border-collapse: collapse; font: 12px/1.5 var(--font-mono); }
+table.files th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; border-bottom: 1px solid var(--line); padding: 3px 6px 3px 0; }
+table.files td { padding: 4px 6px 4px 0; border-bottom: 1px dashed var(--line); vertical-align: top; overflow-wrap: anywhere; }
+table.files tr.enter td { background: var(--accent-soft); }
+table.files tr.leave td { text-decoration: line-through; opacity: .5; }
+.scroll-x { overflow-x: auto; }
+.quote { font-size: 13px; border-left: 3px solid var(--warn); padding: 6px 10px; background: var(--warn-soft); border-radius: 0 6px 6px 0; }
+.empty { color: var(--muted); font-size: 12.5px; font-style: italic; }
+
+/* session tree (structural entries only) */
+.tree-scroll { overflow-x: auto; padding-bottom: 4px; }
+.tree { position: relative; }
+.tree svg { position: absolute; inset: 0; overflow: visible; }
+.tree .edge { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.tree .edge.path { stroke: var(--accent); stroke-width: 2; }
+.node {
+  position: absolute; width: 132px; height: 60px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); padding: 6px 9px; text-align: left; cursor: pointer; display: grid; gap: 1px; align-content: start;
+}
+.node.t-session { background: var(--panel-2); }
+.node.t-compaction { background: var(--accent-soft); }
+.node.t-undo, .node.t-redo { background: var(--warn-soft); border-style: dashed; }
+.node.on-path { border-color: var(--accent); border-style: solid; }
+.node.sel { outline: 2px dotted var(--ink); outline-offset: 2px; }
+.node .id { font: 600 13px var(--font-mono); }
+.node .kind { font: 500 10.5px var(--font-mono); color: var(--muted); letter-spacing: .04em; margin-left: 6px; }
+.node .lab { font-size: 12px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.leaftag {
+  position: absolute; left: 0; top: 0; font: 600 11px var(--font-mono); background: var(--accent); color: var(--panel);
+  padding: 2px 8px; border-radius: 4px; transition: transform .6s cubic-bezier(.3,.7,.2,1), opacity .3s; pointer-events: none; white-space: nowrap;
+}
+.leaftag::after { content: ""; position: absolute; left: 50%; bottom: -5px; margin-left: -5px; border: 5px solid transparent; border-bottom: 0; border-top-color: var(--accent); }
+
+/* session file lines */
+.filerows { max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.frow {
+  display: grid; grid-template-columns: 40px 52px 96px minmax(0, 1fr); gap: 8px; width: 100%;
+  font: 12px/1.5 var(--font-mono); padding: 3px 8px; text-align: left; cursor: pointer;
+  background: none; border: 0; border-bottom: 1px dashed var(--line); border-left: 3px solid transparent;
+}
+.frow:last-child { border-bottom: 0; }
+.frow .par { color: var(--muted); }
+.frow .lab { overflow-wrap: anywhere; }
+.frow.on-path { border-left-color: var(--accent); }
+.frow.off { opacity: .45; }
+.frow.leaf { background: var(--accent-soft); }
+.frow.sel { outline: 1px dotted var(--ink); outline-offset: -2px; }
+.frow.gap { cursor: default; color: var(--muted); font-style: italic; grid-template-columns: minmax(0, 1fr); }
+.frow.enter { animation: pop .5s ease both; }
+@media (max-width: 560px) { .frow { grid-template-columns: 34px 44px 78px minmax(0, 1fr); gap: 6px; } }
+.ty { font-weight: 500; }
+.ty-item { color: var(--c-hist); }
+.ty-event { color: var(--c-ev); }
+.ty-turn, .ty-compaction, .ty-session { color: var(--accent); }
+.ty-undo, .ty-redo { color: var(--warn); }
+.ty-session_info, .ty-usage { color: var(--muted); }
+pre.json { margin: 0; font: 12px/1.6 var(--font-mono); background: var(--panel-2); border-radius: 6px; padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.json .k { color: var(--c-hist); }
+.json .s { color: var(--ok); }
+.json .n { color: var(--warn); }
+.json .c { color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin-top: 8px; }
+.legend i { display: inline-block; width: 18px; height: 10px; border-radius: 3px; vertical-align: middle; margin-right: 4px; border: 1px solid var(--accent); }
+.legend i.off { border-color: var(--line); opacity: .6; }
+.legend i.mark { border-style: dashed; border-color: var(--warn); background: var(--warn-soft); }
+.full { grid-column: 1 / -1; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1>pylon 持久化机制</h1>
+    <p class="sub">按步骤演示 <code>docs/persistence-design.md</code>：每个会话一个树形、只追加的 JSONL 文件，撤销与重做都只是追加一条 entry、移动 leaf；内核快照与 shadow git 文件快照跟着 turn 走。右侧上方是会话文件本身，下方的各个面板都从它（以及快照目录）推出来。本步发生变化的面板会高亮，新增项带描边。</p>
+  </header>
+
+  <div class="controls" role="toolbar" aria-label="步骤控制">
+    <button class="btn" id="prev" aria-label="上一步">← 上一步</button>
+    <button class="btn primary" id="play">▶ 播放</button>
+    <button class="btn" id="next" aria-label="下一步">下一步 →</button>
+    <span class="counter" id="counter">0 / 0</span>
+    <ol class="dots" id="dots"></ol>
+    <span class="hint">← → 切换 · 空格 播放/暂停</span>
+  </div>
+
+  <div class="layout">
+    <aside class="narr" id="narr" aria-live="polite"></aside>
+
+    <main class="right">
+      <section class="panel" data-panel="file">
+        <h3><span class="sw" style="background:var(--accent)"></span>会话文件 <span class="path">sessions/sess-A.jsonl</span><span class="badge">本步变化</span></h3>
+        <div class="sub-h">树（只画 turn / compaction / undo / redo，其余 entry 收在它们之间）</div>
+        <div class="tree-scroll"><div class="tree" id="tree"><svg id="treeSvg"></svg><div id="treeNodes"></div><div class="leaftag" id="leafTag">LEAF</div></div></div>
+        <div class="legend"><span><i></i>当前路径（leaf → 根）</span><span><i class="off"></i>已不在路径上的分支，仍留在文件里</span><span><i class="mark"></i>undo / redo entry</span></div>
+        <div class="sub-h">文件内容（按写入顺序，一行一个 entry · 点击查看）</div>
+        <div class="filerows" id="rows"></div>
+        <div class="sub-h" id="detailTitle">选中的 entry</div>
+        <pre class="json" id="detail"></pre>
+      </section>
+
+      <div class="grid2">
+        <section class="panel" data-panel="context">
+          <h3><span class="sw" style="background:var(--c-hist)"></span>模型上下文 <span class="path">路径上的 item · compaction · undo/redo</span><span class="badge">本步变化</span></h3>
+          <div class="chips" id="context"></div>
+        </section>
+
+        <section class="panel" data-panel="replay">
+          <h3><span class="sw" style="background:var(--c-ev)"></span>UI 重放 <span class="path">路径上的 event</span><span class="badge">本步变化</span></h3>
+          <div class="kv" id="seqMeta"></div>
+          <div class="chips" id="replay"></div>
+        </section>
+
+        <section class="panel" data-panel="kernel">
+          <h3><span class="sw" style="background:var(--c-kern)"></span>Python 内核 <span class="path">session-artifacts/sess-A/</span><span class="badge">本步变化</span></h3>
+          <div class="kv" id="kMeta"></div>
+          <div class="sub-h">当前 namespace</div>
+          <div class="chips" id="kVars"></div>
+          <div class="sub-h">快照文件（同一数据编号 = 硬链接）</div>
+          <div class="list" id="kFiles"></div>
+        </section>
+
+        <section class="panel" data-panel="files">
+          <h3><span class="sw" style="background:var(--c-file)"></span>工作区文件 <span class="path">shadow/&lt;ws&gt;.git</span><span class="badge">本步变化</span></h3>
+          <div class="scroll-x"><table class="files"><thead><tr><th>路径</th><th>版本</th><th>最后由谁改</th></tr></thead><tbody id="files"></tbody></table></div>
+          <div class="sub-h">commits 与 refs/pylon/sess-A/*</div>
+          <div class="list" id="commits"></div>
+        </section>
+
+        <section class="panel full" data-panel="meta">
+          <h3><span class="sw" style="background:var(--muted)"></span>派生元数据 · pending.json · index.json<span class="badge">本步变化</span></h3>
+          <div class="kv" id="mMeta"></div>
+          <div class="sub-h">pending.json</div>
+          <div id="pending"></div>
+          <div class="sub-h">sessions/index.json</div>
+          <div class="list" id="index"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+// ------------------------------------------------------------------ model
+const clone = o => JSON.parse(JSON.stringify(o));
+const RAW = t => ({ __raw: t });
+const STRUCT = new Set(["turn", "compaction", "undo", "redo"]);
+const real = s => s.entries.filter(e => e.type !== "gap");
+const leafOf = s => { const r = real(s); return r.length ? r[r.length - 1].id : null; };
+const byId = (s, id) => s.entries.find(e => e.type !== "gap" && e.id === id);
+function pathIds(s) {
+  const set = new Set(); let c = leafOf(s);
+  while (c != null) { set.add(c); const e = byId(s, c); c = e ? e.parent : null; }
+  return set;
+}
+
+// 追加一条 entry：id 取自 seq，parent 默认是当前 leaf
+function add(s, type, label, json, o = {}) {
+  const id = o.id ?? s.nextSeq++;
+  const parent = o.parent !== undefined ? o.parent : leafOf(s);
+  s.entries.push({ id, parent, type, label, json: json || {}, tag: o.tag, kind: o.kind });
+  return id;
+}
+function gap(s, n, what) {
+  const a = s.nextSeq; s.nextSeq += n;
+  s.entries.push({ type: "gap", key: "g" + a, text: (n > 1 ? `seq ${a}–${a + n - 1}` : `seq ${a}`) + ` · ${what}：只广播，不落盘` });
+}
+const SHAPES = {
+  user: '{"type":"message","role":"user",…}',
+  call: '{"type":"function_call","name":"python",…}',
+  out: '{"type":"function_call_output",…}',
+  assistant: '{"type":"message","role":"assistant",…}',
+  notice: '{"type":"message","role":"developer",…}',
+};
+function item(s, shape, tag, text) {
+  const kind = { user: "user", call: "", out: "", assistant: "", notice: "notice" }[shape];
+  return add(s, "item", `${tag} ${text}`, { item: RAW(SHAPES[shape]) }, { tag, kind });
+}
+const event = (s, ev, text) => add(s, "event", ev + (text ? " · " + text : ""), { event: ev, payload: RAW("{…}") });
+const usage = s => add(s, "usage", "本次模型调用的用量", { input_tokens: 9200, output_tokens: 1400 });
+
+function context(s) {
+  const P = pathIds(s); let out = [];
+  real(s).forEach(e => {
+    if (!P.has(e.id)) return;
+    if (e.type === "item") out.push({ key: e.id, tag: e.tag, kind: e.kind, text: e.label.slice(e.tag.length + 1) });
+    else if (e.type === "compaction") out = [{ key: e.id, tag: "Σ", kind: "summary", text: "前文摘要（#" + e.id + "）" }];
+    else if (e.type === "undo" || e.type === "redo") out.push({ key: e.id, tag: e.tag, kind: "notice", text: e.type === "undo" ? "撤销说明" : "重做说明" });
+  });
+  return out;
+}
+function replay(s) {
+  const P = pathIds(s);
+  return real(s).filter(e => P.has(e.id) && ["event", "compaction", "undo", "redo"].includes(e.type))
+    .map(e => ({ key: e.id, type: e.type === "event" ? e.json.event : e.type === "compaction" ? "compact.summary" : "system.notice" }));
+}
+// 重做栈不单独存：从 leaf 往上跳过 redo，遇到 undo 就能重做到它的 from_leaf
+function redoTarget(s) {
+  let c = leafOf(s);
+  while (c != null) {
+    const e = byId(s, c);
+    if (e.type === "redo") { c = e.parent; continue; }
+    return e.type === "undo" ? e : null;
+  }
+  return null;
+}
+const turnCount = s => { const P = pathIds(s); return real(s).filter(e => e.type === "turn" && P.has(e.id)).length; };
+
+function snap(s, data) {
+  s.datas.push({ id: data, saved: s.kernel.vars.filter(v => v.ok).map(v => `${v.name} v${v.ver}`), skipped: s.kernel.vars.filter(v => !v.ok).map(v => `${v.name} (${v.type})`) });
+  s.kfiles["kernel-state"] = data;
+  s.kernel.dirty = false;
+}
+function link(s, id) { const d = s.kfiles["kernel-state"]; if (d) s.kfiles["kernel/" + id] = d; return !!d; }
+
+function setFile(s, path, ver, by) { let f = s.files.find(x => x.path === path); if (!f) { f = { path }; s.files.push(f); } f.ver = ver; f.by = by; }
+const treeOf = s => { const t = {}; s.files.forEach(f => (t[f.path] = f.ver)); return t; };
+const norm = t => JSON.stringify(Object.keys(t).sort().map(k => [k, t[k]]));
+function gitSnap(s) {
+  const tree = treeOf(s);
+  let c = s.commits.find(c => norm(c.tree) === norm(tree));
+  if (!c) { c = { sha: "c" + (s.commits.length + 1), tree }; s.commits.push(c); }
+  return c.sha;
+}
+function restoreFiles(s, toSha, fromSha) {
+  const to = s.commits.find(c => c.sha === toSha).tree, from = s.commits.find(c => c.sha === fromSha).tree;
+  [...new Set([...Object.keys(to), ...Object.keys(from)])].filter(p => to[p] !== from[p]).forEach(p => {
+    if (p in to) setFile(s, p, to[p], "恢复 ← " + toSha);
+    else s.files = s.files.filter(x => x.path !== p);
+  });
+}
+
+const INIT = {
+  session: { id: "sess-A", title: "", titleAuto: true, firstPrompt: null, attached: true },
+  fileExists: false, entries: [], nextSeq: 1, ids: {}, pending: null,
+  kernel: { state: "idle", pid: null, vars: [], dirty: false, revive: null },
+  datas: [], kfiles: {},
+  files: [{ path: "src/a.zig", ver: "v0", by: "初始" }, { path: "README.md", ver: "v0", by: "初始" }],
+  commits: [], refs: {}, others: [],
+};
+
+const STEPS = [
+  {
+    phase: "初始", title: "会话 sess-A 刚创建，只存在于内存",
+    ops: () => ["session.create → 内存里的 Session，磁盘上还没有任何文件", "sessions/sess-A.jsonl 惰性创建：首个 turn 开始时才写", "workspace 里已有 src/a.zig v0、README.md v0", "Python 内核惰性启动，此时未运行"],
+    review: { kind: "check", text: "参考 prime-agent：首个 turn 之前不落盘，所以 /clear 反复新建会话也不会留下空文件。" },
+    apply: s => s,
+  },
+  {
+    phase: "Turn 1 · 开始前", title: "提交第 1 轮 prompt：写 header，追加 session_info 与 turn",
+    ops: s => ["prompt.submit → s.tryBegin()", "创建 sessions/sess-A.jsonl，第一行写 header（id、workspace、created_at_ms）", `#${s.ids.si} session_info：title 取首条 prompt，title_auto = true`, "git add -A → write-tree → commit-tree = c1", `#${s.ids.T1} turn：files = c1；kernel-state 还不存在 → kernel = false`, `update-ref refs/pylon/sess-A/${s.ids.T1} c1`],
+    review: { kind: "check", text: "turn 记录的是本轮开始之前的状态，本轮其余的 entry 都是它的后代。git add -A 的耗时会加到首 token 延迟上（待验证 2）。" },
+    apply: s => {
+      s.fileExists = true;
+      Object.assign(s.session, { title: "给 a.zig 加 parse 函数", firstPrompt: "给 a.zig 加 parse 函数" });
+      s.ids.si = add(s, "session_info", "title = 给 a.zig 加 parse 函数", { title: "给 a.zig 加 parse 函数", title_auto: true, first_prompt: "给 a.zig 加 parse 函数" });
+      const sha = gitSnap(s);
+      s.ids.T1 = add(s, "turn", "给 a.zig 加 parse 函数", { op: "prompt", label: "给 a.zig 加 parse 函数", files: sha, kernel: false });
+      s.refs[s.ids.T1] = sha;
+    },
+  },
+  {
+    phase: "Turn 1 · 执行中", title: "agent 用两种方式改了 a.zig，并在内核里留下变量",
+    ops: () => ["每条 entry 的 parent_id = 当前 leaf，追加后它自己成为 leaf", "event user.message + item U1：UI 与模型各取所需", "reasoning / stdout 增量只广播不落盘，但同样消耗 seq，所以 id 不连续", "Python：edit.replace → a.zig v1，sh.run(\"zig fmt\") → v2", "df = load_runs()；cfg = {...}；sock = socket.create_connection(...)；kernel_dirty = true", "item F1 / O1 / A1，event exec_start / exec_end / text_done，最后一条 usage"],
+    review: { kind: "check", text: "UI 时间线和模型上下文是同一个文件里的两类 entry：UI 重放只看 event，拼上下文只看 item。" },
+    apply: s => {
+      event(s, "user.message", "给 a.zig 加 parse 函数"); item(s, "user", "U1", "给 a.zig 加 parse 函数");
+      gap(s, 2, "llm.reasoning_delta");
+      item(s, "call", "F1", "python 调用");
+      Object.assign(s.kernel, { state: "running", pid: 41820 }); event(s, "ptc.exec_start");
+      setFile(s, "src/a.zig", "v2", "sh.run · zig fmt（先经 edit.replace 到 v1）");
+      s.kernel.vars = [{ name: "df", ver: 1, ok: true }, { name: "cfg", ver: 1, ok: true }, { name: "sock", ver: 1, ok: false, type: "socket" }];
+      s.kernel.dirty = true;
+      gap(s, 1, "ptc.stdout_delta");
+      event(s, "ptc.exec_end"); item(s, "out", "O1", "执行输出");
+      item(s, "assistant", "A1", "已添加 parse()"); event(s, "llm.text_done"); usage(s);
+    },
+  },
+  {
+    phase: "Turn 1 · 结束", title: "turn 结束：异步拍内核快照",
+    ops: () => ["kernel_dirty → 异步发 snapshot_state，不阻塞 s.end()", "逐变量：df、cfg 各写一条记录（dill，每个变量只序列化一次）", "sock 序列化失败 → 只跳过它自己，记入清单的 skipped", "payload 与清单先写临时文件，再依次 os.replace → kernel-state.dill / .json（数据 K1）", "kernel_dirty = false"],
+    review: { kind: "check", text: "一个 socket 不会拖累其他变量。代价是变量之间的共享引用不保留：b = a 恢复后会变成两个对象。" },
+    apply: s => { snap(s, "K1"); },
+  },
+  {
+    phase: "空闲", title: "两轮之间，用户在编辑器里改了 README",
+    ops: () => ["编辑器保存 README.md → v1", "daemon 不知情，会话文件也没有新 entry"],
+    review: { kind: "check", text: "下一轮在开始前拍文件快照，这次手改会被算进第 2 轮开始前的状态，撤销第 2 轮时不会被抹掉。" },
+    apply: s => { setFile(s, "README.md", "v1", "用户手改"); },
+  },
+  {
+    phase: "Turn 2 · 开始前", title: "提交第 2 轮 prompt：硬链接保留内核快照，追加 turn",
+    ops: s => ["等在途快照完成", `kernel-state.* 硬链接为 kernel/${s.ids.T2}.*：同一份数据 K1，不复制`, "git add -A → c2（a.zig v2 + 用户手改的 README v1）", `#${s.ids.T2} turn：files = c2，kernel = true`],
+    review: { kind: "check", text: "之后 Python 用 os.replace 写新快照，换的是新文件，硬链接留住的旧数据不受影响。" },
+    apply: s => {
+      const sha = gitSnap(s);
+      const id = s.nextSeq; link(s, id);
+      s.ids.T2 = add(s, "turn", "把失败记录导出到 gen/out.txt", { op: "prompt", label: "把失败记录导出到 gen/out.txt", files: sha, kernel: true });
+      s.refs[s.ids.T2] = sha;
+    },
+  },
+  {
+    phase: "Turn 2 · 执行中", title: "Python 直接写文件，期间触发自动压缩",
+    ops: s => ["event user.message、item U2", "Python：df = df[df.failed]；open(\"gen/out.txt\", \"w\") 新建文件", "edit.replace(\"src/a.zig\") → a.zig v3", `上下文超过 400KB → 追加 #${s.ids.C} compaction（摘要），不改写文件`, "拼上下文时，compaction 之前的内容整体换成摘要", "item A2、event llm.text_done、usage"],
+    review: { kind: "check", text: "压缩不再整份重写 history。撤销到压缩之前的 turn 时，这条 compaction 不在路径上，压缩前的上下文自然回来。" },
+    apply: s => {
+      event(s, "user.message", "把失败记录导出到 gen/out.txt"); item(s, "user", "U2", "导出失败记录");
+      gap(s, 1, "llm.reasoning_delta");
+      item(s, "call", "F2", "python 调用"); event(s, "ptc.exec_start");
+      s.kernel.vars.find(v => v.name === "df").ver = 2; s.kernel.dirty = true;
+      setFile(s, "gen/out.txt", "v1", "Python open()"); setFile(s, "src/a.zig", "v3", "edit.replace");
+      event(s, "ptc.exec_end"); item(s, "out", "O2", "执行输出");
+      s.ids.C = add(s, "compaction", "前文摘要", { summary: "用户在给 a.zig 加 parse()，随后要求导出失败记录…" });
+      gap(s, 1, "llm.text_delta");
+      item(s, "assistant", "A2", "已导出 37 条"); event(s, "llm.text_done"); usage(s);
+      s.ids.L = leafOf(s);
+    },
+  },
+  {
+    phase: "Turn 2 · 结束", title: "turn 结束：新快照替换 kernel-state",
+    ops: s => ["snapshot_state → 新的 kernel-state（数据 K2：df v2、cfg v1）", `os.replace 换的是新文件，kernel/${s.ids.T2} 仍指向 K1`, "逐变量格式没有跨快照去重：cfg 没变也会再存一份（待验证 4）"],
+    review: { kind: "check", text: "每轮保留的快照就靠这一点：最新快照被替换时，硬链接留住了上一份。" },
+    apply: s => { snap(s, "K2"); },
+  },
+  {
+    phase: "/undo · 保存现场", title: "撤销第 2 轮：先保存现场，写 pending.json",
+    ops: s => [`目标 T = 路径上最近的 turn = #${s.ids.T2}`, "tryBegin；确认没有运行中的后台任务", `预分配 undo entry 的 id = ${s.ids.U}`, "git add -A → c3（a.zig v3、README v1、out.txt v1）", `内核不脏（已拍 K2）→ kernel-state 硬链接为 kernel/${s.ids.U}.*，留给重做`, `原子写 pending.json { entry: ${s.ids.U}, op: "undo" }`],
+    review: { kind: "check", text: "到这里还没有提交任何东西。如果在这里崩溃，加载时发现 leaf 不是 pending.entry，直接删掉 pending.json 即可。" },
+    apply: s => {
+      s.ids.U = s.nextSeq++;
+      s.ids.c3 = gitSnap(s); s.refs[s.ids.U] = s.ids.c3;
+      link(s, s.ids.U);
+      s.pending = { entry: s.ids.U, op: "undo", target: s.ids.T2 };
+    },
+  },
+  {
+    phase: "/undo · 提交", title: "追加 undo entry，leaf 跳回第 2 轮之前",
+    ops: s => { const T = byId(s, s.ids.T2); return [`#${s.ids.U} undo：parent_id = #${T.id} 的 parent_id = ${T.parent}`, `target = ${T.id}，from_leaf = ${s.ids.L}，files_from = c3`, "这一次追加就是提交点：undo entry 成为 leaf", "新路径不经过第 2 轮：上下文变回 U1 F1 O1 A1 + 撤销说明", "第 2 轮的 entry 仍留在文件里，只是不在路径上"]; },
+    review: { kind: "check", text: "这次撤销跨过了自动压缩：compaction 不在新路径上，压缩前的上下文直接回来，不需要任何额外存储。" },
+    apply: s => {
+      const T = byId(s, s.ids.T2);
+      add(s, "undo", "撤销第 2 轮", { target: T.id, from_leaf: s.ids.L, files_from: s.ids.c3, restore_files: true, notice: "已撤销到第 2 轮开始之前…" }, { id: s.ids.U, parent: T.parent, tag: "N1" });
+    },
+  },
+  {
+    phase: "/undo · 恢复", title: "恢复文件和内核，删除 pending.json",
+    ops: s => ["git diff --name-only c2 c3 → src/a.zig、gen/out.txt", "a.zig 在 c2 中存在 → checkout → v2", "gen/out.txt 在 c2 中不存在 → 删除，并清理空目录 gen/", "README.md 不在 diff 中 → 保持用户手改的 v1", `s.kernel.stop()；kernel/${s.ids.T2} 覆盖 kernel-state（回到 K1）`, "删除 pending.json；向客户端重放新路径，发送 session.restore_result"],
+    review: { kind: "check", text: "如果在提交之后、这一步完成之前崩溃，加载时发现 leaf 就是 pending.entry，会把这一步重新执行一遍，结果不变。" },
+    apply: s => {
+      restoreFiles(s, "c2", "c3");
+      Object.assign(s.kernel, { state: "stopped", pid: null, vars: [], dirty: false });
+      s.kfiles["kernel-state"] = s.kfiles["kernel/" + s.ids.T2];
+      s.pending = null;
+    },
+  },
+  {
+    phase: "/redo", title: "重做：从 leaf 往上找到 undo，回到它的 from_leaf",
+    ops: s => [`leaf #${s.ids.U} 是 undo → 可以重做，目标 from_leaf = #${s.ids.L}`, `写 pending.json → 追加 #${s.ids.R} redo（parent_id = ${s.ids.L}，undo = ${s.ids.U}）`, "git diff c2 c3 → 恢复 a.zig v3，重建 gen/out.txt", `kernel/${s.ids.U} 覆盖 kernel-state（回到 K2）`, "路径重新经过第 2 轮和 compaction：上下文 = 摘要、A2、重做说明", "重做不保存现场；删除 pending.json"],
+    review: { kind: "check", text: "重做栈不单独存：从 leaf 往上跳过 redo，遇到 undo 就能重做。现在 leaf 是 redo，往上是第 2 轮末尾，不是 undo，所以已经没有可重做的了。" },
+    apply: s => {
+      const U = redoTarget(s);
+      s.ids.R = add(s, "redo", "重做第 2 轮", { undo: U.id, notice: "已重做第 2 轮…" }, { parent: U.json.from_leaf, tag: "N2" });
+      restoreFiles(s, "c3", "c2");
+      s.kfiles["kernel-state"] = s.kfiles["kernel/" + U.id];
+    },
+  },
+  {
+    phase: "重启", title: "daemon 重启：从文件尾部恢复 seq 和 leaf",
+    ops: s => ["SIGTERM → 内核不脏，不需要补拍；进程退出", `重启后读文件最后一行 → id ${s.ids.R}，seq 从 ${s.ids.R + 1} 继续`, `leaf = 最后一条 entry = #${s.ids.R}；pending.json 不存在`, "流式读一遍，建立 id → (parent, type, 偏移) 索引，拼出当前路径的上下文", "内核惰性启动：此时不拉起"],
+    review: { kind: "check", text: "没有单独的元数据文件：标题、轮数、用量都从会话文件推出来。" },
+    apply: s => { Object.assign(s.kernel, { state: "idle", pid: null, vars: [] }); },
+  },
+  {
+    phase: "Turn 3", title: "第 3 轮第一次执行 Python：内核 revive",
+    ops: s => [`#${s.ids.T3} turn（parent = ${s.ids.R}）：tree 与 c3 相同 → 复用；kernel/${s.ids.T3} 硬链接到 K2`, "模型调用 Python → ensureStarted() 拉起新进程 pid 41907", "收到 ready 后先 restore_state(kernel-state = K2)", "逐条记录反序列化 df、cfg；文件句柄只恢复成占位，不重新打开", "event ptc.kernel_started { revived, restored: [df, cfg], skipped: [sock] } + item N3 说明", "turn 结束 → 新快照（数据 K3）"],
+    review: { kind: "check", text: "revive 恢复的是最近一次快照。内核如果在本轮中途崩溃，本轮早先执行的效果会丢失，说明里需要写明这一点。" },
+    apply: s => {
+      const sha = gitSnap(s); const id = s.nextSeq; link(s, id);
+      s.ids.T3 = add(s, "turn", "统计失败率", { op: "prompt", label: "统计失败率", files: sha, kernel: true });
+      s.refs[s.ids.T3] = sha;
+      event(s, "user.message", "统计失败率"); item(s, "user", "U3", "统计失败率");
+      item(s, "call", "F3", "python 调用");
+      const d = s.datas.find(x => x.id === s.kfiles["kernel-state"]);
+      Object.assign(s.kernel, { state: "running", pid: 41907, revive: { from: d.id, skipped: d.skipped } });
+      s.kernel.vars = [{ name: "df", ver: 2, ok: true }, { name: "cfg", ver: 1, ok: true }];
+      event(s, "ptc.kernel_started", "revived"); item(s, "notice", "N3", "revive 说明");
+      event(s, "ptc.exec_start"); s.kernel.dirty = true; event(s, "ptc.exec_end"); item(s, "out", "O3", "执行输出");
+      item(s, "assistant", "A3", "失败率 12.4%"); event(s, "llm.text_done"); usage(s);
+      snap(s, "K3");
+    },
+  },
+  {
+    phase: "/clear", title: "/clear：新建空白会话 sess-B，sess-A 原样保留",
+    ops: () => ["TUI 发送 session.create（session.clear 已移除）", "sess-B 只在内存中：首个 turn 开始前不会有文件", "sess-A 的会话文件、内核快照、shadow ref 全部保留", "index.json 只列根会话；会话列表能按标题搜到 sess-A 并重新附着"],
+    review: { kind: "check", text: "新会话不继承 Python 变量。需要旧变量时重新附着 sess-A，下次执行会从 K3 revive。下方面板仍展示 sess-A 的状态。" },
+    apply: s => { s.session.attached = false; s.others.push({ id: "sess-B", title: "（空）", turns: 0, onDisk: false }); },
+  },
+];
+
+const STATES = [];
+STEPS.forEach((st, i) => { const s = clone(i ? STATES[i - 1] : INIT); st.apply(s); STATES.push(s); });
+/*LOGIC-END*/
+
+// ------------------------------------------------------------------ view
+const $ = id => document.getElementById(id);
+const esc = t => String(t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let cur = 0, timer = null, selected = null;
+
+function keyed(prev, next, key) {
+  const pk = new Set(prev.map(key)), nk = new Set(next.map(key));
+  const out = next.map(it => ({ it, st: pk.has(key(it)) ? "" : "enter" }));
+  prev.forEach(it => { if (!nk.has(key(it))) out.push({ it, st: "leave" }); });
+  return out;
+}
+const slices = {
+  file: s => [s.entries, s.fileExists],
+  context: s => context(s),
+  replay: s => replay(s),
+  kernel: s => [s.kernel, s.datas, s.kfiles],
+  files: s => [s.files, s.commits, s.refs],
+  meta: s => [s.pending, s.session, s.others, turnCount(s), redoTarget(s) && redoTarget(s).id],
+};
+const PANEL_NAMES = { file: "会话文件", context: "上下文", replay: "UI 重放", kernel: "内核", files: "文件", meta: "元数据" };
+
+function renderNarr(i, s, changed) {
+  const st = STEPS[i];
+  const rv = st.review ? `<div class="review ${st.review.kind}"><b>${st.review.kind === "question" ? "待定问题" : "审查要点"}</b>${esc(st.review.text)}</div>` : "";
+  const t = changed.length ? changed.map(c => `<span class="t">${PANEL_NAMES[c]}</span>`).join("") : `<span>无</span>`;
+  $("narr").innerHTML = `
+    <div class="card"><span class="phase">${esc(st.phase)}</span><h2>${esc(st.title)}</h2>
+      <ol class="ops">${st.ops(s).map((o, k) => `<li style="animation-delay:${k * 110}ms">${esc(o)}</li>`).join("")}</ol></div>
+    ${rv}
+    <div class="touched">本步变化：${t}</div>`;
+}
+
+// 树：只画结构节点；每个节点挂到最近的结构祖先下，第一个孩子沿用父节点的行，其余孩子另起一行
+const NW = 132, NH = 60, NG = 26, X0 = 4, Y0 = 34, LANE = NH + 30;
+function structure(s) {
+  const nodes = [{ id: "H", type: "session", label: "header", sp: null }];
+  real(s).forEach(e => {
+    if (!STRUCT.has(e.type)) return;
+    let c = e.parent, sp = "H";
+    while (c != null) { const x = byId(s, c); if (STRUCT.has(x.type)) { sp = x.id; break; } c = x.parent; }
+    nodes.push({ id: e.id, type: e.type, label: e.label, sp });
+  });
+  const lane = { H: 0 }, kids = {}; let maxLane = 0;
+  nodes.slice(1).forEach(n => { lane[n.id] = kids[n.sp] ? ++maxLane : lane[n.sp]; kids[n.sp] = (kids[n.sp] || 0) + 1; });
+  nodes.forEach((n, i) => { n.x = X0 + i * (NW + NG); n.y = Y0 + lane[n.id] * LANE; });
+  return { nodes, maxLane };
+}
+function leafNode(s, nodes) {
+  let c = leafOf(s);
+  while (c != null) { const e = byId(s, c); if (STRUCT.has(e.type)) return nodes.find(n => n.id === e.id); c = e.parent; }
+  return nodes[0];
+}
+
+function renderTree(s) {
+  if (!s.fileExists) {
+    $("tree").style.width = "100%"; $("tree").style.height = "60px";
+    $("treeSvg").innerHTML = ""; $("leafTag").style.opacity = 0;
+    $("treeNodes").innerHTML = `<div class="empty" style="position:absolute;left:4px;top:18px">文件尚未创建</div>`;
+    return;
+  }
+  const { nodes, maxLane } = structure(s);
+  const P = pathIds(s);
+  const on = n => n.id === "H" || P.has(n.id);
+  const width = Math.max(nodes.length * (NW + NG) + X0, 320), height = Y0 + (maxLane + 1) * LANE;
+  $("tree").style.width = width + "px"; $("tree").style.height = height + "px";
+  let svg = "";
+  nodes.slice(1).forEach(n => {
+    const p = nodes.find(x => x.id === n.sp);
+    const d = p.y === n.y
+      ? `M${p.x + NW},${p.y + NH / 2} L${n.x},${n.y + NH / 2}`
+      : `M${p.x + NW / 2},${p.y + NH} L${p.x + NW / 2},${n.y + NH / 2} L${n.x},${n.y + NH / 2}`;
+    svg += `<path class="edge${on(n) && on(p) ? " path" : ""}" d="${d}"/>`;
+  });
+  $("treeSvg").innerHTML = svg;
+  $("treeSvg").setAttribute("width", width); $("treeSvg").setAttribute("height", height);
+  $("treeNodes").innerHTML = nodes.map(n => {
+    const cls = ["node", "t-" + n.type, on(n) ? "on-path" : "", n.id === selected ? "sel" : ""].join(" ");
+    return `<button class="${cls}" style="left:${n.x}px;top:${n.y}px" data-id="${n.id}" aria-label="entry ${n.id}">
+      <span><span class="id">${n.id === "H" ? "H" : "#" + n.id}</span><span class="kind">${n.type}</span></span><span class="lab">${esc(n.label)}</span></button>`;
+  }).join("");
+  $("treeNodes").querySelectorAll("[data-id]").forEach(b => b.addEventListener("click", () => select(b.dataset.id === "H" ? "H" : +b.dataset.id)));
+  const ln = leafNode(s, nodes), tag = $("leafTag");
+  tag.textContent = "LEAF #" + leafOf(s) + (ln.id === leafOf(s) ? "" : " 在此段内");
+  tag.style.opacity = 1;
+  tag.style.transform = `translate(${ln.x}px, ${ln.y - 26}px)`;
+}
+
+function renderRows(s, p) {
+  if (!s.fileExists) { $("rows").innerHTML = `<div class="frow gap">sessions/sess-A.jsonl 不存在</div>`; return; }
+  const P = pathIds(s), leaf = leafOf(s);
+  const prevKeys = new Set(p.entries.map(e => e.type === "gap" ? e.key : e.id));
+  const head = `<button class="frow on-path${selected === "H" ? " sel" : ""}" data-id="H"><span>—</span><span class="par"></span><span class="ty ty-session">session</span><span class="lab">header · sess-A · /work/proj</span></button>`;
+  $("rows").innerHTML = head + s.entries.map(e => {
+    const isNew = !prevKeys.has(e.type === "gap" ? e.key : e.id);
+    if (e.type === "gap") return `<div class="frow gap${isNew ? " enter" : ""}">${esc(e.text)}</div>`;
+    const cls = ["frow", P.has(e.id) ? "on-path" : "off", e.id === leaf ? "leaf" : "", e.id === selected ? "sel" : "", isNew ? "enter" : ""].join(" ");
+    return `<button class="${cls}" data-id="${e.id}"><span>#${e.id}</span><span class="par">↖ ${e.parent ?? "—"}</span><span class="ty ty-${e.type}">${e.type}</span><span class="lab">${esc(e.label)}${e.id === leaf ? "  ← LEAF" : ""}</span></button>`;
+  }).join("");
+  $("rows").querySelectorAll("[data-id]").forEach(b => b.addEventListener("click", () => select(b.dataset.id === "H" ? "H" : +b.dataset.id)));
+  const tgt = $("rows").querySelector(".frow.sel") || $("rows").querySelector(".frow.leaf");
+  if (tgt) $("rows").scrollTop = tgt.offsetTop - $("rows").clientHeight / 2;
+}
+
+function j(v) {
+  if (v === null || v === undefined) return `<span class="n">null</span>`;
+  if (typeof v === "object" && v.__raw) return `<span class="c">${esc(v.__raw)}</span>`;
+  if (typeof v === "number" || typeof v === "boolean") return `<span class="n">${v}</span>`;
+  return `<span class="s">"${esc(v)}"</span>`;
+}
+function renderDetail(s) {
+  if (!s.fileExists) { $("detailTitle").textContent = "选中的 entry"; $("detail").innerHTML = `<span class="c">// 文件尚未创建</span>`; return; }
+  if (selected === "H") {
+    $("detailTitle").textContent = "第 1 行：header";
+    $("detail").innerHTML = `{ <span class="k">"type"</span>: ${j("session")}, <span class="k">"id"</span>: ${j("sess-A")}, <span class="k">"created_at_ms"</span>: ${j(RAW("…"))}, <span class="k">"workspace"</span>: ${j("/work/proj")}, <span class="k">"parent_id"</span>: ${j(null)}, <span class="k">"rlm_depth"</span>: ${j(0)} }`;
+    return;
+  }
+  const e = byId(s, selected);
+  if (!e) { $("detail").innerHTML = `<span class="c">// 无</span>`; return; }
+  $("detailTitle").textContent = `entry #${e.id}` + (e.id === leafOf(s) ? "（LEAF）" : "") + (pathIds(s).has(e.id) ? "" : " · 不在当前路径上");
+  const fields = [["type", e.type], ["id", e.id], ["parent_id", e.parent], ["ts_ms", RAW("…")], ...Object.entries(e.json)];
+  $("detail").innerHTML = "{ " + fields.map(([k, v]) => `<span class="k">"${k}"</span>: ${j(v)}`).join(", ") + " }";
+}
+
+function renderContext(s, p) {
+  $("context").innerHTML = keyed(context(p), context(s), c => c.key).map(({ it, st }) =>
+    `<span class="chip ${it.kind || ""} ${st}"><b>${esc(it.tag)}</b><small>${esc(it.text)}</small></span>`).join("") || `<span class="empty">空</span>`;
+}
+function renderReplay(s, p) {
+  $("replay").innerHTML = keyed(replay(p), replay(s), e => e.key).map(({ it, st }) =>
+    `<span class="chip ${st}"><b>${it.key}</b>${esc(it.type)}</span>`).join("") || `<span class="empty">空</span>`;
+  $("seqMeta").innerHTML = `<span class="pill ptr">下一个 seq = ${s.nextSeq}</span><span class="pill">重放 = 路径上的 event 按 id 升序</span>`;
+}
+
+function renderKernel(s, p) {
+  const k = s.kernel;
+  const st = { running: `<span class="pill run">运行中 · pid ${k.pid}</span>`, stopped: `<span class="pill stop">已停止 · 下次执行时 revive</span>`, idle: `<span class="pill">未启动（惰性）</span>` }[k.state];
+  $("kMeta").innerHTML = st + (k.dirty ? `<span class="pill dirty">dirty</span>` : `<span class="pill">clean</span>`) + `<span class="pill ptr">kernel-state → ${s.kfiles["kernel-state"] || "∅"}</span>`;
+  $("kVars").innerHTML = keyed(p.kernel.vars, k.vars, v => v.name + "@" + v.ver).map(({ it, st }) =>
+    `<span class="chip ${it.ok ? "" : "bad"} ${st}"><b>${it.name}</b><small>v${it.ver}${it.ok ? "" : " · " + it.type + " 不可序列化"}</small></span>`).join("")
+    + (k.revive && k.state === "running" ? `<span class="chip notice"><small>revive 自 ${k.revive.from}，跳过 ${k.revive.skipped.join("、") || "无"}</small></span>` : "")
+    || `<span class="empty">${k.state === "running" ? "空" : "进程不存在"}</span>`;
+  const names = Object.keys(s.kfiles).sort((a, b) => a === "kernel-state" ? -1 : b === "kernel-state" ? 1 : parseInt(a.split("/")[1]) - parseInt(b.split("/")[1]));
+  const prevNames = Object.keys(p.kfiles);
+  $("kFiles").innerHTML = names.map(n => {
+    const d = s.datas.find(x => x.id === s.kfiles[n]);
+    const changed = !prevNames.includes(n) || p.kfiles[n] !== s.kfiles[n];
+    return `<div class="row ${changed ? "enter" : ""}"><span class="k">${n}.dill</span><span class="pill ptr">数据 ${d.id}</span>${d.saved.map(v => `<span class="chip">${v}</span>`).join("")}${d.skipped.map(v => `<span class="chip leave">${esc(v)}</span>`).join("")}</div>`;
+  }).join("") || `<span class="empty">还没有快照</span>`;
+}
+
+function renderFiles(s, p) {
+  $("files").innerHTML = keyed(p.files, s.files, f => f.path + f.ver).filter(({ it, st }) => !(st === "leave" && s.files.some(f => f.path === it.path)))
+    .map(({ it, st }) => `<tr class="${st}"><td>${it.path}</td><td>${it.ver}</td><td>${esc(it.by)}</td></tr>`).join("");
+  $("commits").innerHTML = keyed(p.commits, s.commits, c => c.sha).map(({ it, st }) => {
+    const refs = Object.entries(s.refs).filter(([, sha]) => sha === it.sha).map(([id]) => id).join(", ");
+    return `<div class="row ${st}"><span class="k">${it.sha}</span><span>${Object.entries(it.tree).map(([a, b]) => `${a} ${b}`).join(" · ")}</span><span class="dim">← refs ${refs || "—"}</span></div>`;
+  }).join("") || `<span class="empty">还没有 commit</span>`;
+}
+
+function renderMeta(s) {
+  const r = redoTarget(s);
+  const uses = real(s).filter(e => e.type === "usage").length;
+  $("mMeta").innerHTML = s.fileExists
+    ? `<span class="pill ptr">LEAF #${leafOf(s)}</span><span class="pill">title：${esc(s.session.title)}（title_auto）</span><span class="pill">turn_count = 路径上 ${turnCount(s)} 个 turn</span><span class="pill">用量 = 全文件 ${uses} 条 usage 之和</span>` +
+      (r ? `<span class="pill dirty">可重做 → #${r.json.from_leaf}（经 undo #${r.id}）</span>` : `<span class="pill">无可重做</span>`)
+    : `<span class="pill">会话只在内存中</span>`;
+  $("pending").innerHTML = s.pending
+    ? `<pre class="json">{ ${Object.entries(s.pending).map(([k, v]) => `<span class="k">"${k}"</span>: ${j(v)}`).join(", ")} }</pre>`
+    : `<span class="empty">不存在</span>`;
+  const rows = [];
+  if (s.fileExists) rows.push(`<div class="row"><span class="k">sess-A</span><span>${esc(s.session.title)}</span><span class="dim">turn_count ${turnCount(s)}</span>${s.session.attached ? `<span class="pill ptr">已附着</span>` : `<span class="pill">已脱离 · 原样保留</span>`}</div>`);
+  s.others.forEach(o => rows.push(`<div class="row"><span class="k">${o.id}</span><span>${esc(o.title)}</span><span class="pill ptr">已附着</span><span class="dim">只在内存中，不进索引</span></div>`));
+  $("index").innerHTML = rows.join("") || `<span class="empty">空</span>`;
+}
+
+function select(id) { selected = id; const s = STATES[cur]; renderTree(s); renderRows(s, cur ? STATES[cur - 1] : INIT); renderDetail(s); }
+
+function go(i) {
+  cur = Math.max(0, Math.min(STEPS.length - 1, i));
+  const s = STATES[cur], p = cur ? STATES[cur - 1] : INIT;
+  selected = leafOf(s);
+  const changed = Object.keys(slices).filter(k => JSON.stringify(slices[k](s)) !== JSON.stringify(slices[k](p)));
+  document.querySelectorAll("[data-panel]").forEach(el => {
+    el.classList.remove("changed"); void el.offsetWidth;
+    if (changed.includes(el.dataset.panel)) el.classList.add("changed");
+  });
+  renderNarr(cur, s, changed);
+  renderTree(s); renderRows(s, p); renderDetail(s); renderContext(s, p); renderReplay(s, p); renderKernel(s, p); renderFiles(s, p); renderMeta(s);
+  $("counter").textContent = `${cur} / ${STEPS.length - 1}`;
+  $("prev").disabled = cur === 0; $("next").disabled = cur === STEPS.length - 1;
+  document.querySelectorAll(".dot").forEach((d, k) => d.classList.toggle("on", k === cur));
+  if (cur === STEPS.length - 1) stop();
+}
+function stop() { clearInterval(timer); timer = null; $("play").textContent = "▶ 播放"; }
+function play() {
+  if (timer) return stop();
+  if (cur === STEPS.length - 1) go(0);
+  $("play").textContent = "❚❚ 暂停";
+  timer = setInterval(() => go(cur + 1), 5500);
+}
+
+$("dots").innerHTML = STEPS.map((st, k) => `<li><button class="dot" title="${esc(st.title)}" aria-label="第 ${k} 步：${esc(st.title)}">${k}</button></li>`).join("");
+document.querySelectorAll(".dot").forEach((d, k) => d.addEventListener("click", () => { stop(); go(k); }));
+$("prev").addEventListener("click", () => { stop(); go(cur - 1); });
+$("next").addEventListener("click", () => { stop(); go(cur + 1); });
+$("play").addEventListener("click", play);
+document.addEventListener("keydown", e => {
+  if (e.target.closest("button") && e.key === " ") return;
+  if (e.key === "ArrowRight") { stop(); go(cur + 1); }
+  else if (e.key === "ArrowLeft") { stop(); go(cur - 1); }
+  else if (e.key === " ") { e.preventDefault(); play(); }
+});
+go(0);
+</script>
+</body>
+</html>

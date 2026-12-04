@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/react */
 import type { ConnectionState } from "../client/daemon-client"
-import type { PermissionMode } from "../client/protocol"
+import { modeUsesSandbox, type PermissionMode, type SandboxBackend } from "../client/protocol"
 import { TUI_COLORS } from "./theme"
 
 export interface StatusBarProps {
@@ -10,11 +10,33 @@ export interface StatusBarProps {
   varsCount: number
   bgRunningCount: number
   skillsCount: number
+  skillsTotal?: number
+  mcpReady?: number
+  mcpEnabled?: number
+  mcpFailed?: number
   mode: PermissionMode
+  /** null until the first session.snapshot arrives. */
+  sandbox?: SandboxBackend | null
   ctxPercent: number
   width?: number
   sessionId?: string
   shellMode?: boolean
+}
+
+const MODE_LABELS: Record<PermissionMode, string> = {
+  plan: "Plan",
+  ask: "Ask",
+  auto_edit: "Auto-Edit",
+  auto: "Auto",
+  full_access: "Full Access",
+}
+
+const MODE_COLORS: Record<PermissionMode, string> = {
+  plan: TUI_COLORS.purple,
+  ask: TUI_COLORS.amber,
+  auto_edit: TUI_COLORS.cyan,
+  auto: TUI_COLORS.green,
+  full_access: TUI_COLORS.red,
 }
 
 export function StatusBar({
@@ -24,14 +46,20 @@ export function StatusBar({
   varsCount,
   bgRunningCount,
   skillsCount,
+  skillsTotal,
+  mcpReady = 0,
+  mcpEnabled = 0,
+  mcpFailed = 0,
   mode,
+  sandbox = null,
   ctxPercent,
   width = 120,
   shellMode = false,
 }: StatusBarProps) {
-  const modeLabel = mode === "ask" ? "Ask" : mode === "auto_edit" ? "Auto-Edit" : "Plan"
-  const modeColor =
-    mode === "ask" ? TUI_COLORS.amber : mode === "auto_edit" ? TUI_COLORS.cyan : TUI_COLORS.purple
+  const modeLabel = MODE_LABELS[mode] ?? mode
+  const modeColor = MODE_COLORS[mode] ?? TUI_COLORS.fg
+  // A sandboxed mode without a sandbox: every Python cell needs approval instead.
+  const sandboxMissing = sandbox === "unavailable" && modeUsesSandbox(mode)
 
   const shortModel = modelName.includes("/")
     ? modelName.slice(modelName.lastIndexOf("/") + 1)
@@ -80,13 +108,21 @@ export function StatusBar({
         {bgRunningCount > 0 ? (
           <text fg={TUI_COLORS.cyan} flexShrink={0}>{`⟳ ${bgRunningCount} bg`}</text>
         ) : null}
-        {skillsCount > 0 ? (
-          <text fg={TUI_COLORS.purple} flexShrink={0}>{`✦ ${skillsCount} skills`}</text>
+        {skillsCount > 0 || (skillsTotal ?? 0) > 0 ? (
+          <text fg={TUI_COLORS.purple} flexShrink={0}>
+            {skillsTotal !== undefined ? `✦ ${skillsCount}/${skillsTotal} skills` : `✦ ${skillsCount} skills`}
+          </text>
+        ) : null}
+        {mcpEnabled > 0 || mcpFailed > 0 ? (
+          <text fg={mcpFailed > 0 ? TUI_COLORS.red : TUI_COLORS.cyan} flexShrink={0}>
+            {`⚡ ${mcpReady}/${mcpEnabled} MCP`}
+          </text>
         ) : null}
       </box>
 
       <box flexDirection="row" gap={1} flexShrink={0}>
         <text fg={modeColor}>{`● ${modeLabel}${compact ? "" : " ⇧Tab"}`}</text>
+        {sandboxMissing ? <text fg={TUI_COLORS.red}>{compact ? "!sbx" : "无沙箱"}</text> : null}
         <text fg={connColor}>{connLabel}</text>
         <text fg={TUI_COLORS.dim}>?</text>
       </box>

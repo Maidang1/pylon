@@ -1,8 +1,13 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const loop = @import("../agent/loop.zig");
+const skills_mod = @import("../harness/skills.zig");
 const Runtime = @import("../runtime.zig").Runtime;
+const SkillConfigScope = Runtime.SkillConfigScope;
+const McpConfigSource = Runtime.McpConfigSource;
 const Session = @import("../session/session.zig").Session;
+const SessionManager = @import("../session/manager.zig").SessionManager;
+const rewind = @import("../session/rewind.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -24,6 +29,7 @@ const ClientConn = struct {
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
+    workspace: *@import("../runtime.zig").Workspace,
 
     fn io(self: *ClientConn) std.Io {
         return self.server.rt.io;
@@ -142,6 +148,7 @@ pub const DaemonServer = struct {
         };
         rt.publish_ctx = self;
         rt.publish_fn = publishHook;
+        rt.publish_ws_fn = publishWorkspaceHook;
         return self;
     }
 
@@ -181,6 +188,15 @@ pub const DaemonServer = struct {
         for (self.clients.items) |c| {
             const s = c.attached orelse continue;
             if (std.mem.eql(u8, s.id, session_id)) c.enqueue(frame);
+        }
+    }
+
+    fn publishWorkspaceHook(ctx: ?*anyopaque, workspace_path: []const u8, frame: []const u8) void {
+        const self: *DaemonServer = @ptrCast(@alignCast(ctx.?));
+        self.clients_mutex.lockUncancelable(self.rt.io);
+        defer self.clients_mutex.unlock(self.rt.io);
+        for (self.clients.items) |c| {
+            if (std.mem.eql(u8, c.workspace.path, workspace_path)) c.enqueue(frame);
         }
     }
 
@@ -232,6 +248,7 @@ pub const DaemonServer = struct {
         chmodPath(self.allocator, self.socket_path, 0o600);
         self.writePidFile();
 
+        const default_workspace = try self.rt.workspace(self.rt.paths.workspace);
         while (!self.stopping.load(.acquire)) {
             var pfd = [_]std.posix.pollfd{.{
                 .fd = self.server.?.socket.handle,
@@ -252,7 +269,7 @@ pub const DaemonServer = struct {
                 continue;
             };
             self.clients_mutex.lockUncancelable(io);
-            conn.* = .{ .server = self, .id = self.next_client_id, .stream = stream, .writer_running = true };
+            conn.* = .{ .workspace = default_workspace, .server = self, .id = self.next_client_id, .stream = stream, .writer_running = true };
             self.next_client_id += 1;
             const added = if (self.clients.append(self.allocator, conn)) true else |_| false;
             self.clients_mutex.unlock(io);
@@ -329,7 +346,7 @@ pub const DaemonServer = struct {
     /// Session a command applies to: the connection's, else "latest".
     fn targetSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
         if (self.attachedSession(conn)) |s| return s;
-        const s = self.rt.sessions.latest() catch return null;
+        const s = self.rt.sessions.latest(conn.workspace) catch return null;
         self.attach(conn, s);
         return s;
     }
@@ -353,10 +370,19 @@ pub const DaemonServer = struct {
         const eql = std.mem.eql;
         const rt = self.rt;
 
+        if (eql(u8, cmd, "workspace.select")) {
+            if (self.attachedSession(conn) != null) return error.AlreadyAttached;
+            const path = frames.getStringField(p, "path") orelse return error.MissingPath;
+            if (!std.fs.path.isAbsolute(path)) return error.InvalidWorkspace;
+            var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
+            dir.close(rt.io);
+            conn.workspace = try rt.workspace(path);
+            return self.reply(conn, null, "workspace.selected", "{}");
+        }
         if (eql(u8, cmd, "session.create")) {
             const title = frames.getStringField(p, "title") orelse "New PTC Session";
             const mode = if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
-            const s = rt.sessions.create(frames.getStringField(p, "session_id"), title, mode) catch |err| switch (err) {
+            const s = rt.sessions.create(conn.workspace, frames.getStringField(p, "session_id"), title, mode) catch |err| switch (err) {
                 error.InvalidSessionId => return self.replyError(conn, null, "Invalid session id (use letters, digits, '-' or '_')", .{}),
                 error.SessionExists => return self.replyError(conn, null, "Session already exists", .{}),
                 else => return err,
@@ -365,12 +391,13 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "session.attach")) {
             const req = frames.getStringField(p, "session_id") orelse "latest";
-            const s = if (eql(u8, req, "latest")) try rt.sessions.latest() else rt.sessions.get(req) orelse
+            const s = if (eql(u8, req, "latest")) try rt.sessions.latest(conn.workspace) else rt.sessions.get(req) orelse
                 return self.replyError(conn, null, "Unknown session: {s}", .{req});
             return self.attach(conn, s);
         }
         if (eql(u8, cmd, "session.list")) {
-            const json = try rt.sessions.listJson(self.attachedSession(conn));
+            const scope: SessionManager.ListScope = if (eql(u8, frames.getStringField(p, "scope") orelse "", "all")) .all else .workspace;
+            const json = try rt.sessions.listJson(conn.workspace, self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
             defer self.allocator.free(json);
             return self.reply(conn, null, "session.list_result", json);
         }
@@ -405,7 +432,7 @@ pub const DaemonServer = struct {
                 s.end();
                 return err;
             };
-            return;
+            return self.reply(conn, s.id, "turn.accepted", "{}");
         }
         if (eql(u8, cmd, "shell.exec")) {
             const command = frames.getStringField(p, "command") orelse return error.MissingCommand;
@@ -419,7 +446,7 @@ pub const DaemonServer = struct {
                 s.end();
                 return err;
             };
-            return;
+            return self.reply(conn, s.id, "turn.accepted", "{}");
         }
         if (eql(u8, cmd, "stream.interrupt")) return s.interrupt();
         if (eql(u8, cmd, "approval.resolve")) {
@@ -432,16 +459,36 @@ pub const DaemonServer = struct {
         if (eql(u8, cmd, "mode.set")) {
             const mode = frames.PermissionMode.fromString(frames.getStringField(p, "mode") orelse "") orelse return error.InvalidMode;
             const root = s.root();
-            root.policy().setMode(mode);
-            root.saveMeta();
+            root.setMode(mode);
             root.emitMessage("mode.changed", "mode", mode.toString(), true);
             return;
         }
-        if (eql(u8, cmd, "session.clear")) {
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "Cannot clear while a turn is running; interrupt first.", .{});
-            defer s.end();
-            try s.clear();
-            s.emit("session.cleared", "{}", false);
+        if (eql(u8, cmd, "turn.list")) {
+            const json = try rewind.turnsJson(s.root());
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "turn.list_result", json);
+        }
+        if (eql(u8, cmd, "session.undo") or eql(u8, cmd, "session.redo")) {
+            const root = s.root();
+            if (rt.scheduler.hasActive(root)) {
+                if (!(frames.getBoolField(p, "kill_bg") orelse false))
+                    return self.replyError(conn, s.id, "Background tasks are still running; stop them first (or retry with kill_bg).", .{});
+                rt.scheduler.killTree(root);
+            }
+            if (!root.tryBegin()) return self.replyError(conn, s.id, "Cannot undo or redo while a turn is running; interrupt first.", .{});
+            if (eql(u8, cmd, "session.redo")) {
+                rt.tasks.spawn(rewind.redoThread, .{root}) catch |err| {
+                    root.end();
+                    return err;
+                };
+                return;
+            }
+            const turn_id: ?u64 = if (frames.getIntField(p, "turn_id")) |t| (if (t > 0) @as(u64, @intCast(t)) else null) else null;
+            const restore_files = frames.getBoolField(p, "restore_files") orelse true;
+            rt.tasks.spawn(rewind.undoThread, .{ root, turn_id, restore_files }) catch |err| {
+                root.end();
+                return err;
+            };
             return;
         }
         if (eql(u8, cmd, "vars.request")) {
@@ -479,14 +526,103 @@ pub const DaemonServer = struct {
             const id = frames.getStringField(p, "id") orelse return error.MissingProposalId;
             var prop = s.takeProposal(id) orelse return self.replyError(conn, s.id, "Unknown or already applied proposal {s}", .{id});
             defer prop.deinit(self.allocator);
-            try rt.harness.applyProposal(&prop);
-            var o = try frames.JsonObject.init(self.allocator);
-            defer o.deinit();
-            try o.int("skills_count", @intCast(rt.harness.skillsCount()));
-            try o.str("applied", prop.target);
-            const json = try o.finish();
+            try s.workspace.harness.applyProposal(&prop);
+            const json = try self.buildSkillsStateJson(s, prop.target);
             defer self.allocator.free(json);
-            s.emit("harness.skills_update", json, false);
+            rt.publishWorkspace(s.workspace.path, "skills.state", json);
+            self.emitSnapshot(s);
+            return;
+        }
+        if (eql(u8, cmd, "skills.list")) {
+            const json = try self.buildSkillsStateJson(s, null);
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "skills.state", json);
+        }
+        if (eql(u8, cmd, "skills.set_visibility")) {
+            const name = frames.getStringField(p, "name") orelse return error.MissingSkillName;
+            if (name.len == 0) return error.InvalidSkillName;
+            const vis_str = frames.getStringField(p, "visibility") orelse return error.MissingVisibility;
+            const vis = skills_mod.Visibility.fromString(vis_str) orelse return error.InvalidVisibility;
+            const scope_str = frames.getStringField(p, "scope") orelse "session";
+            if (eql(u8, scope_str, "session")) {
+                try s.setSkillVisibility(name, vis);
+                const json = try self.buildSkillsStateJson(s, null);
+                defer self.allocator.free(json);
+                s.emit("skills.state", json, false);
+                self.emitSnapshot(s);
+                return;
+            }
+            const cfg_scope: SkillConfigScope = if (eql(u8, scope_str, "project"))
+                .project
+            else if (eql(u8, scope_str, "user"))
+                .user
+            else
+                return error.InvalidScope;
+            try rt.setSkillVisibilityConfig(cfg_scope, s.workspace.path, name, vis.toString());
+            const json = try self.buildSkillsStateJson(s, null);
+            defer self.allocator.free(json);
+            rt.publishWorkspace(s.workspace.path, "skills.state", json);
+            self.emitSnapshot(s);
+            return;
+        }
+        if (eql(u8, cmd, "skill.invoke")) {
+            const name = frames.getStringField(p, "name") orelse return error.MissingSkillName;
+            if (name.len == 0) return error.InvalidSkillName;
+            const args = frames.getStringField(p, "args") orelse "";
+            if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
+            const payload = self.allocator.create(loop.SkillInvokePayload) catch |err| {
+                s.end();
+                return err;
+            };
+            const name_dup = self.allocator.dupe(u8, name) catch |err| {
+                self.allocator.destroy(payload);
+                s.end();
+                return err;
+            };
+            const args_dup = self.allocator.dupe(u8, args) catch |err| {
+                self.allocator.free(name_dup);
+                self.allocator.destroy(payload);
+                s.end();
+                return err;
+            };
+            payload.* = .{ .name = name_dup, .args = args_dup };
+            rt.tasks.spawn(loop.runSkillThread, .{ s, payload }) catch |err| {
+                payload.deinit(self.allocator);
+                self.allocator.destroy(payload);
+                s.end();
+                return err;
+            };
+            return self.reply(conn, s.id, "turn.accepted", "{}");
+        }
+        if (eql(u8, cmd, "mcp.list")) {
+            const json = try s.workspace.mcp.stateJson(self.allocator);
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "mcp.state", json);
+        }
+        if (eql(u8, cmd, "mcp.set_enabled")) {
+            const server = frames.getStringField(p, "server") orelse return error.MissingServer;
+            const enabled = frames.getBoolField(p, "enabled") orelse return error.MissingEnabled;
+            const src = try s.workspace.mcp.setEnabled(server, enabled);
+            const cfg_src: McpConfigSource = if (src == .user) .user else .project;
+            try rt.setMcpServerEnabledConfig(cfg_src, s.workspace.path, server, enabled);
+            self.emitSnapshot(s);
+            return;
+        }
+        if (eql(u8, cmd, "mcp.reconnect")) {
+            const server = frames.getStringField(p, "server") orelse return error.MissingServer;
+            try s.workspace.mcp.reconnect(server);
+            return;
+        }
+        if (eql(u8, cmd, "mcp.trust")) {
+            const server = frames.getStringField(p, "server") orelse return error.MissingServer;
+            const dec = frames.getStringField(p, "decision") orelse return error.MissingDecision;
+            const allow = if (eql(u8, dec, "allow")) true else if (eql(u8, dec, "reject")) false else return error.InvalidDecision;
+            if (try s.workspace.mcp.resolveTrust(server, allow)) |*details| {
+                var d = details.*;
+                defer d.deinit(self.allocator);
+                try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.url);
+            }
+            self.emitSnapshot(s);
             return;
         }
         return self.replyError(conn, s.id, "Unknown command: {s}", .{cmd});
@@ -502,6 +638,7 @@ pub const DaemonServer = struct {
             defer s.file_mutex.unlock(io);
             self.clients_mutex.lockUncancelable(io);
             conn.attached = s;
+            conn.workspace = s.workspace;
             self.clients_mutex.unlock(io);
 
             var o = frames.JsonObject.init(self.allocator) catch return;
@@ -510,11 +647,20 @@ pub const DaemonServer = struct {
             const json = o.finish() catch return;
             defer self.allocator.free(json);
             self.reply(conn, s.id, "session.attached", json);
-            self.rt.store.forEachLine(s.id, .events, conn, replayLine) catch |err|
+            s.replayLocked(conn, replayLine) catch |err|
                 self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(err)});
         }
         self.sendSnapshot(conn, s);
         s.forEachPendingApproval(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.approval);
+        if (self.buildSkillsStateJson(s, null)) |j| {
+            defer self.allocator.free(j);
+            self.reply(conn, s.id, "skills.state", j);
+        } else |_| {}
+        if (s.workspace.mcp.stateJson(self.allocator)) |j| {
+            defer self.allocator.free(j);
+            self.reply(conn, s.id, "mcp.state", j);
+        } else |_| {}
+        s.workspace.mcp.forEachPendingTrust(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.mcpTrust);
         if (self.rt.scheduler.treeJson(s.root())) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "rlm.tree_update", j);
@@ -525,11 +671,8 @@ pub const DaemonServer = struct {
         } else |_| {}
     }
 
-    /// Approvals are live state, re-sent separately; logs written by older
-    /// versions may still contain them, so they are never replayed.
-    fn replayLine(conn: *ClientConn, line: []const u8) void {
-        if (std.mem.indexOf(u8, line[0..@min(line.len, 64)], "\"type\":\"approval.") != null) return;
-        conn.enqueue(line);
+    fn replayLine(conn: *ClientConn, frame: []const u8) void {
+        conn.enqueue(frame);
     }
 
     const ReplyCtx = struct {
@@ -539,27 +682,36 @@ pub const DaemonServer = struct {
         fn approval(c: ReplyCtx, json: []const u8) void {
             c.server.reply(c.conn, c.sid, "approval.request", json);
         }
+        fn mcpTrust(c: ReplyCtx, json: []const u8) void {
+            c.server.reply(c.conn, c.sid, "mcp.trust_request", json);
+        }
     };
 
     fn sendSnapshot(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
-        var settings = self.rt.llmSnapshot() catch return;
-        defer settings.deinit(self.allocator);
-        var o = frames.JsonObject.init(self.allocator) catch return;
-        defer o.deinit();
-        o.str("session_id", s.id) catch return;
-        o.str("title", s.title) catch return;
-        o.optStr("parent_id", if (s.parent) |p| p.id else null) catch return;
-        o.str("mode", s.policy().getMode().toString()) catch return;
-        o.str("model", settings.model) catch return;
-        o.int("skills_count", @intCast(self.rt.harness.skillsCount())) catch return;
-        o.boolean("busy", s.isBusy()) catch return;
-        o.boolean("kernel_alive", s.kernel.isAlive()) catch return;
-        o.int("total_tokens", @intCast(s.totalTokens())) catch return;
-        o.int("history_bytes", @intCast(s.historyBytes())) catch return;
-        o.int("compact_threshold", loop.AUTO_COMPACT_BYTES) catch return;
-        const json = o.finish() catch return;
+        const json = s.snapshotJson() catch return;
         defer self.allocator.free(json);
         self.reply(conn, s.id, "session.snapshot", json);
+    }
+
+    fn emitSnapshot(self: *DaemonServer, s: *Session) void {
+        const json = s.snapshotJson() catch return;
+        defer self.allocator.free(json);
+        s.emit("session.snapshot", json, false);
+    }
+
+    fn buildSkillsStateJson(self: *DaemonServer, s: *Session, applied: ?[]const u8) ![]u8 {
+        const a = self.allocator;
+        const vis_rules = try s.copySkillVisibility(a);
+        defer {
+            for (vis_rules) |*r| r.deinit(a);
+            a.free(vis_rules);
+        }
+        var disc = try s.workspace.harness.discoverSkills(vis_rules);
+        defer disc.deinit(a);
+        var idx = try skills_mod.formatPromptIndex(a, &disc);
+        defer idx.deinit(a);
+        s.syncDiagnostics(disc.diagnostics.items);
+        return skills_mod.stateJson(a, &disc, idx.truncated, applied);
     }
 };
 

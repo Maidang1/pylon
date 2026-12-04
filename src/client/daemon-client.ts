@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import type { ApprovalDecision, DaemonEnvelope, PermissionMode } from "./protocol"
+import { ensureEmbeddedRuntime, getEmbeddedRuntimePaths } from "./embedded-runtime"
+import type { ApprovalDecision, DaemonEnvelope, PermissionMode, SkillVisibility, SkillVisibilityScope } from "./protocol"
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected"
 
@@ -10,6 +11,7 @@ export interface DaemonClientOptions {
   homeDir?: string
   workspace?: string
   daemonBin?: string
+  pythonScript?: string
   autoSpawn?: boolean
   onEvent?: (ev: DaemonEnvelope) => void
   onStateChange?: (state: ConnectionState) => void
@@ -20,6 +22,9 @@ export class DaemonClient {
   readonly homeDir: string
   readonly workspace: string
   readonly daemonBin: string
+  readonly pythonScript: string
+  private readonly useEmbeddedRuntime: boolean
+  private readonly selectWorkspace: boolean
   private readonly autoSpawn: boolean
 
   private socket: Bun.Socket<undefined> | null = null
@@ -34,12 +39,17 @@ export class DaemonClient {
 
   constructor(opts: DaemonClientOptions = {}) {
     const home = opts.homeDir ?? process.env.PYLON_HOME ?? join(homedir(), ".pylon")
+    const embedded = opts.daemonBin === undefined && opts.pythonScript === undefined ? getEmbeddedRuntimePaths(home) : null
     this.homeDir = home
     this.socketPath = opts.socketPath ?? process.env.PYLON_SOCK ?? join(home, "pylond.sock")
-    this.workspace = opts.workspace ?? process.cwd()
+    this.workspace = resolve(opts.workspace ?? process.cwd())
+    this.useEmbeddedRuntime = embedded !== null
     this.daemonBin =
-      opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
+      opts.daemonBin ?? embedded?.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
+    this.pythonScript =
+      opts.pythonScript ?? embedded?.pythonScript ?? resolve(import.meta.dir, "../../python/ptc_worker/runtime.py")
     this.autoSpawn = opts.autoSpawn ?? true
+    this.selectWorkspace = this.autoSpawn || opts.workspace !== undefined
     this.onEvent = opts.onEvent
     this.onStateChange = opts.onStateChange
   }
@@ -113,22 +123,37 @@ export class DaemonClient {
   async connect(): Promise<void> {
     if (this.disposed) return
     this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting")
+    if (this.useEmbeddedRuntime) {
+      await ensureEmbeddedRuntime(this.homeDir)
+    }
     await this.restartStaleDaemonIfNeeded()
 
     for (let attempt = 0; attempt < 25; attempt++) {
       if (this.disposed) return
       try {
         await this.openUnixSocket()
-        this.reconnectAttempt = 0
-        this.setState("connected")
-        return
       } catch {
         if (attempt === 0 && this.autoSpawn && !this.spawnedDaemon) {
           this.spawnedDaemon = true
           this.spawnPylond()
         }
         await Bun.sleep(100)
+        continue
       }
+      if (this.selectWorkspace) {
+        try {
+          const ack = this.waitForEvent((ev) => ev.type === "workspace.selected" || ev.type === "error")
+          this.send("workspace.select", { path: this.workspace })
+          const ev = await ack
+          if (ev.type === "error") throw new Error(String(ev.payload.message))
+        } catch (err) {
+          this.close()
+          throw err
+        }
+      }
+      this.reconnectAttempt = 0
+      this.setState("connected")
+      return
     }
     throw new Error(`Failed to connect to pylond at ${this.socketPath}`)
   }
@@ -142,6 +167,8 @@ export class DaemonClient {
           this.socketPath,
           "--home",
           this.homeDir,
+          "--python-script",
+          this.pythonScript,
           "--workspace",
           this.workspace,
         ],
@@ -213,7 +240,7 @@ export class DaemonClient {
   }
 
   private dispatchEvent(ev: DaemonEnvelope): void {
-    this.onEvent?.(ev)
+    if (ev.type !== "workspace.selected") this.onEvent?.(ev)
     const remaining: Array<(ev: DaemonEnvelope) => boolean> = []
     for (const waiter of this.waiters) {
       const matched = waiter(ev)
@@ -258,12 +285,21 @@ export class DaemonClient {
     this.send("session.attach", { session_id: sessionId })
   }
 
-  clearSession(sessionId?: string): void {
-    this.send("session.clear", sessionId ? { session_id: sessionId } : {})
+  listSessions(query = "", scope: "workspace" | "all" = "workspace"): void {
+    this.send("session.list", { query, scope })
   }
 
-  listSessions(): void {
-    this.send("session.list", {})
+  /** Undoes the newest turn, or every turn back to `turnId` (/rewind). */
+  undo(turnId?: number, restoreFiles = true): void {
+    this.send("session.undo", turnId ? { turn_id: turnId, restore_files: restoreFiles } : { restore_files: restoreFiles })
+  }
+
+  redo(): void {
+    this.send("session.redo", {})
+  }
+
+  listTurns(): void {
+    this.send("turn.list", {})
   }
 
   submitPrompt(text: string): void {
@@ -304,6 +340,38 @@ export class DaemonClient {
 
   applyRefine(proposalId: string): void {
     this.send("refine.apply", { id: proposalId })
+  }
+
+  skillsList(): void {
+    this.send("skills.list", {})
+  }
+
+  skillsSetVisibility(
+    name: string,
+    visibility: SkillVisibility,
+    scope: SkillVisibilityScope = "session",
+  ): void {
+    this.send("skills.set_visibility", { name, visibility, scope })
+  }
+
+  skillInvoke(name: string, args = ""): void {
+    this.send("skill.invoke", { name, args })
+  }
+
+  mcpList(): void {
+    this.send("mcp.list", {})
+  }
+
+  mcpSetEnabled(server: string, enabled: boolean): void {
+    this.send("mcp.set_enabled", { server, enabled })
+  }
+
+  mcpReconnect(server: string): void {
+    this.send("mcp.reconnect", { server })
+  }
+
+  mcpTrust(server: string, decision: "allow" | "reject"): void {
+    this.send("mcp.trust", { server, decision })
   }
 
   getConfig(): void {

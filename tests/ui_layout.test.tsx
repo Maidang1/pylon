@@ -4,11 +4,14 @@ import { useKeyboard, usePaste, useRenderer } from "@opentui/react"
 import { testRender } from "@opentui/react/test-utils"
 import { describe, expect, test } from "bun:test"
 import { act, useMemo, useState } from "react"
-import type { TimelineEntry } from "../src/client/protocol"
+import type { McpState, McpTrustRequest, PendingApproval, SkillsState, TimelineEntry } from "../src/client/protocol"
+import { nextPermissionMode, PERMISSION_MODE_CYCLE } from "../src/client/protocol"
 import { ConfigModal } from "../src/components/ConfigModal"
-import { DiffApprovalModal } from "../src/components/DiffApprovalModal"
+import { DiffApprovalModal, McpTrustModal, getApprovalOptionCount } from "../src/components/DiffApprovalModal"
 import { HelpOverlay } from "../src/components/HelpOverlay"
+import { McpPanel } from "../src/components/McpPanel"
 import { PromptBox } from "../src/components/PromptBox"
+import { SkillsPanel } from "../src/components/SkillsPanel"
 import { StatusBar } from "../src/components/StatusBar"
 import { createTuiSyntaxStyle } from "../src/components/theme"
 import { type PtcViewMode, Timeline } from "../src/components/Timeline"
@@ -560,6 +563,56 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     } finally {
       setupActive.renderer.destroy()
     }
+
+    const setupNoSandbox = await testRender(
+      <StatusBar
+        modelName="m"
+        projectName="zig-agent"
+        connState="connected"
+        varsCount={0}
+        bgRunningCount={0}
+        skillsCount={0}
+        mode="plan"
+        sandbox="unavailable"
+        ctxPercent={0}
+        width={110}
+      />,
+      { width: 110, height: 3 },
+    )
+    try {
+      await setupNoSandbox.renderOnce()
+      const frame = setupNoSandbox.captureCharFrame()
+      expect(frame).toContain("● Plan")
+      expect(frame).toContain("无沙箱")
+    } finally {
+      setupNoSandbox.renderer.destroy()
+    }
+
+    const setupFull = await testRender(
+      <StatusBar
+        modelName="m"
+        projectName="zig-agent"
+        connState="connected"
+        varsCount={0}
+        bgRunningCount={0}
+        skillsCount={0}
+        mode="full_access"
+        sandbox="unavailable"
+        ctxPercent={0}
+        width={110}
+      />,
+      { width: 110, height: 3 },
+    )
+    try {
+      await setupFull.renderOnce()
+      const frame = setupFull.captureCharFrame()
+      expect(frame).toContain("● Full Access")
+      // Full access never has a sandbox, so there is nothing to warn about.
+      expect(frame).not.toContain("无沙箱")
+    } finally {
+      setupFull.renderer.destroy()
+    }
+    expect(PERMISSION_MODE_CYCLE.map((m) => nextPermissionMode(m))).toEqual(["auto_edit", "plan", "auto", "full_access", "ask"])
   })
 
   test("7. DiffApprovalModal renders Claude Code-style numbered options, split diff, shell prompt, and inline reject reason", async () => {
@@ -571,6 +624,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       diff: "@@ -115,2 +115,2 @@\n-    raise TimeoutError()\n+    raise HostCallCancelled()",
       command: "",
       outside_workspace: false,
+      escalate: false,
+      justification: "",
     }
 
     function EditHarness({
@@ -643,6 +698,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
               diff: "",
               command: "bun run test:zig",
               outside_workspace: false,
+              escalate: false,
+              justification: "",
             },
           ]}
           diffView="unified"
@@ -666,6 +723,183 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(frame).toContain("始终允许此精确命令")
     } finally {
       setupShell.renderer.destroy()
+    }
+
+    function QueueHarness({ item }: { item: PendingApproval }) {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <DiffApprovalModal
+          queue={[item]}
+          diffView="unified"
+          selectedChoice={0}
+          rejectMode={false}
+          rejectReason=""
+          syntaxStyle={syntaxStyle}
+        />
+      )
+    }
+
+    const escalation: PendingApproval = {
+      call_id: "c3",
+      session_id: "s1",
+      kind: "sh.run",
+      path: ".",
+      diff: "",
+      command: "git commit -am wip",
+      outside_workspace: false,
+      escalate: true,
+      justification: "the sandbox keeps .git read-only",
+    }
+    const setupEscalate = await testRender(<QueueHarness item={escalation} />, { width: 100, height: 18 })
+    try {
+      await setupEscalate.renderOnce()
+      const frame = setupEscalate.captureCharFrame()
+      expect(frame).toContain("Bash command · 沙箱外")
+      expect(frame).toContain("理由: the sandbox keeps .git read-only")
+      expect(frame).toContain("允许在沙箱外运行一次")
+    } finally {
+      setupEscalate.renderer.destroy()
+    }
+
+    const cell: PendingApproval = {
+      call_id: "c4",
+      session_id: "s1",
+      kind: "ptc.exec",
+      path: "",
+      diff: "",
+      command: "import shutil\nshutil.rmtree('build')",
+      outside_workspace: false,
+      escalate: false,
+      justification: "",
+    }
+    expect(getApprovalOptionCount(cell)).toBe(3)
+    const setupCell = await testRender(<QueueHarness item={cell} />, { width: 100, height: 18 })
+    try {
+      await setupCell.renderOnce()
+      const frame = setupCell.captureCharFrame()
+      expect(frame).toContain("Python cell")
+      expect(frame).toContain("shutil.rmtree('build')")
+      expect(frame).toContain("没有沙箱保护")
+      expect(frame).toContain("本会话不再询问 Python 单元")
+    } finally {
+      setupCell.renderer.destroy()
+    }
+
+    const autoCell: PendingApproval = {
+      ...cell,
+      call_id: "c5",
+      review_fallback: true,
+    }
+    expect(getApprovalOptionCount(autoCell)).toBe(2)
+    const setupAutoCell = await testRender(<QueueHarness item={autoCell} />, { width: 100, height: 18 })
+    try {
+      await setupAutoCell.renderOnce()
+      const frame = setupAutoCell.captureCharFrame()
+      expect(frame).toContain("Python cell · 自动审查降级")
+      expect(frame).toContain("自动审查未放行")
+      expect(frame).toContain("允许本次并恢复自动审查")
+      expect(frame).not.toContain("本会话不再询问 Python 单元")
+    } finally {
+      setupAutoCell.renderer.destroy()
+    }
+
+    // In auto mode an escalated command reaches the user only when the reviewer gave no decision.
+    const autoEscalation: PendingApproval = { ...escalation, call_id: "c6", review_fallback: true }
+    expect(getApprovalOptionCount(autoEscalation)).toBe(2)
+    const setupAutoEscalation = await testRender(<QueueHarness item={autoEscalation} />, { width: 100, height: 18 })
+    try {
+      await setupAutoEscalation.renderOnce()
+      const frame = setupAutoEscalation.captureCharFrame()
+      expect(frame).toContain("Bash command · 沙箱外 · 自动审查降级")
+      expect(frame).toContain("自动审查未放行，是否允许此命令在沙箱外运行？")
+      expect(frame).toContain("允许本次并恢复自动审查")
+      expect(frame).not.toContain("始终允许此精确命令")
+    } finally {
+      setupAutoEscalation.renderer.destroy()
+    }
+
+    // Outside-workspace and protected .git writes never offer "always allow workspace edits".
+    const outsideWrite: PendingApproval = {
+      call_id: "c7",
+      session_id: "s1",
+      kind: "fs.write",
+      path: "/tmp/outside.txt",
+      diff: "--- a/outside.txt\n+++ b/outside.txt\n@@ -0,0 +1,1 @@\n+hi\n",
+      command: "",
+      outside_workspace: true,
+      escalate: true,
+      justification: "",
+    }
+    expect(getApprovalOptionCount(outsideWrite)).toBe(2)
+    const setupOutsideWrite = await testRender(<QueueHarness item={outsideWrite} />, { width: 100, height: 18 })
+    try {
+      await setupOutsideWrite.renderOnce()
+      const frame = setupOutsideWrite.captureCharFrame()
+      expect(frame).toContain("OUTSIDE WORKSPACE")
+      expect(frame).toContain("允许本次修改")
+      expect(frame).not.toContain("本会话自动允许编辑工作区文件")
+    } finally {
+      setupOutsideWrite.renderer.destroy()
+    }
+
+    const gitWrite: PendingApproval = {
+      ...outsideWrite,
+      call_id: "c8",
+      path: ".git/config",
+      outside_workspace: false,
+      escalate: true,
+    }
+    expect(getApprovalOptionCount(gitWrite)).toBe(2)
+    const setupGitWrite = await testRender(<QueueHarness item={gitWrite} />, { width: 100, height: 18 })
+    try {
+      await setupGitWrite.renderOnce()
+      const frame = setupGitWrite.captureCharFrame()
+      expect(frame).toContain("PROTECTED (.git)")
+      expect(frame).toContain("允许本次修改")
+      expect(frame).not.toContain("本会话自动允许编辑工作区文件")
+    } finally {
+      setupGitWrite.renderer.destroy()
+    }
+
+    // Long Python cells support expanding the full code preview.
+    const longCell: PendingApproval = {
+      ...cell,
+      call_id: "c9",
+      command: Array.from({ length: 15 }, (_, i) => `line_${i + 1} = ${i + 1}`).join("\n"),
+    }
+    function LongCellHarness({ expanded }: { expanded: boolean }) {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <DiffApprovalModal
+          queue={[longCell]}
+          diffView="unified"
+          selectedChoice={0}
+          cellExpanded={expanded}
+          rejectMode={false}
+          rejectReason=""
+          syntaxStyle={syntaxStyle}
+        />
+      )
+    }
+    const setupCollapsed = await testRender(<LongCellHarness expanded={false} />, { width: 100, height: 26 })
+    try {
+      await setupCollapsed.renderOnce()
+      const frame = setupCollapsed.captureCharFrame()
+      expect(frame).toContain("more lines · 按 e 展开全文")
+      expect(frame).not.toContain("line_15 = 15")
+    } finally {
+      setupCollapsed.renderer.destroy()
+    }
+    const setupExpanded = await testRender(<LongCellHarness expanded />, { width: 100, height: 32 })
+    try {
+      await setupExpanded.renderOnce()
+      const frame = setupExpanded.captureCharFrame()
+      expect(frame).toContain("line_15 = 15")
+      expect(frame).toContain("e 收起")
+    } finally {
+      setupExpanded.renderer.destroy()
     }
   })
 
@@ -1145,6 +1379,170 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       })
       await setup.renderOnce()
       expect(textareaRef.current?.focused).toBe(true)
+    } finally {
+      setup.renderer.destroy()
+    }
+  })
+
+  test("StatusBar, SkillsPanel, McpPanel, MCP Approval & McpTrustModal render cleanly", async () => {
+    const skillsState: SkillsState = {
+      model_visible: 1,
+      total: 2,
+      skills_count: 1,
+      index_truncated: true,
+      diagnostics: ["Duplicate ignored"],
+      skills: [
+        {
+          name: "alpha",
+          source: "claude_project",
+          dir: "/ws/.claude/skills/alpha",
+          path: "/ws/.claude/skills/alpha/SKILL.md",
+          description: "Alpha workflow",
+          argument_hint: "<tag>",
+          context: "fork",
+          visibility: "auto",
+          visibility_origin: "default",
+          valid: true,
+          error: null,
+          shadowed_by: null,
+          body: "Alpha body",
+          ignored_fields: [],
+        },
+        {
+          name: "deploy",
+          source: "project",
+          dir: "/ws/.pylon/skills/deploy",
+          path: "/ws/.pylon/skills/deploy/SKILL.md",
+          description: "Deploy safely",
+          argument_hint: null,
+          context: "inline",
+          visibility: "manual",
+          visibility_origin: "project",
+          valid: true,
+          error: null,
+          shadowed_by: null,
+          body: "Deploy body",
+          ignored_fields: ["hooks"],
+        },
+      ],
+    }
+
+    const mcpState: McpState = {
+      ready: 1,
+      enabled: 2,
+      failed: 1,
+      diagnostics: [],
+      servers: [
+        {
+          name: "sqlite",
+          source: "user",
+          transport: "stdio",
+          status: "ready",
+          enabled: true,
+          trusted: true,
+          trust_pending: false,
+          error: null,
+          command: "uvx mcp-server-sqlite",
+          url: null,
+          stderr: "",
+          logs: "",
+          tools_count: 1,
+          tools: [{ name: "read_query", description: "Run SQL SELECT", read_only: true, disabled: false }],
+        },
+        {
+          name: "broken",
+          source: "user",
+          transport: "stdio",
+          status: "failed",
+          enabled: true,
+          trusted: true,
+          trust_pending: false,
+          error: "exited 1",
+          command: "bad-cmd",
+          url: null,
+          stderr: "boom on startup",
+          logs: "",
+          tools_count: 0,
+          tools: [],
+        },
+      ],
+    }
+
+    const mcpApproval: PendingApproval = {
+      call_id: "appr-mcp-1",
+      session_id: "sess-1",
+      kind: "mcp.call",
+      path: "",
+      diff: "",
+      command: 'sqlite.write_row({"id": 1})',
+      mcp_server: "sqlite",
+      mcp_tool: "write_row",
+      mcp_description: "Write a row",
+      outside_workspace: false,
+      escalate: false,
+      justification: "",
+    }
+    expect(getApprovalOptionCount(mcpApproval)).toBe(3)
+
+    const trustReq: McpTrustRequest = {
+      server: "proj_db",
+      transport: "stdio",
+      command: "bun run server.ts --port 3000",
+    }
+
+    function Harness() {
+      const renderer = useRenderer()
+      const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
+      return (
+        <box flexDirection="column" height="100%">
+          <box flexGrow={1} />
+          <SkillsPanel visible skillsState={skillsState} selectedIndex={1} scope="project" expanded />
+          <McpPanel visible mcpState={mcpState} selectedIndex={0} expandedTools />
+          <DiffApprovalModal
+            queue={[mcpApproval]}
+            diffView="unified"
+            selectedChoice={0}
+            rejectMode={false}
+            rejectReason=""
+            syntaxStyle={syntaxStyle}
+          />
+          <McpTrustModal queue={[trustReq]} selectedChoice={0} />
+          <StatusBar
+            modelName="gpt-5.2-codex"
+            projectName="zig-agent"
+            connState="connected"
+            varsCount={2}
+            bgRunningCount={0}
+            skillsCount={1}
+            skillsTotal={2}
+            mcpReady={1}
+            mcpEnabled={2}
+            mcpFailed={1}
+            mode="ask"
+            ctxPercent={20}
+            width={110}
+          />
+        </box>
+      )
+    }
+
+    const setup = await testRender(<Harness />, { width: 110, height: 42 })
+    try {
+      await setup.renderOnce()
+      const frame = setup.captureCharFrame()
+      expect(frame).toContain("✦ 1/2 skills")
+      expect(frame).toContain("⚡ 1/2 MCP")
+      expect(frame).toContain("8KB")
+      expect(frame).toContain("[manual@project]")
+      expect(frame).toContain("uvx mcp-server-sqlite")
+      expect(frame).toContain("[ro]")
+      expect(frame).toContain("read_query")
+      expect(frame).toContain("MCP call")
+      expect(frame).toContain("sqlite.write_row")
+      expect(frame).toContain("不构成用户授权")
+      expect(frame).toContain("Project MCP Server Approval")
+      expect(frame).toContain("proj_db")
+      expect(frame).toContain("bun run server.ts --port 3000")
     } finally {
       setup.renderer.destroy()
     }

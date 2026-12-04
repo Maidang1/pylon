@@ -1,22 +1,50 @@
 const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;
 const DaemonServer = @import("daemon/server.zig").DaemonServer;
+const sandbox = @import("sandbox/sandbox.zig");
 
 comptime {
+    _ = @import("runtime.zig");
     _ = @import("protocol/frames.zig");
     _ = @import("util/tasks.zig");
     _ = @import("llm/sse.zig");
     _ = @import("llm/responses.zig");
     _ = @import("policy/policy.zig");
+    _ = @import("sandbox/sandbox.zig");
     _ = @import("session/store.zig");
+    _ = @import("session/journal.zig");
+    _ = @import("session/shadow_git.zig");
     _ = @import("harness/harness.zig");
+    _ = @import("harness/skills.zig");
+    _ = @import("mcp/jsonrpc.zig");
+    _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/http.zig");
+    _ = @import("mcp/client.zig");
+    _ = @import("mcp/registry.zig");
     _ = @import("ptc/diff.zig");
     _ = @import("ptc/shell.zig");
     _ = @import("ptc/tools.zig");
     _ = @import("agent/loop.zig");
+    _ = @import("agent/reviewer.zig");
 }
 
 var signal_target: std.atomic.Value(?*DaemonServer) = .init(null);
+
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+
+/// Holds `<home>/pylond.lock` for the life of the process: two daemons on one
+/// home would append to the same session files and index.
+fn lockHome(alloc: std.mem.Allocator, io: std.Io, home_dir: []const u8) !std.Io.File {
+    try std.Io.Dir.cwd().createDirPath(io, home_dir);
+    const path = try std.fmt.allocPrint(alloc, "{s}/pylond.lock", .{home_dir});
+    defer alloc.free(path);
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+    errdefer file.close(io);
+    if (flock(file.handle, LOCK_EX | LOCK_NB) != 0) return error.HomeLocked;
+    return file;
+}
 
 fn onSignal(_: std.posix.SIG) callconv(.c) void {
     if (signal_target.load(.acquire)) |srv| srv.requestStop();
@@ -41,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.free(cwd);
 
     const env_home = init.environ_map.get("HOME") orelse "/tmp";
+    const claude_home = try std.fmt.allocPrint(alloc, "{s}/.claude", .{env_home});
+    defer alloc.free(claude_home);
     var home_dir: []const u8 = if (init.environ_map.get("PYLON_HOME")) |h|
         try alloc.dupe(u8, h)
     else
@@ -80,17 +110,29 @@ pub fn main(init: std.process.Init) !void {
     if (socket_path == null) socket_path = try std.fmt.allocPrint(alloc, "{s}/pylond.sock", .{home_dir});
     if (python_script == null) python_script = try findPythonScript(alloc, io, cwd, workspace);
 
+    var home_lock = lockHome(alloc, io, home_dir) catch |err| {
+        if (err == error.HomeLocked) std.log.err("another pylond is already using {s}", .{home_dir});
+        return err;
+    };
+    defer home_lock.close(io);
+
     const rt = try alloc.create(Runtime);
     defer alloc.destroy(rt);
     try rt.init(alloc, io, .{
         .home_dir = home_dir,
         .workspace = workspace,
         .python_script = python_script.?,
+        .claude_home = claude_home,
+        .environ_map = init.environ_map,
     }, .{
         .base_url = init.environ_map.get("OPENAI_BASE_URL") orelse "https://api.openai.com/v1",
         .api_key = init.environ_map.get("OPENAI_API_KEY") orelse "",
         .model = init.environ_map.get("OPENAI_MODEL") orelse "gpt-5.2-codex",
     });
+    // PYLON_SANDBOX=off runs as if no sandbox were installed.
+    const sandbox_off = if (init.environ_map.get("PYLON_SANDBOX")) |v| std.mem.eql(u8, v, "off") else false;
+    rt.sandbox = if (sandbox_off) .unavailable else sandbox.detect(alloc, io);
+    std.log.info("sandbox: {s}", .{rt.sandbox.toString()});
 
     const srv = try DaemonServer.init(alloc, rt, socket_path.?);
     signal_target.store(srv, .release);

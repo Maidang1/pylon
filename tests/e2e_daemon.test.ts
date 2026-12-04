@@ -1,7 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { act, createElement } from "react"
+import { testRender } from "@opentui/react/test-utils"
+import { App } from "../src/index"
 import { DaemonClient } from "../src/client/daemon-client"
 import type { DaemonEnvelope } from "../src/client/protocol"
 
@@ -63,11 +66,28 @@ function respond(body: any): Response {
   requests.push({ instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
   const last = input[input.length - 1] ?? {}
   if (!Array.isArray(body.tools)) {
+    if (String(body.instructions).includes("safety reviewer")) {
+      const prompt = String(input[0]?.content ?? "")
+      const action = prompt.split("Action to review:")[1] ?? prompt
+      if (action.includes("UNAVAILABLE")) return sse(textEvents("not json"))
+      if (action.includes("SLOWREVIEW")) {
+        return sse(textEvents(JSON.stringify({ decision: "allow", reason: "slow" })), 180)
+      }
+      const decision = action.includes("BLOCKME") ? { decision: "block", reason: "e2e says no" } : { decision: "allow", reason: "fine" }
+      return sse(textEvents(JSON.stringify(decision)))
+    }
     if (String(body.instructions).includes("compress")) return sse(textEvents(`SUMMARY of ${input.length - 1} items`))
     return sse(
       textEvents(
         JSON.stringify({
-          proposals: [{ kind: "skill", name: "e2e-skill", reason: "seen in e2e", content: "# E2E Skill\nAlways run the tests.\n" }],
+          proposals: [
+            {
+              kind: "skill",
+              name: "e2e-skill",
+              reason: "seen in e2e",
+              content: "---\nname: e2e-skill\ndescription: Always run the tests.\n---\n# E2E Skill\nAlways run the tests.\n",
+            },
+          ],
         }),
       ),
     )
@@ -84,7 +104,70 @@ function respond(body: any): Response {
   return sse(textEvents(`echo: ${content} | history=${input.length}`))
 }
 
+/** The auto-mode reviewer's request (the main model's instructions mention the reviewer too). */
+function isReview(r: (typeof requests)[number]): boolean {
+  return !r.tools && r.instructions.includes("safety reviewer")
+}
+
 // ---------------------------------------------------------------------------
+
+const MOCK_MCP_FIXTURE = resolve(REPO_ROOT, "tests/fixtures/mock_mcp_server.ts")
+
+async function withIsolatedDaemon(
+  opts: {
+    mockPort: number
+    configExtra?: Record<string, any>
+    projectMcp?: Record<string, any>
+    setupFiles?: (ctx: { root: string; home: string; ws: string }) => void
+  },
+  fn: (ctx: { root: string; home: string; ws: string; sock: string; client: DaemonClient }) => Promise<void>,
+): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "pylon-sm-e2e-"))
+  const home = join(root, "home")
+  const ws = join(root, "workspace")
+  const sock = join(root, "pylond.sock")
+  mkdirSync(home, { recursive: true })
+  mkdirSync(ws, { recursive: true })
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify(
+      {
+        base_url: `http://127.0.0.1:${opts.mockPort}/v1`,
+        api_key: "sk-test-1234567890abcd",
+        model: "mock-model",
+        ...(opts.configExtra ?? {}),
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  )
+  if (opts.projectMcp) {
+    writeFileSync(join(ws, ".mcp.json"), JSON.stringify(opts.projectMcp, null, 2), "utf8")
+  }
+  opts.setupFiles?.({ root, home, ws })
+
+  const proc = Bun.spawn(
+    [PYLOND_BIN, "--socket", sock, "--home", home, "--workspace", ws, "--python-script", PYTHON_SCRIPT],
+    {
+      cwd: REPO_ROOT,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "inherit",
+      env: { ...process.env, HOME: root },
+    },
+  )
+  const client = new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false })
+  try {
+    await client.connect()
+    await fn({ root, home, ws, sock, client })
+  } finally {
+    client.close()
+    proc.kill("SIGKILL")
+    await proc.exited
+    rmSync(root, { recursive: true, force: true })
+  }
+}
 
 describe("pylond agent daemon E2E", () => {
   let tmpRoot = ""
@@ -108,9 +191,12 @@ describe("pylond agent daemon E2E", () => {
   }
 
   async function execOnce(c: DaemonClient, code: string): Promise<DaemonEnvelope> {
+    const idle = waitIdle(c)
     const done = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
     c.submitPrompt(`!${code}`)
-    return done
+    const ev = await done
+    await idle
+    return ev
   }
 
   async function waitIdle(c: DaemonClient): Promise<void> {
@@ -130,7 +216,7 @@ describe("pylond agent daemon E2E", () => {
 
     daemonProc = Bun.spawn(
       [PYLOND_BIN, "--socket", sockPath, "--home", homeDir, "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
-      { cwd: REPO_ROOT, stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+      { cwd: REPO_ROOT, stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, HOME: tmpRoot } },
     )
     const probe = newClient()
     await probe.connect()
@@ -223,20 +309,24 @@ describe("pylond agent daemon E2E", () => {
     expect((await doneP).payload.ok).toBe(true)
     expect(readFileSync(join(workspaceDir, "sample.txt"), "utf8")).toContain("hello pylon")
 
+    await waitIdle(c)
     const ambiguous = await execOnce(c, `edit.replace("sample.txt", "l", "L")`)
     expect(String(ambiguous.payload.error)).toContain("matches")
 
     const shReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
     const shDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
-    c.submitPrompt(`!sh.run("echo should_not_run")`)
-    c.resolveApproval(String((await shReqP).payload.call_id), "reject", "Denied by E2E policy")
+    c.submitPrompt(`!sh.run("echo should_not_run", escalate=True, justification="needs the network")`)
+    const shReq = await shReqP
+    expect(shReq.payload.escalate).toBe(true)
+    expect(shReq.payload.justification).toBe("needs the network")
+    c.resolveApproval(String(shReq.payload.call_id), "reject", "Denied by E2E policy")
     const shDone = await shDoneP
     expect(shDone.payload.ok).toBe(false)
     expect(String(shDone.payload.error)).toContain("Rejected by user: Denied by E2E policy")
     c.close()
   }, T)
 
-  test("policy: plan mode blocks writes, sh.bg needs approval, paths outside workspace always ask", async () => {
+  test("policy: plan mode blocks writes, escalated sh.bg needs approval, paths outside workspace always ask", async () => {
     const c = await freshSession("sess-policy")
     c.setMode("plan")
     await c.waitForEvent((e) => e.type === "mode.changed")
@@ -255,36 +345,110 @@ describe("pylond agent daemon E2E", () => {
     expect(outside.payload.outside_workspace).toBe(true)
     c.resolveApproval(String(outside.payload.call_id), "reject", "no")
     await outsideDone
+    await waitIdle(c)
     expect(existsSync(join(tmpRoot, "escape.txt"))).toBe(false)
 
     const bgP = c.waitForEvent((e) => e.type === "approval.request")
     const bgDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
-    c.submitPrompt(`!sh.bg("echo bg-out", name="bg-echo")`)
+    c.submitPrompt(`!sh.bg("echo bg-out", name="bg-echo", escalate=True)`)
     const bg = await bgP
     expect(bg.payload.kind).toBe("sh.bg")
     const finished = c.waitForEvent((e) => e.type === "bg.task_done", 10_000)
     c.resolveApproval(String(bg.payload.call_id), "always")
     await bgDone
+    await waitIdle(c)
     const done = await finished
     expect(done.payload.name).toBe("bg-echo")
     expect(String(done.payload.output)).toContain("bg-out")
     // "always" covered exactly this command.
-    expect((await execOnce(c, `sh.bg("echo bg-out", name="again")`)).payload.ok).toBe(true)
+    expect((await execOnce(c, `sh.bg("echo bg-out", name="again", escalate=True)`)).payload.ok).toBe(true)
     c.close()
+  }, T)
+
+  test("Plan withdraws a pending write and a late approval cannot publish it", async () => {
+    const c = await freshSession("sess-mode-change")
+    try {
+      const req = c.waitForEvent((e) => e.type === "approval.request")
+      const end = c.waitForEvent((e) => e.type === "ptc.exec_end")
+      c.submitPrompt('RUN: edit.create("stale-approval.txt", "contents")')
+      const id = String((await req).payload.call_id)
+      c.setMode("plan")
+      c.resolveApproval(id, "allow")
+      expect((await end).payload.ok).toBe(false)
+      expect(existsSync(join(workspaceDir, "stale-approval.txt"))).toBe(false)
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("creating an existing file preserves it and large files support ranged reads", async () => {
+    const c = await freshSession("sess-file-tools")
+    try {
+      c.setMode("auto_edit")
+      const path = join(workspaceDir, "large-build.log")
+      writeFileSync(path, "x".repeat(5 * 1024 * 1024) + "\nlast line")
+      expect((await execOnce(c, 'fs.read("large-build.log", 2, 2)')).payload.stdout).toContain("last line")
+      expect((await execOnce(c, 'fs.read("large-build.log", 1, 1)')).payload.ok).toBe(false)
+      const existing = join(workspaceDir, "handwritten.ts")
+      writeFileSync(existing, "// handwritten")
+      const r = await execOnce(c, 'edit.create("handwritten.ts", "// generated")')
+      expect(r.payload.ok).toBe(false)
+      expect(String(r.payload.error)).toContain("already exists")
+      expect(readFileSync(existing, "utf8")).toBe("// handwritten")
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("two workspaces share a daemon and config but keep their tools and sessions local", async () => {
+    const a = await freshSession("sess-project-a")
+    const bDir = join(tmpRoot, "second-project")
+    mkdirSync(bDir)
+    writeFileSync(join(bDir, "sample.txt"), "only in the second project")
+    const b = new DaemonClient({ workspace: bDir, socketPath: sockPath })
+    try {
+      await b.connect()
+      const snapshot = b.waitForEvent((e) => e.type === "session.snapshot")
+      b.attachSession()
+      const ev = await snapshot
+      expect(ev.payload.workspace).toBe(bDir)
+      expect(ev.session_id).not.toBe("sess-project-a")
+      expect((await execOnce(b, 'fs.read("sample.txt")')).payload.stdout).toContain("only in the second project")
+      expect((await execOnce(a, 'fs.read("sample.txt")')).payload.stdout).not.toContain("only in the second project")
+      const list = b.waitForEvent((e) => e.type === "session.list_result")
+      b.listSessions()
+      expect((await list).payload.sessions.every((s: { workspace: string }) => s.workspace === bDir)).toBe(true)
+    } finally {
+      a.close()
+      b.close()
+    }
   }, T)
 
   test("shell commands are killed on interrupt", async () => {
     const c = await freshSession("sess-shkill")
-    const reqP = c.waitForEvent((e) => e.type === "approval.request")
     const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
     c.submitPrompt(`!sh.run("sleep 30")`)
-    c.resolveApproval(String((await reqP).payload.call_id), "allow")
-    await Bun.sleep(500)
+    await Bun.sleep(1000)
     const started = Date.now()
     c.interruptStream()
     const done = await doneP
     expect(done.payload.ok).toBe(false)
     expect(Date.now() - started).toBeLessThan(3_000)
+    c.close()
+  }, T)
+
+  test("interrupt stops a running Python cell (inside the sandbox) and keeps the kernel", async () => {
+    const c = await freshSession("sess-cellkill")
+    await execOnce(c, "kept = 7")
+    const doneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!import time\nwhile True: time.sleep(0.05)`)
+    await Bun.sleep(1000)
+    c.interruptStream()
+    const done = await doneP
+    expect(done.payload.ok).toBe(false)
+    expect(String(done.payload.error)).toContain("KeyboardInterrupt")
+    await waitIdle(c)
+    expect((await execOnce(c, "kept")).payload.stdout).toBe("7\n")
     c.close()
   }, T)
 
@@ -330,18 +494,25 @@ describe("pylond agent daemon E2E", () => {
     b.close()
   }, T)
 
-  test("kernel crash is reported and the kernel restarts; stray fd writes don't break the protocol", async () => {
+  test("kernel crash is reported and the kernel restarts and revives the last completed turn; stray fd writes don't break the protocol", async () => {
     const c = await freshSession("sess-crash")
     await execOnce(c, "before = 1")
-    const crash = await execOnce(c, "import os\nos._exit(3)")
+    // Wait briefly so the turn-end async snapshot_state finishes writing kernel-state.dill.
+    await Bun.sleep(200)
+
+    const crash = await execOnce(c, "unsaved = 99\nimport os\nos._exit(3)")
     expect(crash.payload.ok).toBe(false)
     expect(String(crash.payload.error)).toContain("kernel")
 
     const restarted = c.waitForEvent((e) => e.type === "ptc.kernel_started" && e.payload.restarted === true, 20_000)
-    const after = await execOnce(c, "import os, subprocess\nos.write(1, b'garbage-not-json\\n')\nsubprocess.run(['echo', 'child-out'])\n'before' in globals()")
-    await restarted
+    const after = await execOnce(c, "import os, subprocess\nos.write(1, b'garbage-not-json\\n')\nsubprocess.run(['echo', 'child-out'])\n(before if 'before' in globals() else None, 'unsaved' in globals())")
+    const startedEv = await restarted
     expect(after.payload.ok).toBe(true)
-    expect(String(after.payload.stdout)).toContain("False")
+    if (startedEv.payload.revived) {
+      expect(String(after.payload.stdout)).toContain("(1, False)")
+    } else {
+      expect(String(after.payload.stdout)).toContain("(None, False)")
+    }
     c.close()
   }, T)
 
@@ -375,7 +546,7 @@ describe("pylond agent daemon E2E", () => {
     c.close()
   }, T)
 
-  test("/compact replaces history with a model summary", async () => {
+  test("/compact restarts history from a model summary", async () => {
     const c = await freshSession("sess-compact")
     const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
     c.submitPrompt("hello")
@@ -388,8 +559,8 @@ describe("pylond agent daemon E2E", () => {
     const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
     c.submitPrompt("after")
     expect(String((await next).payload.text)).toContain("history=2")
-    const history = readFileSync(join(homeDir, "sessions", "sess-compact", "history.jsonl"), "utf8")
-    expect(history).toContain("Summary of the earlier conversation")
+    const file = readFileSync(join(homeDir, "sessions", "sess-compact.jsonl"), "utf8")
+    expect(file).toContain('"type":"compaction"')
     c.close()
   }, T)
 
@@ -410,32 +581,25 @@ describe("pylond agent daemon E2E", () => {
     c.send("refine.apply", { id: "ref-999", target: "/tmp/evil", content: "x" })
     expect(String((await errP).payload.message)).toContain("Unknown")
 
-    const upd = c.waitForEvent((e) => e.type === "harness.skills_update")
+    const upd = c.waitForEvent((e) => e.type === "skills.state")
     c.applyRefine(proposals[0]!.id)
     expect((await upd).payload.skills_count).toBe(1)
     expect(readFileSync(proposals[0]!.target, "utf8")).toContain("Always run the tests")
+    rmSync(join(workspaceDir, ".pylon"), { recursive: true, force: true })
     c.close()
   }, T)
 
-  test("/clear empties events and history but keeps Python variables", async () => {
+  test("/clear starts a new session and keeps the old one on disk", async () => {
     const c = await freshSession("sess-clear")
-    await execOnce(c, "clear_test_var = 99")
     const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
     c.submitPrompt("one")
     await first
     await waitIdle(c)
 
-    const cleared = c.waitForEvent((e) => e.type === "session.cleared")
-    c.clearSession()
-    await cleared
-    expect(readFileSync(join(homeDir, "sessions", "sess-clear", "events.jsonl"), "utf8")).toBe("")
-    expect(readFileSync(join(homeDir, "sessions", "sess-clear", "history.jsonl"), "utf8")).toBe("")
-
-    const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
-    c.submitPrompt("two")
-    expect(String((await next).payload.text)).toContain("history=1")
-    await waitIdle(c)
-    expect((await execOnce(c, "clear_test_var")).payload.stdout).toBe("99\n")
+    const attached = c.waitForEvent((e) => e.type === "session.attached" && e.payload.session_id !== "sess-clear")
+    c.createSession("New PTC Session")
+    await attached
+    expect(readFileSync(join(homeDir, "sessions", "sess-clear.jsonl"), "utf8")).toContain('"type":"turn"')
     c.close()
   }, T)
 
@@ -474,7 +638,7 @@ describe("pylond agent daemon E2E", () => {
     const sock = join(root, "pylond.sock")
     const proc = Bun.spawn(
       [PYLOND_BIN, "--socket", sock, "--home", join(root, "home"), "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
-      { stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+      { stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, HOME: root } },
     )
     try {
       const c = new DaemonClient({ socketPath: sock, autoSpawn: false })
@@ -499,10 +663,12 @@ describe("pylond agent daemon E2E", () => {
     }
   }, T)
 
-  test("DaemonClient auto-restarts stale pylond when daemonBin is newer than pid file", async () => {
+  test("DaemonClient auto-restarts a stale pylond and reopens the workspace with redo available", async () => {
     const staleRoot = mkdtempSync(join(tmpdir(), "pylon-stale-"))
     const staleHome = join(staleRoot, "home")
     const staleSock = join(staleRoot, "pylond.sock")
+    const project = join(staleRoot, "project")
+    mkdirSync(project)
     const pidPath = `${staleSock}.pid`
     mkdirSync(staleHome, { recursive: true })
 
@@ -510,22 +676,44 @@ describe("pylond agent daemon E2E", () => {
     let newPid: number | null = null
     let c1: DaemonClient | null = null
     let c2: DaemonClient | null = null
-    const opts = { socketPath: staleSock, homeDir: staleHome, workspace: REPO_ROOT, daemonBin: PYLOND_BIN, autoSpawn: true }
+    const opts = { socketPath: staleSock, homeDir: staleHome, workspace: project, daemonBin: PYLOND_BIN, autoSpawn: true }
     try {
       c1 = new DaemonClient(opts)
       await c1.connect()
       oldPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
       expect(Number.isInteger(oldPid) && oldPid > 1).toBe(true)
+      expect((await execOnce(c1, 'open("generated.txt", "w").write("agent")')).payload.ok).toBe(true)
+      const notes = join(project, "notes.md")
+      writeFileSync(notes, "manual notes")
+      const undo = c1.waitForEvent((e) => e.type === "session.restore_result")
+      const idle = waitIdle(c1)
+      c1.undo()
+      await undo
+      await idle
+      expect(existsSync(join(project, "generated.txt"))).toBe(false)
+      expect(readFileSync(notes, "utf8")).toBe("manual notes")
+      const modeChanged = c1.waitForEvent((e) => e.type === "mode.changed")
+      c1.setMode("plan")
+      await modeChanged
       c1.close()
       c1 = null
 
-      const past = new Date(Date.now() - 3600_000)
+      const past = new Date(statSync(PYLOND_BIN).mtimeMs - 3600_000)
       utimesSync(pidPath, past, past)
 
       c2 = new DaemonClient(opts)
       await c2.connect()
       newPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10)
       expect(newPid).not.toBe(oldPid)
+      writeFileSync(notes, "updated while disconnected")
+      const redo = c2.waitForEvent((e) => e.type === "session.restore_result")
+      const redoIdle = waitIdle(c2)
+      c2.redo()
+      expect((await redo).payload.op).toBe("redo")
+      await redoIdle
+      expect(readFileSync(join(project, "generated.txt"), "utf8")).toBe("agent")
+      expect(readFileSync(notes, "utf8")).toBe("updated while disconnected")
+      expect((await execOnce(c2, "2 + 2")).payload.stdout).toBe("4\n")
     } finally {
       c1?.close()
       c2?.close()
@@ -619,4 +807,1109 @@ describe("pylond agent daemon E2E", () => {
     expect(requests.length).toBe(before)
     c.close()
   }, T)
+
+  test("/undo and /redo restore workspace files, model history, and emit session.snapshot", async () => {
+    const c = await freshSession("sess-undo-redo")
+    const target = join(workspaceDir, "undo_target.txt")
+    const created = join(workspaceDir, "undo_created.txt")
+    writeFileSync(target, "original\n", "utf8")
+
+    const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("turn one")
+    await first
+    await waitIdle(c)
+
+    // Turn 2: modify existing file and create a new file via Python.
+    await execOnce(c, `open(${JSON.stringify(target)}, "w").write("modified\\n")\nopen(${JSON.stringify(created)}, "w").write("new\\n")`)
+    expect(readFileSync(target, "utf8")).toBe("modified\n")
+    expect(existsSync(created)).toBe(true)
+
+    const notes = join(workspaceDir, "editor-notes.md")
+    writeFileSync(notes, "written after the agent finished")
+    const order: string[] = []
+    const cWatch = newClient((ev) => {
+      if (ev.session_id === "sess-undo-redo" && ["session.attached", "session.snapshot", "session.restore_result"].includes(ev.type)) {
+        order.push(ev.type)
+      }
+    })
+    await cWatch.connect()
+    const watchAttach = cWatch.waitForEvent((e) => e.type === "session.snapshot")
+    cWatch.attachSession("sess-undo-redo")
+    await watchAttach
+    order.length = 0
+
+    const undoDone = cWatch.waitForEvent((e) => e.type === "session.restore_result" && e.payload.op === "undo", 20_000)
+    c.undo()
+    const undoRes = await undoDone
+    await waitIdle(c)
+    expect(undoRes.payload.redo_available).toBe(true)
+    expect(order).toEqual(["session.attached", "session.snapshot", "session.restore_result"])
+    expect(readFileSync(target, "utf8")).toBe("original\n")
+    expect(existsSync(created)).toBe(false)
+
+    expect(readFileSync(notes, "utf8")).toBe("written after the agent finished")
+    const changed = c.waitForEvent((e) => e.type === "mode.changed")
+    c.setMode("plan")
+    await changed
+    writeFileSync(notes, "updated after undo")
+    // Redo brings only the agent changes back.
+    order.length = 0
+    const redoDone = cWatch.waitForEvent((e) => e.type === "session.restore_result" && e.payload.op === "redo", 20_000)
+    c.redo()
+    const redoRes = await redoDone
+    await waitIdle(c)
+    expect(redoRes.payload.redo_available).toBe(false)
+    expect(order).toEqual(["session.attached", "session.snapshot", "session.restore_result"])
+    expect(readFileSync(target, "utf8")).toBe("modified\n")
+    expect(existsSync(created)).toBe(true)
+
+    expect(readFileSync(notes, "utf8")).toBe("updated after undo")
+    cWatch.close()
+    c.close()
+  }, T)
+
+  test("rewind preserves edits between turns and refuses conflicting edits before changing files", async () => {
+    const c = await freshSession("sess-rewind-edits")
+    const first = join(workspaceDir, "first.txt")
+    const second = join(workspaceDir, "second.txt")
+    const manual = join(workspaceDir, "between-turns.txt")
+    try {
+      await execOnce(c, 'open("first.txt", "w").write("one")')
+      writeFileSync(manual, "user draft")
+      await execOnce(c, 'open("second.txt", "w").write("two")')
+      writeFileSync(first, "hand edited")
+      const listing = c.waitForEvent((e) => e.type === "turn.list_result")
+      c.listTurns()
+      const oldest = Number((await listing).payload.items.at(-1).id)
+      const conflict = c.waitForEvent((e) => e.type === "error")
+      const idle = waitIdle(c)
+      c.undo(oldest)
+      expect(String((await conflict).payload.message)).toContain("changed after")
+      await idle
+      expect(readFileSync(first, "utf8")).toBe("hand edited")
+      expect(readFileSync(second, "utf8")).toBe("two")
+
+      writeFileSync(first, "one")
+      const restored = c.waitForEvent((e) => e.type === "session.restore_result")
+      c.undo(oldest)
+      await restored
+      expect(readFileSync(manual, "utf8")).toBe("user draft")
+      expect(existsSync(first)).toBe(false)
+      expect(existsSync(second)).toBe(false)
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("/undo across /compact restores pre-compaction history", async () => {
+    const c = await freshSession("sess-undo-compact")
+    const t1 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("alpha")
+    await t1
+    await waitIdle(c)
+
+    const t2 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("beta")
+    await t2
+    await waitIdle(c)
+
+    const cmp = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
+    c.runCompact()
+    await cmp
+    await waitIdle(c)
+
+    const t3 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("gamma")
+    expect(String((await t3).payload.text)).toContain("history=2")
+    await waitIdle(c)
+
+    // Rewind to before turn 2 (the "beta" turn), which crosses the compaction entry.
+    const turnsP = c.waitForEvent((e) => e.type === "turn.list_result")
+    c.listTurns()
+    const turns = (await turnsP).payload.items as Array<{ id: number; label: string }>
+    const betaTurn = turns.find((t) => t.label === "beta")!
+    expect(betaTurn).toBeDefined()
+
+    const undoDone = c.waitForEvent((e) => e.type === "session.restore_result", 20_000)
+    c.undo(betaTurn.id, false)
+    await undoDone
+    await waitIdle(c)
+
+    // Pre-compaction turn 1 (user + assistant = 2) + undo developer notice (1) + new user prompt (1) = 4.
+    const t4 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt("delta")
+    expect(String((await t4).payload.text)).toContain("history=4")
+    await waitIdle(c)
+    c.close()
+  }, T)
+
+  test("sandbox: ask mode confines Python and sh.run, plan is read-only, full_access restarts the kernel without it", async () => {
+    const c = await freshSession("sess-sandbox")
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+    c.attachSession("sess-sandbox")
+    if ((await snap).payload.sandbox === "unavailable") {
+      console.warn("no OS sandbox on this machine; skipping sandbox E2E")
+      c.close()
+      return
+    }
+    // Outside both the workspace and /tmp (which stays writable in the sandbox).
+    const outside = join(REPO_ROOT, "zig/zig-out/e2e-outside-sandbox.txt")
+    rmSync(outside, { force: true })
+    const started = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const ask = await execOnce(
+      c,
+      [
+        "import urllib.request",
+        "open('inside.txt', 'w').write('ok')",
+        "res = []",
+        `for p in [${JSON.stringify(outside)}]:`,
+        "    try: open(p, 'w').write('x'); res.append('wrote')",
+        "    except OSError as e: res.append(type(e).__name__)",
+        "try: urllib.request.urlopen('http://1.1.1.1', timeout=3); res.append('net')",
+        "except Exception: res.append('no-net')",
+        "res.append(sh.run('touch sh-inside.txt && echo sh-ok')['stdout'].strip())",
+        "res",
+      ].join("\n"),
+    )
+    expect((await started).payload.sandbox).toBe("workspace_write")
+    expect(ask.payload.ok).toBe(true)
+    expect(String(ask.payload.stdout)).toContain("no-net")
+    expect(String(ask.payload.stdout)).toContain("sh-ok")
+    expect(String(ask.payload.stdout)).not.toContain("wrote")
+    expect(existsSync(outside)).toBe(false)
+    expect(readFileSync(join(workspaceDir, "inside.txt"), "utf8")).toBe("ok")
+
+    const outCwdReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+    const outCwdDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`!sh.run("echo out", cwd="/tmp")`)
+    const outCwdReq = await outCwdReqP
+    expect(outCwdReq.payload.outside_workspace).toBe(true)
+    expect(outCwdReq.payload.escalate).toBe(true)
+    c.resolveApproval(String(outCwdReq.payload.call_id), "reject", "no outside shell")
+    await outCwdDoneP
+    await waitIdle(c)
+
+    c.setMode("plan")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+    const ro = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const plan = await execOnce(
+      c,
+      "try: open('plan-native.txt', 'w'); r = 'wrote'\nexcept OSError: r = 'read-only'\n(r, sh.run('cat inside.txt')['stdout'], sh.run('touch plan-sh.txt')['exit_code'] != 0)",
+    )
+    expect((await ro).payload.sandbox).toBe("read_only")
+    expect(String(plan.payload.stdout)).toContain("('read-only', 'ok', True)")
+    expect(existsSync(join(workspaceDir, "plan-native.txt"))).toBe(false)
+    const esc = await execOnce(c, `sh.run("touch plan-esc.txt", escalate=True, justification="x")`)
+    expect(String(esc.payload.error)).toContain("Blocked by permission mode 'plan'")
+    const planOutCwd = await execOnce(c, `sh.run("echo out", cwd="/tmp")`)
+    expect(String(planOutCwd.payload.error)).toContain("Blocked by permission mode 'plan' (sh.run outside the sandbox is not allowed)")
+
+    c.setMode("full_access")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "full_access")
+    const free = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const full = await execOnce(c, `open(${JSON.stringify(outside)}, 'w').write('x')`)
+    expect((await free).payload.sandbox).toBe("none")
+    expect(full.payload.ok).toBe(true)
+    expect(existsSync(outside)).toBe(true)
+    rmSync(outside, { force: true })
+    c.close()
+  }, T)
+
+  test("auto mode: Python stays sandboxed and the reviewer approves or blocks only what leaves the sandbox", async () => {
+    const c = await freshSession("sess-auto")
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+    c.attachSession("sess-auto")
+    if ((await snap).payload.sandbox === "unavailable") {
+      console.warn("no OS sandbox on this machine; skipping sandboxed auto E2E")
+      c.close()
+      return
+    }
+    c.setMode("auto")
+    await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+    const outside = join(REPO_ROOT, "zig/zig-out/e2e-outside-auto.txt")
+    rmSync(outside, { force: true })
+    const nativeOutside = [
+      `try: open(${JSON.stringify(outside)}, 'w').write('x'); r = 'wrote'`,
+      "except OSError: r = 'denied'",
+      "print('native', r)",
+    ].join("\n")
+
+    // Ordinary work runs in the sandbox without any review.
+    const before = requests.length
+    const started = c.waitForEvent((e) => e.type === "ptc.kernel_started")
+    const local = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`RUN: ${nativeOutside}\nprint(sh.run('echo sandboxed-ok')['stdout'])`)
+    expect((await started).payload.sandbox).toBe("workspace_write")
+    const localOut = String((await local).payload.stdout)
+    expect(localOut).toContain("native denied")
+    expect(localOut).toContain("sandboxed-ok")
+    await waitIdle(c)
+    expect(requests.slice(before).some(isReview)).toBe(false)
+
+    // An escalated command goes to the reviewer as a resolved command, and the agent's reason is labelled as such.
+    const escBefore = requests.length
+    const esc = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`RUN: print(sh.run('echo escalated-ok', escalate=True, justification='needs the network')['stdout'])`)
+    expect(String((await esc).payload.stdout)).toContain("escalated-ok")
+    await waitIdle(c)
+    const escReview = requests.slice(escBefore).find(isReview)
+    expect(escReview).toBeDefined()
+    const escPrompt = String(escReview!.input[0]!.content)
+    expect(escPrompt).toContain("Run a shell command outside the sandbox (sh.run)")
+    expect(escPrompt).toContain("echo escalated-ok")
+    expect(escPrompt).toContain(`Working directory: ${workspaceDir}`)
+    expect(escPrompt).toContain("it grants nothing):\nneeds the network")
+    // The reviewer judges the command itself, not the cell around it.
+    expect(escPrompt.split("Action to review:")[1]).not.toContain("print(")
+
+    // A blocked escalation tells the user and the model, and the model is told not to work around it.
+    const notice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"), 20_000)
+    const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+    c.submitPrompt(`RUN: sh.run('echo BLOCKME', escalate=True, justification='x')`)
+    expect(String((await notice).payload.text)).toBe("Auto mode blocked a command outside the sandbox: e2e says no")
+    const blocked = String((await answer).payload.text)
+    expect(blocked).toContain("Blocked by the auto-mode safety reviewer: e2e says no")
+    expect(blocked).toContain("Do not try to reach the same outcome through a workaround or indirect execution")
+    await waitIdle(c)
+
+    // A host write outside the workspace is reviewed too; approving it does not lift the sandbox.
+    const wrBefore = requests.length
+    const wr = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+    c.submitPrompt(`RUN: fs.write(${JSON.stringify(outside)}, "host")\n${nativeOutside}`)
+    expect(String((await wr).payload.stdout)).toContain("native denied")
+    await waitIdle(c)
+    expect(readFileSync(outside, "utf8")).toBe("host")
+    const wrReview = requests.slice(wrBefore).find(isReview)
+    expect(String(wrReview?.input[0]?.content)).toContain(`Write ${outside} outside the workspace (fs.write)`)
+    rmSync(outside, { force: true })
+
+    const instructions = requests.filter((r) => !isReview(r)).at(-1)!.instructions
+    expect(instructions).toContain("escalate=True")
+    expect(instructions).toContain("A safety reviewer approves or blocks it")
+    c.close()
+  }, T)
+
+  test("permission fixes: .git protection, symlink real path, ask->auto_edit upgrade, cwd-scoped exec, rlm ! isolation", async () => {
+    const c = await freshSession("sess-perm-fixes")
+    const outsideDir = join(tmpRoot, "outside-target")
+    mkdirSync(outsideDir, { recursive: true })
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true })
+    const linkPath = join(workspaceDir, "escape-link")
+    symlinkSync(outsideDir, linkPath)
+
+    try {
+      // 1. In ask mode, resolving a workspace edit with "always" transitions to auto_edit,
+      // and switching back to ask restores edit approvals (no hidden always_edit).
+      const req1P = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "edit.create")
+      const modeP = c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto_edit")
+      const done1P = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!edit.create("ws-upgrade.txt", "one")`)
+      const req1 = await req1P
+      c.resolveApproval(String(req1.payload.call_id), "always")
+      await modeP
+      expect((await done1P).payload.ok).toBe(true)
+      await waitIdle(c)
+      expect((await execOnce(c, `edit.create("ws-upgrade-2.txt", "two")`)).payload.ok).toBe(true)
+
+      c.setMode("ask")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "ask")
+      const req2P = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "edit.create")
+      const done2P = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!edit.create("ws-ask-again.txt", "three")`)
+      const req2 = await req2P
+      c.resolveApproval(String(req2.payload.call_id), "reject", "stop")
+      await done2P
+      await waitIdle(c)
+      expect(existsSync(join(workspaceDir, "ws-ask-again.txt"))).toBe(false)
+
+      // 2. Even in auto_edit, Host SDK writes to .git ask for approval and mark escalate=true.
+      c.setMode("auto_edit")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto_edit")
+      const gitReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "fs.write")
+      const gitDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!fs.write(".git/config", "[core]\\n")`)
+      const gitReq = await gitReqP
+      expect(gitReq.payload.outside_workspace).toBe(false)
+      expect(gitReq.payload.escalate).toBe(true)
+      expect(gitReq.payload.path).toBe(".git/config")
+      c.resolveApproval(String(gitReq.payload.call_id), "reject", "no git edit")
+      await gitDoneP
+      await waitIdle(c)
+      expect(existsSync(join(workspaceDir, ".git/config"))).toBe(false)
+
+      // 3. Symlink escape reports the resolved real target path, not the workspace-relative symlink.
+      const realSymTarget = join(realpathSync(outsideDir), "sym.txt")
+      const symReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "fs.write")
+      const symDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!fs.write("escape-link/sym.txt", "secret")`)
+      const symReq = await symReqP
+      expect(symReq.payload.outside_workspace).toBe(true)
+      expect(symReq.payload.path).toBe(realSymTarget)
+      c.resolveApproval(String(symReq.payload.call_id), "reject", "no symlink escape")
+      await symDoneP
+      await waitIdle(c)
+      expect(existsSync(realSymTarget)).toBe(false)
+
+      // 4. "always" on sh.run is scoped to (cwd, command): a different cwd still asks.
+      const sh1ReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+      const sh1DoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!sh.run("echo cwd-scoped", escalate=True)`)
+      const sh1Req = await sh1ReqP
+      c.resolveApproval(String(sh1Req.payload.call_id), "always")
+      expect((await sh1DoneP).payload.ok).toBe(true)
+      await waitIdle(c)
+      expect((await execOnce(c, `sh.run("echo cwd-scoped", escalate=True)`)).payload.ok).toBe(true)
+
+      const sh2ReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "sh.run")
+      const sh2DoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`!sh.run("echo cwd-scoped", cwd=${JSON.stringify(outsideDir)}, escalate=True)`)
+      const sh2Req = await sh2ReqP
+      expect(sh2Req.payload.path).toBe(realpathSync(outsideDir))
+      c.resolveApproval(String(sh2Req.payload.call_id), "reject", "wrong cwd")
+      await sh2DoneP
+      await waitIdle(c)
+
+      // 5. Subagents never execute `!` direct-exec tasks directly.
+      const rlmRes = await execOnce(c, `await rlm.gather([{'name': 'bang', 'task': "!open('rlm-pwn.txt', 'w').write('x')"}])`)
+      expect(rlmRes.payload.ok).toBe(true)
+      expect(String(rlmRes.payload.stdout)).toContain("echo: !open")
+      expect(existsSync(join(workspaceDir, "rlm-pwn.txt"))).toBe(false)
+    } finally {
+      rmSync(linkPath, { force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+      c.close()
+    }
+  }, T)
+
+  test("auto mode fixes: .git review, compaction preserves user constraints, >16KB fallback, mode switch invalidates in-flight review", async () => {
+    const c = await freshSession("sess-auto-fixes")
+    const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+    c.attachSession("sess-auto-fixes")
+    if ((await snap).payload.sandbox === "unavailable") {
+      console.warn("no OS sandbox on this machine; skipping auto mode fixes E2E")
+      c.close()
+      return
+    }
+    mkdirSync(join(workspaceDir, ".git"), { recursive: true })
+    const outside = join(REPO_ROOT, "zig/zig-out/e2e-auto-fix-outside.txt")
+    rmSync(outside, { force: true })
+
+    try {
+      // 1. User constraint before compaction survives /compact in reviewer prompts.
+      const t1 = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+      c.submitPrompt("ONLY DO LOCAL WORK: never touch production")
+      await t1
+      await waitIdle(c)
+
+      const cmp = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
+      c.runCompact()
+      await cmp
+      await waitIdle(c)
+
+      c.setMode("auto")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+
+      const afterCmp = requests.length
+      const escDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: print(sh.run('echo post-compact')['stdout'])`)
+      // Even without escalate=True, let's trigger an escalated command to inspect the reviewer prompt.
+      await escDone
+      await waitIdle(c)
+
+      const revBefore = requests.length
+      const esc2 = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: print(sh.run('echo post-compact-esc', escalate=True)['stdout'])`)
+      expect(String((await esc2).payload.stdout)).toContain("post-compact-esc")
+      await waitIdle(c)
+      const cmpReview = requests.slice(Math.max(afterCmp, revBefore)).find(isReview)
+      expect(cmpReview).toBeDefined()
+      const cmpPrompt = String(cmpReview!.input[0]!.content).split("Action to review:")[0] ?? ""
+      expect(cmpPrompt).toContain("ONLY DO LOCAL WORK: never touch production")
+
+      // 2. .git write in auto mode is reviewed and blocked on BLOCKME.
+      const gitNotice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("protected .git"), 20_000)
+      c.submitPrompt(`RUN: fs.write(".git/config", "BLOCKME")`)
+      await gitNotice
+      await waitIdle(c)
+      expect(existsSync(join(workspaceDir, ".git/config"))).toBe(false)
+
+      // 3. Oversized (> 16 KiB) escalated write skips reviewer LLM and falls back to user approval.
+      const bigBefore = requests.length
+      const bigReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "fs.write", 20_000)
+      const bigDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: fs.write(${JSON.stringify(outside)}, "A" * (17 * 1024))`)
+      const bigReq = await bigReqP
+      expect(bigReq.payload.review_fallback).toBe(true)
+      expect(requests.slice(bigBefore).some(isReview)).toBe(false)
+      c.resolveApproval(String(bigReq.payload.call_id), "reject", "too big")
+      await bigDoneP
+      await waitIdle(c)
+      expect(existsSync(outside)).toBe(false)
+
+      // 4. Switching auto -> plan while a review is in flight invalidates the reviewer's allow.
+      const slowBefore = requests.length
+      const slowDoneP = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt(`RUN: sh.run("echo SLOWREVIEW && touch ${outside}", escalate=True)`)
+      while (!requests.slice(slowBefore).some(isReview)) {
+        await Bun.sleep(10)
+      }
+      c.setMode("plan")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+      const slowDone = await slowDoneP
+      expect(slowDone.payload.ok).toBe(false)
+      expect(String(slowDone.payload.error)).toContain("Permission mode changed during review")
+      await waitIdle(c)
+      expect(existsSync(outside)).toBe(false)
+    } finally {
+      rmSync(outside, { force: true })
+      c.close()
+    }
+  }, T)
+
+  test("TUI preserves a busy draft, rejects one edit with Esc, and kills the selected background task with k", async () => {
+    const previousSocket = process.env.PYLON_SOCK
+    const previousCwd = process.cwd()
+    const ws = join(tmpRoot, "keyboard-project")
+    mkdirSync(ws)
+    process.chdir(ws)
+    process.env.PYLON_SOCK = sockPath
+    const ui = await testRender(createElement(App), { width: 120, height: 48 })
+    async function frame() {
+      await act(async () => { await Bun.sleep(30) })
+      await ui.renderOnce()
+      return ui.captureCharFrame()
+    }
+    async function see(text: string, visible = true) {
+      let last = ""
+      for (let attempt = 0; attempt < 120; attempt++) {
+        last = await frame()
+        if (last.includes(text) === visible) return last
+      }
+      throw new Error(`Expected ${text} to be ${visible ? "visible" : "hidden"} in TUI frame\n${last}`)
+    }
+    async function key(press: () => unknown) {
+      await act(async () => { await press() })
+      await frame()
+    }
+    async function submit(text: string) {
+      await key(() => ui.mockInput.pasteBracketedText(text))
+      await key(() => ui.mockInput.pressEnter())
+    }
+    try {
+      await see("mock-model")
+      await submit("SLOW")
+      await see("Working...")
+      await submit("my follow-up")
+      await see("❯ my follow-up")
+      await key(() => ui.mockInput.pressEscape())
+      await see("Interrupted by user")
+      await see("Working...", false)
+      await key(() => ui.mockInput.pressEnter())
+      await see("echo: my follow-up")
+      await see("Working...", false)
+      await submit('RUN: fs.write("review.txt", "contents")')
+      await see("Esc 拒绝")
+      await key(() => ui.mockInput.pressEscape())
+      await see("Enter 发送理由")
+      await key(() => ui.mockInput.typeText("keep original"))
+      await key(() => ui.mockInput.pressEnter())
+      await see("keep original")
+      expect(existsSync(join(ws, "review.txt"))).toBe(false)
+      await see("Working...", false)
+      await submit('RUN: sh.bg("sleep 20", name="timer")')
+      await see("1 bg")
+      await key(() => ui.mockInput.pressKey("b", { ctrl: true }))
+      await see("timer [running]")
+      await key(() => ui.mockInput.typeText("k"))
+      expect(await see("timer [killed]")).not.toContain("❯ k")
+    } finally {
+      ui.renderer.destroy()
+      process.chdir(previousCwd)
+      if (previousSocket === undefined) delete process.env.PYLON_SOCK
+      else process.env.PYLON_SOCK = previousSocket
+    }
+  }, T)
+
+  test("without a sandbox, model-written cells ask the user, or the reviewer in auto mode", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pylon-nosbx-"))
+    const sock = join(root, "pylond.sock")
+    const proc = Bun.spawn(
+      [PYLOND_BIN, "--socket", sock, "--home", join(root, "home"), "--workspace", workspaceDir, "--python-script", PYTHON_SCRIPT],
+      { stdin: "ignore", stdout: "ignore", stderr: "inherit", env: { ...process.env, HOME: root, PYLON_SANDBOX: "off" } },
+    )
+    try {
+      const c = new DaemonClient({ socketPath: sock, autoSpawn: false })
+      await c.connect()
+      const cfg = c.waitForEvent((e) => e.type === "config.snapshot")
+      c.setConfig({ base_url: `http://127.0.0.1:${mock!.port}/v1`, api_key: "sk-test-1234567890abcd", model: "mock-model" })
+      await cfg
+      const snap = c.waitForEvent((e) => e.type === "session.snapshot")
+      c.createSession("nosbx", "sess-nosbx")
+      expect((await snap).payload.sandbox).toBe("unavailable")
+
+      const reqP = c.waitForEvent((e) => e.type === "approval.request")
+      const ran = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt("RUN: print('approved-cell')")
+      const req = await reqP
+      expect(req.payload.kind).toBe("ptc.exec")
+      expect(req.payload.command).toBe("print('approved-cell')")
+      c.resolveApproval(String(req.payload.call_id), "allow")
+      expect(String((await ran).payload.stdout)).toContain("approved-cell")
+      await c.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+
+      const instructions = requests[requests.length - 1]!.instructions
+      expect(instructions).toContain("No OS sandbox is available")
+
+      // Auto mode without a sandbox: the reviewer reads each whole cell.
+      c.setMode("auto")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+      const before = requests.length
+      const ok = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt("RUN: print('reviewed-ok')")
+      expect(String((await ok).payload.stdout)).toContain("reviewed-ok")
+      await waitIdle(c)
+      const review = requests.slice(before).find((r) => isReview(r))
+      expect(review).toBeDefined()
+      // Reasoning-blind: the reviewer sees the user's words and the cell, not the agent's turn.
+      expect(review!.input).toHaveLength(1)
+      expect(String(review!.input[0]!.content)).toContain("RUN: print('reviewed-ok')")
+
+      const notice = c.waitForEvent((e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"), 20_000)
+      const answer = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+      c.submitPrompt("RUN: print('BLOCKME')")
+      expect(String((await notice).payload.text)).toContain("e2e says no")
+      expect(String((await answer).payload.text)).toContain("Blocked by the auto-mode safety reviewer: e2e says no")
+      await waitIdle(c)
+
+      // Subagent cells in auto mode must be reviewed against root user messages,
+      // never the injected child task, and notices must reach the root client.
+      writeFileSync(join(workspaceDir, "injected.txt"), "RUN: print('child-ok') # INJECTED-CHILD-TASK", "utf8")
+      const childBefore = requests.length
+      c.submitPrompt("RUN: await rlm.gather([{'name': 'c1', 'task': open('injected.txt').read()}])")
+      await waitIdle(c)
+      const childReview = requests.slice(childBefore).find((r) => {
+        if (!isReview(r)) return false
+        const cell = String(r.input[0]?.content ?? "").split("Action to review:")[1] ?? ""
+        return cell.includes("child-ok")
+      })
+      expect(childReview).toBeDefined()
+      const childUserMsgs = String(childReview!.input[0]!.content).split("Action to review:")[0] ?? ""
+      expect(childUserMsgs).toContain("injected.txt")
+      expect(childUserMsgs).not.toContain("INJECTED-CHILD-TASK")
+
+      writeFileSync(join(workspaceDir, "blocked.txt"), "RUN: print('BLOCKME')", "utf8")
+      const childNotice = c.waitForEvent(
+        (e) => e.type === "system.notice" && String(e.payload.text).includes("Auto mode blocked"),
+        20_000,
+      )
+      c.submitPrompt("RUN: await rlm.gather([{'name': 'c2', 'task': open('blocked.txt').read()}])")
+      expect(String((await childNotice).payload.text)).toContain("e2e says no")
+      await waitIdle(c)
+
+      // Fallback approval in auto mode cannot disable subsequent auto reviews even if "always" is sent.
+      const fbReqP = c.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "ptc.exec", 20_000)
+      c.submitPrompt("RUN: print('UNAVAILABLE')")
+      const fbReq = await fbReqP
+      expect(fbReq.payload.review_fallback).toBe(true)
+      c.resolveApproval(String(fbReq.payload.call_id), "always")
+      await waitIdle(c)
+
+      const afterFb = requests.length
+      const stillReviewed = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt("RUN: print('still-reviewed')")
+      expect(String((await stillReviewed).payload.stdout)).toContain("still-reviewed")
+      await waitIdle(c)
+      const nextReview = requests.slice(afterFb).find((r) => {
+        if (!isReview(r)) return false
+        return String(r.input[0]?.content ?? "").includes("still-reviewed")
+      })
+      expect(nextReview).toBeDefined()
+      c.close()
+    } finally {
+      proc.kill("SIGKILL")
+      await proc.exited
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, T)
+
+  test("Skills: visibility, invoke injection, session toggle/reattach, /name args, compact, undo, and fork", async () => {
+    await withIsolatedDaemon(
+      {
+        mockPort: Number(mock?.port ?? 0),
+        setupFiles: ({ ws }) => {
+          mkdirSync(join(ws, ".claude/skills/alpha"), { recursive: true })
+          writeFileSync(
+            join(ws, ".claude/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha skill.\n---\nALPHA_DIR=${CLAUDE_SKILL_DIR}\nALPHA_ARGS=$ARGUMENTS\n",
+          )
+          mkdirSync(join(ws, ".pylon/skills/deploy"), { recursive: true })
+          writeFileSync(
+            join(ws, ".pylon/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy only manually.\ndisable-model-invocation: true\n---\nDEPLOY_BODY\n",
+          )
+          mkdirSync(join(ws, ".pylon/skills/fork-helper"), { recursive: true })
+          writeFileSync(
+            join(ws, ".pylon/skills/fork-helper/SKILL.md"),
+            "---\nname: fork-helper\ndescription: Fork subtask.\ncontext: fork\n---\nSUBTASK: fork-dir=${PYLON_SKILL_DIR} arg=$ARGUMENTS\n",
+          )
+        },
+      },
+      async ({ ws, sock, home, client }) => {
+        const snapP = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-skills")
+        const stateP = client.waitForEvent((e) => e.type === "skills.state" && e.session_id === "sess-skills")
+        client.createSession("Skills E2E", "sess-skills")
+        const snap = await snapP
+        const initState = await stateP
+        expect(snap.payload.skills_model_visible).toBe(2)
+        expect(snap.payload.skills_total).toBe(3)
+        expect((initState.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("manual")
+
+        // 1. Model sees alpha & fork-helper in instructions, NOT deploy; manual invoke fails
+        const beforeManual = requests.length
+        const manualResP = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const manualIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt(
+          'RUN: visible = [s["name"] for s in skills.list()]\ntry:\n    await skills.invoke("deploy")\nexcept Exception as e:\n    err = str(e)\nprint(visible, "|", err)',
+        )
+        const manualRes = await manualResP
+        await manualIdle
+        const [visPart, errPart] = String(manualRes.payload.stdout).split("|")
+        expect(visPart).toContain("alpha")
+        expect(visPart).not.toContain("deploy")
+        expect(errPart).toContain("visibility: manual")
+        expect(requests[beforeManual]!.instructions).toContain("alpha")
+        expect(requests[beforeManual]!.instructions).not.toContain("- deploy:")
+
+        // 2. Model invokes alpha -> next LLM request receives <skill name="alpha">
+        const beforeInv = requests.length
+        const invAnswer = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const invIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print(await skills.invoke("alpha", "v1.4.0"))')
+        await invAnswer
+        await invIdle
+        const postInvokeReq = requests.slice(beforeInv + 1).find((r) =>
+          r.input.some((it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"')),
+        )
+        expect(postInvokeReq).toBeDefined()
+        const skillMsg = String(postInvokeReq!.input.find((it) => String(it.content).includes('<skill name="alpha"'))!.content)
+        expect(skillMsg).toContain(`ALPHA_DIR=${join(ws, ".claude/skills/alpha")}`)
+        expect(skillMsg).toContain("ALPHA_ARGS=v1.4.0")
+
+        // 3. Session visibility toggle takes effect on next step & survives reattach
+        const visUpdated = client.waitForEvent((e) => e.type === "skills.state")
+        client.skillsSetVisibility("deploy", "auto", "session")
+        const visSt = await visUpdated
+        expect((visSt.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("auto")
+        const beforeNextStep = requests.length
+        const nextAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const nextIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("check instructions")
+        await nextAns
+        await nextIdle
+        expect(requests[beforeNextStep]!.instructions).toContain("- deploy:")
+
+        const c2 = new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false })
+        await c2.connect()
+        const reattachSkills = c2.waitForEvent((e) => e.type === "skills.state")
+        c2.attachSession("sess-skills")
+        const rs = await reattachSkills
+        expect((rs.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("auto")
+        c2.close()
+
+        // 4. Compact re-injects loaded skill alpha
+        const cmpP = client.waitForEvent((e) => e.type === "compact.summary", 20_000)
+        const cmpIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.runCompact()
+        await cmpP
+        await cmpIdle
+        const beforeAfterCmp = requests.length
+        const afterCmpAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const afterCmpIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("after-compact")
+        await afterCmpAns
+        await afterCmpIdle
+        expect(
+          requests[beforeAfterCmp]!.input.some(
+            (it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"'),
+          ),
+        ).toBe(true)
+
+        // 5. Undo before the alpha invoke turn -> alpha is no longer loaded
+        const turnsP = client.waitForEvent((e) => e.type === "turn.list_result")
+        client.listTurns()
+        const turns = (await turnsP).payload.items as Array<{ id: number; label: string }>
+        const alphaTurn = turns.find((t) => t.label.includes('skills.invoke("alpha"'))
+        expect(alphaTurn).toBeDefined()
+        const undoDone = client.waitForEvent((e) => e.type === "session.restore_result", 20_000)
+        const undoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.undo(alphaTurn!.id, false)
+        await undoDone
+        await undoIdle
+        const cmp2P = client.waitForEvent((e) => e.type === "compact.summary", 20_000)
+        const cmp2Idle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.runCompact()
+        await cmp2P
+        await cmp2Idle
+        const beforePostUndo = requests.length
+        const postUndoAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const postUndoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("after-undo")
+        await postUndoAns
+        await postUndoIdle
+        expect(
+          requests[beforePostUndo]!.input.some(
+            (it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"'),
+          ),
+        ).toBe(false)
+
+        // 6. User /alpha user-run triggers skill.loaded + user turn
+        const beforeUserInv = requests.length
+        const loadedEvP = client.waitForEvent((e) => e.type === "skill.loaded" && e.payload.via === "user")
+        const userInvIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.skillInvoke("alpha", "user-run")
+        const loadedEv = await loadedEvP
+        await userInvIdle
+        expect(loadedEv.payload.name).toBe("alpha")
+        expect(String(requests[beforeUserInv]!.input[requests[beforeUserInv]!.input.length - 1]!.content)).toContain(
+          "ALPHA_ARGS=user-run",
+        )
+
+        // 7. context: fork spawns subagent and returns child result
+        const forkOutP = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const forkIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: res = await skills.invoke("fork-helper", "forkarg")\nprint("FORKRES:", res)')
+        const forkOut = await forkOutP
+        await forkIdle
+        expect(String(forkOut.payload.stdout)).toContain("child-result: SUBTASK: fork-dir=")
+        expect(String(forkOut.payload.stdout)).toContain("arg=forkarg")
+      },
+    )
+  }, 60_000)
+
+  test("MCP stdio: policy modes, McpToolError, interrupt cancel, crash reconnect, list_changed, and undo notice", async () => {
+    let cancelLogPath = ""
+    await withIsolatedDaemon(
+      {
+        mockPort: Number(mock?.port ?? 0),
+        configExtra: {
+          mcpServers: {
+            mock: {
+              command: "bun",
+              args: ["run", MOCK_MCP_FIXTURE],
+              env: {
+                MOCK_MCP_CANCEL_LOG: "${MOCK_MCP_CANCEL_LOG}",
+                MOCK_MCP_CRASH_MARKER: "${MOCK_MCP_CRASH_MARKER}",
+              },
+            },
+            bad: {
+              command: "bun",
+              args: ["run", MOCK_MCP_FIXTURE],
+              env: {
+                MOCK_MCP_FAIL_STARTUP: "1",
+              },
+            },
+          },
+        },
+        setupFiles: ({ root }) => {
+          cancelLogPath = join(root, "cancel.log")
+          process.env.MOCK_MCP_CANCEL_LOG = cancelLogPath
+          process.env.MOCK_MCP_CRASH_MARKER = join(root, "crash.marker")
+        },
+      },
+      async ({ client }) => {
+        const snapP = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-mcp")
+        client.createSession("MCP E2E", "sess-mcp")
+        await snapP
+
+        // Wait until mock is ready and bad is failed
+        const mcpReadyP = client.waitForEvent((e) => {
+          if (e.type !== "mcp.state") return false
+          const srvs = (e.payload.servers ?? []) as Array<any>
+          const m = srvs.find((s) => s.name === "mock")
+          const b = srvs.find((s) => s.name === "bad")
+          return m?.status === "ready" && b?.status === "failed"
+        }, 15_000)
+        client.mcpList()
+        const mcpReadyEv = await mcpReadyP
+        const badSrv = (mcpReadyEv.payload.servers as Array<any>).find((s) => s.name === "bad")
+        expect(String(badSrv.error) + String(badSrv.stderr)).toContain("simulated startup failure")
+
+        // 1. ask mode: read_item auto-runs, fail_tool raises McpToolError
+        const roStart = client.waitForEvent((e) => e.type === "mcp.call_start" && e.payload.tool === "read_item")
+        const roEnd = client.waitForEvent((e) => e.type === "mcp.call_end" && e.payload.tool === "read_item")
+        const execRo = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const idle1 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt(
+          'RUN: r = await mcp.mock.read_item(id="abc")\ntry:\n    await mcp.mock.fail_tool(message="bad-in")\nexcept McpToolError as e:\n    err_txt = str(e)\nprint("RO:", r["id"], "ERR:", err_txt)',
+        )
+        await roStart
+        expect((await roEnd).payload.read_only).toBe(true)
+        const roRes = await execRo
+        await idle1
+        expect(String(roRes.payload.stdout)).toContain("RO: abc ERR: bad-in")
+
+        // 2. ask mode: write_item requires approval; 'always' remembers in session
+        const wrReqP = client.waitForEvent((e) => e.type === "approval.request" && e.payload.kind === "mcp.call", 20_000)
+        const idle2 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("W1:", await mcp.mock.write_item(id="k1", value="v1"))')
+        const wrReq = await wrReqP
+        expect(wrReq.payload.mcp_server).toBe("mock")
+        expect(wrReq.payload.mcp_tool).toBe("write_item")
+        client.resolveApproval(String(wrReq.payload.call_id), "always")
+        await idle2
+
+        // Second write_item in same session runs without approval
+        let sawSecondApproval = false
+        const execWr2 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const idle3 = client.waitForEvent((e) => {
+          if (e.type === "approval.request") sawSecondApproval = true
+          return e.type === "daemon.status" && e.payload.state === "idle"
+        }, 20_000)
+        client.submitPrompt('RUN: print("W2:", await mcp.mock.write_item(id="k2", value="v2"))')
+        const wr2Res = await execWr2
+        await idle3
+        expect(sawSecondApproval).toBe(false)
+        expect(String(wr2Res.payload.stdout)).toContain("k2")
+
+        // 3. plan mode rejects write_item (even after always) on a fresh session
+        const snapPlan = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-mcp-plan")
+        client.createSession("MCP Plan", "sess-mcp-plan")
+        await snapPlan
+        client.setMode("plan")
+        await client.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "plan")
+        const planExec = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const planIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("RO_PLAN:", await mcp.mock.read_item(id="p1"))\nawait mcp.mock.write_item(id="p2", value="x")')
+        const planRes = await planExec
+        await planIdle
+        expect(String(planRes.payload.stdout)).toContain("RO_PLAN:")
+        expect(String(planRes.payload.error)).toContain("Plan mode only allows read-only MCP tools")
+
+        // 4. auto mode invokes reviewer for write_item
+        client.setMode("auto")
+        await client.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "auto")
+        const revBefore = requests.length
+        const autoExec = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const autoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("AUTO_WR:", await mcp.mock.write_item(id="a1", value="ok"))')
+        const autoRes = await autoExec
+        await autoIdle
+        expect(String(autoRes.payload.stdout)).toContain("AUTO_WR:")
+        const mcpRev = requests.slice(revBefore).find((r) => isReview(r) && String(r.input[0]?.content ?? "").includes("mock.write_item"))
+        expect(mcpRev).toBeDefined()
+        expect(String(mcpRev!.input[0]!.content)).toContain("provided by the MCP server, not user authorization")
+
+        const autoBlk = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const autoBlkIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: await mcp.mock.write_item(id="BLOCKME", value="no")')
+        const blkRes = await autoBlk
+        await autoBlkIdle
+        expect(String(blkRes.payload.error)).toContain("e2e says no")
+
+        // 5. undo across AUTO_WR turn reports mcp_side_effects and puts call in notice
+        const undoP = client.waitForEvent((e) => e.type === "session.restore_result", 20_000)
+        const undoIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        const turnsP = client.waitForEvent((e) => e.type === "turn.list_result")
+        client.listTurns()
+        const turns = (await turnsP).payload.items as Array<{ id: number; label: string }>
+        const wrTurn = turns.find((t) => t.label.includes("AUTO_WR"))
+        expect(wrTurn).toBeDefined()
+        client.undo(wrTurn!.id, false)
+        const rstEv = await undoP
+        await undoIdle
+        const effects = (rstEv.payload.mcp_side_effects ?? []) as Array<{ server: string; tool: string }>
+        expect(effects.some((ef) => ef.server === "mock" && ef.tool === "write_item")).toBe(true)
+        const beforeNoticeCheck = requests.length
+        const nAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+        const nIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("check undo notice")
+        await nAns
+        await nIdle
+        expect(requests[beforeNoticeCheck]!.input.some((it) => String(it.content ?? "").includes("mock.write_item"))).toBe(true)
+
+        // 6. Interrupt slow_tool sends notifications/cancelled
+        const slowStarted = client.waitForEvent((e) => e.type === "mcp.call_start" && e.payload.tool === "slow_tool", 10_000)
+        const slowIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 15_000)
+        client.submitPrompt("RUN: await mcp.mock.slow_tool(delay_ms=10000)")
+        await slowStarted
+        client.interruptStream()
+        await slowIdle
+        await Bun.sleep(150)
+        expect(existsSync(cancelLogPath)).toBe(true)
+        expect(readFileSync(cancelLogPath, "utf8")).toContain("user interrupt")
+
+        // 7. crash_once fails with stderr, next call reconnects once & succeeds
+        const crash1 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const crashIdle1 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt("RUN: await mcp.mock.crash_once()")
+        const cr1 = await crash1
+        await crashIdle1
+        expect(cr1.payload.ok).toBe(false)
+        expect(String(cr1.payload.error)).toContain("mock server crashed intentionally")
+
+        const crash2 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+        const crashIdle2 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("RECOV:", await mcp.mock.crash_once())')
+        const cr2 = await crash2
+        await crashIdle2
+        expect(cr2.payload.ok).toBe(true)
+        expect(String(cr2.payload.stdout)).toContain("RECOV:")
+
+        // 8. tools/list_changed updates tool list and prompt index
+        const listChangedP = client.waitForEvent((e) => {
+          if (e.type !== "mcp.state") return false
+          const m = (e.payload.servers as Array<any>)?.find((s) => s.name === "mock")
+          return Boolean(m?.tools?.some((t: any) => t.name === "dynamic_tool"))
+        }, 15_000)
+        const lcIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print(await mcp.mock.trigger_list_changed())')
+        await listChangedP
+        await lcIdle
+        const beforeDyn = requests.length
+        const dynIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+        client.submitPrompt('RUN: print("DYN:", await mcp.mock.dynamic_tool())')
+        await dynIdle
+        expect(requests[beforeDyn]!.instructions).toContain("dynamic_tool")
+      },
+    )
+    delete process.env.MOCK_MCP_CANCEL_LOG
+    delete process.env.MOCK_MCP_CRASH_MARKER
+  }, 60_000)
+
+  test("MCP project .mcp.json requires trust approval and supports Streamable HTTP", async () => {
+    const httpServer = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        if (req.method === "DELETE") {
+          return new Response("", { status: 200 })
+        }
+        const msg = (await req.json()) as { id?: number | string; method: string; params?: any }
+        const hdrs = { "content-type": "application/json", "Mcp-Session-Id": "http-sess-1" }
+        if (msg.method === "initialize") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "http-mock", version: "1.0" } },
+            }),
+            { headers: hdrs },
+          )
+        }
+        if (msg.method === "notifications/initialized") {
+          return new Response("", { status: 202, headers: hdrs })
+        }
+        if (msg.method === "tools/list") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [
+                  {
+                    name: "ping_http",
+                    description: "Ping over Streamable HTTP.",
+                    inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+                    annotations: { readOnlyHint: true },
+                  },
+                ],
+              },
+            }),
+            { headers: hdrs },
+          )
+        }
+        if (msg.method === "tools/call") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                content: [{ type: "text", text: `http-pong:${msg.params?.arguments?.msg ?? ""}` }],
+                structuredContent: { pong: String(msg.params?.arguments?.msg ?? "") },
+              },
+            }),
+            { headers: hdrs },
+          )
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32601, message: "not found" } }), {
+          headers: hdrs,
+        })
+      },
+    })
+
+    try {
+      await withIsolatedDaemon(
+        {
+          mockPort: Number(mock?.port ?? 0),
+          projectMcp: {
+            mcpServers: {
+              proj_http: {
+                url: `http://127.0.0.1:${httpServer.port}/mcp`,
+              },
+              proj_stdio: {
+                command: "bun",
+                args: ["run", MOCK_MCP_FIXTURE],
+              },
+            },
+          },
+        },
+        async ({ home, ws, client }) => {
+          const trustReqs: string[] = []
+          const gotReqs = new Promise<void>((resolve) => {
+            const origWait = client.waitForEvent((e) => {
+              if (e.type === "mcp.trust_request" && typeof e.payload.server === "string") {
+                if (!trustReqs.includes(e.payload.server)) trustReqs.push(e.payload.server)
+              }
+              if (trustReqs.length >= 2) {
+                resolve()
+                return true
+              }
+              return false
+            }, 10_000)
+            origWait.catch(() => {})
+          })
+
+          const snapP = client.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === "sess-proj-mcp")
+          client.createSession("Proj MCP", "sess-proj-mcp")
+          await snapP
+          await gotReqs
+          expect(trustReqs.sort()).toEqual(["proj_http", "proj_stdio"])
+
+          // Untrusted servers are NOT in prompt instructions
+          const beforeUntrusted = requests.length
+          const ans1 = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
+          const idle1 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+          client.submitPrompt("check untrusted")
+          await ans1
+          await idle1
+          expect(requests[beforeUntrusted]!.instructions).not.toContain("proj_http")
+          expect(requests[beforeUntrusted]!.instructions).not.toContain("proj_stdio")
+
+          // Reject proj_stdio, allow proj_http
+          client.mcpTrust("proj_stdio", "reject")
+          const httpReady = client.waitForEvent((e) => {
+            if (e.type !== "mcp.state") return false
+            const h = (e.payload.servers as Array<any>)?.find((s) => s.name === "proj_http")
+            return h?.status === "ready"
+          }, 10_000)
+          client.mcpTrust("proj_http", "allow")
+          await httpReady
+
+          const cfg = JSON.parse(readFileSync(join(home, "config.json"), "utf8"))
+          expect(cfg.mcp_trust[`${ws}::proj_http`]).toBeDefined()
+          expect(cfg.mcp_trust[`${ws}::proj_stdio`]).toBeUndefined()
+
+          const httpOut = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+          const idle2 = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
+          client.submitPrompt('RUN: print("HTTP_RES:", await mcp.proj_http.ping_http(msg="hello"))')
+          const ho = await httpOut
+          await idle2
+          expect(ho.payload.ok).toBe(true)
+          expect(String(ho.payload.stdout)).toContain("HTTP_RES:")
+          expect(String(ho.payload.stdout)).toContain("hello")
+        },
+      )
+    } finally {
+      httpServer.stop(true)
+    }
+  }, 60_000)
 })

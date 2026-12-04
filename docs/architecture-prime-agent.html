@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Prime Agent 架构图</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: pa-tui client → pa-daemon supervisor → one worker process per session (pa-core engine, pa-agent loop, pa-ai providers) → one IPython kernel per session, drawn as one clickable map, then extension points, mechanisms, protocol and a pylon comparison. Same visual system as docs/architecture.html (pylon); layers are generic: l1 = client, l2 = core, l3 = execution/kernel, ext = external. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --l1: #2d68d2;      --l1-tint: #e7effc;
+  --l2: #b8680f;      --l2-tint: #fbf0e1;
+  --l3: #12806a;      --l3-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 24px; font-weight: 700; }
+h3 { font-size: 17px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--l1); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 70ch; }
+section { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+/* cross-page nav */
+.nav { display: flex; flex-wrap: wrap; gap: 6px 8px; font-size: 13px; }
+.nav a, .nav span { font-family: var(--f-mono); padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); text-decoration: none; color: var(--muted); background: var(--surface); }
+.nav a:hover { border-color: var(--muted); color: var(--ink); }
+.nav span[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+/* header */
+header { display: flex; flex-direction: column; gap: 16px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.sw.l1 { border-color: var(--l1); background: var(--l1-tint); }
+.sw.l2 { border-color: var(--l2); background: var(--l2-tint); }
+.sw.l3 { border-color: var(--l3); background: var(--l3-tint); }
+.sw.ext { border-color: var(--ext); background: var(--ext-tint); }
+.principles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.principles div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.principles b { font-weight: 600; }
+.principles span { color: var(--muted); }
+.note { font-size: 13px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 12px; }
+
+/* flow chips */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  font: inherit; font-size: 14px; cursor: pointer; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+}
+.chip:hover { border-color: var(--muted); }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.chip:focus-visible, .node:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+
+/* diagram */
+.diagram-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+.diagram-box svg { display: block; width: 100%; min-width: 960px; height: auto; }
+.hint { font-size: 13px; color: var(--muted); }
+
+svg text { font-family: var(--f-body); fill: var(--ink); }
+.lane-label { font-family: var(--f-mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 600; }
+.lane.l1 rect { fill: var(--l1-tint); stroke: var(--l1); }
+.lane.l2 rect { fill: var(--l2-tint); stroke: var(--l2); }
+.lane.l3 rect { fill: var(--l3-tint); stroke: var(--l3); }
+.lane rect { stroke-opacity: 0.35; stroke-width: 1; }
+.lane.l1 .lane-label { fill: var(--l1); }
+.lane.l2 .lane-label { fill: var(--l2); }
+.lane.l3 .lane-label { fill: var(--l3); }
+
+.node { cursor: pointer; transition: opacity .2s; }
+.node .box { fill: var(--surface); stroke-width: 1.5; }
+.node.l1 .box { stroke: var(--l1); }
+.node.l2 .box { stroke: var(--l2); }
+.node.l3 .box { stroke: var(--l3); }
+.node.ext .box { stroke: var(--ext); fill: var(--ext-tint); stroke-dasharray: 5 3; }
+.node .t { font-family: var(--f-mono); font-size: 12.5px; font-weight: 600; }
+.node .s { font-size: 11px; fill: var(--muted); }
+.node:hover .box { stroke-width: 2.5; }
+.node.selected .box { stroke-width: 3; }
+.node .box.grp { fill: transparent; stroke-opacity: 0; }
+.node.selected .box.grp, .node:hover .box.grp { stroke-opacity: 1; }
+.node .chipbox { stroke-width: 1; }
+.node.l2 .chipbox { fill: var(--l2-tint); stroke: var(--l2); }
+.node.l3 .chipbox { fill: var(--l3-tint); stroke: var(--l3); }
+.node .chiptxt { font-family: var(--f-mono); font-size: 11.5px; font-weight: 600; }
+.node.l2 .chiptxt { fill: var(--l2); }
+.node.l3 .chiptxt { fill: var(--l3); }
+.badge text { fill: var(--on-hl); font-family: var(--f-mono); font-size: 10px; font-weight: 600; }
+.badge rect { fill: var(--hl); }
+
+.edge { fill: none; stroke: var(--muted); stroke-opacity: 0.55; stroke-width: 1.5; transition: opacity .2s, stroke .2s; }
+.edge.dash { stroke-dasharray: 4 4; }
+.edge-label { font-family: var(--f-mono); font-size: 10px; fill: var(--muted); }
+svg.has-flow .node:not(.on) { opacity: 0.28; }
+svg.has-flow .edge { opacity: 0.18; }
+svg.has-flow .edge.on { opacity: 1; stroke: var(--hl); stroke-width: 2.5; stroke-opacity: 1; }
+
+/* below diagram */
+.split { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 860px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel h3 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.panel .path { font-family: var(--f-mono); font-size: 12px; color: var(--muted); font-weight: 400; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; counter-reset: s; }
+.steps li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; padding: 6px 6px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+.steps li:hover { background: var(--sunk); }
+.steps li::before { counter-increment: s; content: counter(s); font-family: var(--f-mono); font-size: 11px; font-weight: 600; color: var(--on-hl); background: var(--hl); width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px; }
+.steps .who { font-family: var(--f-mono); font-size: 11.5px; color: var(--muted); display: block; }
+.kv { display: flex; flex-direction: column; gap: 6px; }
+.kv .lbl { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+.kv ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.kv code { white-space: normal; word-break: break-all; }
+.ext-tip { border-left: 3px solid var(--hl); padding: 8px 12px; background: var(--sunk); border-radius: 0 6px 6px 0; font-size: 14px; }
+
+/* tables */
+.tbl-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; background: var(--sunk); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num { font-variant-numeric: tabular-nums; font-family: var(--f-mono); white-space: nowrap; }
+td.dim { font-weight: 600; white-space: nowrap; }
+.cost { display: inline-block; font-family: var(--f-mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.cost.zero { color: var(--l3); border-color: var(--l3); }
+.cost.mid { color: var(--l2); border-color: var(--l2); }
+.cost.high { color: var(--hl); border-color: var(--hl); }
+.jump { font-size: 13px; white-space: nowrap; }
+
+/* mechanisms */
+.recipes { display: flex; flex-direction: column; gap: 16px; }
+details.recipe { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+details.recipe > summary { cursor: pointer; list-style: none; padding: 16px 20px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+details.recipe > summary::-webkit-details-marker { display: none; }
+details.recipe > summary::before { content: "▸"; color: var(--muted); transition: transform .15s; display: inline-block; }
+details.recipe[open] > summary::before { transform: rotate(90deg); }
+details.recipe > summary .tag { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.recipe-body { padding: 0 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+.layer-l1 { color: var(--l1); } .layer-l2 { color: var(--l2); } .layer-l3 { color: var(--l3); }
+pre { margin: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-family: var(--f-mono); font-size: 12.5px; line-height: 1.55; }
+pre .c { color: var(--muted); }
+pre .k { color: var(--l2); }
+.codegrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.codegrid > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.codegrid .cap { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.rules { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+
+.refgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+.refgrid > div { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+footer { color: var(--muted); font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+<nav class="nav" aria-label="架构图">
+  <a href="architecture.html">pylon</a>
+  <a href="architecture-claude-code.html">Claude Code</a>
+  <a href="architecture-codex.html">Codex</a>
+  <span aria-current="page">Prime Agent</span>
+  <a href="agent-modules.html">功能模块对比</a>
+  <a href="persistence-comparison.html">持久化对比</a>
+</nav>
+
+<header>
+  <div class="eyebrow">PrimeIntellect-ai/prime-agent · v0.10.5 · commit 32f83ed · 2026-11-25</div>
+  <h1>Prime Agent 架构图</h1>
+  <p class="lede">一个以 Recursive Language Model 为核心的编程与研究 Agent，Rust workspace（<code>crates/pa-*</code>）加一个 Python 运行时（<code>prime-agent-runtime/</code>）。模型的主工具是持久 Python REPL，子 Agent、Agent 间通信、自我改进都在 REPL 里通过 <code>rlm.*</code> 调用完成。守护进程只做监督与路由，每个会话跑在独立的 worker 进程里。点击模块查看职责，选择数据流查看路径。</p>
+  <div class="legend">
+    <span><i class="sw l1"></i>Rust · pa-tui 终端客户端</span>
+    <span><i class="sw l2"></i>Rust · pa-daemon / pa-core / pa-agent / pa-ai</span>
+    <span><i class="sw l3"></i>Python · prime-agent-runtime（每会话一个 IPython 内核）</span>
+    <span><i class="sw ext"></i>外部：LLM providers / ACP 客户端 / 文件系统</span>
+  </div>
+  <div class="principles">
+    <div><b>一切皆程序</b><span>持久 Python REPL 是内置模型工具；读写文件、跑 shell、派子 Agent、管上下文都写成代码。</span></div>
+    <div><b>一个会话一个进程</b><span>supervisor 只路由和监督，会话跑在自己的 worker 里，崩溃按退避重启，互不影响。</span></div>
+    <div><b>子 Agent 是真进程</b><span><code>rlm.spawn</code> 派生的子 Agent 有自己的 worker、内核和会话文件，可以保留、可以对话。</span></div>
+    <div><b>harness 可以改进</b><span><code>/refine</code> 把经验沉淀成补充提示、记忆、skill 描述和子 Agent 规格；基础 prompt 不可改，带快照可回滚。</span></div>
+  </div>
+  <p class="note">行数为该路径下 <code>.rs</code> / <code>.py</code> 总行数（不含 <code>*_tests.rs</code> 与 <code>tests/</code>），只用来估量规模。项目 README 明确说明：worker 与内核进程用于生命周期隔离与恢复，<b>不是安全沙箱</b>。</p>
+</header>
+
+<section id="map">
+  <div class="sec-head">
+    <div class="eyebrow">01 · 系统总览</div>
+    <h2>supervisor、worker、内核</h2>
+  </div>
+  <div class="chips" role="group" aria-label="数据流">
+    <button class="chip" data-flow="none" type="button">只看结构</button>
+    <button class="chip" data-flow="turn" type="button">一次对话 turn</button>
+    <button class="chip" data-flow="rlm" type="button">子 Agent（rlm.spawn）</button>
+    <button class="chip" data-flow="msg" type="button">Agent 间消息</button>
+    <button class="chip" data-flow="refine" type="button">/refine 自我改进</button>
+    <button class="chip" data-flow="attach" type="button">Detach 与重连</button>
+  </div>
+  <div class="diagram-box">
+    <svg id="diagram" viewBox="0 0 1200 650" role="img" aria-label="Prime Agent 模块架构图"></svg>
+  </div>
+  <p class="hint">图很宽时可以左右滑动。点击模块或右侧步骤会联动高亮。</p>
+  <div class="split">
+    <div class="panel" id="flow-panel"></div>
+    <div class="panel" id="node-panel"></div>
+  </div>
+</section>
+
+<section id="extend">
+  <div class="sec-head">
+    <div class="eyebrow">02 · 扩展点</div>
+    <h2>想让 Prime Agent 多会一件事，改哪里</h2>
+    <p class="lede">项目把模型工具面列为不可变契约，所以扩展基本都发生在 REPL 与 harness 状态里。</p>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>需求</th><th>走哪条路</th><th>改动量</th></tr></thead>
+      <tbody>
+        <tr><td>项目约定</td><td><code>AGENTS.md</code>（也认 <code>CLAUDE.md</code>），从全局目录到当前目录逐级发现</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>一段可复用的操作说明</td><td>Markdown skill。仓库里的 skill 只提供说明，不会自动执行代码</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>可复用的函数</td><td>Python skill：放在用户配置里的 Python skill 会被导入内核，模型直接调用</td><td><span class="cost mid">Python</span></td></tr>
+        <tr><td>从经验里学</td><td><code>/refine</code>，或在 REPL 里用 <code>rlm.harness</code> 增删改补充提示、记忆、skill 描述、子 Agent 规格</td><td><span class="cost zero">零代码</span></td></tr>
+        <tr><td>接入外部系统</td><td>settings 的 <code>mcpServers</code>；MCP 协议在内核里由 <code>rlm/mcp.py</code> 运行，宿主只负责配置与 OAuth</td><td><span class="cost zero">配置</span></td></tr>
+        <tr><td>多步、多角色的固定流程</td><td>factory 机器目录：<code>machine.toml</code> + <code>prompts/</code> + <code>rubrics/</code> + <code>nodes/*.py</code>，由 <code>pa-factory</code> 校验和编译</td><td><span class="cost mid">配置 + Python</span></td></tr>
+        <tr><td>新的宿主能力（需要 daemon 状态的）</td><td>新增 host request 类型：<code>rlm/__init__.py</code> 包装 → <code>kernel/manager/host_requests.rs</code> → <code>session_engine</code> 处理</td><td><span class="cost mid">Rust + Python</span></td></tr>
+        <tr><td>新的模型工具</td><td>违反 surface contract：模型唯一的工具是 <code>python_repl</code>，其他能力都应做成 REPL 里的函数</td><td><span class="cost high">架构变更</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="mechanisms">
+  <div class="sec-head">
+    <div class="eyebrow">03 · 关键机制</div>
+    <h2>值得单独看的四件事</h2>
+  </div>
+  <div class="recipes">
+
+  <details class="recipe" open>
+    <summary><h3>A · 内核协议 v3</h3><span class="tag">prime-agent-runtime/src/rlm/repl.md · pa-core/src/kernel/protocol.rs</span></summary>
+    <div class="recipe-body">
+      <p>宿主通过 stdin 发请求，内核把 fd 1 dup 成私有协议通道，再把 fd 1/2 重定向到管道，所以用户代码和子进程的输出不会污染帧。cell 在一个常驻 asyncio 事件循环上执行，支持顶层 <code>await</code>，cell 创建的后台任务在 cell 之间继续运行。</p>
+      <div class="codegrid">
+        <div>
+          <span class="cap">宿主 → 内核（请求）</span>
+<pre>execute      {id, code}
+interrupt    {id?}            <span class="c">// 不回复</span>
+host_reply   {id, data}       <span class="c">// 回应 host_request</span>
+snapshot     {id, path, …}    <span class="c">// dill 序列化命名空间</span>
+restore      {id, path}
+list_names · mcp_status · bash_activity
+shutdown</pre>
+        </div>
+        <div>
+          <span class="cap">内核 → 宿主（事件）</span>
+<pre>ready        {version: 3}
+stdout / stderr {id|null, text}
+result       {id, text}       <span class="c">// 末尾表达式 repr</span>
+display      {id, data}       <span class="c">// emit() 的 MIME 数据</span>
+host_request {id, data}       <span class="c">// rlm.* 调宿主</span>
+error        {ename, evalue, traceback}
+done         {id, status}     <span class="c">// 每个请求恰好一个</span></pre>
+        </div>
+      </div>
+      <ul class="rules">
+        <li>和 pylon 的最大区别：shell 与文件操作在内核里直接执行（<code>rlm/bash.py</code> 用 <code>subprocess</code>），只有需要 daemon 状态的操作（子 Agent、目标、harness、心跳、MCP 配置）才发 <code>host_request</code>。</li>
+        <li>内核状态可以快照到会话 artifacts，worker 重启后 revive 回来，变量不丢。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>B · Supervisor / worker 可靠性模型</h3><span class="tag">pa-daemon/src/supervisor/ · worker/</span></summary>
+    <div class="recipe-body">
+      <ul class="rules">
+        <li>supervisor 不托管会话，只为每个活跃会话 spawn 一个 worker 进程，按退避策略重启，次数有上限。</li>
+        <li>worker 描述符持久化到磁盘，supervisor 自己重启后能接管（adopt）仍在运行的 worker；worker 也会带退避重新注册，名册随之重建。</li>
+        <li>worker 意外退出时，它常驻的 RLM 子 Agent 一并关闭（parent-death cleanup）。</li>
+        <li>客户端可以拿 supervisor 签发的一次性票据（10 秒有效）直连 worker 的 socket，绕过 supervisor 转发。</li>
+        <li>会话存储是 append-only JSONL，结构与 <code>~/.prime/agent/sessions</code> 一致，所以 supervisor 重启也不影响 reattach。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>C · 长任务：目标、自主模式、心跳、压缩</h3><span class="tag">pa-core/src/goals.rs · autonomous/ · cron/ · session_engine/compaction*.rs</span></summary>
+    <div class="recipe-body">
+      <ul class="rules">
+        <li><code>/goal</code>：目标及其进度跨 turn 保持，直到完成、暂停或清除；每个 turn 结束时 goal driver 决定是否追加续写消息。</li>
+        <li><code>/autonomous</code>：在 turn、token、时间预算内自动继续，可跑用户定义的 shell 质量门（带 git worktree 快照）。到达上限不代表任务成功。</li>
+        <li><code>/heartbeat</code>、<code>rlm_heartbeat</code>、<code>prime-agent schedule</code>：定期或定时重新进入会话，任务存在会话 artifacts 下，跨进程加锁。</li>
+        <li>压缩有阈值、溢出（provider 报上下文超限时压缩后重试）和模型主动请求三种触发；压缩完成后可以自动安排一次 refine。</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="recipe">
+    <summary><h3>D · Factory 机器</h3><span class="tag">pa-factory/ · prime-agent-runtime/src/rlm/factory.py</span></summary>
+    <div class="recipe-body">
+      <p>把多步、多角色的工作写成一个目录形式的状态机：agent 状态指向 prompt 与角色（模型、思考强度），python 状态是普通函数；状态之间用 <code>next</code>、<code>route</code>、<code>join</code>、<code>foreach</code> 连接，输出有类型检查。<code>pa-factory</code> 负责加载、类型检查、编译成 v1 规格，Python 执行器负责运行，子 Agent 用 <code>rlm.factory.emit</code> 提交带类型的输出。</p>
+<pre>rsi/
+  machine.toml        <span class="c"># params · run 预算 · roles · types · states</span>
+  prompts/_context.md <span class="c"># 每个 agent 状态都会带上</span>
+  prompts/design.md
+  rubrics/pr-quality.toml
+  nodes/triage.py     <span class="c"># python 状态：普通函数</span></pre>
+    </div>
+  </details>
+
+  </div>
+</section>
+
+<section id="protocol">
+  <div class="sec-head">
+    <div class="eyebrow">04 · 协议速查</div>
+    <h2>三段链路</h2>
+    <p class="lede">客户端 ⇄ daemon 是 JSONL，信封类型分 <code>command</code> / <code>response</code> / <code>event</code>，形状与早期 TS 版 daemon 保持字节级兼容。命令分会话面与控制面两张表，直连 worker 时只放行会话面命令。</p>
+  </div>
+  <div class="refgrid">
+    <div>
+      <h3>客户端 → daemon 命令（节选）</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>command</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>prompt · steer · follow_up</code></td><td>发起 turn；忙时插入引导或排到下一轮</td></tr>
+          <tr><td><code>abort</code></td><td>中断当前 turn</td></tr>
+          <tr><td><code>attach · detach · get_state</code></td><td>连接会话、取状态快照</td></tr>
+          <tr><td><code>new_session · compact</code></td><td>会话管理、手动压缩</td></tr>
+          <tr><td><code>send_message</code></td><td>由 supervisor 路由的 Agent 间消息</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3>daemon → 客户端</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>帧</th><th>含义</th></tr></thead>
+        <tbody>
+          <tr><td><code>response</code></td><td>对某个 command id 的应答</td></tr>
+          <tr><td><code>event</code></td><td>会话事件：消息增量、工具执行、子 Agent 状态、inbox 通知、goal_update…</td></tr>
+          <tr><td><code>session_snapshot_begin / chunk / end</code></td><td>attach 时的分块快照，大会话不用一次发完</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+    <div>
+      <h3>worker ⇄ IPython 内核</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>方向</th><th>帧</th></tr></thead>
+        <tbody>
+          <tr><td>下行</td><td><code>execute</code> · <code>interrupt</code> · <code>host_reply</code> · <code>snapshot</code> · <code>restore</code> · <code>shutdown</code></td></tr>
+          <tr><td>上行</td><td><code>ready</code> · <code>stdout/stderr</code> · <code>result</code> · <code>display</code> · <code>host_request</code> · <code>error</code> · <code>done</code></td></tr>
+        </tbody>
+      </table></div>
+      <p class="hint">单行协议帧上限 32 MB（<code>MAX_PROTOCOL_LINE_BYTES</code>，kernel/manager/mod.rs）。</p>
+    </div>
+  </div>
+</section>
+
+<section id="compare">
+  <div class="sec-head">
+    <div class="eyebrow">05 · 对照</div>
+    <h2>与 pylon 的同与不同</h2>
+    <p class="lede">两者思路最接近：都以 Python REPL 为主工具，都有 rlm 子 Agent、<code>/refine</code> 和常驻 daemon。差别主要在副作用放在哪执行、进程怎么切分。</p>
+  </div>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>维度</th><th>Prime Agent</th><th>pylon</th></tr></thead>
+    <tbody>
+      <tr><td class="dim">模型工具面</td><td>只有 <code>python_repl</code>；<code>bash()</code>、<code>edit</code> 等是 REPL 里的程序化工具</td><td>只有 <code>python_repl</code></td></tr>
+      <tr><td class="dim">副作用在哪执行</td><td>内核里直接执行（subprocess、文件 IO）；只有子 Agent、目标、harness 等走 host_request</td><td>全部经 host_call 回 Zig 宿主执行</td></tr>
+      <tr><td class="dim">权限 / 安全</td><td>不做沙箱，README 建议在外部沙箱里跑不可信内容</td><td>workspace jail + 审批队列</td></tr>
+      <tr><td class="dim">进程模型</td><td>supervisor + 每会话一个 worker 进程 + 每会话一个内核</td><td>单个 <code>pylond</code> 进程 + 每会话一个内核</td></tr>
+      <tr><td class="dim">子 Agent</td><td>独立 worker 进程，可保留、可对话、可直接互发消息</td><td>子会话在同一 daemon 内跑完整 loop，最多 4 个并行</td></tr>
+      <tr><td class="dim">自我改进</td><td>refinement planner / executor / ranking，状态带快照可回滚，压缩后可自动触发</td><td><code>/refine</code> 生成 Skill / Memory 提案，用户确认后落盘</td></tr>
+      <tr><td class="dim">Provider</td><td>多 provider（Anthropic、OpenAI、Google、Bedrock、Prime Inference…），失败可切换备用</td><td>OpenAI 兼容 Responses API</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="index">
+  <div class="sec-head">
+    <div class="eyebrow">06 · 模块索引</div>
+    <h2>图中模块与源码位置</h2>
+  </div>
+  <div class="tbl-wrap"><table id="module-table">
+    <thead><tr><th>路径</th><th>行数</th><th>职责</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+</section>
+
+<footer>根据 PrimeIntellect-ai/prime-agent 源码（commit 32f83ed）、AGENTS.md 与各 crate README 整理。修改本页底部脚本里的 NODES / EDGES / FLOWS 即可更新图。</footer>
+</div>
+
+<script>
+// ---------------------------------------------------------------- data
+// Grid: daemon columns at x = 318 / 500 / 682 (w 160); rows at y = 96 / 190 / 284 / 378 / 472.
+const C1 = 318, C2 = 500, C3 = 682, W = 160, H = 58;
+const RA = 96, RB = 190, RC = 284, RD = 378, RE = 472;
+const TX = 36, TW = 198, PX = 936, PW = 220;
+
+const CONFIG = { storageKey: "prime-agent-arch-flow", initialFlow: "turn", initialNode: "kernel", apiLabel: "关键入口", tipLabel: "看点：" };
+
+const LANES = [
+  { cls: "l1", x: 20, y: 56, w: 230, h: 400, label: "PA-TUI · 客户端" },
+  { cls: "l2", x: 298, y: 56, w: 564, h: 570, label: "PA-DAEMON · SUPERVISOR + 每会话一个 WORKER" },
+  { cls: "l3", x: 920, y: 346, w: 256, h: 286, label: "PYTHON 内核 · 每会话一个" },
+];
+
+const NODES = [
+  // client
+  { id: "client", layer: "l1", x: TX, y: RA, w: TW, title: "daemon_client", sub: "socket 连接 · 重连 · 直连 worker", file: "crates/pa-tui/src/daemon_client*", lines: 1985,
+    desc: "TUI 侧的 daemon 线协议客户端：连 supervisor 的 Unix socket，断线重连并带上 resume cursor；拿到直连票据后可以直接连 worker 的 socket。pa-tui 只依赖 pa-types，不链接会话引擎。",
+    api: ["daemon_client.rs · daemon_reconnect.rs", "pa_types::daemon::framing：私有帧编解码", "pa_types::daemon::plane：会话面 / 控制面路由"],
+    ext: "TUI 是纯粹的事件投影，可以随时退出再 attach。" },
+  { id: "app", layer: "l1", x: TX, y: RB, w: TW, title: "app.rs · chat/", sub: "转录 · 编辑器 · 斜杠命令", file: "crates/pa-tui/src/{app.rs,chat.rs,chat/}", lines: 1939,
+    desc: "主界面：渲染转录（markdown、工具面板、IPython cell、子 Agent 结果行、inbox 通知），编辑器（kill-ring、撤销、历史），斜杠命令与快捷键（可在 keybindings.json 自定义），图片显示与粘贴。",
+    api: ["pa_types::slash_commands：各端共用的斜杠命令表", "~/.prime/agent/keybindings.json"],
+    ext: "斜杠命令表放在 pa-types，TUI、会话引擎、CLI 帮助共用一份。" },
+  { id: "agentsv", layer: "l1", x: TX, y: RC, w: TW, title: "agents_view", sub: "Agent 森林 · 会话浏览", file: "crates/pa-tui/src/agents_view*", lines: 6778,
+    desc: "prime-agent agents 打开的视图：运行中、空闲、已保存的会话与它们的子 Agent 以森林形式展示，可搜索、attach、删除。",
+    api: ["prime-agent agents", "agents_view_forest.rs · agents_view_search.rs"],
+    ext: "子 Agent 是一等公民，所以需要专门的浏览界面。" },
+  { id: "acp", layer: "ext", x: TX, y: RD, w: TW, title: "ACP 客户端 · 编辑器", sub: "Agent Client Protocol · stdio", file: "pa-daemon/src/acp（服务端）", lines: null,
+    desc: "支持 Agent Client Protocol 的编辑器可以通过 stdio JSON-RPC 驱动一个 daemon 会话：initialize、session/new、session/prompt、session/cancel，以及 session/update 通知。",
+    api: ["session/new · session/prompt · session/cancel", "session/update（_meta 关联）"],
+    ext: "编辑器集成复用同一套 daemon 会话。" },
+  { id: "disk", layer: "ext", x: TX, y: RE, w: TW, h: 150, title: "文件系统", sub: "", file: "~/.prime/agent/ · <workspace>", lines: null,
+    lines2: ["~/.prime/agent/", "  sessions/<uuid>.jsonl", "  session-artifacts/<id>/", "    harness/ · 内核快照", "  rlm-ledger/ · settings", "<workspace>/AGENTS.md"],
+    desc: "会话文件（append-only JSONL，归档在 sessions-archive/），会话 artifacts（harness 状态、内核快照、定时任务、子 Agent 目录），RLM spawn ledger，设置与凭据；工作区里的 AGENTS.md / CLAUDE.md。",
+    api: ["sessions/<uuid>.jsonl", "session-artifacts/…/harness/", "rlm-ledger/<hash16>.jsonl"],
+    ext: "supervisor 重启后从这里恢复一切。" },
+
+  // daemon / engine
+  { id: "sup", layer: "l2", x: C1, y: RA, w: C3 + W - C1, title: "supervisor/", sub: "JSONL Unix socket · 命令路由 · spawn 与监督 worker · adoption", file: "crates/pa-daemon/src/supervisor*", lines: 16020,
+    desc: "守护进程主体：接受客户端连接，按会话把命令路由给 worker；为每个活跃会话 spawn 一个 worker 并按退避重启；持久化 worker 描述符以便自身重启后接管；签发直连票据；维护会话名册与 factory 总览。",
+    api: ["accept_loop.rs · routing.rs", "worker_lifecycle.rs · supervision.rs", "adoption.rs：重启后接管", "subscribers.rs：事件扇出"],
+    ext: "supervisor 刻意不跑会话逻辑，挂了也不丢会话。" },
+  { id: "store", layer: "l2", x: C1, y: RB, w: W, title: "session_store", sub: "append-only JSONL", file: "crates/pa-daemon/src/session_store*", lines: 4153,
+    desc: "会话存储：追加写 entry，按窗口读取大会话，压缩条目折叠成摘要行，支持分支导航与流式快照。",
+    api: ["SessionEntry 信封", "窗口化读取 · 流式快照"],
+    ext: "存储格式与 ~/.prime/agent/sessions 一致，跨版本兼容。" },
+  { id: "worker", layer: "l2", x: C2, y: RB, w: W, title: "worker/", sub: "每会话一进程 · 队列 lanes", file: "crates/pa-daemon/src/worker*", lines: 14920,
+    desc: "会话进程：拥有会话存储、输入队列（prompt / steer / follow_up / inbox 通知按优先级分 lane）、事件序号与 turn 执行；负责压缩触发、auto-refine、goal 续写、inbox 唤醒。",
+    api: ["queue.rs：Lane · QueuePriority", "turn.rs：turn 执行", "inbox_router.rs", "refinement.rs"],
+    ext: "turn 边界上的一切策略（续写、压缩、refine）都在这里决定。" },
+  { id: "peer", layer: "l2", x: C3, y: RB, w: W, title: "agent_messaging", sub: "agent_message · 对等直连", file: "crates/pa-daemon/src/agent_messaging*", lines: 1156,
+    desc: "内核 agent_message / agent_observe 的 worker 侧控制器：把名册与本会话子 Agent 注册表合并成家族视图（父、子、兄弟），优先用对等直连投递，失败时退回 supervisor 路由的 send_message。",
+    api: ["agent_message.send(target, text)", "agent_observe(target)", "worker_deliver_message（直连）"],
+    ext: "Agent 之间不经用户就能协作。" },
+  { id: "prompts", layer: "l2", x: C1, y: RC, w: W, title: "prompts · skills", sub: "分层 system prompt", file: "crates/pa-core/src/{prompts,skills}/", lines: 3167,
+    desc: "system prompt 分层：缓存稳定的静态层（core、usage、opinionated、按模型的 TOML 规则）+ 一个动态尾（包、项目上下文、skills 清单、MCP、环境、会话角色）；harness digest 单独作为 [harness-digest] user 消息。skills 发现与 frontmatter 解析。",
+    api: ["prompts/layers/{core,usage,opinionated}.md", "model_prompts.toml", "prime-agent prompt：打印组装结果与分层"],
+    ext: "静态层不变才能吃到 prompt cache。" },
+  { id: "loop", layer: "l2", x: C2, y: RC, w: W, title: "pa-agent", sub: "run_agent_loop · 工具派发", file: "crates/pa-agent/src", lines: 5660,
+    desc: "与 provider、工具都无关的 agent 循环：驱动 provider 流，派发工具调用，处理最大轮数、部分流、流失败重试与中断传播。工具通过 ToolDispatcher 边界注入。",
+    api: ["run_agent_loop(prompts, context, …)", "ToolDispatcher trait", "Agent::reserve_idle"],
+    ext: "零依赖的叶子 crate，循环本身很薄。" },
+  { id: "ai", layer: "l2", x: C3, y: RC, w: W, title: "pa-ai", sub: "多 provider 流式 · 重试", file: "crates/pa-ai/src", lines: 37498,
+    desc: "Provider trait 与各家流式客户端（anthropic、openai completions/responses、google、bedrock、mistral、azure、prime-inference），模型注册与解析，用量统计，溢出处理，JSON 修复解析，测试用 faux provider。",
+    api: ["Provider · ProviderRegistry", "pa-models：在线模型目录 + 离线兜底"],
+    ext: "provider 失败时会话引擎可切到同模型的备用 provider。" },
+  { id: "refine", layer: "l2", x: C1, y: RD, w: W, title: "refinement/", sub: "/refine · 规划 · 执行 · 排序", file: "crates/pa-core/src/refinement/", lines: 3589,
+    desc: "Continual Harness 的实现：审查当前轨迹，规划小而有证据的更新（补充提示、记忆、skill 描述、子 Agent 规格），排序后执行并记录快照，支持回滚。基础 system prompt 永不改写。",
+    api: ["planner.rs · executor.rs · ranking.rs", "rlm.harness CRUD（内核侧）"],
+    ext: "改进默认局限在当前会话，跨会话需要显式提升。" },
+  { id: "goals", layer: "l2", x: C2, y: RD, w: W, title: "goals · cron", sub: "目标 · 自主模式 · 定时", file: "crates/pa-core/src/{goals.rs,autonomous/,cron/}", lines: 6923,
+    desc: "长任务支持：goal 引擎（校验、记账、续写提示），autonomous 的预算与质量门，心跳与定时任务存储（文件 + 跨进程锁）。内核通过 goal.* / rlm_heartbeat.* host request 访问。",
+    api: ["goal.get / create / complete", "rlm_heartbeat.list / create / update / delete", "AutonomousDriver trait"],
+    ext: "引擎本身不含自主逻辑，turn 循环在每个 turn 结束后询问 driver。" },
+  { id: "kernel", layer: "l2", x: C3, y: RD, w: W, title: "kernel/manager", sub: "内核生命周期 · host 请求", file: "crates/pa-core/src/kernel/", lines: 15469,
+    desc: "每会话一个 Python 内核：准备 venv、spawn、协议握手（版本必须一致）、执行与中断、快照 / 恢复 / revive、孤儿进程日志；收到 host_request 后去重并分发给注册的处理器，用 host_reply 回答。",
+    api: ["protocol.rs：REPL_PROTOCOL_VERSION = 3", "manager/execution.rs · host_requests.rs", "bootstrap/：venv 与运行时代码", "MAX_PROTOCOL_LINE_BYTES = 32 MB"],
+    ext: "Rust 与 Python 的唯一接缝。" },
+  { id: "compact", layer: "l2", x: C1, y: RE, w: W, title: "compaction", sub: "阈值 / 溢出 · 自动 refine", file: "crates/pa-core/src/session_engine/compaction*.rs", lines: 953,
+    desc: "上下文压缩：阈值触发、provider 报溢出后压缩重试、模型主动请求三种入口；压缩结果写成 compaction entry，读取时折叠成摘要。压缩完成可安排一次 auto-refine。",
+    api: ["compaction.rs · compaction_arms.rs", "pa-daemon/src/compact_autorefine.rs"],
+    ext: "压缩是沉淀经验的自然时机。" },
+  { id: "factory", layer: "l2", x: C2, y: RE, w: W, title: "pa-factory", sub: "状态机目录 · 校验 · 编译", file: "crates/pa-factory/src", lines: 4970,
+    desc: "factory 机器目录格式的加载器、类型检查器、校验器、编译器与 v1 转换器。CLI 的 factory validate / compile 与会话里的 factory.compile host request 用同一实现。",
+    api: ["prime-agent factory validate | compile | convert | list", "factory.compile（host request）"],
+    ext: "执行在 Python 侧（rlm/factory.py），Rust 只管格式。" },
+  { id: "rlm", layer: "l2", x: C3, y: RE, w: W, title: "rlm_children", sub: "子 Agent 派生 · ledger", file: "crates/pa-daemon/src/rlm_{children,ledger}*", lines: 7545,
+    desc: "rlm.spawn / create_session / list_subagents / collect / delete_subagent 的 daemon 实现：经 supervisor 链路创建子 worker，维护子 Agent 注册表与持久 spawn ledger，汇总结果与进度注记。",
+    api: ["rlm_host trait（pa-core session_engine）", "rlm-ledger/<hash16>.jsonl"],
+    ext: "子 Agent 的身份在 supervisor 重启后依然可追溯。" },
+  { id: "base", layer: "l2", x: C1, y: 566, w: C3 + W - C1, h: 44, title: "pa-cli · pa-types · pa-models · pa-telemetry", sub: "", file: "crates/pa-cli · pa-types · pa-models · pa-telemetry", lines: 55515,
+    desc: "pa-cli 是组合根（参数解析、模式选择、把各 crate 接成进程，不含业务逻辑）；pa-types 是唯一的共享词汇 crate（线协议、会话 entry、斜杠命令表）；pa-models 是在线模型目录；pa-telemetry 是即发即忘的遥测。",
+    api: ["依赖方向：pa-cli → pa-daemon → pa-core → pa-ai / pa-agent，pa-types 在最底层", "prime-agent status · doctor · shutdown"],
+    ext: "crate 边界由 AGENTS.md 强制：无环、单一职责、pa-types 之外不共享。" },
+
+  // external + python
+  { id: "api", layer: "ext", x: PX, y: RC, w: PW, title: "LLM providers", sub: "Anthropic · OpenAI · Google · Prime…", file: "/login 配置订阅或 API key", lines: null,
+    desc: "外部模型服务。模型目录在线获取（带磁盘缓存与编译期兜底），模型的传输参数必须匹配编译进二进制的 (provider, api, baseUrl) 组合。",
+    api: ["/login · /logout", "pa-models：目录刷新与传输固定"],
+    ext: "同一模型可由多个 provider 提供，失败时按目录顺序切换。" },
+  { id: "repl", layer: "l3", x: PX, y: RD, w: PW, title: "rlm/repl.py", sub: "协议 v3 · 顶层 await · 快照", file: "prime-agent-runtime/src/rlm/repl.py", lines: 1949,
+    desc: "常驻 REPL 运行时：单个 asyncio 事件循环上执行 cell，输出打标签归属到 cell，SIGINT 精确中断，dill 快照与恢复命名空间，监视宿主进程存活（宿主退出即自杀）。",
+    api: ["_handle_request_line · _read_requests", "_snapshot_state · _restore_state", "host_request() · emit()"],
+    ext: "协议细节见 repl.md。" },
+  { id: "rlmpy", layer: "l3", x: PX, y: RE, w: PW, title: "rlm/__init__.py", sub: "rlm.spawn / collect / inbox …", file: "prime-agent-runtime/src/rlm/__init__.py", lines: 1113,
+    desc: "模型可见的 RLM API：spawn、create_session、find_models、list_subagents、collect、delete_subagent、progress_note、inbox、harness、factory、session 等，全部包装成 async host_request。",
+    api: ["await rlm.spawn(task, model=…)", "await rlm.collect(handle)", "rlm.inbox.read() · rlm.harness.*"],
+    ext: "新的宿主能力从这里开始包装。" },
+  { id: "kmods", layer: "l3", x: PX, y: 556, w: PW, h: 60, title: "", sub: "", file: "prime-agent-runtime/src/rlm/*.py", lines: 13214, chips: ["bash", "mcp", "harness", "factory", "skill", "inbox"],
+    desc: "内核里预导入的模块：bash（异步 shell，立即返回句柄，直接 subprocess）、mcp（MCP 客户端，stdio / HTTP）、harness、factory（状态机执行器）、skill、inbox 生命周期。",
+    api: ["bash(cmd) → 实时句柄", "mcp.<server>.<tool>(…)", "agent_message.send · agent_observe"],
+    ext: "bash 与文件 IO 在这里直接执行，不回宿主。" },
+];
+
+const EDGES = [
+  { id: "socket", d: `M234 125 H318`, label: "JSONL", lx: 276, ly: 117 },
+  { id: "client-app", d: `M135 154 V190` },
+  { id: "app-agentsv", d: `M135 248 V284` },
+  { id: "acp-sup", d: `M234 407 H290 V145 H318`, label: "ACP", lx: 262, ly: 399 },
+  { id: "sup-store", d: `M398 154 V190` },
+  { id: "sup-worker", d: `M580 154 V190` },
+  { id: "sup-peer", d: `M762 154 V190` },
+  { id: "worker-store", d: `M500 219 H478` },
+  { id: "worker-peer", d: `M660 219 H682` },
+  { id: "store-disk", d: `M318 236 H276 V530 H234` },
+  { id: "worker-loop", d: `M580 248 V284` },
+  { id: "loop-prompts", d: `M500 313 H478` },
+  { id: "prompts-disk", d: `M318 330 H262 V575 H234` },
+  { id: "loop-ai", d: `M660 313 H682` },
+  { id: "ai-api", d: `M842 313 H936`, label: "HTTPS", lx: 889, ly: 305 },
+  { id: "loop-kernel", d: `M630 342 V360 H762 V378` },
+  { id: "kernel-repl", d: `M842 407 H936`, label: "stdin/fd", lx: 889, ly: 399 },
+  { id: "kernel-goals", d: `M682 407 H660` },
+  { id: "kernel-refine", d: `M722 436 V454 H440 V436` },
+  { id: "kernel-factory", d: `M722 436 V454 H580 V472` },
+  { id: "kernel-rlm", d: `M762 436 V472` },
+  { id: "kernel-peer", d: `M842 392 H870 V236 H842`, dash: true },
+  { id: "rlm-sup", d: `M842 501 H896 V140 H842`, dash: true },
+  { id: "refine-compact", d: `M360 472 V436` },
+  { id: "repl-rlmpy", d: `M1046 436 V472` },
+  { id: "rlmpy-kmods", d: `M1046 530 V556` },
+  { id: "kmods-repl", d: `M1156 586 H1166 V407 H1156`, dash: true },
+];
+
+const FLOWS = {
+  none: { title: "只看结构", intro: "没有选中数据流。选择上方按钮查看一次请求依次经过哪些模块。", steps: [], edges: [] },
+  turn: {
+    title: "一次对话 turn",
+    intro: "用户输入一句话，到模型给出最终回答。每一步模型都可以在 REPL 里写代码完成工作。",
+    edges: ["client-app", "socket", "sup-worker", "worker-loop", "loop-prompts", "loop-ai", "ai-api", "loop-kernel", "kernel-repl", "worker-store", "store-disk"],
+    steps: [
+      ["app", "编辑器回车，TUI 发 prompt 命令；会话忙时可以改发 steer 或 follow_up"],
+      ["client", "经 supervisor socket 发出；持有直连票据时直接发给 worker"],
+      ["sup", "按会话路由到对应 worker，worker 不在就先 spawn"],
+      ["worker", "prompt 进入队列，按 lane 优先级取出，开始一个 turn"],
+      ["prompts", "组装分层 system prompt；harness digest 作为单独的 user 消息"],
+      ["loop", "run_agent_loop 驱动 provider 流"],
+      ["ai", "选择 provider 流式请求；快速重试，必要时切到备用 provider"],
+      ["api", "返回文本与 python_repl 调用"],
+      ["loop", "ToolDispatcher 把 python_repl 交给工具层"],
+      ["kernel", "确保内核在线（崩溃自动 revive），下发 execute"],
+      ["repl", "执行 cell，stdout / stderr / result 实时流回"],
+      ["loop", "结果作为 tool result 写回，继续下一轮直到模型停止"],
+      ["store", "每条 entry 追加到 sessions/<uuid>.jsonl"],
+      ["sup", "事件扇出给所有 attach 了这个会话的客户端"],
+      ["app", "TUI 渲染转录行"],
+    ],
+  },
+  rlm: {
+    title: "子 Agent（rlm.spawn）",
+    intro: "子 Agent 是独立的 worker 进程，有自己的会话文件、内核与 agent loop。父会话用句柄收集结果，保留的子 Agent 之后还能继续对话。",
+    edges: ["rlmpy-kmods", "repl-rlmpy", "kernel-repl", "kernel-rlm", "rlm-sup", "sup-worker", "worker-loop"],
+    steps: [
+      ["rlmpy", "await rlm.spawn(task, model=…)：包装成 host_request"],
+      ["repl", "host_request 帧经私有协议 fd 发给宿主"],
+      ["kernel", "start_host_request 去重后分发给 RLM 宿主接口"],
+      ["rlm", "rlm_children 登记子 Agent，写 spawn ledger"],
+      ["sup", "supervisor 为子会话 spawn 新的 worker 进程"],
+      ["worker", "子 worker 有自己的队列、会话文件和内核"],
+      ["loop", "子 Agent 独立跑完整的 agent loop"],
+      ["rlm", "结果与 progress_note 回到父会话的子 Agent 注册表"],
+      ["rlmpy", "await rlm.collect(handle) 拿到 RLMChildResult"],
+      ["agentsv", "agents view 以森林展示父子关系"],
+    ],
+  },
+  msg: {
+    title: "Agent 间消息",
+    intro: "运行中的 Agent 可以互相发现、发消息、观察对方，不需要经过用户。优先对等直连，失败才走 supervisor 路由。",
+    edges: ["kmods-repl", "kernel-repl", "kernel-peer", "sup-peer", "worker-peer"],
+    steps: [
+      ["kmods", "agent_message.send(target, text)：target 可以是名字、子 Agent id 或会话 id"],
+      ["repl", "host_request 发给宿主"],
+      ["kernel", "转给本 worker 的 agent_messaging 控制器"],
+      ["peer", "合并名册与子 Agent 注册表，确定对方是父、子还是兄弟"],
+      ["sup", "为这次投递签发一次性 worker grant"],
+      ["peer", "直连目标 worker 的 socket 调用 worker_deliver_message；失败则改走 supervisor 的 send_message"],
+      ["worker", "目标会话的 inbox router 生成通知，空闲时唤醒一个 turn"],
+      ["kmods", "接收方用 rlm.inbox.read() 读消息，用 agent_observe 观察对方进度"],
+    ],
+  },
+  refine: {
+    title: "/refine 自我改进",
+    intro: "审查当前轨迹，把有证据支持的经验写进 harness 状态。下一个 turn 起以 harness digest 的形式出现在上下文里。",
+    edges: ["refine-compact", "kernel-refine", "loop-prompts", "prompts-disk", "loop-ai", "kmods-repl", "kernel-repl"],
+    steps: [
+      ["app", "用户输入 /refine"],
+      ["worker", "worker 的 refinement 模块安排一次审查"],
+      ["compact", "另一入口：压缩完成后按配置自动触发 auto-refine"],
+      ["refine", "planner 提出小的更新，ranking 排序，executor 应用并记录快照"],
+      ["ai", "审查本身也是一次模型调用"],
+      ["disk", "写入 session-artifacts/…/harness/：补充提示、记忆、skill 描述、子 Agent 规格"],
+      ["prompts", "下个 turn 起注入 [harness-digest]；基础 system prompt 不变"],
+      ["kmods", "模型也可以在 REPL 里用 rlm.harness 直接增删改这些状态"],
+      ["kernel", "rlm.harness 的调用经 host_request 回到 refinement 模块"],
+    ],
+  },
+  attach: {
+    title: "Detach 与重连",
+    intro: "终端断开后会话继续跑。重新 attach 时，worker 发送会话快照，大会话分块传输。",
+    edges: ["socket", "client-app", "sup-worker", "worker-store", "store-disk", "loop-kernel", "kernel-repl"],
+    steps: [
+      ["client", "prime-agent attach <agent>：连 supervisor（不在就拉起守护进程）"],
+      ["sup", "查会话名册；worker 已退出则从会话文件重新 spawn"],
+      ["worker", "生成快照：小会话一次发完，大会话用 session_snapshot_begin / chunk / end"],
+      ["store", "窗口化读取 JSONL，压缩条目折叠成摘要行"],
+      ["disk", "sessions/<uuid>.jsonl 与 session-artifacts/（内核快照）"],
+      ["kernel", "worker 重启的情况下，内核从 dill 快照 restore 变量"],
+      ["repl", "restore 请求逐个恢复变量，失败的单独列出"],
+      ["app", "TUI 重建转录，继续接收实时事件"],
+    ],
+  },
+};
+
+// ---------------------------------------------------------------- render
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("diagram");
+const byId = Object.fromEntries(NODES.map((n) => [n.id, n]));
+const nameOf = (n) => n.title || n.file;
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(parent, x, y, cls, s, anchor) {
+  const t = el("text", { x, y, class: cls }, parent);
+  if (anchor) t.setAttribute("text-anchor", anchor);
+  t.textContent = s;
+  return t;
+}
+
+for (const l of LANES) {
+  const g = el("g", { class: `lane ${l.cls}` }, svg);
+  el("rect", { x: l.x, y: l.y, width: l.w, height: l.h, rx: 12 }, g);
+  txt(g, l.x + 14, l.y + 22, "lane-label", l.label);
+}
+
+const edgeEls = {};
+for (const e of EDGES) {
+  edgeEls[e.id] = el("path", { d: e.d, class: `edge${e.dash ? " dash" : ""}` }, svg);
+  if (e.label) txt(svg, e.lx, e.ly, "edge-label", e.label, "middle");
+}
+
+const nodeEls = {};
+for (const n of NODES) {
+  const h = n.h || H;
+  const g = el("g", { class: `node ${n.layer}`, tabindex: 0, role: "button", "aria-label": nameOf(n) }, svg);
+  if (n.chips) {
+    // chip grid: cols per row, chip width cw, column pitch cw + 8, row pitch 34
+    const cols = n.cols || 3, cw = n.cw || 68;
+    el("rect", { x: n.x - 4, y: n.y - 4, width: n.w + 8, height: h + 8, rx: 8, class: "box grp" }, g);
+    n.chips.forEach((c, i) => {
+      const cx = n.x + (i % cols) * (cw + 8), cy = n.y + Math.floor(i / cols) * 34;
+      el("rect", { x: cx, y: cy, width: cw, height: 26, rx: 5, class: "chipbox" }, g);
+      txt(g, cx + cw / 2, cy + 17, "chiptxt", c, "middle");
+    });
+  } else {
+    el("rect", { x: n.x, y: n.y, width: n.w, height: h, rx: 8, class: "box" }, g);
+    if (n.lines2) {
+      txt(g, n.x + 12, n.y + 22, "t", n.title);
+      n.lines2.forEach((s, i) => txt(g, n.x + 12, n.y + 42 + i * 18, "s mono", s).setAttribute("xml:space", "preserve"));
+    } else if (n.sub) {
+      txt(g, n.x + 12, n.y + 24, "t", n.title);
+      txt(g, n.x + 12, n.y + 43, "s", n.sub);
+    } else {
+      txt(g, n.x + n.w / 2, n.y + h / 2 + 4, "t", n.title, "middle");
+    }
+  }
+  g.addEventListener("click", () => selectNode(n.id));
+  g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectNode(n.id); } });
+  nodeEls[n.id] = g;
+}
+const badgeLayer = el("g", {}, svg);
+
+// ---------------------------------------------------------------- panels
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function selectNode(id) {
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("selected", k === id);
+  const n = byId[id];
+  const p = document.getElementById("node-panel");
+  p.innerHTML = `
+    <div class="eyebrow">模块</div>
+    <h3>${esc(nameOf(n))} <span class="path">${esc(n.file)}${n.lines ? ` · 约 ${n.lines.toLocaleString()} 行` : ""}</span></h3>
+    <p>${esc(n.desc)}</p>
+    <div class="kv"><span class="lbl">${esc(CONFIG.apiLabel)}</span><ul>${n.api.map((a) => `<li><code>${esc(a)}</code></li>`).join("")}</ul></div>
+    <div class="ext-tip"><b>${esc(CONFIG.tipLabel)}</b>${esc(n.ext)}</div>`;
+}
+
+function setFlow(name) {
+  const f = FLOWS[name];
+  document.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.flow === name)));
+  svg.classList.toggle("has-flow", name !== "none");
+  const onNodes = new Set(f.steps.map((s) => s[0]));
+  for (const [k, g] of Object.entries(nodeEls)) g.classList.toggle("on", onNodes.has(k));
+  for (const [k, p] of Object.entries(edgeEls)) p.classList.toggle("on", f.edges.includes(k));
+
+  // numbered badges at each node's top-right corner, all steps that visit it
+  badgeLayer.innerHTML = "";
+  const nums = {};
+  f.steps.forEach(([id], i) => (nums[id] = nums[id] || []).push(i + 1));
+  for (const [id, list] of Object.entries(nums)) {
+    const n = byId[id];
+    const label = list.join("·");
+    const w = Math.max(20, 8 + label.length * 6.4);
+    const x = n.x + n.w - w + 6, y = n.y - 9;
+    const g = el("g", { class: "badge" }, badgeLayer);
+    el("rect", { x, y, width: w, height: 18, rx: 9 }, g);
+    txt(g, x + w / 2, y + 12.5, "", label, "middle");
+  }
+
+  const p = document.getElementById("flow-panel");
+  p.innerHTML = `
+    <div class="eyebrow">数据流</div>
+    <h3>${esc(f.title)}</h3>
+    <p class="lede">${esc(f.intro)}</p>
+    ${f.steps.length ? `<ol class="steps">${f.steps.map(([id, t]) => `<li data-node="${id}"><span><span class="who">${esc(nameOf(byId[id]))}</span>${esc(t)}</span></li>`).join("")}</ol>` : ""}`;
+  p.querySelectorAll("li[data-node]").forEach((li) => li.addEventListener("click", () => selectNode(li.dataset.node)));
+  try { localStorage.setItem(CONFIG.storageKey, name); } catch (_) {}
+}
+
+document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => setFlow(c.dataset.flow)));
+
+// module index table
+const tbody = document.querySelector("#module-table tbody");
+for (const n of NODES.filter((n) => n.layer !== "ext")) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><code>${esc(n.file)}</code></td><td class="num">${n.lines ? n.lines.toLocaleString() : "—"}</td><td>${esc(n.desc)}</td>`;
+  tbody.appendChild(tr);
+}
+
+let initialFlow = CONFIG.initialFlow;
+try { const saved = localStorage.getItem(CONFIG.storageKey); if (saved && FLOWS[saved]) initialFlow = saved; } catch (_) {}
+setFlow(initialFlow);
+selectNode(CONFIG.initialNode);
+</script>

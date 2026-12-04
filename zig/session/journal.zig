@@ -1,0 +1,628 @@
+const std = @import("std");
+const frames = @import("../protocol/frames.zig");
+const skills_mod = @import("../harness/skills.zig");
+
+const Allocator = std.mem.Allocator;
+
+extern "c" fn truncate(path: [*:0]const u8, length: std.c.off_t) c_int;
+
+/// Entry types of a session file (see docs/persistence-design.md §5.2).
+pub const Kind = enum {
+    item,
+    event,
+    turn,
+    compaction,
+    undo,
+    redo,
+    session_info,
+    usage,
+
+    pub fn parse(s: []const u8) ?Kind {
+        return std.meta.stringToEnum(Kind, s);
+    }
+};
+
+/// In-memory index entry for one line of the session file. Kind-specific
+/// fields: `turn` uses `sha` (files), `flag` (kernel) and `label`; `undo`
+/// uses `target`, `from_leaf`, `sha` (files_from) and `flag`
+/// (restore_files); `redo` uses `target` (the undo entry it redoes).
+pub const Node = struct {
+    id: u64 = 0,
+    parent: ?u64 = null,
+    kind: Kind,
+    target: u64 = 0,
+    from_leaf: ?u64 = null,
+    sha: ?[]u8 = null,
+    files_to: ?[]u8 = null, // effective workspace after an undo, including later user edits
+    flag: bool = false,
+    label: ?[]u8 = null,
+
+    pub fn deinit(self: *Node, a: Allocator) void {
+        if (self.sha) |s| a.free(s);
+        if (self.files_to) |f| a.free(f);
+        if (self.label) |l| a.free(l);
+        self.sha = null;
+        self.label = null;
+    }
+};
+
+/// First line of a session file.
+pub const Header = struct {
+    id: []u8,
+    created_at_ms: i64,
+    workspace: []u8,
+    parent_id: ?[]u8,
+    rlm_depth: i64,
+
+    pub fn deinit(self: *Header, a: Allocator) void {
+        a.free(self.id);
+        a.free(self.workspace);
+        if (self.parent_id) |p| a.free(p);
+        self.* = undefined;
+    }
+};
+
+/// Values folded over the whole file in write order; undo does not change them.
+pub const Meta = struct {
+    title: ?[]u8 = null,
+    title_auto: bool = true,
+    first_prompt: ?[]u8 = null,
+    mode: ?frames.PermissionMode = null,
+    skill_visibility: std.StringHashMapUnmanaged(skills_mod.Visibility) = .empty,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    updated_at_ms: i64 = 0,
+
+    pub fn deinit(self: *Meta, a: Allocator) void {
+        if (self.title) |t| a.free(t);
+        if (self.first_prompt) |f| a.free(f);
+        var it = self.skill_visibility.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        self.skill_visibility.deinit(a);
+        self.* = undefined;
+    }
+};
+
+pub const IdSet = std.AutoHashMapUnmanaged(u64, void);
+
+/// One session file: header line, then one entry per line, each pointing at
+/// its parent. The last entry is the leaf; the entries from the leaf back to
+/// the first one form the current path.
+pub const Journal = struct {
+    allocator: Allocator,
+    io: std.Io,
+    path: []u8,
+    /// False until the header has been written (files are created lazily).
+    exists: bool = false,
+    nodes: std.ArrayList(Node) = .empty,
+    by_id: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    /// Highest id in the file (ids are seq numbers, never reused).
+    max_id: u64 = 0,
+
+    pub fn init(allocator: Allocator, io: std.Io, path: []const u8) !Journal {
+        return .{ .allocator = allocator, .io = io, .path = try allocator.dupe(u8, path) };
+    }
+
+    pub fn deinit(self: *Journal) void {
+        for (self.nodes.items) |*n| n.deinit(self.allocator);
+        self.nodes.deinit(self.allocator);
+        self.by_id.deinit(self.allocator);
+        self.allocator.free(self.path);
+        self.* = undefined;
+    }
+
+    pub fn leaf(self: *const Journal) ?u64 {
+        const items = self.nodes.items;
+        if (items.len == 0) return null;
+        return items[items.len - 1].id;
+    }
+
+    pub fn get(self: *const Journal, id: u64) ?*const Node {
+        const idx = self.by_id.get(id) orelse return null;
+        return &self.nodes.items[idx];
+    }
+
+    /// Records an entry already written to the file. Takes ownership of the
+    /// node's strings (freed on failure too).
+    pub fn add(self: *Journal, node: Node) !void {
+        var n = node;
+        errdefer n.deinit(self.allocator);
+        try self.nodes.append(self.allocator, n);
+        errdefer _ = self.nodes.pop();
+        try self.by_id.put(self.allocator, n.id, self.nodes.items.len - 1);
+        self.max_id = @max(self.max_id, n.id);
+    }
+
+    /// Ids on the current path (leaf back to the first entry).
+    pub fn pathSet(self: *const Journal, a: Allocator) !IdSet {
+        var set: IdSet = .empty;
+        errdefer set.deinit(a);
+        var cur = self.leaf();
+        var guard: usize = 0;
+        while (cur) |id| : (guard += 1) {
+            if (guard > self.nodes.items.len) break; // corrupt cycle
+            try set.put(a, id, {});
+            const n = self.get(id) orelse break;
+            cur = n.parent;
+        }
+        return set;
+    }
+
+    /// Turn entries on the current path, newest first.
+    pub fn pathTurns(self: *const Journal, a: Allocator) ![]u64 {
+        var out: std.ArrayList(u64) = .empty;
+        errdefer out.deinit(a);
+        var cur = self.leaf();
+        var guard: usize = 0;
+        while (cur) |id| : (guard += 1) {
+            if (guard > self.nodes.items.len) break;
+            const n = self.get(id) orelse break;
+            if (n.kind == .turn) try out.append(a, id);
+            cur = n.parent;
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    pub fn turnCount(self: *const Journal) u64 {
+        var count: u64 = 0;
+        var cur = self.leaf();
+        var guard: usize = 0;
+        while (cur) |id| : (guard += 1) {
+            if (guard > self.nodes.items.len) break;
+            const n = self.get(id) orelse break;
+            if (n.kind == .turn) count += 1;
+            cur = n.parent;
+        }
+        return count;
+    }
+
+    /// The turn `id` if it is on the current path; the newest one when null.
+    pub fn turnOnPath(self: *const Journal, id: ?u64) ?*const Node {
+        var cur = self.leaf();
+        var guard: usize = 0;
+        while (cur) |c| : (guard += 1) {
+            if (guard > self.nodes.items.len) break;
+            const n = self.get(c) orelse break;
+            if (n.kind == .turn and (id == null or id.? == c)) return n;
+            cur = n.parent;
+        }
+        return null;
+    }
+
+    /// The undo entry a redo would revert: walking up from the leaf past redo
+    /// entries, the first entry must be an undo (§7.3).
+    pub fn redoTarget(self: *const Journal) ?*const Node {
+        var cur = self.leaf();
+        var guard: usize = 0;
+        while (cur) |c| : (guard += 1) {
+            if (guard > self.nodes.items.len) break;
+            const n = self.get(c) orelse return null;
+            if (n.kind == .redo or n.kind == .session_info or (n.kind == .event and n.flag)) {
+                cur = n.parent;
+                continue;
+            }
+            return if (n.kind == .undo) n else null;
+        }
+        return null;
+    }
+
+    /// Undo entries a redo chain can still reach, so their snapshots are kept.
+    pub fn redoChain(self: *const Journal, a: Allocator) !IdSet {
+        var set: IdSet = .empty;
+        errdefer set.deinit(a);
+        var cur = self.leaf();
+        var guard: usize = 0;
+        while (cur) |c| : (guard += 1) {
+            if (guard > self.nodes.items.len) break;
+            const n = self.get(c) orelse break;
+            switch (n.kind) {
+                .redo, .session_info => cur = n.parent,
+                .event => if (n.flag) {
+                    cur = n.parent;
+                } else break,
+                .undo => {
+                    try set.put(a, n.id, {});
+                    cur = n.from_leaf;
+                },
+                else => break,
+            }
+        }
+        return set;
+    }
+
+    // ---------------------------------------------------------------- write
+
+    /// Appends one line (a newline is added) to the file, creating it.
+    pub fn appendLine(self: *Journal, line: []const u8) !void {
+        if (std.fs.path.dirname(self.path)) |dir| try std.Io.Dir.cwd().createDirPath(self.io, dir);
+        var file = try std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+        defer file.close(self.io);
+        const end_pos = try file.length(self.io);
+        var write_buf: [4096]u8 = undefined;
+        var fw = file.writer(self.io, &write_buf);
+        try fw.seekTo(end_pos);
+        try fw.interface.writeAll(line);
+        try fw.interface.writeByte('\n');
+        try fw.interface.flush();
+    }
+
+    // ----------------------------------------------------------------- read
+
+    /// Reads the whole file into the index (pass 1). Repairs a torn last line
+    /// left by a crash; invalid lines in the middle are skipped.
+    pub fn load(self: *Journal) !Loaded {
+        const a = self.allocator;
+        var file = try std.Io.Dir.cwd().openFile(self.io, self.path, .{});
+        defer file.close(self.io);
+        var read_buf: [16 * 1024]u8 = undefined;
+        var fr = file.reader(self.io, &read_buf);
+        var line_buf: std.Io.Writer.Allocating = .init(a);
+        defer line_buf.deinit();
+
+        var header: ?Header = null;
+        errdefer if (header) |*h| h.deinit(a);
+        var meta: Meta = .{};
+        errdefer meta.deinit(a);
+
+        var offset: u64 = 0;
+        var good_end: u64 = 0;
+        var torn = false;
+        var missing_newline = false;
+        while (true) {
+            line_buf.clearRetainingCapacity();
+            const eof = blk: {
+                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
+                    error.EndOfStream => break :blk true,
+                    else => return err,
+                };
+                fr.interface.toss(1);
+                break :blk false;
+            };
+            const raw = line_buf.written();
+            const line_len: u64 = raw.len + @as(u64, if (eof) 0 else 1);
+            defer offset += line_len;
+            const trimmed = std.mem.trim(u8, raw, " \r\t");
+            if (trimmed.len == 0) {
+                if (eof) break;
+                good_end = offset + line_len;
+                continue;
+            }
+            const ok = self.ingest(trimmed, &header, &meta) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => false,
+            };
+            if (ok) {
+                good_end = offset + line_len;
+                if (eof) missing_newline = true;
+            } else if (eof) {
+                torn = true;
+            } else {
+                std.log.warn("{s}: skipping invalid line at byte {d}", .{ self.path, offset });
+                good_end = offset + line_len;
+            }
+            if (eof) break;
+        }
+        const h = header orelse return error.MissingHeader;
+        self.exists = true;
+        if (torn) {
+            std.log.warn("{s}: truncating torn last line at byte {d}", .{ self.path, good_end });
+            const z = try a.dupeZ(u8, self.path);
+            defer a.free(z);
+            if (truncate(z, @intCast(good_end)) != 0) return error.TruncateFailed;
+        } else if (missing_newline) {
+            self.appendRawNewline() catch {};
+        }
+        return .{ .header = h, .meta = meta };
+    }
+
+    fn appendRawNewline(self: *Journal) !void {
+        var file = try std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = false });
+        defer file.close(self.io);
+        const end_pos = try file.length(self.io);
+        var buf: [16]u8 = undefined;
+        var fw = file.writer(self.io, &buf);
+        try fw.seekTo(end_pos);
+        try fw.interface.writeByte('\n');
+        try fw.interface.flush();
+    }
+
+    /// Parses one line into the header, the index and the folded meta.
+    fn ingest(self: *Journal, line: []const u8, header: *?Header, meta: *Meta) !bool {
+        const a = self.allocator;
+        var parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const obj = parsed.value.object;
+        const type_name = frames.getStringField(obj, "type") orelse return false;
+
+        if (std.mem.eql(u8, type_name, "session")) {
+            if (header.* != null) return true;
+            header.* = try parseHeader(a, obj);
+            return true;
+        }
+        if (header.* == null) return false;
+        const kind = Kind.parse(type_name) orelse return true; // unknown entry types are kept but not indexed
+        var node = try parseNode(a, obj, kind);
+        errdefer node.deinit(a);
+        if (self.by_id.contains(node.id)) {
+            node.deinit(a);
+            return true;
+        }
+
+        const ts = frames.getIntField(obj, "ts_ms") orelse 0;
+        meta.updated_at_ms = @max(meta.updated_at_ms, ts);
+        switch (kind) {
+            .session_info => {
+                if (frames.getStringField(obj, "title")) |t| {
+                    if (meta.title) |old| a.free(old);
+                    meta.title = try a.dupe(u8, t);
+                }
+                if (frames.getBoolField(obj, "title_auto")) |b| meta.title_auto = b;
+                if (frames.getStringField(obj, "first_prompt")) |f| {
+                    if (meta.first_prompt) |old| a.free(old);
+                    meta.first_prompt = try a.dupe(u8, f);
+                }
+                if (frames.getStringField(obj, "mode")) |m| {
+                    if (frames.PermissionMode.fromString(m)) |mode| meta.mode = mode;
+                }
+                if (frames.getObjectField(obj, "skill_visibility")) |sv| {
+                    var sit = sv.iterator();
+                    while (sit.next()) |entry| {
+                        if (entry.value_ptr.* != .string) continue;
+                        const vis = skills_mod.Visibility.fromString(entry.value_ptr.string) orelse continue;
+                        if (meta.skill_visibility.getPtr(entry.key_ptr.*)) |vp| {
+                            vp.* = vis;
+                        } else {
+                            const k = try a.dupe(u8, entry.key_ptr.*);
+                            errdefer a.free(k);
+                            try meta.skill_visibility.put(a, k, vis);
+                        }
+                    }
+                }
+            },
+            .usage => {
+                meta.input_tokens += @intCast(@max(frames.getIntField(obj, "input_tokens") orelse 0, 0));
+                meta.output_tokens += @intCast(@max(frames.getIntField(obj, "output_tokens") orelse 0, 0));
+            },
+            else => {},
+        }
+        try self.add(node);
+        return true;
+    }
+
+    /// Streams the entries whose id is in `set`, in file order (pass 2).
+    pub fn forEachIn(
+        self: *Journal,
+        set: *const IdSet,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), u64, Kind, std.json.ObjectMap) void,
+    ) !void {
+        if (!self.exists) return;
+        const a = self.allocator;
+        var file = std.Io.Dir.cwd().openFile(self.io, self.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer file.close(self.io);
+        var read_buf: [16 * 1024]u8 = undefined;
+        var fr = file.reader(self.io, &read_buf);
+        var line_buf: std.Io.Writer.Allocating = .init(a);
+        defer line_buf.deinit();
+        while (true) {
+            line_buf.clearRetainingCapacity();
+            const eof = blk: {
+                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
+                    error.EndOfStream => break :blk true,
+                    else => return err,
+                };
+                fr.interface.toss(1);
+                break :blk false;
+            };
+            const line = std.mem.trim(u8, line_buf.written(), " \r\t");
+            if (line.len > 0) {
+                if (quickId(line)) |id| {
+                    if (set.contains(id)) {
+                        if (std.json.parseFromSlice(std.json.Value, a, line, .{})) |parsed| {
+                            defer parsed.deinit();
+                            if (parsed.value == .object) {
+                                const obj = parsed.value.object;
+                                if (Kind.parse(frames.getStringField(obj, "type") orelse "")) |kind| cb(ctx, id, kind, obj);
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+            if (eof) break;
+        }
+    }
+};
+
+pub const Loaded = struct {
+    header: Header,
+    meta: Meta,
+};
+
+/// Entry lines start with `{"type":"…","id":N,`; reads N without a full parse.
+fn quickId(line: []const u8) ?u64 {
+    const key = ",\"id\":";
+    const head = line[0..@min(line.len, 96)];
+    const at = std.mem.indexOf(u8, head, key) orelse return null;
+    var end = at + key.len;
+    while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+    if (end == at + key.len) return null;
+    return std.fmt.parseInt(u64, line[at + key.len .. end], 10) catch null;
+}
+
+fn parseHeader(a: Allocator, obj: std.json.ObjectMap) !Header {
+    const id = try a.dupe(u8, frames.getStringField(obj, "id") orelse return error.InvalidHeader);
+    errdefer a.free(id);
+    const ws = try a.dupe(u8, frames.getStringField(obj, "workspace") orelse ".");
+    errdefer a.free(ws);
+    const parent: ?[]u8 = if (frames.getStringField(obj, "parent_id")) |p| try a.dupe(u8, p) else null;
+    return .{
+        .id = id,
+        .created_at_ms = frames.getIntField(obj, "created_at_ms") orelse 0,
+        .workspace = ws,
+        .parent_id = parent,
+        .rlm_depth = frames.getIntField(obj, "rlm_depth") orelse 0,
+    };
+}
+
+fn optId(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = frames.getIntField(obj, key) orelse return null;
+    return if (v >= 0) @intCast(v) else null;
+}
+
+fn parseNode(a: Allocator, obj: std.json.ObjectMap, kind: Kind) !Node {
+    var node: Node = .{
+        .id = optId(obj, "id") orelse return error.MissingId,
+        .parent = optId(obj, "parent_id"),
+        .kind = kind,
+    };
+    errdefer node.deinit(a);
+    switch (kind) {
+        .event => node.flag = std.mem.eql(u8, frames.getStringField(obj, "event") orelse "", "mode.changed"),
+        .turn => {
+            if (frames.getStringField(obj, "files")) |s| node.sha = try a.dupe(u8, s);
+            if (frames.getStringField(obj, "label")) |l| node.label = try a.dupe(u8, l);
+            node.flag = frames.getBoolField(obj, "kernel") orelse false;
+        },
+        .undo => {
+            node.target = optId(obj, "target") orelse return error.MissingTarget;
+            node.from_leaf = optId(obj, "from_leaf");
+            if (frames.getStringField(obj, "files_to")) |s| node.files_to = try a.dupe(u8, s);
+            if (frames.getStringField(obj, "files_from")) |s| node.sha = try a.dupe(u8, s);
+            node.flag = frames.getBoolField(obj, "restore_files") orelse true;
+        },
+        .redo => node.target = optId(obj, "undo") orelse return error.MissingTarget,
+        else => {},
+    }
+    return node;
+}
+
+/// Reads only the header line of a session file.
+pub fn readHeader(a: Allocator, io: std.Io, path: []const u8) !Header {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var fr = file.reader(io, &read_buf);
+    var line_buf: std.Io.Writer.Allocating = .init(a);
+    defer line_buf.deinit();
+    _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => return err,
+    };
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, line_buf.written(), .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidHeader;
+    const obj = parsed.value.object;
+    if (!std.mem.eql(u8, frames.getStringField(obj, "type") orelse "", "session")) return error.InvalidHeader;
+    return parseHeader(a, obj);
+}
+
+/// `{"role":…,"content":…}` — a Responses API message input item.
+pub fn messageItem(a: Allocator, role: []const u8, text: []const u8) ![]u8 {
+    var o = try frames.JsonObject.init(a);
+    defer o.deinit();
+    try o.str("role", role);
+    try o.str("content", text);
+    return o.finish();
+}
+
+/// Prefix of `s` at most `max` bytes long that does not split a UTF-8 sequence.
+pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
+test "quickId reads the id of an entry line" {
+    try std.testing.expectEqual(@as(?u64, 42), quickId("{\"type\":\"item\",\"id\":42,\"parent_id\":41}"));
+    try std.testing.expectEqual(@as(?u64, null), quickId("{\"type\":\"session\",\"id\":\"sess-a\"}"));
+}
+
+test "Journal.load folds metadata, sums usage, and truncates torn last line" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_journal_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/sess-1.jsonl", .{tmp_dir});
+    defer a.free(path);
+
+    {
+        var j = try Journal.init(a, io, path);
+        defer j.deinit();
+        try j.appendLine("{\"type\":\"session\",\"id\":\"sess-1\",\"created_at_ms\":1000,\"workspace\":\"/ws\",\"parent_id\":null,\"rlm_depth\":0}");
+        try j.appendLine("{\"type\":\"session_info\",\"id\":1,\"parent_id\":null,\"ts_ms\":1001,\"title\":\"first\",\"title_auto\":true,\"first_prompt\":\"hello\"}");
+        try j.appendLine("{\"type\":\"usage\",\"id\":2,\"parent_id\":1,\"ts_ms\":1002,\"input_tokens\":10,\"output_tokens\":5}");
+        try j.appendLine("{\"type\":\"usage\",\"id\":3,\"parent_id\":2,\"ts_ms\":1003,\"input_tokens\":20,\"output_tokens\":15}");
+
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        const end_pos = try file.length(io);
+        var buf: [64]u8 = undefined;
+        var fw = file.writer(io, &buf);
+        try fw.seekTo(end_pos);
+        try fw.interface.writeAll("{\"type\":\"item\",\"id\":4,"); // torn crash tail without newline
+        try fw.interface.flush();
+    }
+
+    var j2 = try Journal.init(a, io, path);
+    defer j2.deinit();
+    var loaded = try j2.load();
+    defer loaded.header.deinit(a);
+    defer loaded.meta.deinit(a);
+
+    try std.testing.expectEqualStrings("sess-1", loaded.header.id);
+    try std.testing.expectEqualStrings("first", loaded.meta.title.?);
+    try std.testing.expectEqualStrings("hello", loaded.meta.first_prompt.?);
+    try std.testing.expectEqual(@as(u64, 30), loaded.meta.input_tokens);
+    try std.testing.expectEqual(@as(u64, 20), loaded.meta.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 3), j2.leaf());
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"id\":4") == null);
+    try std.testing.expect(std.mem.endsWith(u8, raw, "\n"));
+}
+
+test "Journal tree tracks undo/redo chain and clears redo on new turn" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var j = try Journal.init(a, io, "/tmp/unused.jsonl");
+    defer j.deinit();
+
+    try j.add(.{ .id = 1, .parent = null, .kind = .turn });
+    try j.add(.{ .id = 2, .parent = 1, .kind = .item });
+    try j.add(.{ .id = 3, .parent = 2, .kind = .turn });
+    try j.add(.{ .id = 4, .parent = 3, .kind = .item });
+    try std.testing.expectEqual(@as(u64, 2), j.turnCount());
+    try std.testing.expect(j.redoTarget() == null);
+
+    // Undo turn #3 (parent 2) from leaf 4.
+    try j.add(.{ .id = 5, .parent = 2, .kind = .undo, .target = 3, .from_leaf = 4 });
+    try std.testing.expectEqual(@as(u64, 1), j.turnCount());
+    try std.testing.expectEqual(@as(u64, 5), j.redoTarget().?.id);
+
+    // Undo turn #1 (parent null) from leaf 5.
+    try j.add(.{ .id = 6, .parent = null, .kind = .undo, .target = 1, .from_leaf = 5 });
+    try std.testing.expectEqual(@as(u64, 0), j.turnCount());
+    try std.testing.expectEqual(@as(u64, 6), j.redoTarget().?.id);
+
+    var chain = try j.redoChain(a);
+    defer chain.deinit(a);
+    try std.testing.expect(chain.contains(6));
+    try std.testing.expect(chain.contains(5));
+
+    // Redo undo #6 -> back to 5.
+    try j.add(.{ .id = 7, .parent = 5, .kind = .redo, .target = 6 });
+    try std.testing.expectEqual(@as(u64, 1), j.turnCount());
+    try std.testing.expectEqual(@as(u64, 5), j.redoTarget().?.id);
+
+    // New turn under 7 invalidates redo.
+    try j.add(.{ .id = 8, .parent = 7, .kind = .turn });
+    try std.testing.expectEqual(@as(u64, 2), j.turnCount());
+    try std.testing.expect(j.redoTarget() == null);
+}

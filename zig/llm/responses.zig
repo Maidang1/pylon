@@ -8,7 +8,7 @@ pub const PTC_TOOL_SCHEMA_JSON =
     \\[{
     \\  "type": "function",
     \\  "name": "python_repl",
-    \\  "description": "Execute Python 3.12 code in a persistent async REPL with preloaded SDK modules: fs, edit, search, sh, rlm, harness. Variables persist across calls. The value of a trailing expression is echoed like an interactive REPL.",
+    \\  "description": "Execute Python 3.12 code in a persistent async REPL with preloaded SDK modules: fs, edit, search, sh, rlm, skills, mcp, harness. Variables persist across calls. The value of a trailing expression is echoed like an interactive REPL.",
     \\  "parameters": {
     \\    "type": "object",
     \\    "properties": {
@@ -190,10 +190,16 @@ pub fn stream(
         if (cancel.isSet()) return error.Cancelled;
         const maybe_ev = sse.next() catch |err| return mapCancel(cancel, err);
         const ev = maybe_ev orelse break;
-        if (std.mem.eql(u8, ev.data, "[DONE]")) break;
+        if (std.mem.eql(u8, ev.data, "[DONE]")) {
+            collector.finished = true;
+            break;
+        }
         if (try collector.handle(ev.data, hooks)) |failure| return .{ .failed = failure };
     }
     if (cancel.isSet()) return error.Cancelled;
+    if (!collector.finished) {
+        return .{ .failed = try allocator.dupe(u8, "LLM stream ended before the response completed (connection closed or timed out). Partial output was discarded; try again.") };
+    }
     return .{ .ok = try collector.finish() };
 }
 
@@ -231,6 +237,9 @@ const Collector = struct {
     calls: std.ArrayList(PendingCall) = .empty,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    /// Set by response.completed / response.incomplete (or a `[DONE]` sentinel).
+    /// A stream that ends without it was cut off and must not count as an answer.
+    finished: bool = false,
 
     const PendingCall = struct {
         item_id: []u8,
@@ -338,6 +347,7 @@ const Collector = struct {
                 try pc.args.writer.writeAll(args);
             }
         } else if (std.mem.eql(u8, ev_type, "response.completed") or std.mem.eql(u8, ev_type, "response.incomplete")) {
+            self.finished = true;
             if (frames.getObjectField(obj, "response")) |r| {
                 if (frames.getObjectField(r, "usage")) |u| {
                     if (frames.getIntField(u, "input_tokens")) |n| self.input_tokens = @intCast(@max(n, 0));

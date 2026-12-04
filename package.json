@@ -4,6 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
+    "build": "bun run scripts/build-release.ts",
     "build:zig": "cd zig && zig build",
     "test:zig": "cd zig && zig build test",
     "test:py": "python3 -m unittest discover -s python/tests -v",

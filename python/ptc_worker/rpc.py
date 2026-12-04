@@ -18,6 +18,10 @@ class HostCallError(RuntimeError):
     """Raised when a host-bridged SDK call fails or is rejected by user policy."""
 
 
+class McpToolError(HostCallError):
+    """Raised when an MCP tool call fails (execution/protocol/result error)."""
+
+
 class RpcTransport:
     """Thread-safe NDJSON transport over the protocol pipes."""
 
@@ -46,7 +50,12 @@ class RpcTransport:
 
     def _read_loop(self) -> None:
         while not self._closed:
-            line = self._in.readline()
+            try:
+                line = self._in.readline()
+            except (OSError, ValueError):
+                # Unreadable pipe: behave like EOF instead of silently killing
+                # the only thread that delivers host results.
+                line = ""
             if not line:
                 self._fail_all_pending("RPC stdin closed")
                 if self._on_command:
@@ -71,9 +80,15 @@ class RpcTransport:
                         fut.set_result(msg.get("result"))
                     else:
                         err_msg = str(msg.get("error", "Host call failed"))
-                        fut.set_exception(HostCallError(err_msg))
+                        if msg.get("error_type") == "McpToolError":
+                            fut.set_exception(McpToolError(err_msg))
+                        else:
+                            fut.set_exception(HostCallError(err_msg))
             elif self._on_command is not None:
-                self._on_command(msg)
+                try:
+                    self._on_command(msg)
+                except Exception as exc:
+                    self.send({"type": "error", "message": f"Failed to handle {msg_type!r} frame: {exc}"})
 
     def _fail_all_pending(self, reason: str) -> None:
         with self._pending_lock:

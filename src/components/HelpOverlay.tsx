@@ -23,11 +23,11 @@ export function HelpOverlay({ visible }: { visible: boolean }) {
       <text fg={TUI_COLORS.cyan}>Ctrl+O : 切换 Python 步骤视图 (列表/代码/摘要)</text>
       <text fg={TUI_COLORS.cyan}>Ctrl+T : Expand / collapse Thinking blocks</text>
       <text fg={TUI_COLORS.cyan}>Ctrl+B : Toggle Background Tasks &amp; Subagents</text>
-      <text fg={TUI_COLORS.cyan}>Shift+Tab : Cycle Mode (Ask / Auto-Edit / Plan)</text>
+      <text fg={TUI_COLORS.cyan}>Shift+Tab : Cycle Mode (Ask / Auto-Edit / Plan / Auto / Full Access)</text>
       <text fg={TUI_COLORS.cyan}>Shift+Enter / Ctrl+J : New line in prompt</text>
       <text fg={TUI_COLORS.cyan}>↑/↓ / 1-3 : Claude Code 风格权限审批 (v 分栏 · Esc 拒绝)</text>
       <text fg={TUI_COLORS.pink}>! : Enter Shell mode (Backspace / Esc to exit)</text>
-      <text fg={TUI_COLORS.dim}>/config /vars /sessions /refine /compact /clear /reset /tasks /rlm</text>
+      <text fg={TUI_COLORS.dim}>/config /vars /sessions /skills /mcp /refine /compact /clear /reset /tasks /rlm</text>
     </box>
   )
 }

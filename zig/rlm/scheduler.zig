@@ -144,6 +144,26 @@ pub const RlmScheduler = struct {
         return self.rt.allocator.dupe(u8, t.id);
     }
 
+    /// Runs a `context: fork` skill inside a foreground child session and waits for its result JSON.
+    pub fn spawnSkillFork(
+        self: *RlmScheduler,
+        owner: *Session,
+        skill_name: []const u8,
+        skill_dir: []const u8,
+        rendered_body: []const u8,
+    ) ![]u8 {
+        const t = try self.newTask(owner, .subagent, "rlm", skill_name, rendered_body, false);
+        errdefer t.deinit(self.rt.allocator);
+        t.child = try self.rt.sessions.createChild(owner, t.name);
+        t.child.?.skill_dir_note = try std.fmt.allocPrint(self.rt.allocator, "Skill directory: {s}", .{skill_dir});
+        try self.register(t);
+        self.rt.tasks.spawn(runSubagent, .{ self, t }) catch {
+            self.complete(t, .failed, "daemon is shutting down");
+        };
+        self.emitUpdates(owner);
+        return self.wait(owner, t.id);
+    }
+
     fn runSubagent(self: *RlmScheduler, t: *Task) void {
         const child = t.child.?;
         // Bounded parallelism across the whole daemon.
@@ -226,18 +246,21 @@ pub const RlmScheduler = struct {
     // ------------------------------------------------------- shell commands
 
     /// Starts a background shell command (already approved by the caller)
-    /// writing combined output to a log file. Returns the status JSON.
-    pub fn spawnShell(self: *RlmScheduler, owner: *Session, cmd: []const u8, cwd: []const u8, name_opt: ?[]const u8) ![]u8 {
+    /// writing combined output to a log file. `argv` runs `cmd` (possibly
+    /// inside the sandbox). Returns the status JSON.
+    pub fn spawnShell(self: *RlmScheduler, owner: *Session, cmd: []const u8, argv: []const []const u8, cwd: []const u8, name_opt: ?[]const u8) ![]u8 {
         const a = self.rt.allocator;
         const t = try self.newTask(owner, .shell, "bg", name_opt, cmd, true);
         errdefer t.deinit(a);
-        const log_path = try std.fmt.allocPrint(a, "{s}/sessions/{s}/{s}.log", .{ self.rt.paths.home_dir, owner.root().id, t.id });
+        const artifact_dir = owner.root().artifact_dir;
+        try std.Io.Dir.cwd().createDirPath(self.rt.io, artifact_dir);
+        const log_path = try std.fmt.allocPrint(a, "{s}/{s}.log", .{ artifact_dir, t.id });
         t.log_path = log_path;
 
         var log_file = try std.Io.Dir.cwd().createFile(self.rt.io, log_path, .{ .truncate = true });
         defer log_file.close(self.rt.io);
         var child = try std.process.spawn(self.rt.io, .{
-            .argv = &.{ "/bin/sh", "-c", cmd },
+            .argv = argv,
             .cwd = .{ .path = cwd },
             .stdin = .ignore,
             .stdout = .{ .file = log_file },
@@ -328,6 +351,35 @@ pub const RlmScheduler = struct {
         }
         self.emitUpdates(t.owner);
         return true;
+    }
+
+    /// Whether a task of `root`'s session tree is still queued or running.
+    pub fn hasActive(self: *RlmScheduler, root: *Session) bool {
+        self.lock();
+        defer self.unlock();
+        for (self.tasks.items) |t| {
+            if (t.owner.root() == root and t.status.active()) return true;
+        }
+        return false;
+    }
+
+    /// Kills every active task of `root`'s session tree.
+    pub fn killTree(self: *RlmScheduler, root: *Session) void {
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |id| self.rt.allocator.free(id);
+            ids.deinit(self.rt.allocator);
+        }
+        {
+            self.lock();
+            defer self.unlock();
+            for (self.tasks.items) |t| {
+                if (t.owner.root() != root or !t.status.active()) continue;
+                const id = self.rt.allocator.dupe(u8, t.id) catch continue;
+                ids.append(self.rt.allocator, id) catch self.rt.allocator.free(id);
+            }
+        }
+        for (ids.items) |id| _ = self.killTask(root, id);
     }
 
     pub fn killAll(self: *RlmScheduler) void {
