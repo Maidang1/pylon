@@ -186,4 +186,5 @@ jobs:
       - name: Publish binaries before CLI
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          NPM_CONFIG_LOGLEVEL: verbose
         run: bash scripts/npm/publish.sh "$VERSION" npm-tarballs
