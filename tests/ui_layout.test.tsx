@@ -13,6 +13,7 @@ import { HelpOverlay } from "../src/components/HelpOverlay"
 import { McpPanel } from "../src/components/McpPanel"
 import { PromptBox } from "../src/components/PromptBox"
 import { SkillsPanel } from "../src/components/SkillsPanel"
+import { WorkspaceHeader } from "../src/components/WorkspaceHeader"
 import { StatusBar } from "../src/components/StatusBar"
 import { createTuiSyntaxStyle } from "../src/components/theme"
 import { type PtcViewMode, Timeline } from "../src/components/Timeline"
@@ -66,8 +67,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             onSelectPalette={() => {}}
           />
           <StatusBar
-            modelName="gpt-5.2-codex"
-            projectName="zig-agent"
             connState="connected"
             varsCount={0}
             bgRunningCount={0}
@@ -97,7 +96,7 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(frame).toContain("sk-...")
       expect(frame).toContain("❯ q")
 
-      const statusLine = lines.find((l) => l.includes("◆ gpt-5.2-codex") && l.includes("zig-agent"))
+      const statusLine = lines.find((l) => l.includes("● Ask"))
       expect(statusLine).toBeDefined()
       expect(statusLine).toContain("● Ask")
       expect(statusLine).toContain("32%")
@@ -128,8 +127,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             onSelectPalette={() => {}}
           />
           <StatusBar
-            modelName="gpt-5.2-codex"
-            projectName="zig-agent"
             connState="connected"
             varsCount={0}
             bgRunningCount={0}
@@ -162,7 +159,7 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       // Claude Code style: top and bottom hairlines without side walls
       expect(asciiLines.some((l) => l.startsWith("───"))).toBe(true)
       expect(asciiFrame).not.toContain("│ ❯")
-      const statusLine = asciiLines.find((l) => l.includes("◆ gpt-5.2-codex") && l.includes("zig-agent"))
+      const statusLine = asciiLines.find((l) => l.includes("● Ask"))
       expect(statusLine).toBeDefined()
       expect(statusLine).toContain("● Ask")
       expect(statusLine).not.toContain("qqq")
@@ -359,6 +356,95 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       await setup.renderOnce()
       expect(setup.captureCharFrame()).toContain("❯ /models")
       expect(setup.captureCharFrame()).not.toContain("↓ 8 more")
+    } finally {
+      setup.renderer.destroy()
+      connect.mockRestore()
+    }
+  })
+
+  test("resizing a live conversation keeps workspace, draft, variables and permission state visible", async () => {
+    let client!: DaemonClient
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      client = this
+    })
+    const requestVars = spyOn(DaemonClient.prototype, "requestVars").mockImplementation(() => {})
+    const setup = await testRender(<App />, { width: 160, height: 36 })
+    const emit = (type: string, payload: Record<string, unknown>, seq = 1) => {
+      client["dispatchEvent"]({ type, payload, seq, session_id: null })
+    }
+    const workspace = "/work/很长的工作区路径/项目"
+    try {
+      await setup.renderOnce()
+      act(() => {
+        emit("session.snapshot", {
+          workspace, model: "vendor/coding-model-with-a-long-name", mode: "auto_edit",
+          sandbox: "unavailable", skills_total: 120, skills_model_visible: 8, mcp_ready: 1, mcp_enabled: 2,
+          history_bytes: 70, compact_threshold: 100,
+        })
+        client["setState"]("reconnecting")
+        for (let i = 0; i < 40; i++) emit("user.message", { text: `Turn ${i}` }, i)
+        emit("vars.snapshot", { vars: [{ name: "records", type: "list", size: "1KB", preview: "[1, 2, 3]" }] })
+      })
+      await act(async () => { await setup.mockInput.typeText("/vars") })
+      act(() => setup.mockInput.pressEnter())
+      await act(async () => { await setup.mockInput.typeText("draft") })
+      for (const [width, height] of [[160, 36], [80, 24], [40, 16], [110, 24]] as const) {
+        act(() => setup.resize(width, height))
+        await setup.renderOnce()
+        const frame = setup.captureCharFrame()
+        const rows = frame.trimEnd().split("\n")
+        expect(rows[0]).toContain("◆ pylon")
+        expect(rows[0]).toContain(width === 40 ? "项目" : workspace)
+        expect(rows[1]).not.toContain("with-a-long-name")
+        expect(frame).toContain("Turn 39")
+        expect(frame).toContain("records")
+        expect(frame).toContain("[1, 2, 3]")
+        const drawer = rows.findIndex((row) => row.includes("Python · 1 变量"))
+        const latest = rows.findIndex((row) => row.includes("Turn 39"))
+        if (width < 100) expect(drawer).toBeGreaterThan(latest)
+        else expect(rows[drawer]?.indexOf("Python · 1 变量")).toBeGreaterThanOrEqual(width - 30)
+        expect(rows.findIndex((row) => row.includes("❯ draft"))).toBeGreaterThan(drawer)
+        const footer = rows.slice(-2).join("\n")
+        expect(footer).toContain("● Auto-Edit")
+        expect(footer).toContain(width < 90 ? "!sbx" : "无沙箱")
+        expect(footer).toContain("重连中")
+        expect(footer).toContain("70% ctx")
+      }
+    } finally {
+      setup.renderer.destroy()
+      requestVars.mockRestore()
+      connect.mockRestore()
+    }
+  })
+
+  test("short terminal keeps help dismissible and long approval choices on screen", async () => {
+    let client!: DaemonClient
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      client = this
+    })
+    const setup = await testRender(<App />, { width: 40, height: 16 })
+    try {
+      await setup.renderOnce()
+      await act(async () => { await setup.mockInput.typeText("?") })
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("Esc / ? 关闭")
+      expect(setup.captureCharFrame()).toContain("❯ 输入任务")
+      await act(async () => { await setup.mockInput.typeText("?") })
+      act(() => client["dispatchEvent"]({
+        type: "approval.request", session_id: null, seq: 1,
+        payload: { call_id: "long-cell", kind: "ptc.exec", command: "print(42)\n".repeat(40) },
+      }))
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("❯ 1. 运行此 Python 单元")
+      await act(async () => { await setup.mockInput.typeText("e") })
+      act(() => setup.mockInput.pressArrow("down"))
+      await setup.renderOnce()
+      const frame = setup.captureCharFrame()
+      expect(frame).toContain("Python cell")
+      expect(frame).toContain("❯ 2.")
+      expect(frame).toContain("拒绝，并告诉 pylon 怎么改")
+      expect(frame).toContain("e 收起")
+      expect(frame.trimEnd().split("\n").at(-1)).toContain("● Ask")
     } finally {
       setup.renderer.destroy()
       connect.mockRestore()
@@ -629,11 +715,9 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     }
   })
 
-  test("6. StatusBar consolidates model/project/daemon and applies progressive disclosure", async () => {
+  test("6. StatusBar groups permission, connection, and runtime indicators", async () => {
     const setupIdle = await testRender(
       <StatusBar
-        modelName="bytedance/gpt-6.1-sol"
-        projectName="zig-agent"
         connState="connected"
         varsCount={3}
         bgRunningCount={0}
@@ -647,11 +731,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     try {
       await setupIdle.renderOnce()
       const idleFrame = setupIdle.captureCharFrame()
-      expect(idleFrame).toContain("◆ gpt-6.1-sol")
-      expect(idleFrame).not.toContain("bytedance/")
       expect(idleFrame).toContain("14%")
       expect(idleFrame).toContain("py 3v")
-      expect(idleFrame).toContain("zig-agent")
       expect(idleFrame).toContain("● Ask")
       expect(idleFrame).not.toContain("bg")
       expect(idleFrame).not.toContain("skills")
@@ -661,8 +742,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
 
     const setupActive = await testRender(
       <StatusBar
-        modelName="gpt-6.1-sol"
-        projectName="zig-agent"
         connState="reconnecting"
         varsCount={5}
         bgRunningCount={2}
@@ -686,8 +765,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
 
     const setupNoSandbox = await testRender(
       <StatusBar
-        modelName="m"
-        projectName="zig-agent"
         connState="connected"
         varsCount={0}
         bgRunningCount={0}
@@ -710,8 +787,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
 
     const setupFull = await testRender(
       <StatusBar
-        modelName="m"
-        projectName="zig-agent"
         connState="connected"
         varsCount={0}
         bgRunningCount={0}
@@ -1023,7 +1098,7 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     }
   })
 
-  test("8. Timeline renders Claude Code startup banner, ● bullet hanging indent, tight lists, and PromptBox top/bottom hairlines", async () => {
+  test("8. Workspace header precedes the aligned conversation and prompt", async () => {
     const textareaRef: { current: TextareaRenderable | null } = { current: null }
     const md = [
       "pylon 是一个自研终端编程 Agent：",
@@ -1040,12 +1115,11 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
       return (
         <box flexDirection="column" height="100%">
+          <WorkspaceHeader workspace="/tmp/zig-agent" modelName="bytedance/gpt-6.1-sol" />
           <Timeline
             entries={[{ id: "a-cc", kind: "assistant", text: md }]}
             ptcViewMode="summary"
             thinkingExpanded={false}
-            modelName="bytedance/gpt-6.1-sol"
-            cwd="/tmp/zig-agent"
             syntaxStyle={syntaxStyle}
           />
           <PromptBox
@@ -1071,15 +1145,15 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       const frame = setup.captureCharFrame()
       const lines = frame.split("\n").map((l) => l.trimEnd())
 
-      expect(frame).toContain("◆ pylon v0.1.0")
-      expect(frame).toContain("gpt-6.1-sol · Zig + Python 3.12 · PTC-First")
-      expect(frame).toContain("/tmp/zig-agent")
+      expect(lines[0]).toContain("◆ pylon  /tmp/zig-agent")
+      expect(lines[0]).toContain("gpt-6.1-sol")
+      expect(frame).not.toContain("bytedance/")
 
-      const bulletLine = lines.find((l) => l.startsWith("● pylon 是一个自研终端编程 Agent"))
+      const bulletLine = lines.find((l) => l.startsWith(" ● pylon 是一个自研终端编程 Agent"))
       expect(bulletLine).toBeDefined()
 
       const headingLine = lines.find((l) => l.includes("核心特点"))
-      expect(headingLine?.startsWith("  核心特点")).toBe(true)
+      expect(headingLine?.startsWith("   核心特点")).toBe(true)
 
       const list1Idx = lines.findIndex((l) => l.includes("zig/ - daemon"))
       const list2Idx = lines.findIndex((l) => l.includes("python/ - REPL"))
@@ -1167,8 +1241,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             onSelectPalette={() => {}}
           />
           <StatusBar
-            modelName="gpt-5.2-codex"
-            projectName="zig-agent"
             connState="connected"
             varsCount={0}
             bgRunningCount={0}
@@ -1187,7 +1259,7 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       await setup.renderOnce()
       const initFrame = setup.captureCharFrame()
       expect(initFrame).toContain("❯ ")
-      expect(initFrame).not.toContain("! for shell mode")
+      expect(initFrame).not.toContain("! Shell")
 
       // Typing ! when empty enters shell mode and does NOT insert ! into textarea
       await act(async () => {
@@ -1198,8 +1270,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(textareaRef.current?.plainText).toBe("")
       const shellFrame = setup.captureCharFrame()
       expect(shellFrame).toContain("! ")
-      expect(shellFrame).toContain("! for shell mode")
-      expect(shellFrame).toContain("esc / backspace to exit")
+      expect(shellFrame).toContain("! Shell")
+      expect(shellFrame).toContain("Esc / Backspace 退出")
 
       // Typing /clear inside shell mode does NOT open slash palette
       await act(async () => {
@@ -1221,7 +1293,7 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       })
       await setup.renderOnce()
       expect(latestShellMode).toBe(false)
-      expect(setup.captureCharFrame()).not.toContain("! for shell mode")
+      expect(setup.captureCharFrame()).not.toContain("! Shell")
 
       // Typing ! mid-text does NOT enter shell mode
       await act(async () => {
@@ -1421,8 +1493,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             onSelectPalette={() => {}}
           />
           <StatusBar
-            modelName="gpt-5.2-codex"
-            projectName="zig-agent"
             connState="connected"
             varsCount={0}
             bgRunningCount={0}
@@ -1628,8 +1698,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
           />
           <McpTrustModal queue={[trustReq]} selectedChoice={0} />
           <StatusBar
-            modelName="gpt-5.2-codex"
-            projectName="zig-agent"
             connState="connected"
             varsCount={2}
             bgRunningCount={0}

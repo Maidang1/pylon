@@ -14,31 +14,27 @@ export function VarsDrawer({ visible, vars, compact }: VarsDrawerProps) {
   return (
     <box
       width={compact ? "100%" : 30}
-      maxHeight={compact ? 10 : undefined}
-      marginLeft={0}
-      marginRight={0}
-      marginBottom={0}
-      paddingLeft={1}
-      paddingRight={1}
-      paddingTop={0}
-      paddingBottom={0}
+      height={compact ? Math.min(9, vars.length ? 1 + vars.length * 3 : 3) : undefined}
+      maxHeight={compact ? "45%" : undefined}
+      paddingTop={compact ? 0 : 1}
+      paddingX={1}
       flexDirection="column"
       flexShrink={0}
     >
-      <box flexDirection="row" justifyContent="space-between" gap={2} marginBottom={0} flexShrink={0}>
-        <text fg={TUI_COLORS.purple}>{`py3.12 · ${vars.length} vars`}</text>
+      <box flexDirection="row" justifyContent="space-between" gap={2} marginBottom={1} flexShrink={0}>
+        <text fg={TUI_COLORS.purple}>{`Python · ${vars.length} 变量`}</text>
         <text fg={TUI_COLORS.dim}>Esc 关闭</text>
       </box>
 
-      <scrollbox focusable={false} flexGrow={1}>
+      <scrollbox focusable={false} flexGrow={1} minHeight={0}>
         {vars.length === 0 ? (
           <text fg={TUI_COLORS.dim} wrapMode="word">
-            No user variables defined yet. Run `!x = 123` to create one.
+            暂无 Python 变量。
           </text>
         ) : (
           vars.map((v) => (
             <box key={v.name} flexDirection="column" marginBottom={1}>
-              <box flexDirection="row" justifyContent="space-between" gap={1}>
+              <box flexDirection="row" justifyContent="space-between" flexWrap="wrap" gap={1}>
                 <text fg={TUI_COLORS.cyan}>{v.name}</text>
                 <text fg={TUI_COLORS.dim}>{`${v.type} · ${v.size}`}</text>
               </box>

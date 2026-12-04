@@ -7,7 +7,6 @@ import {
   useRenderer,
   useTerminalDimensions,
 } from "@opentui/react"
-import { basename } from "node:path"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { clipboardImage, imageFromPaste, type PastedImage } from "./client/image-paste"
 import { handleCliArgs } from "./client/cli"
@@ -53,8 +52,9 @@ import { SessionsModal } from "./components/SessionsModal"
 import { SkillsPanel, nextSkillScope, nextSkillVisibility } from "./components/SkillsPanel"
 import { StatusBar } from "./components/StatusBar"
 import { SubagentPanel } from "./components/SubagentPanel"
-import { createTuiSyntaxStyle, TUI_COLORS } from "./components/theme"
+import { createTuiSyntaxStyle } from "./components/theme"
 import { type PtcViewMode, Timeline } from "./components/Timeline"
+import { WorkspaceHeader } from "./components/WorkspaceHeader"
 import { VarsDrawer } from "./components/VarsDrawer"
 
 export const SLASH_COMMANDS: PaletteOption[] = [
@@ -90,7 +90,6 @@ export function App() {
 
   const [connState, setConnState] = useState<ConnectionState>("connecting")
   const [workspace, setWorkspace] = useState(process.cwd())
-  const [sessionId, setSessionId] = useState("sess-default")
   const [mode, setMode] = useState<PermissionMode>("ask")
   const [sandbox, setSandbox] = useState<SandboxBackend | null>(null)
   const [modelName, setModelName] = useState("")
@@ -186,7 +185,6 @@ export function App() {
         // A (re)attach replays the whole session: start from a clean slate.
         if (typeof p.session_id === "string") {
           attachedRef.current = p.session_id
-          setSessionId(p.session_id)
         }
         pendingDraft.current = null
         setEntries([])
@@ -198,7 +196,6 @@ export function App() {
         break
       }
       case "session.snapshot": {
-        if (typeof p.session_id === "string") setSessionId(p.session_id)
         if (typeof p.workspace === "string") setWorkspace(p.workspace)
         if (typeof p.mode === "string") setMode(p.mode as PermissionMode)
         if (typeof p.sandbox === "string") setSandbox(p.sandbox as SandboxBackend)
@@ -1413,7 +1410,7 @@ export function App() {
     }
   }
 
-  const projectName = basename(workspace) || workspace
+  const stackedVars = width < 100 // 30 columns for variables, 70 for the conversation.
 
   return (
     <box
@@ -1425,8 +1422,8 @@ export function App() {
         focusPromptIfActive()
       }}
     >
-      {/* Main Content Area + Optional /vars Split */}
-      <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0}>
+      <WorkspaceHeader workspace={workspace} modelName={modelName} />
+      <box flexDirection={stackedVars ? "column" : "row"} flexGrow={1} flexBasis={0} minHeight={0}>
         <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} minWidth={0}>
           {showRlm ? (
             <SubagentPanel
@@ -1443,19 +1440,13 @@ export function App() {
               ptcViewMode={ptcViewMode}
               thinkingExpanded={thinkingExpanded}
               spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
-              modelName={modelName}
-              cwd={workspace}
               syntaxStyle={syntaxStyle}
             />
           )}
         </box>
 
-        {!showVars || width >= 100 ? (
-          <VarsDrawer visible={showVars} vars={vars} compact={false} />
-        ) : null}
+        <VarsDrawer visible={showVars} vars={vars} compact={stackedVars} />
       </box>
-
-      {showVars && width < 100 ? <VarsDrawer visible={showVars} vars={vars} compact /> : null}
 
       <SessionsModal
         visible={showSessions}
@@ -1576,9 +1567,6 @@ export function App() {
       ) : null}
 
       <StatusBar
-        sessionId={sessionId}
-        modelName={modelName}
-        projectName={projectName}
         connState={connState}
         varsCount={vars.length}
         bgRunningCount={bgRunningCount}

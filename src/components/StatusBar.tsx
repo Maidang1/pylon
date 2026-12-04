@@ -4,8 +4,6 @@ import { modeUsesSandbox, type PermissionMode, type SandboxBackend } from "../cl
 import { TUI_COLORS } from "./theme"
 
 export interface StatusBarProps {
-  modelName: string
-  projectName: string
   connState: ConnectionState
   varsCount: number
   bgRunningCount: number
@@ -19,7 +17,6 @@ export interface StatusBarProps {
   sandbox?: SandboxBackend | null
   ctxPercent: number
   width?: number
-  sessionId?: string
   shellMode?: boolean
 }
 
@@ -40,8 +37,6 @@ const MODE_COLORS: Record<PermissionMode, string> = {
 }
 
 export function StatusBar({
-  modelName,
-  projectName,
   connState,
   varsCount,
   bgRunningCount,
@@ -61,9 +56,6 @@ export function StatusBar({
   // A sandboxed mode without a sandbox: every Python cell needs approval instead.
   const sandboxMissing = sandbox === "unavailable" && modeUsesSandbox(mode)
 
-  const shortModel = modelName.includes("/")
-    ? modelName.slice(modelName.lastIndexOf("/") + 1)
-    : modelName
   const compact = width < 90
   const filled = Math.min(5, Math.max(0, Math.round((ctxPercent / 100) * 5)))
   const bar = compact ? "" : `${"█".repeat(filled)}${"░".repeat(5 - filled)}`
@@ -75,12 +67,12 @@ export function StatusBar({
         ? TUI_COLORS.amber
         : TUI_COLORS.green
 
-  const connLabel =
-    connState === "connected"
-      ? "●"
-      : connState === "disconnected"
-        ? "○ 已断开"
-        : "⟳ 重连中"
+  const connLabel = {
+    connected: "●",
+    connecting: "⟳ 连接中",
+    reconnecting: "⟳ 重连中",
+    disconnected: "○ 已断开",
+  }[connState]
   const connColor =
     connState === "connected"
       ? TUI_COLORS.green
@@ -88,62 +80,52 @@ export function StatusBar({
         ? TUI_COLORS.red
         : TUI_COLORS.amber
 
-  const statusRow = (
-    <box
-      flexDirection="row"
-      justifyContent="space-between"
-      paddingLeft={1}
-      paddingRight={1}
-      height={1}
-      flexShrink={0}
-    >
-      <box flexDirection="row" gap={1} minWidth={0} flexShrink={1}>
-        <text fg={TUI_COLORS.accent} flexShrink={0}>{`◆ ${shortModel}`}</text>
-        <text fg={TUI_COLORS.dimBorder} flexShrink={0}>│</text>
-        <text fg={ctxColor} flexShrink={0}>{`${bar ? `${bar} ` : ""}${ctxPercent}%`}</text>
-        <text fg={TUI_COLORS.dimBorder} flexShrink={0}>│</text>
-        <text fg={TUI_COLORS.dim} flexShrink={0}>{`py ${varsCount}v`}</text>
-        <text fg={TUI_COLORS.dimBorder} flexShrink={0}>│</text>
-        <text fg={TUI_COLORS.dim} wrapMode="none">{projectName}</text>
-        {bgRunningCount > 0 ? (
-          <text fg={TUI_COLORS.cyan} flexShrink={0}>{`⟳ ${bgRunningCount} bg`}</text>
-        ) : null}
-        {skillsCount > 0 || (skillsTotal ?? 0) > 0 ? (
-          <text fg={TUI_COLORS.purple} flexShrink={0}>
-            {skillsTotal !== undefined ? `✦ ${skillsCount}/${skillsTotal} skills` : `✦ ${skillsCount} skills`}
-          </text>
-        ) : null}
-        {mcpEnabled > 0 || mcpFailed > 0 ? (
-          <text fg={mcpFailed > 0 ? TUI_COLORS.red : TUI_COLORS.cyan} flexShrink={0}>
-            {`⚡ ${mcpReady}/${mcpEnabled} MCP`}
-          </text>
-        ) : null}
-      </box>
-
-      <box flexDirection="row" gap={1} flexShrink={0}>
-        <text fg={modeColor}>{`● ${modeLabel}${compact ? "" : " ⇧Tab"}`}</text>
-        {sandboxMissing ? <text fg={TUI_COLORS.red}>{compact ? "!sbx" : "无沙箱"}</text> : null}
-        <text fg={connColor}>{connLabel}</text>
-        <text fg={TUI_COLORS.dim}>?</text>
-      </box>
-    </box>
-  )
-
-  if (!shellMode) return statusRow
+  const modeText = `● ${modeLabel}${compact ? "" : " ⇧Tab"}`
+  const sandboxText = sandboxMissing ? (compact ? "!sbx" : "无沙箱") : ""
+  const ctxText = `${bar ? `${bar} ` : ""}${ctxPercent}% ctx`
+  const help = compact ? "?" : "? 帮助"
+  const required = [modeText, sandboxText, connLabel, ctxText, help].filter(Boolean)
+  // Count terminal cells so double-width labels reserve their full space.
+  let available = width - 2 - Bun.stringWidth(required.join("  "))
+  const indicators = [
+    { text: `⟳ ${bgRunningCount} bg`, color: TUI_COLORS.cyan, visible: bgRunningCount > 0 },
+    {
+      text: `⚡ ${mcpReady}/${mcpEnabled} MCP`,
+      color: mcpFailed ? TUI_COLORS.red : TUI_COLORS.cyan,
+      visible: mcpEnabled > 0 || mcpFailed > 0,
+    },
+    { text: `py ${varsCount}v`, color: TUI_COLORS.dim, visible: true },
+    {
+      text: `✦ ${skillsCount}${skillsTotal === undefined ? "" : `/${skillsTotal}`} skills`,
+      color: TUI_COLORS.purple,
+      visible: skillsCount > 0 || (skillsTotal ?? 0) > 0,
+    },
+  ].filter(({ text, visible }) => {
+    const cells = Bun.stringWidth(text) + 2
+    if (!visible || cells > available) return false
+    available -= cells
+    return true
+  })
 
   return (
-    <box flexDirection="column" flexShrink={0}>
-      {statusRow}
-      <box
-        flexDirection="row"
-        justifyContent="space-between"
-        paddingLeft={1}
-        paddingRight={1}
-        height={1}
-        flexShrink={0}
-      >
-        <text fg={TUI_COLORS.pink}>! for shell mode</text>
-        <text fg={TUI_COLORS.dim}>esc / backspace to exit</text>
+    <box flexDirection="column" flexShrink={0} paddingX={1}>
+      {shellMode && (
+        <box flexDirection="row" justifyContent="space-between" gap={1}>
+          <text fg={TUI_COLORS.pink}>! Shell</text>
+          <text fg={TUI_COLORS.dim}>Esc / Backspace 退出</text>
+        </box>
+      )}
+      <box flexDirection="row" flexWrap="wrap" justifyContent="space-between">
+        <box flexDirection="row" gap={2} flexShrink={0}>
+          <text fg={modeColor}>{modeText}</text>
+          {sandboxMissing && <text fg={TUI_COLORS.red}>{sandboxText}</text>}
+          <text fg={connColor}>{connLabel}</text>
+        </box>
+        <box flexDirection="row" gap={2} flexShrink={0}>
+          {indicators.map(({ text, color }) => <text key={text} fg={color}>{text}</text>)}
+          <text fg={ctxColor}>{ctxText}</text>
+          <text fg={TUI_COLORS.dim}>{help}</text>
+        </box>
       </box>
     </box>
   )

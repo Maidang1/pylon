@@ -1,6 +1,5 @@
 /** @jsxImportSource @opentui/react */
 import type { SyntaxStyle } from "@opentui/core"
-import { homedir } from "node:os"
 import type { TimelineEntry } from "../client/protocol"
 import { TUI_COLORS } from "./theme"
 
@@ -13,8 +12,6 @@ export interface TimelineProps {
   collapsedPtc?: boolean
   thinkingExpanded: boolean
   spinnerChar?: string
-  modelName?: string
-  cwd?: string
   syntaxStyle: SyntaxStyle
 }
 
@@ -25,13 +22,6 @@ type RenderBlock =
 function truncateText(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text
   return `${text.slice(0, Math.max(0, maxLen - 3))}...`
-}
-
-function formatDisplayCwd(cwd: string): string {
-  const home = homedir()
-  if (home && cwd === home) return "~"
-  if (home && cwd.startsWith(`${home}/`)) return `~${cwd.slice(home.length)}`
-  return cwd
 }
 
 export function summarizePtcCode(code: string): string {
@@ -152,17 +142,18 @@ export function Timeline({
   collapsedPtc = false,
   thinkingExpanded,
   spinnerChar = "⠋",
-  modelName,
-  cwd,
   syntaxStyle,
 }: TimelineProps) {
   const viewMode: PtcViewMode = ptcViewMode ?? (collapsedPtc ? "summary" : "steps")
   const blocks = groupTimelineEntries(entries, viewMode === "summary" && !thinkingExpanded)
-  const shortModel = modelName
-    ? modelName.includes("/")
-      ? modelName.slice(modelName.lastIndexOf("/") + 1)
-      : modelName
-    : ""
+  if (blocks.length === 0) {
+    return (
+      <box flexGrow={1} minHeight={0} overflow="hidden" flexDirection="column" justifyContent="flex-end" paddingX={1}>
+        <text fg={TUI_COLORS.fgBright}>Ready.</text>
+        <text fg={TUI_COLORS.muted} marginBottom={1} wrapMode="word">/ 命令　 @ 文件　 ! Shell　 Ctrl+V 贴图</text>
+      </box>
+    )
+  }
 
   return (
     <scrollbox
@@ -171,39 +162,9 @@ export function Timeline({
       minHeight={0}
       stickyScroll
       stickyStart="bottom"
-      paddingLeft={0}
-      paddingRight={0}
-      paddingTop={0}
+      contentOptions={{ paddingX: 1, paddingTop: 1 }}
     >
-      {modelName || cwd ? (
-        <box flexDirection="column" marginBottom={1} flexShrink={0}>
-          <box flexDirection="row" gap={1}>
-            <text fg={TUI_COLORS.amber}>◆</text>
-            <text fg={TUI_COLORS.fgBright}>pylon</text>
-            <text fg={TUI_COLORS.dim}>v0.1.0</text>
-          </box>
-          {shortModel ? (
-            <box paddingLeft={2}>
-              <text fg={TUI_COLORS.dim}>{`${shortModel} · Zig + Python 3.12 · PTC-First`}</text>
-            </box>
-          ) : null}
-          {cwd ? (
-            <box paddingLeft={2}>
-              <text fg={TUI_COLORS.dim}>{formatDisplayCwd(cwd)}</text>
-            </box>
-          ) : null}
-        </box>
-      ) : null}
-
-      {blocks.length === 0 ? (
-        <box paddingLeft={2} paddingRight={1}>
-          <text fg={TUI_COLORS.dim} wrapMode="word">
-            Ready. 输入任务、! 进入 Shell 模式，或 / 命令菜单。
-          </text>
-        </box>
-      ) : null}
-
-      {blocks.map((block, blockIdx) => {
+      {blocks.map((block) => {
         if (block.kind === "ptc_group") {
           const group = block.entries
           const totalMs = group.reduce((sum, item) => sum + item.durationMs, 0)
@@ -363,9 +324,7 @@ export function Timeline({
             <box
               key={entry.id}
               backgroundColor={TUI_COLORS.userBg}
-              marginTop={blockIdx > 0 ? 1 : 0}
               marginBottom={1}
-              paddingLeft={1}
               paddingRight={1}
               flexDirection="row"
               gap={1}
@@ -403,10 +362,9 @@ export function Timeline({
           }
 
           return (
-            <box key={entry.id} marginTop={blockIdx > 0 ? 1 : 0} marginBottom={1} flexDirection="column" flexShrink={0}>
+            <box key={entry.id} marginBottom={1} flexDirection="column" flexShrink={0}>
               <box
                 backgroundColor={TUI_COLORS.shellBg}
-                paddingLeft={1}
                 paddingRight={1}
                 flexDirection="row"
                 justifyContent="space-between"

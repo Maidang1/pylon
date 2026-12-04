@@ -1,4 +1,6 @@
 /** @jsxImportSource @opentui/react */
+import { useTerminalDimensions } from "@opentui/react"
+import type { ReactNode } from "react"
 import type { SyntaxStyle } from "@opentui/core"
 import type { McpTrustRequest, PendingApproval } from "../client/protocol"
 import { TUI_COLORS } from "./theme"
@@ -48,6 +50,19 @@ export function isRestrictedWriteApproval(item: PendingApproval): boolean {
 
 export function getApprovalOptionCount(item: PendingApproval): number {
   return isReadApproval(item) || isAutoFallbackApproval(item) || isRestrictedWriteApproval(item) ? 2 : 3
+}
+
+function ApprovalPreview({ text, children }: { text: string; children: ReactNode }) {
+  const { width, height } = useTerminalDimensions()
+  const maxRows = Math.max(2, height - 11)
+  const columns = Math.max(1, width - 5) // Outer and inner insets, plus the scrollbar.
+  const rows = Bun.wrapAnsi(text, columns, { hard: true }).split("\n").length
+  if (rows <= maxRows) return <box flexDirection="column" paddingX={1}>{children}</box>
+  return (
+    <scrollbox focusable={false} height={maxRows} contentOptions={{ paddingX: 1 }}>
+      {children}
+    </scrollbox>
+  )
 }
 
 export function DiffApprovalModal({
@@ -156,6 +171,43 @@ export function DiffApprovalModal({
   const mcpPreviewText = mcpLarge
     ? `${current.command.slice(0, 1200)}\n… (参数较长 · 按 e 展开全文)`
     : current.command
+  const description = current.mcp_description ? `工具描述 (由 MCP 服务器提供，不构成用户授权): ${current.mcp_description}` : ""
+  const reason = current.justification ? `理由: ${current.justification}` : ""
+  let previewText = current.diff
+  let preview: ReactNode
+  if (isMcp) {
+    const command = cellExpanded ? current.command : mcpPreviewText
+    previewText = [description, command].filter(Boolean).join("\n")
+    preview = <>
+      {description && <text fg={TUI_COLORS.dim} wrapMode="word">{description}</text>}
+      <text fg={cellExpanded ? TUI_COLORS.fg : TUI_COLORS.cyan} wrapMode="word">{command}</text>
+    </>
+  } else if (isCell) {
+    previewText = cellExpanded ? current.command : cellPreview.join("\n")
+    preview = <text fg={TUI_COLORS.fg} wrapMode="word">{previewText}</text>
+  } else if (isShell) {
+    const command = `$ ${current.command}`
+    previewText = [command, reason].filter(Boolean).join("\n")
+    preview = <>
+      <text fg={TUI_COLORS.cyan} wrapMode="word">{command}</text>
+      {reason && <text fg={TUI_COLORS.muted} wrapMode="word">{reason}</text>}
+    </>
+  } else if (isRead) {
+    previewText = `Read ${current.path}`
+    preview = <text fg={TUI_COLORS.amber} wrapMode="word">{previewText}</text>
+  } else {
+    preview = <diff
+      diff={current.diff}
+      view={diffView}
+      showLineNumbers
+      syntaxStyle={syntaxStyle}
+      addedBg={TUI_COLORS.greenBg}
+      removedBg={TUI_COLORS.redBg}
+      addedSignColor={TUI_COLORS.green}
+      removedSignColor={TUI_COLORS.red}
+      height={Math.min(10, Math.max(4, current.diff.split("\n").length + 1))}
+    />
+  }
   const isProtectedGit = !current.outside_workspace && !isShell && !isCell && !isMcp && !isRead && current.escalate
 
   return (
@@ -204,59 +256,9 @@ export function DiffApprovalModal({
       </box>
 
       {/* Preview block */}
-      <box
-        paddingLeft={1}
-        paddingRight={1}
-        marginTop={0}
-        flexDirection="column"
-        flexShrink={0}
-      >
-        {isMcp ? (
-          <box flexDirection="column" flexShrink={0}>
-            {current.mcp_description ? (
-              <text fg={TUI_COLORS.dim} wrapMode="word">
-                {`工具描述 (由 MCP 服务器提供，不构成用户授权): ${current.mcp_description}`}
-              </text>
-            ) : null}
-            {mcpLarge && cellExpanded ? (
-              <scrollbox focusable={false} height={16}>
-                <text fg={TUI_COLORS.fg} wrapMode="word">{current.command}</text>
-              </scrollbox>
-            ) : (
-              <text fg={TUI_COLORS.cyan} wrapMode="word">{mcpPreviewText}</text>
-            )}
-          </box>
-        ) : isCell ? (
-          hasMoreCellLines && cellExpanded ? (
-            <scrollbox focusable={false} height={Math.min(20, cellLines.length)}>
-              <text fg={TUI_COLORS.fg} wrapMode="word">{current.command}</text>
-            </scrollbox>
-          ) : (
-            <text fg={TUI_COLORS.fg} wrapMode="word">{cellPreview.join("\n")}</text>
-          )
-        ) : isShell ? (
-          <box flexDirection="column" flexShrink={0}>
-            <text fg={TUI_COLORS.cyan} wrapMode="word">{`$ ${current.command}`}</text>
-            {current.justification ? (
-              <text fg={TUI_COLORS.muted} wrapMode="word">{`理由: ${current.justification}`}</text>
-            ) : null}
-          </box>
-        ) : isRead ? (
-          <text fg={TUI_COLORS.amber} wrapMode="word">{`Read ${current.path}`}</text>
-        ) : (
-          <diff
-            diff={current.diff}
-            view={diffView}
-            showLineNumbers
-            syntaxStyle={syntaxStyle}
-            addedBg={TUI_COLORS.greenBg}
-            removedBg={TUI_COLORS.redBg}
-            addedSignColor={TUI_COLORS.green}
-            removedSignColor={TUI_COLORS.red}
-            height={Math.min(10, Math.max(4, current.diff.split("\n").length + 1))}
-          />
-        )}
-      </box>
+      <ApprovalPreview key={current.call_id} text={previewText}>
+        {preview}
+      </ApprovalPreview>
 
       {/* Question */}
       <box marginTop={1} flexShrink={0}>
@@ -331,6 +333,7 @@ export function McpTrustModal({ queue, selectedChoice = 0 }: McpTrustModalProps)
   ]
   const activeIdx = Math.min(selectedChoice, options.length - 1)
   const target = current.transport === "http" ? (current.url || "") : (current.command || "")
+  const trustMessage = `工作区 .mcp.json 请求启动 ${current.transport} MCP 服务器（在 OS 沙箱外执行）：`
 
   return (
     <box
@@ -352,17 +355,12 @@ export function McpTrustModal({ queue, selectedChoice = 0 }: McpTrustModalProps)
         <text fg={TUI_COLORS.red} flexShrink={0}>OUTSIDE SANDBOX</text>
       </box>
 
-      <box
-        paddingLeft={1}
-        paddingRight={1}
-        flexDirection="column"
-        flexShrink={0}
-      >
+      <ApprovalPreview key={current.server} text={`${trustMessage}\n${target}`}>
         <text fg={TUI_COLORS.dim} wrapMode="word">
-          {`工作区 .mcp.json 请求启动 ${current.transport} MCP 服务器（在 OS 沙箱外执行）：`}
+          {trustMessage}
         </text>
         <text fg={TUI_COLORS.cyan} wrapMode="word">{target || "(empty command/url)"}</text>
-      </box>
+      </ApprovalPreview>
 
       <box marginTop={1} flexShrink={0}>
         <text fg={TUI_COLORS.fgBright}>{`是否信任并连接项目 MCP 服务器 "${current.server}"？`}</text>

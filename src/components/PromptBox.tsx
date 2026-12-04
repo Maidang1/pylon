@@ -39,7 +39,7 @@ function SlashPalette({ options, index, onSelect }: {
   const commandWidth = Math.max(8, Math.min(38, Math.floor(width / 4)))
 
   return (
-    <box flexDirection="column" paddingLeft={2} paddingRight={1} flexShrink={0}>
+    <box flexDirection="column" paddingX={1} flexShrink={0}>
       {options.slice(start, start + visibleRows).map((option, offset) => {
         const selected = start + offset === index
         const color = selected ? TUI_COLORS.accent : TUI_COLORS.muted
@@ -47,12 +47,16 @@ function SlashPalette({ options, index, onSelect }: {
           <box key={`${option.cmd}-${start + offset}`} flexDirection="row" height={1}
             onMouseDown={(event) => { if (event.button === 0) onSelect(option.cmd) }}>
             <text width={2} fg={color}>{selected ? "❯" : " "}</text>
-            <text width={commandWidth} truncate fg={color}>{option.cmd}</text>
-            <text flexGrow={1} minWidth={0} marginLeft={1} truncate fg={color}>{option.desc.replace(/\s+/g, " ")}</text>
+            <text width={commandWidth} height={1} wrapMode="none" truncate fg={color}>{option.cmd}</text>
+            <text flexGrow={1} minWidth={0} marginLeft={1} height={1} wrapMode="none" truncate fg={color}>{option.desc.replace(/\s+/g, " ")}</text>
           </box>
         )
       })}
-      {remaining > 0 && <text fg={TUI_COLORS.dim}>    ↓ {remaining} more</text>}
+      {(start > 0 || remaining > 0) && (
+        <text fg={TUI_COLORS.dim} marginLeft={2}>
+          {[start > 0 && `↑ ${start} more`, remaining > 0 && `↓ ${remaining} more`].filter(Boolean).join("  ")}
+        </text>
+      )}
     </box>
   )
 }
@@ -86,6 +90,7 @@ export function PromptBox({
   onSubmitText,
   onSelectPalette,
 }: PromptBoxProps) {
+  const { width, height } = useTerminalDimensions()
   const showPalette = !shellMode && paletteMode !== null && paletteOptions.length > 0
   return (
     <box flexDirection="column" flexShrink={0}>
@@ -98,7 +103,7 @@ export function PromptBox({
           flexShrink={0}
         >
           <text fg={TUI_COLORS.amber}>{`${spinnerChar} Working...`}</text>
-          <text fg={TUI_COLORS.dim}>send your draft when idle · esc to interrupt</text>
+          <text fg={TUI_COLORS.dim}>{width >= 60 ? "send your draft when idle · esc to interrupt" : "Esc 中断"}</text>
         </box>
       ) : null}
 
@@ -165,15 +170,15 @@ export function PromptBox({
             ref={textareaRef}
             focused={focused}
             minHeight={1}
-            maxHeight={6}
+            maxHeight={Math.max(1, Math.min(6, Math.floor(height / 3)))}
             flexGrow={1}
             minWidth={0}
             wrapMode="word"
             keyBindings={PROMPT_KEY_BINDINGS}
             placeholder={
               shellMode
-                ? "输入 shell 命令 (Esc / Backspace 退出)..."
-                : "输入任务，/ 命令，@ 文件，! Shell，Ctrl+V 贴图..."
+                ? "输入 Shell 命令…"
+                : "输入任务，或 / 选择命令…"
             }
             onContentChange={() => {
               onContentChange(textareaRef.current?.plainText ?? "")

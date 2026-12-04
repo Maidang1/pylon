@@ -1,32 +1,38 @@
 /** @jsxImportSource @opentui/react */
+import { useTerminalDimensions } from "@opentui/react"
 import { TUI_COLORS } from "./theme"
 
+const shortcuts = [
+  ["Shift+Enter / Ctrl+J", "输入换行"],
+  ["Ctrl+V", "粘贴图片"],
+  ["!", "Shell 模式，Esc 退出"],
+  ["Shift+Tab", "切换权限模式"],
+  ["Esc", "关闭面板或中断当前任务"],
+  ["Ctrl+O", "切换 Python 步骤视图"],
+  ["Ctrl+T", "展开或收起思考过程"],
+  ["Ctrl+B", "后台任务"],
+  ["↑/↓ · Enter", "选择并确认审批"],
+  ["1–3 / v / Esc", "快捷审批 / 切换分栏 / 拒绝"],
+] as const
+
 export function HelpOverlay({ visible }: { visible: boolean }) {
+  const { height } = useTerminalDimensions()
   if (!visible) return null
   return (
-    <box
-      marginLeft={0}
-      marginRight={0}
-      marginBottom={0}
-      paddingLeft={1}
-      paddingRight={1}
-      paddingTop={0}
-      paddingBottom={0}
-      flexDirection="column"
-      flexShrink={0}
-    >
-      <box flexDirection="row" justifyContent="space-between" gap={2} marginBottom={0}>
-        <text fg={TUI_COLORS.accent}>Keyboard Shortcuts</text>
+    <box flexDirection="column" paddingX={1} flexShrink={0}>
+      <box flexDirection="row" justifyContent="space-between" gap={2}>
+        <text fg={TUI_COLORS.accent}>快捷键</text>
         <text fg={TUI_COLORS.dim}>Esc / ? 关闭</text>
       </box>
-      <text fg={TUI_COLORS.cyan}>Ctrl+O : 切换 Python 步骤视图 (列表/代码/摘要)</text>
-      <text fg={TUI_COLORS.cyan}>Ctrl+T : Expand / collapse Thinking blocks</text>
-      <text fg={TUI_COLORS.cyan}>Ctrl+B : Toggle Background Tasks &amp; Subagents</text>
-      <text fg={TUI_COLORS.cyan}>Shift+Tab : Cycle Mode (Ask / Auto-Edit / Plan / Auto / Full Access)</text>
-      <text fg={TUI_COLORS.cyan}>Shift+Enter / Ctrl+J : New line in prompt</text>
-      <text fg={TUI_COLORS.cyan}>↑/↓ / 1-3 : Claude Code 风格权限审批 (v 分栏 · Esc 拒绝)</text>
-      <text fg={TUI_COLORS.pink}>! : Enter Shell mode (Backspace / Esc to exit)</text>
-      <text fg={TUI_COLORS.dim}>/config /models /vars /sessions /skills /mcp /refine /compact /clear /reset /tasks /rlm</text>
+      <scrollbox focusable={false} height={Math.max(2, Math.min(shortcuts.length + 2, height - 10))}>
+        {shortcuts.map(([key, action]) => (
+          <box key={key} flexDirection="row" gap={1} flexShrink={0}>
+            <text fg={TUI_COLORS.cyan} width={20}>{key}</text>
+            <text flexGrow={1} minWidth={0} wrapMode="word">{action}</text>
+          </box>
+        ))}
+        <text fg={TUI_COLORS.dim} wrapMode="word">/config /models /vars /sessions /skills /mcp /refine /compact /clear /reset /tasks /rlm</text>
+      </scrollbox>
     </box>
   )
 }
