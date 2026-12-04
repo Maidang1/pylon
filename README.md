@@ -1,5 +1,17 @@
 # pylon
 
+## Install
+
+```bash
+npm install -g @madinah/pylon-agent
+pylon-agent doctor
+pylon-agent
+```
+
+For a one-off run, use `npx @madinah/pylon-agent`. npm installs the binary for your architecture on macOS or glibc-based Linux, with arm64 and x64 builds available. Keep `python3` on `PATH` for the embedded PTC kernel.
+
+## Develop
+
 Requires [Bun](https://bun.sh/) 1.3.14 or later. See the [OpenTUI runtime support documentation](https://opentui.com/docs/getting-started/runtime-support/) for platform requirements.
 
 To install dependencies:
@@ -31,19 +43,22 @@ To typecheck:
 bun run typecheck
 ```
 
-## Release Binary
+## Release
 
-Prebuilt single binaries (`pylon-darwin-arm64`, `pylon-darwin-x64`, `pylon-linux-x64`, `pylon-linux-arm64`) are published on GitHub Releases when pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or manually via **Actions -> Release Binary**:
+Pushing a version tag such as `v0.0.2` runs **Release npm**. The workflow builds and tests all four binaries, packs them into npm tarballs, and publishes the platform packages before the CLI. Stable versions use `latest` and prereleases use `next`. To build tarballs without publishing, run the workflow from `main` with the version and `mode=pack`.
+
+Publish the first npm version from a terminal logged in as a member with publish access to `@madinah`. Use the run ID of a successful **Release npm** build in `pack` mode:
 
 ```bash
-chmod +x pylon-darwin-arm64
-./pylon-darwin-arm64 doctor   # verifies python3, embedded pylond, and REPL runtime
-./pylon-darwin-arm64
+npm login --registry https://registry.npmjs.org
+./scripts/npm/publish.sh 0.0.1 --run <run-id>
 ```
 
-`python3` is still required in `PATH` to run the embedded PTC kernel.
+If you already downloaded the `npm-tarballs` artifact, pass the extracted directory instead of `--run <run-id>`. npm prompts for 2FA during publishing as required. If the upload stops partway through, rerun the script with the same tarballs to resume.
 
-To build a standalone single binary locally into `dist/pylon`:
+In npm package settings, add a GitHub Actions [Trusted Publisher](https://docs.npmjs.com/trusted-publishers/) to `@madinah/pylon-agent` and each of its four platform packages (`-darwin-arm64`, `-darwin-x64`, `-linux-arm64`, `-linux-x64`). Use GitHub owner `Maidang1`, repository `pylon`, and workflow filename `release.yml`. Leave the environment name blank and enable **Allow npm publish**. For subsequent releases, push the version tag or manually dispatch with `mode=publish` from `main`.
+
+To build a standalone binary locally into `dist/pylon-agent`:
 
 ```bash
 bun run build

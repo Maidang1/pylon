@@ -8,10 +8,10 @@ function printHelp(): void {
   console.log(`pylon ${getPylonVersion()}
 
 Usage:
-  pylon            Launch the interactive TUI
-  pylon doctor     Verify embedded/local runtime, python3, and pylond startup
-  pylon -v, --version  Print version
-  pylon -h, --help     Print this help
+  pylon-agent              Launch the interactive TUI
+  pylon-agent doctor       Verify embedded/local runtime, python3, and pylond startup
+  pylon-agent --version    Print version
+  pylon-agent --help       Print this help
 
 Environment variables:
   PYLON_HOME       State and extracted runtime directory (default: ~/.pylon)

@@ -28,7 +28,7 @@ function defaultVersion(repoRoot: string): string {
 
 function parseArgs(argv: string[], repoRoot: string): BuildOptions {
   let version = ""
-  let outfile = "dist/pylon"
+  let outfile = "dist/pylon-agent"
   let optimize: OptimizeMode = "ReleaseSafe"
   let skipZig = false
 
