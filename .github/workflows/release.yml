@@ -14,6 +14,9 @@ on:
         type: choice
         options: [pack, publish]
         default: pack
+      artifact_run:
+        description: "Optional run ID of an existing npm-tarballs artifact to publish"
+        type: string
 
 permissions:
   contents: read
@@ -28,6 +31,8 @@ jobs:
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          ARTIFACT_RUN: ${{ inputs.artifact_run }}
+          MODE: ${{ inputs.mode }}
         run: |
           version="$INPUT_VERSION"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -37,11 +42,16 @@ jobs:
             echo "Expected a version such as 0.0.1 or 0.0.1-rc.1, got '$version'." >&2
             exit 1
           fi
+          if [[ -n "$ARTIFACT_RUN" ]] && [[ "$MODE" != publish || ! "$ARTIFACT_RUN" =~ ^[0-9]+$ ]]; then
+            echo "artifact_run must be a numeric run ID and requires publish mode." >&2
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.target }})
     needs: version
+    if: inputs.artifact_run == ''
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -146,9 +156,13 @@ jobs:
   publish:
     name: Publish to npm
     needs: [version, pack]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.mode == 'publish')
+    if: >-
+      !cancelled() && needs.version.result == 'success' &&
+      (needs.pack.result == 'success' || (inputs.artifact_run != '' && needs.pack.result == 'skipped')) &&
+      (startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.mode == 'publish'))
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
@@ -166,6 +180,8 @@ jobs:
         with:
           name: npm-tarballs
           path: npm-tarballs
+          run-id: ${{ inputs.artifact_run || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Publish binaries before CLI
         env:

@@ -58,6 +58,8 @@ If you already downloaded the `npm-tarballs` artifact, pass the extracted direct
 
 In npm package settings, add a GitHub Actions [Trusted Publisher](https://docs.npmjs.com/trusted-publishers/) to `@madinah/pylon-agent` and each of its four platform packages (`-darwin-arm64`, `-darwin-x64`, `-linux-arm64`, `-linux-x64`). Use GitHub owner `Maidang1`, repository `pylon`, and workflow filename `release.yml`. Leave the environment name blank and enable **Allow npm publish**. For subsequent releases, push the version tag or manually dispatch with `mode=publish` from `main`.
 
+To resume a partial publish in CI, use `mode=publish` and set `artifact_run` to the run ID that built the original tarballs. This reuses the exact files whose checksums npm records.
+
 To build a standalone binary locally into `dist/pylon-agent`:
 
 ```bash
