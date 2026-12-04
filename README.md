@@ -31,4 +31,22 @@ To typecheck:
 bun run typecheck
 ```
 
+## Release Binary
+
+Prebuilt single binaries (`pylon-darwin-arm64`, `pylon-darwin-x64`, `pylon-linux-x64`, `pylon-linux-arm64`) are published on GitHub Releases when pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or manually via **Actions -> Release Binary**:
+
+```bash
+chmod +x pylon-darwin-arm64
+./pylon-darwin-arm64 doctor   # verifies python3, embedded pylond, and REPL runtime
+./pylon-darwin-arm64
+```
+
+`python3` is still required in `PATH` to run the embedded PTC kernel.
+
+To build a standalone single binary locally into `dist/pylon`:
+
+```bash
+bun run build
+```
+
 This project was created using `bun create tui`. [create-tui](https://github.com/msmps/create-tui) is the easiest way to get started with OpenTUI.

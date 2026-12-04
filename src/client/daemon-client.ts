@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { ensureEmbeddedRuntime, getEmbeddedRuntimePaths } from "./embedded-runtime"
 import type { ApprovalDecision, DaemonEnvelope, PermissionMode, SkillVisibility, SkillVisibilityScope } from "./protocol"
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected"
@@ -10,6 +11,7 @@ export interface DaemonClientOptions {
   homeDir?: string
   workspace?: string
   daemonBin?: string
+  pythonScript?: string
   autoSpawn?: boolean
   onEvent?: (ev: DaemonEnvelope) => void
   onStateChange?: (state: ConnectionState) => void
@@ -20,6 +22,8 @@ export class DaemonClient {
   readonly homeDir: string
   readonly workspace: string
   readonly daemonBin: string
+  readonly pythonScript: string
+  private readonly useEmbeddedRuntime: boolean
   private readonly selectWorkspace: boolean
   private readonly autoSpawn: boolean
 
@@ -35,11 +39,15 @@ export class DaemonClient {
 
   constructor(opts: DaemonClientOptions = {}) {
     const home = opts.homeDir ?? process.env.PYLON_HOME ?? join(homedir(), ".pylon")
+    const embedded = opts.daemonBin === undefined && opts.pythonScript === undefined ? getEmbeddedRuntimePaths(home) : null
     this.homeDir = home
     this.socketPath = opts.socketPath ?? process.env.PYLON_SOCK ?? join(home, "pylond.sock")
     this.workspace = resolve(opts.workspace ?? process.cwd())
+    this.useEmbeddedRuntime = embedded !== null
     this.daemonBin =
-      opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
+      opts.daemonBin ?? embedded?.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
+    this.pythonScript =
+      opts.pythonScript ?? embedded?.pythonScript ?? resolve(import.meta.dir, "../../python/ptc_worker/runtime.py")
     this.autoSpawn = opts.autoSpawn ?? true
     this.selectWorkspace = this.autoSpawn || opts.workspace !== undefined
     this.onEvent = opts.onEvent
@@ -115,6 +123,9 @@ export class DaemonClient {
   async connect(): Promise<void> {
     if (this.disposed) return
     this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting")
+    if (this.useEmbeddedRuntime) {
+      await ensureEmbeddedRuntime(this.homeDir)
+    }
     await this.restartStaleDaemonIfNeeded()
 
     for (let attempt = 0; attempt < 25; attempt++) {
@@ -157,7 +168,7 @@ export class DaemonClient {
           "--home",
           this.homeDir,
           "--python-script",
-          resolve(import.meta.dir, "../../python/ptc_worker/runtime.py"),
+          this.pythonScript,
           "--workspace",
           this.workspace,
         ],

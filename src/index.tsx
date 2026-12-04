@@ -9,6 +9,7 @@ import {
 } from "@opentui/react"
 import { basename } from "node:path"
 import { useEffect, useMemo, useRef, useState } from "react"
+import { handleCliArgs } from "./client/cli"
 import { DaemonClient, type ConnectionState } from "./client/daemon-client"
 import type {
   BackgroundTaskInfo,
@@ -1562,6 +1563,9 @@ export function App() {
 }
 
 if (import.meta.main) {
+  if (await handleCliArgs()) {
+    process.exit(0)
+  }
   const renderer = await createCliRenderer({ exitOnCtrlC: true })
   createRoot(renderer).render(<App />)
 }
