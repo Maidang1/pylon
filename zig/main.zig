@@ -9,10 +9,12 @@ comptime {
     _ = @import("util/tasks.zig");
     _ = @import("llm/sse.zig");
     _ = @import("llm/responses.zig");
+    _ = @import("llm/models.zig");
     _ = @import("policy/policy.zig");
     _ = @import("sandbox/sandbox.zig");
     _ = @import("session/store.zig");
     _ = @import("session/journal.zig");
+    _ = @import("session/messages.zig");
     _ = @import("session/shadow_git.zig");
     _ = @import("harness/harness.zig");
     _ = @import("harness/skills.zig");

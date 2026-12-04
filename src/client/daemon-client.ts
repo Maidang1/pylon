@@ -378,7 +378,11 @@ export class DaemonClient {
     this.send("config.get", {})
   }
 
-  setConfig(cfg: { base_url?: string; api_key?: string; model?: string }): void {
+  listModels(query: { request_id: string; base_url?: string; api_key?: string }): void {
+    this.send("config.models.list", query)
+  }
+
+  setConfig(cfg: { base_url?: string; api_key?: string; model?: string; reasoning_effort?: string }): void {
     this.send("config.set", cfg)
   }
 

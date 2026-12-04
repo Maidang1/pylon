@@ -2,8 +2,9 @@
 import type { TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer } from "@opentui/react"
 import { testRender } from "@opentui/react/test-utils"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { act, useMemo, useState } from "react"
+import { DaemonClient } from "../src/client/daemon-client"
 import type { McpState, McpTrustRequest, PendingApproval, SkillsState, TimelineEntry } from "../src/client/protocol"
 import { nextPermissionMode, PERMISSION_MODE_CYCLE } from "../src/client/protocol"
 import { ConfigModal } from "../src/components/ConfigModal"
@@ -15,7 +16,7 @@ import { SkillsPanel } from "../src/components/SkillsPanel"
 import { StatusBar } from "../src/components/StatusBar"
 import { createTuiSyntaxStyle } from "../src/components/theme"
 import { type PtcViewMode, Timeline } from "../src/components/Timeline"
-import { SLASH_COMMANDS } from "../src/index"
+import { App, SLASH_COMMANDS } from "../src/index"
 
 describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
   test("1. ConfigModal preserves API Key field and PromptBox layout stays intact with long timeline", async () => {
@@ -42,20 +43,17 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             </box>
           </box>
           <ConfigModal
-            visible
             config={{
               base_url: "https://api.openai.com/v1",
               model: "gpt-5.2-codex",
               has_api_key: false,
               api_key_masked: "",
             }}
-            activeField={1}
-            baseUrlInput="https://api.openai.com/v1"
-            apiKeyInput=""
-            modelInput="gpt-5.2-codex"
-            onChangeBaseUrl={() => {}}
-            onChangeApiKey={() => {}}
-            onChangeModel={() => {}}
+            models={[]}
+            modelStatus=""
+            onCredentialsChange={() => {}}
+            onRefresh={() => {}}
+            onClose={() => {}}
             onSave={() => {}}
           />
           <PromptBox
@@ -217,10 +215,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
 
     function PasteHarness() {
       const [showConfig, setShowConfig] = useState(true)
-      const [apiKey, setApiKey] = useState("")
       const [pasteChips, setPasteChips] = useState<Array<{ id: number; lines: number; bytes: number; text: string }>>([])
       setShowConfigFn = setShowConfig
-      latestApiKey = apiKey
       latestChips = pasteChips
 
       const promptFocused = !showConfig
@@ -246,23 +242,20 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       return (
         <box flexDirection="column" height="100%">
           <box flexGrow={1} flexBasis={0} minHeight={0} />
-          <ConfigModal
-            visible={showConfig}
+          {showConfig && <ConfigModal
             config={{
               base_url: "https://api.openai.com/v1",
               model: "gpt-5.2-codex",
               has_api_key: false,
               api_key_masked: "",
             }}
-            activeField={1}
-            baseUrlInput="https://api.openai.com/v1"
-            apiKeyInput={apiKey}
-            modelInput="gpt-5.2-codex"
-            onChangeBaseUrl={() => {}}
-            onChangeApiKey={setApiKey}
-            onChangeModel={() => {}}
-            onSave={() => {}}
-          />
+            models={[]}
+            modelStatus=""
+            onCredentialsChange={() => {}}
+            onRefresh={() => {}}
+            onClose={() => {}}
+            onSave={(draft) => { latestApiKey = draft.api_key ?? "" }}
+          />}
           <PromptBox
             textareaRef={textareaRef}
             focused={promptFocused}
@@ -289,6 +282,8 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
         await setup.mockInput.pasteBracketedText("sk-test-secret")
       })
       await setup.renderOnce()
+      expect(setup.captureCharFrame()).not.toContain("sk-test-secret")
+      act(() => setup.mockInput.pressEnter())
       expect(latestApiKey).toBe("sk-test-secret")
       expect(textareaRef.current?.plainText).toBe("")
 
@@ -317,6 +312,78 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(latestChips[0]?.lines).toBe(6)
     } finally {
       setup.renderer.destroy()
+    }
+  })
+
+  test("/config opens from the prompt and palette, refreshes drafts explicitly, and saves keyboard selections", async () => {
+    let client!: DaemonClient
+    const snapshot = { model: "saved-model", base_url: "https://saved.example", reasoning_effort: "xhigh" }
+    const emit = (type: string, payload: Record<string, unknown>) => {
+      client["dispatchEvent"]({ type, payload, seq: 1, session_id: null })
+    }
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      client = this
+      client["setState"]("connected")
+    })
+    const send = spyOn(DaemonClient.prototype, "send").mockImplementation((type) => {
+      if (type === "config.get" || type === "config.set") emit("config.snapshot", snapshot)
+    })
+    const requests = () => send.mock.calls.filter(([type]) => type === "config.models.list").map(([, payload]) => payload!)
+    const setup = await testRender(<App />, { width: 100, height: 32 })
+    const keys = setup.mockInput
+    async function input(action: () => void | Promise<void>) {
+      await act(async () => { await action() })
+      await setup.renderOnce()
+    }
+    try {
+      await setup.renderOnce()
+      await input(() => keys.typeText("/config"))
+      await input(() => keys.pressEnter())
+      expect(requests()).toHaveLength(1)
+      expect(requests()[0]?.base_url).toBeUndefined()
+      expect(requests()[0]?.api_key).toBeUndefined()
+      expect(setup.captureCharFrame()).toContain("saved-model")
+      await input(() => keys.typeText("draft-key"))
+      await input(() => keys.pressTab({ shift: true }))
+      await input(() => keys.typeText("https://draft.example"))
+      expect(requests()).toHaveLength(1)
+      await input(() => keys.pressKey("r", { ctrl: true }))
+      expect(requests()).toHaveLength(2)
+      expect(requests()[1]).toMatchObject({ base_url: "https://draft.example", api_key: "draft-key" })
+      await input(() => emit("config.models.result", { request_id: requests()[1]?.request_id, models: ["alpha", "beta"] }))
+      await input(() => emit("config.models.result", { request_id: requests()[0]?.request_id, models: ["obsolete"] }))
+      expect(setup.captureCharFrame()).not.toContain("obsolete")
+      expect(setup.captureCharFrame()).not.toContain("draft-key")
+      await input(() => keys.pressTab())
+      await input(() => keys.pressTab())
+      await input(() => keys.pressArrow("down"))
+      await input(() => keys.pressArrow("down"))
+      await input(() => keys.pressTab())
+      await input(() => keys.pressArrow("down"))
+      await input(() => keys.pressEnter())
+      expect(send.mock.calls.filter(([type]) => type === "config.set")).toEqual([["config.set", {
+        base_url: "https://draft.example", api_key: "draft-key", model: "beta", reasoning_effort: "default",
+      }]])
+      await input(() => keys.typeText("/conf"))
+      await input(() => keys.pressTab())
+      expect(requests()).toHaveLength(3)
+      expect(requests()[2]?.api_key).toBeUndefined()
+      await input(() => keys.typeText("new-key"))
+      await input(() => emit("config.models.result", { request_id: requests()[2]?.request_id, models: ["stale-draft"] }))
+      expect(setup.captureCharFrame()).not.toContain("stale-draft")
+      await input(() => keys.pressKey("r", { ctrl: true }))
+      await input(() => emit("config.models.result", { request_id: requests()[3]?.request_id, models: [], error: "Model lookup timed out." }))
+      expect(setup.captureCharFrame()).toContain("Model lookup timed out.")
+      expect(setup.captureCharFrame()).not.toContain("new-key")
+      await input(async () => {
+        keys.pressEscape()
+        await Bun.sleep(60)
+      })
+      expect(setup.captureCharFrame()).not.toContain("API Config (/config)")
+    } finally {
+      setup.renderer.destroy()
+      send.mockRestore()
+      connect.mockRestore()
     }
   })
 

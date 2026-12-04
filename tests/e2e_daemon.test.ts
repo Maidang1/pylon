@@ -100,6 +100,7 @@ function respond(body: any): Response {
   if (content.startsWith("RUN:")) return sse(callEvents([content.slice(4).trim()]))
   if (content.startsWith("PAR:")) return sse(callEvents(["par_a = 1\nprint('A')", "par_b = 2\nprint('B')"]))
   if (content === "SLOW") return sse(Array.from({ length: 100 }, () => ({ type: "response.output_text.delta", delta: "." })), 100)
+  if (content === "SUBTASK: delayed") return sse(textEvents("child-result: SUBTASK: delayed"), 750)
   if (content.startsWith("SUBTASK:")) return sse(textEvents(`child-result: ${content}`))
   return sse(textEvents(`echo: ${content} | history=${input.length}`))
 }
@@ -476,6 +477,172 @@ describe("pylond agent daemon E2E", () => {
     c.close()
   }, T)
 
+  async function readRlmRows(c: DaemonClient, expression: string): Promise<Item[]> {
+    const ev = await execOnce(c, `import json\nprint(json.dumps(${expression}))`)
+    expect(ev.payload.ok).toBe(true)
+    return JSON.parse(String(ev.payload.stdout))
+  }
+
+  test("RLM collect returns partial results at the deadline and completed results on a later wait", async () => {
+    const c = await freshSession("sess-collect")
+    try {
+      const ev = await execOnce(c, `import json, time
+fast = await rlm.spawn("SUBTASK: ready", background=False)
+slow = await rlm.spawn("SUBTASK: delayed")
+started = time.monotonic()
+rows = await rlm.collect([slow['id'], fast['id'], slow['id']], timeout_ms=100)
+print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
+      expect(ev.payload.ok).toBe(true)
+      const [slowId, fastId, rows, elapsed] = JSON.parse(String(ev.payload.stdout))
+      expect(elapsed).toBeGreaterThanOrEqual(0.09)
+      expect(rows.map((r: Item) => r.id)).toEqual([slowId, fastId])
+      expect(["queued", "running"]).toContain(rows[0].status)
+      expect(rows[1]).toMatchObject({ status: "done", ok: true, result: "child-result: SUBTASK: ready" })
+      expect(await readRlmRows(c, "await rlm.collect([])")).toEqual([])
+      const completed = await readRlmRows(c, "await rlm.collect(timeout_ms=15000)")
+      expect(completed.map((r) => r.id)).toEqual([fastId, slowId])
+      expect(completed.find((r) => r.id === slowId)).toMatchObject({ status: "done", ok: true, result: "child-result: SUBTASK: delayed" })
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("RLM rejects malformed selections and handles belonging to another parent", async () => {
+    const owner = await freshSession("sess-rlm-owner")
+    const outsider = await freshSession("sess-rlm-outsider")
+    try {
+      const [child] = await readRlmRows(owner, '[await rlm.spawn("SUBTASK: private", background=False)]')
+      const foreign = JSON.stringify(child!.id)
+      const siblingCode = `await rlm.messages(task_id=${foreign})`
+      const [sibling] = await readRlmRows(owner, `[await rlm.spawn(${JSON.stringify(`RUN: ${siblingCode}`)}, background=False)]`)
+      expect(sibling!.result).toContain("UnknownTask")
+      const [shell] = await readRlmRows(owner, '[sh.bg("echo ready")]')
+      const shellId = JSON.stringify(shell!.id)
+      expect(await readRlmRows(outsider, "await rlm.collect()")).toEqual([])
+      for (const [client, code, error] of [
+        [owner, `await rlm.collect([${shellId}])`, "UnknownTask"],
+        [owner, `await rlm.messages(task_id=${shellId})`, "UnknownTask"],
+        [owner, "await rlm.collect([123])", "InvalidTaskId"],
+        [owner, "await rlm.collect(timeout_ms=-1)", "InvalidTimeout"],
+        [owner, 'await rlm.messages(role="unknown")', "InvalidRole"],
+        [owner, `await rlm.collect([${foreign}, 'unknown-child'])`, "UnknownTask"],
+        [outsider, `await rlm.collect([${foreign}])`, "UnknownTask"],
+        [outsider, `await rlm.messages(task_id=${foreign})`, "UnknownTask"],
+      ] as const) {
+        const ev = await execOnce(client, code)
+        expect(ev.payload.ok).toBe(false)
+        expect(String(ev.payload.error)).toContain(error)
+      }
+    } finally {
+      owner.close()
+      outsider.close()
+    }
+  }, T)
+
+  test("interrupt releases a pending RLM collect and the parent can execute another cell", async () => {
+    const c = await freshSession("sess-rlm-interrupt")
+    try {
+      expect((await execOnce(c, 'child = await rlm.spawn("SLOW")')).payload.ok).toBe(true)
+      const started = c.waitForEvent((e) => e.type === "ptc.exec_start")
+      const ended = c.waitForEvent((e) => e.type === "ptc.exec_end", 5_000)
+      const idle = waitIdle(c)
+      c.submitPrompt("!await rlm.collect([child['id']], timeout_ms=60000)")
+      await started
+      await Bun.sleep(150)
+      c.interruptStream()
+      const ev = await ended
+      expect(ev.payload.ok).toBe(false)
+      expect(String(ev.payload.error)).toMatch(/interrupt|cancel/i)
+      await idle
+      expect((await execOnce(c, "21 * 2")).payload.stdout).toBe("42\n")
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("RLM messages pairs each session's Python call with its own model-visible output", async () => {
+    const c = await freshSession("sess-rlm-evidence")
+    try {
+      const before = requests.length
+      const parentCode = "print(17 * 19)"
+      const childCode = "print(23 * 29)"
+      const idle = waitIdle(c)
+      c.submitPrompt(`RUN: ${parentCode}`)
+      await idle
+      const [child] = await readRlmRows(c, `[await rlm.spawn("RUN: ${childCode}", background=False)]`)
+      expect(child!.status).toBe("done")
+      const parentRows = await readRlmRows(c, "await rlm.messages()")
+      const childRows = await readRlmRows(c, `await rlm.messages(task_id=${JSON.stringify(child!.id)})`)
+      for (const [rows, code, answer] of [[parentRows, parentCode, "323"], [childRows, childCode, "667"]] as const) {
+        const prompt = `RUN: ${code}`
+        const modelInput = requests.slice(before).find((r) => r.input.some((i) => i.content === prompt)
+          && r.input.at(-1)?.type === "function_call_output")!.input
+        const call = modelInput.find((i) => i.type === "function_call")!
+        expect(call.call_id).toMatch(/^call_\d+$/)
+        expect(rows.map((r) => [r.role, r.kind])).toEqual([
+          ["user", "message"], ["assistant", "function_call"], ["tool", "function_call_output"], ["assistant", "message"],
+        ])
+        expect(rows[0]!.text).toBe(prompt)
+        expect(rows[1]!.call_id).toBe(call.call_id)
+        expect(rows[1]!.text).toBe(`${call.name}(${call.arguments})`)
+        expect(rows[2]).toMatchObject({ call_id: call.call_id, text: modelInput.at(-1)!.output })
+        expect(rows[2]!.text).toContain(answer)
+        expect(rows[3]!.text).toBe(`DONE: ${modelInput.at(-1)!.output.replace(/\n/g, " | ")}`)
+      }
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("RLM messages pages the selected role across compaction and follows undo and redo", async () => {
+    const c = await freshSession("sess-rlm-branch")
+    try {
+      for (const prompt of ["rlm first", "rlm second"]) {
+        const idle = waitIdle(c)
+        c.submitPrompt(prompt)
+        await idle
+      }
+      const summary = c.waitForEvent((e) => e.type === "compact.summary")
+      const compactIdle = waitIdle(c)
+      c.runCompact()
+      const summaryText = (await summary).payload.summary
+      await compactIdle
+      const idle = waitIdle(c)
+      c.submitPrompt("rlm third")
+      await idle
+      const page = await readRlmRows(c, 'await rlm.messages(role="user", start=-2, limit=1)')
+      expect(page.map((r) => r.text)).toEqual(["rlm second"])
+      expect(await readRlmRows(c, 'await rlm.messages(role="user", start=3)')).toEqual([])
+
+      const listed = c.waitForEvent((e) => e.type === "turn.list_result")
+      c.listTurns()
+      const turns = (await listed).payload.items as Array<{ id: number; label: string }>
+      const second = turns.find((t) => t.label === "rlm second")!
+      async function restore(op: "undo" | "redo") {
+        const result = c.waitForEvent((e) => e.type === "session.restore_result" && e.payload.op === op)
+        const idle = waitIdle(c)
+        if (op === "undo") c.undo(second.id, false)
+        else c.redo()
+        await result
+        await idle
+      }
+      await restore("undo")
+      await restore("redo")
+      const redone = await readRlmRows(c, "await rlm.messages(start=0, limit=20)")
+      expect(redone.filter((r) => r.role === "user").map((r) => r.text)).toEqual(["rlm first", "rlm second", "rlm third"])
+      expect(redone.find((r) => r.kind === "compaction")).toMatchObject({ role: "developer", text: summaryText })
+      expect(redone.at(-1)).toMatchObject({ role: "developer", kind: "notice" })
+
+      await restore("undo")
+      const undone = await readRlmRows(c, "await rlm.messages()")
+      expect(undone.filter((r) => r.role === "user").map((r) => r.text)).toEqual(["rlm first"])
+      expect(undone.some((r) => r.kind === "compaction")).toBe(false)
+      expect(undone.at(-1)).toMatchObject({ role: "developer", kind: "notice" })
+    } finally {
+      c.close()
+    }
+  }, T)
+
   test("sessions are isolated: separate kernels and event streams", async () => {
     const seenByB: string[] = []
     const a = await freshSession("sess-iso-a")
@@ -601,6 +768,63 @@ describe("pylond agent daemon E2E", () => {
     await attached
     expect(readFileSync(join(homeDir, "sessions", "sess-clear.jsonl"), "utf8")).toContain('"type":"turn"')
     c.close()
+  }, T)
+
+  test("/config discovers provider models and applies the selected reasoning effort", async () => {
+    const submitted: Item[] = []
+    const provider = Bun.serve({ port: 0, async fetch(req) {
+      const path = new URL(req.url).pathname
+      if (path === "/draft/models") {
+        return Response.json({ data: [{ id: req.headers.has("authorization") ? "unexpected-key" : "public-model" }] })
+      }
+      if (path === "/redirect/models") return Response.redirect(new URL("/draft/models", req.url))
+      if (path === "/v1/models" && req.method === "GET") {
+        if (req.headers.get("authorization") !== "Bearer fixture-key") return new Response(null, { status: 401 })
+        return Response.json({ data: [{ id: "fixture-model-1" }, { id: "fixture-model-2" }] })
+      }
+      if (path === "/v1/responses" && req.method === "POST") {
+        submitted.push(await req.json() as Item)
+        return sse(textEvents("ok"))
+      }
+      return new Response(null, { status: 404 })
+    } })
+    try {
+      await withIsolatedDaemon({ mockPort: Number(provider.port), configExtra: { api_key: "fixture-key" } }, async ({ client, home }) => {
+        async function discover(request_id: string, api_key?: string, base_url?: string) {
+          const reply = client.waitForEvent((e) => e.type === "config.models.result" && e.payload.request_id === request_id)
+          client.listModels({ request_id, api_key, base_url })
+          return (await reply).payload
+        }
+        const listing = await discover("saved-key")
+        expect(listing.models).toEqual(["fixture-model-1", "fixture-model-2"])
+        const root = `http://127.0.0.1:${provider.port}`
+        expect((await discover("public", undefined, `${root}/draft`)).models).toEqual(["public-model"])
+        expect((await discover("redirect", "draft-key", `${root}/redirect`)).error).toBeTruthy()
+        const denied = await discover("draft-key", "wrong-key")
+        expect(denied.error).toBeTruthy()
+        expect(JSON.stringify(denied)).not.toContain("wrong-key")
+        const attached = client.waitForEvent((e) => e.type === "session.snapshot")
+        client.createSession("Model picker", "model-picker-test")
+        await attached
+        for (const effort of ["high", "default"]) {
+          const ack = client.waitForEvent((e) => e.type === "config.snapshot")
+          client.setConfig({ model: "fixture-model-2", reasoning_effort: effort })
+          expect((await ack).payload.reasoning_effort).toBe(effort)
+          const idle = waitIdle(client)
+          client.submitPrompt("check model selection")
+          await idle
+          expect(submitted.at(-1)?.model).toBe("fixture-model-2")
+          expect(submitted.at(-1)?.reasoning).toEqual(effort === "default" ? undefined : { effort })
+          expect(JSON.parse(readFileSync(join(home, "config.json"), "utf8")).reasoning_effort).toBe(effort)
+        }
+        const changed = client.waitForEvent((e) => e.type === "config.snapshot")
+        client.setConfig({ base_url: `${root}/draft` })
+        expect((await changed).payload.has_api_key).toBe(false)
+        expect(JSON.parse(readFileSync(join(home, "config.json"), "utf8")).api_key).toBe("")
+      })
+    } finally {
+      provider.stop(true)
+    }
   }, T)
 
   test("/config persists with owner-only permissions", async () => {

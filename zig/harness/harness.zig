@@ -58,6 +58,8 @@ const BASE_INSTRUCTIONS =
 const RLM_INSTRUCTIONS =
     \\- await rlm.gather([task, ...]) runs subagents in parallel and returns [{'name','ok','result',...}]
     \\- await rlm.spawn(task, name=None, background=True) -> {'id'}; await rlm.wait(id) -> result
+    \\- await rlm.collect(task_ids=None, timeout_ms=0) snapshots direct children; a positive timeout waits up to that many milliseconds for all selected tasks.
+    \\- await rlm.messages(task_id=None, role=None, start=-10, limit=10) reads current-branch history from this session or a direct child. Match tool results to calls by call_id.
     \\
 ;
 

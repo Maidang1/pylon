@@ -19,10 +19,13 @@ pub const PTC_TOOL_SCHEMA_JSON =
     \\}]
 ;
 
+pub const ReasoningEffort = enum { default, none, minimal, low, medium, high, xhigh };
+
 pub const Config = struct {
     base_url: []const u8,
     api_key: []const u8,
     model: []const u8,
+    reasoning_effort: ReasoningEffort = .default,
 };
 
 pub const FunctionCall = struct {
@@ -139,7 +142,7 @@ pub fn stream(
 
     const url = try std.fmt.allocPrint(allocator, "{s}/responses", .{std.mem.trimEnd(u8, cfg.base_url, "/")});
     defer allocator.free(url);
-    const payload = try buildPayload(allocator, cfg.model, req);
+    const payload = try buildPayload(allocator, cfg, req);
     defer allocator.free(payload);
     const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{cfg.api_key});
     defer allocator.free(auth);
@@ -207,12 +210,17 @@ fn mapCancel(cancel: *Cancel, err: anyerror) anyerror {
     return if (cancel.isSet()) error.Cancelled else err;
 }
 
-fn buildPayload(allocator: Allocator, model: []const u8, req: Request) ![]u8 {
+fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll("{\"model\":");
-    try frames.writeJsonString(w, model);
+    try frames.writeJsonString(w, cfg.model);
+    if (cfg.reasoning_effort != .default) {
+        try w.writeAll(",\"reasoning\":{\"effort\":");
+        try frames.writeJsonString(w, @tagName(cfg.reasoning_effort));
+        try w.writeByte('}');
+    }
     try w.writeAll(",\"instructions\":");
     try frames.writeJsonString(w, req.instructions);
     try w.writeAll(",\"input\":[");
@@ -397,6 +405,25 @@ const Collector = struct {
         };
     }
 };
+
+test "Responses payload encodes configured reasoning effort" {
+    const a = std.testing.allocator;
+    var cfg: Config = .{ .model = "model", .base_url = "", .api_key = "" };
+    inline for (std.meta.tags(ReasoningEffort)) |effort| {
+        cfg.reasoning_effort = effort;
+        const payload = try buildPayload(a, cfg, .{ .instructions = "", .items = &.{} });
+        defer a.free(payload);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (effort == .default) {
+            try std.testing.expect(!obj.contains("reasoning"));
+        } else {
+            const reasoning = frames.getObjectField(obj, "reasoning").?;
+            try std.testing.expectEqualStrings(@tagName(effort), frames.getStringField(reasoning, "effort").?);
+        }
+    }
+}
 
 test "Collector keeps parallel function calls separate and reads usage" {
     const alloc = std.testing.allocator;

@@ -177,6 +177,7 @@ export interface RefineProposal {
 }
 
 export interface ConfigSnapshot {
+  reasoning_effort?: string
   base_url: string
   model: string
   has_api_key: boolean

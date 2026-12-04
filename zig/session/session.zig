@@ -868,6 +868,12 @@ pub const Session = struct {
         self.history_bytes = item.len;
     }
 
+    pub fn messagesJson(self: *Session, role: ?[]const u8, start: i64, limit: i64) ![]u8 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return @import("messages.zig").read(&self.journal, role, start, limit);
+    }
+
     /// History items for an LLM request. Valid while the caller holds the turn
     /// (only the turn owner mutates history).
     pub fn historyItems(self: *Session) []const []const u8 {

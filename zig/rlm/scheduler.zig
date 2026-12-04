@@ -37,6 +37,7 @@ pub const Task = struct {
     cmd: []u8,
     background: bool,
     status: TaskStatus = .queued,
+    terminal: std.Io.Event = .unset,
     started_ms: i64,
     finished_ms: ?i64 = null,
     /// Subagent final answer, or the tail of a shell command's log.
@@ -126,6 +127,74 @@ pub const RlmScheduler = struct {
             if (t.owner.root() == root and std.mem.eql(u8, t.id, id)) return t;
         }
         return null;
+    }
+
+    fn directChildLocked(self: *RlmScheduler, owner: *Session, id: []const u8) !*Task {
+        for (self.tasks.items) |t| {
+            if (t.owner == owner and t.kind == .subagent and std.mem.eql(u8, t.id, id)) return t;
+        }
+        return error.UnknownTask;
+    }
+
+    pub fn childSession(self: *RlmScheduler, owner: *Session, id: []const u8) !*Session {
+        self.lock();
+        defer self.unlock();
+        return (try self.directChildLocked(owner, id)).child.?;
+    }
+
+    pub fn collect(self: *RlmScheduler, owner: *Session, ids: ?[]const std.json.Value, timeout_ms: i64, token: *shell.CancelToken) ![]u8 {
+        if (timeout_ms < 0) return error.InvalidTimeout;
+        const io = self.rt.io;
+        const a = self.rt.allocator;
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(timeout_ms));
+        var selected: std.ArrayList(*Task) = .empty;
+        defer selected.deinit(a);
+        {
+            self.lock();
+            defer self.unlock();
+            if (ids) |values| {
+                for (values) |value| {
+                    if (value != .string) return error.InvalidTaskId;
+                    const t = try self.directChildLocked(owner, value.string);
+                    if (std.mem.indexOfScalar(*Task, selected.items, t) == null) try selected.append(a, t);
+                }
+            } else {
+                for (self.tasks.items) |t| {
+                    if (t.owner == owner and t.kind == .subagent) try selected.append(a, t);
+                }
+            }
+        }
+
+        if (timeout_ms > 0) wait_all: {
+            for (selected.items) |t| {
+                while (!t.terminal.isSet()) {
+                    if (owner.isCancelled() or token.isCancelled()) return error.Interrupted;
+                    const remaining = std.Io.Clock.awake.now(io).durationTo(deadline);
+                    if (remaining.nanoseconds <= 0) break :wait_all;
+                    // CancelToken does not signal an event, so periodically recheck it.
+                    const slice = @min(remaining.nanoseconds, 25 * std.time.ns_per_ms);
+                    t.terminal.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(slice) } }) catch |err| switch (err) {
+                        error.Timeout => {},
+                        error.Canceled => return error.Interrupted,
+                    };
+                }
+            }
+        }
+
+        self.lock();
+        defer self.unlock();
+        if (owner.isCancelled() or token.isCancelled()) return error.Interrupted;
+        var aw: std.Io.Writer.Allocating = .init(a);
+        errdefer aw.deinit();
+        try aw.writer.writeByte('[');
+        for (selected.items, 0..) |t, i| {
+            if (i > 0) try aw.writer.writeByte(',');
+            const obj = try self.taskJsonLocked(t, true);
+            defer a.free(obj);
+            try aw.writer.writeAll(obj);
+        }
+        try aw.writer.writeByte(']');
+        return aw.toOwnedSlice();
     }
 
     // ------------------------------------------------------------ subagents
@@ -312,6 +381,7 @@ pub const RlmScheduler = struct {
         // A user kill wins over whatever the task reports afterwards.
         const final = if (t.status == .killed) TaskStatus.killed else status;
         t.status = final;
+        t.terminal.set(self.rt.io);
         t.finished_ms = self.rt.nowMs();
         if (dup) |d| {
             a.free(t.result);
@@ -341,6 +411,7 @@ pub const RlmScheduler = struct {
         }
         const was_queued = t.status == .queued;
         t.status = .killed;
+        t.terminal.set(self.rt.io);
         const pgid = t.pgid;
         const child = t.child;
         self.cond.broadcast(self.rt.io);
@@ -388,6 +459,7 @@ pub const RlmScheduler = struct {
         for (self.tasks.items) |t| {
             if (!t.status.active()) continue;
             t.status = .killed;
+            t.terminal.set(self.rt.io);
             shell.killGroup(t.pgid);
         }
         self.cond.broadcast(self.rt.io);

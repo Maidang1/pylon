@@ -134,6 +134,8 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "sh.run")) return shRun(c);
     if (eql(u8, tool, "sh.bg")) return shBg(c);
     if (eql(u8, tool, "sh.bg_status")) return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, try c.need("id")) };
+    if (eql(u8, tool, "rlm.collect")) return rlmCollect(c);
+    if (eql(u8, tool, "rlm.messages")) return rlmMessages(c);
     if (eql(u8, tool, "rlm.gather")) return rlmGather(c);
     if (eql(u8, tool, "rlm.spawn")) return rlmSpawn(c);
     if (eql(u8, tool, "rlm.wait")) return .{ .ok = try c.s.rt.scheduler.wait(c.s, try c.need("id")) };
@@ -534,6 +536,41 @@ fn shBg(c: Ctx) !Outcome {
 }
 
 // ------------------------------------------------------------------ rlm
+
+fn integerArg(c: Ctx, key: []const u8, default: i64) !i64 {
+    const value = c.args.get(key) orelse return default;
+    if (value != .integer) return error.ExpectedInteger;
+    return value.integer;
+}
+
+fn optionalStringArg(c: Ctx, key: []const u8) !?[]const u8 {
+    const value = c.args.get(key) orelse return null;
+    return switch (value) {
+        .null => null,
+        .string => |s| s,
+        else => error.ExpectedString,
+    };
+}
+
+fn rlmCollect(c: Ctx) !Outcome {
+    const ids = c.args.get("task_ids") orelse .null;
+    const targets = switch (ids) {
+        .null => null,
+        .array => |array| array.items,
+        else => return error.ExpectedTaskList,
+    };
+    const timeout = try integerArg(c, "timeout_ms", 0);
+    if (timeout < 0) return error.InvalidTimeout;
+    return .{ .ok = try c.s.rt.scheduler.collect(c.s, targets, timeout, c.token) };
+}
+
+fn rlmMessages(c: Ctx) !Outcome {
+    const target = if (try optionalStringArg(c, "task_id")) |id|
+        try c.s.rt.scheduler.childSession(c.s, id)
+    else
+        c.s;
+    return .{ .ok = try target.messagesJson(try optionalStringArg(c, "role"), try integerArg(c, "start", -10), try integerArg(c, "limit", 10)) };
+}
 
 fn rlmAllowed(c: Ctx) ?Outcome {
     if (c.s.depth >= MAX_RLM_DEPTH) return fail(c, "rlm: maximum subagent depth ({d}) reached", .{MAX_RLM_DEPTH});

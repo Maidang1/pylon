@@ -9,6 +9,8 @@ const Session = @import("../session/session.zig").Session;
 const SessionManager = @import("../session/manager.zig").SessionManager;
 const rewind = @import("../session/rewind.zig");
 
+const models = @import("../llm/models.zig");
+
 const Allocator = std.mem.Allocator;
 
 /// A client that falls this far behind is disconnected instead of stalling
@@ -366,6 +368,43 @@ pub const DaemonServer = struct {
         };
     }
 
+    const ModelResult = struct {
+        request_id: []const u8,
+        models: []const []const u8 = &.{},
+        @"error": ?[]const u8 = null,
+    };
+
+    fn replyModels(self: *DaemonServer, client_id: u64, result: ModelResult) void {
+        const json = std.json.Stringify.valueAlloc(self.allocator, result, .{ .emit_null_optional_fields = false }) catch return;
+        defer self.allocator.free(json);
+        self.clients_mutex.lockUncancelable(self.rt.io);
+        defer self.clients_mutex.unlock(self.rt.io);
+        for (self.clients.items) |client| {
+            if (client.id == client_id) return self.reply(client, null, "config.models.result", json);
+        }
+    }
+
+    fn startModelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, payload: std.json.ObjectMap) !void {
+        var snap = try self.rt.llmSnapshot();
+        defer snap.deinit(self.rt.allocator);
+        const endpoint = models.Endpoint.select(snap.base_url, snap.api_key, frames.getStringField(payload, "base_url"), frames.getStringField(payload, "api_key"));
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const owned_endpoint: models.Endpoint = .{ .base_url = try a.dupe(u8, endpoint.base_url), .api_key = try a.dupe(u8, endpoint.api_key) };
+        const owned_id = try a.dupe(u8, request_id);
+        try self.rt.tasks.spawn(modelLookup, .{ self, client_id, owned_id, owned_endpoint, arena });
+    }
+
+    fn modelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, endpoint: models.Endpoint, owned_arena: std.heap.ArenaAllocator) void {
+        var arena = owned_arena;
+        defer arena.deinit();
+        const ids = models.list(arena.allocator(), self.rt.io, endpoint) catch |err| {
+            return self.replyModels(client_id, .{ .request_id = request_id, .@"error" = models.message(err) });
+        };
+        self.replyModels(client_id, .{ .request_id = request_id, .models = ids });
+    }
+
     fn dispatch(self: *DaemonServer, conn: *ClientConn, cmd: []const u8, p: std.json.ObjectMap) !void {
         const eql = std.mem.eql;
         const rt = self.rt;
@@ -401,16 +440,30 @@ pub const DaemonServer = struct {
             defer self.allocator.free(json);
             return self.reply(conn, null, "session.list_result", json);
         }
+        if (eql(u8, cmd, "config.models.list")) {
+            const request_id = frames.getStringField(p, "request_id") orelse "";
+            self.startModelLookup(conn.id, request_id, p) catch {
+                self.replyModels(conn.id, .{ .request_id = request_id, .@"error" = "Could not start model lookup." });
+            };
+            return;
+        }
         if (eql(u8, cmd, "config.get")) {
             const json = try rt.configSnapshotJson();
             defer self.allocator.free(json);
             return self.reply(conn, null, "config.snapshot", json);
         }
         if (eql(u8, cmd, "config.set")) {
+            const effort = try Runtime.parseReasoningEffort(p);
+            for ([_][]const u8{ "base_url", "api_key", "model" }) |field| {
+                if (p.get(field)) |value| {
+                    if (value != .string) return self.replyError(conn, null, "{s} must be a string", .{field});
+                }
+            }
             try rt.updateLlmConfig(
                 frames.getStringField(p, "base_url"),
                 frames.getStringField(p, "api_key"),
                 frames.getStringField(p, "model"),
+                effort,
             );
             const json = try rt.configSnapshotJson();
             defer self.allocator.free(json);

@@ -56,7 +56,7 @@ import { type PtcViewMode, Timeline } from "./components/Timeline"
 import { VarsDrawer } from "./components/VarsDrawer"
 
 export const SLASH_COMMANDS: PaletteOption[] = [
-  { cmd: "/config", desc: "Configure OpenAI Base URL, API Key & Model in TUI" },
+  { cmd: "/config", desc: "Configure API credentials, model & reasoning effort" },
   { cmd: "/vars", desc: "Toggle Python 3.12 persistent namespace inspector" },
   { cmd: "/tasks", desc: "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
   { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
@@ -73,7 +73,6 @@ export const SLASH_COMMANDS: PaletteOption[] = [
   { cmd: "/detach", desc: "Detach TUI (keeps pylond & Python kernel alive)" },
 ]
 
-const MODELS = ["gpt-5.2-codex", "claude-sonnet-4", "o3-mini"] as const
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
 export function App() {
@@ -91,7 +90,7 @@ export function App() {
   const [sessionId, setSessionId] = useState("sess-default")
   const [mode, setMode] = useState<PermissionMode>("ask")
   const [sandbox, setSandbox] = useState<SandboxBackend | null>(null)
-  const [modelName, setModelName] = useState<string>(MODELS[0])
+  const [modelName, setModelName] = useState("")
   const [skillsCount, setSkillsCount] = useState(0)
   const [skillsTotal, setSkillsTotal] = useState(0)
   const [skillsState, setSkillsState] = useState<SkillsState | null>(null)
@@ -137,14 +136,13 @@ export function App() {
 
   const [configSnap, setConfigSnap] = useState<ConfigSnapshot>({
     base_url: "https://api.openai.com/v1",
-    model: MODELS[0],
+    model: "",
     has_api_key: false,
     api_key_masked: "",
   })
-  const [cfgField, setCfgField] = useState<0 | 1 | 2>(1)
-  const [cfgBaseUrl, setCfgBaseUrl] = useState("")
-  const [cfgApiKey, setCfgApiKey] = useState("")
-  const [cfgModel, setCfgModel] = useState("")
+  const modelRequest = useRef<string | null>(null)
+  const [models, setModels] = useState<string[]>([])
+  const [modelStatus, setModelStatus] = useState("")
 
   const [diffView, setDiffView] = useState<"unified" | "split">("unified")
   const [cellExpanded, setCellExpanded] = useState(false)
@@ -642,10 +640,18 @@ export function App() {
         })
         break
       }
+      case "config.models.result": {
+        if (!modelRequest.current || p.request_id !== modelRequest.current) break
+        modelRequest.current = null
+        setModels(p.error ? [] : p.models)
+        setModelStatus(p.error ? `${p.error} · Ctrl+R to retry` : p.models.length ? "" : "No models returned · enter a model ID")
+        break
+      }
       case "config.snapshot": {
         const snap: ConfigSnapshot = {
           base_url: String(p.base_url ?? "https://api.openai.com/v1"),
-          model: String(p.model ?? MODELS[0]),
+          model: String(p.model ?? ""),
+          reasoning_effort: p.reasoning_effort,
           has_api_key: Boolean(p.has_api_key),
           api_key_masked: String(p.api_key_masked ?? ""),
         }
@@ -787,11 +793,8 @@ export function App() {
   function runSlashCommand(cmd: string) {
     const client = clientRef.current
     if (cmd === "/config") {
-      client?.getConfig()
-      setCfgBaseUrl(configSnap.base_url)
-      setCfgApiKey("")
-      setCfgModel(configSnap.model)
-      setCfgField(1)
+      if (connState === "connected") client?.getConfig()
+      refreshModels()
       setShowConfig(true)
       return
     }
@@ -926,25 +929,7 @@ export function App() {
   useKeyboard((key) => {
     const activeApproval = approvals[0]
 
-    // 0. ConfigModal navigation (Tab / Shift+Tab / Up / Down / Esc)
-    if (showConfig) {
-      if (key.name === "escape") {
-        key.preventDefault()
-        setShowConfig(false)
-        return
-      }
-      if ((key.name === "tab" && key.shift) || key.name === "up") {
-        key.preventDefault()
-        setCfgField((f) => ((f + 2) % 3) as 0 | 1 | 2)
-        return
-      }
-      if ((key.name === "tab" && !key.shift) || key.name === "down") {
-        key.preventDefault()
-        setCfgField((f) => ((f + 1) % 3) as 0 | 1 | 2)
-        return
-      }
-      return
-    }
+    if (showConfig) return
 
     // 1. Handle inline reject feedback typing
     if (rejectMode && activeApproval) {
@@ -1331,9 +1316,32 @@ export function App() {
 
   const bgRunningCount = bgTasks.filter((t) => t.status === "running").length
 
-  async function saveConfigFromModal() {
+  function invalidateModels() {
+    modelRequest.current = null
+    setModels([])
+    setModelStatus("Credentials edited · Ctrl+R to refresh")
+  }
+
+  function refreshModels(base_url?: string, api_key?: string) {
+    const request_id = crypto.randomUUID()
+    modelRequest.current = request_id
+    setModels([])
+    if (connState !== "connected" || !clientRef.current) {
+      setModelStatus("Daemon disconnected · Ctrl+R to retry")
+      return
+    }
+    setModelStatus("Loading models…")
+    clientRef.current.listModels({ request_id, base_url, api_key })
+  }
+
+  function closeConfig() {
+    modelRequest.current = null
+    setShowConfig(false)
+  }
+
+  async function saveConfigFromModal(cfg: Parameters<DaemonClient["setConfig"]>[0]) {
     const client = clientRef.current
-    if (!client) {
+    if (!client || connState !== "connected") {
       setEntries((prev) => [
         ...prev,
         {
@@ -1347,13 +1355,8 @@ export function App() {
     }
 
     const ackPromise = client.waitForEvent((ev) => ev.type === "config.snapshot", 3000)
-    client.setConfig({
-      base_url: cfgBaseUrl.trim() || undefined,
-      api_key: cfgApiKey.trim() || undefined,
-      model: cfgModel.trim() || undefined,
-    })
-    setShowConfig(false)
-    setCfgApiKey("")
+    client.setConfig(cfg)
+    closeConfig()
 
     try {
       const ev = await ackPromise
@@ -1363,7 +1366,7 @@ export function App() {
         {
           id: `cfg-${Date.now()}`,
           kind: "system",
-          text: `Saved API config (~/.pylon/config.json): model=${String(p.model ?? modelName)} · base_url=${String(p.base_url ?? configSnap.base_url)} · api_key=${p.has_api_key ? String(p.api_key_masked ?? "set") : "NOT SET"}`,
+          text: `Saved API config (~/.pylon/config.json): model=${String(p.model ?? modelName)} · effort=${String(p.reasoning_effort ?? "default")} · base_url=${String(p.base_url ?? configSnap.base_url)} · api_key=${p.has_api_key ? String(p.api_key_masked ?? "set") : "NOT SET"}`,
           tone: p.has_api_key ? "success" : "warn",
         },
       ])
@@ -1469,18 +1472,15 @@ export function App() {
         expandedTools={mcpToolsExpanded}
       />
 
-      <ConfigModal
-        visible={showConfig}
+      {showConfig && <ConfigModal
         config={configSnap}
-        activeField={cfgField}
-        baseUrlInput={cfgBaseUrl}
-        apiKeyInput={cfgApiKey}
-        modelInput={cfgModel}
-        onChangeBaseUrl={setCfgBaseUrl}
-        onChangeApiKey={setCfgApiKey}
-        onChangeModel={setCfgModel}
+        models={models}
+        modelStatus={modelStatus}
+        onCredentialsChange={invalidateModels}
+        onRefresh={refreshModels}
         onSave={saveConfigFromModal}
-      />
+        onClose={closeConfig}
+      />}
 
       <DiffApprovalModal
         queue={approvals}
