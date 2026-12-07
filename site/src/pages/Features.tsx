@@ -48,9 +48,9 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
   },
   {
     tag: "/refine",
-    title: "Continual Harness",
-    body: "AGENTS.md、用户 Memory 和项目 Skills 索引注入每次请求。/refine 让模型根据这次会话提出技能、记忆、提示模板或子 Agent 修改，你按提案批准后才落盘。",
-    detail: "Skills 放在 <workspace>/.pylon/skills/<name>/SKILL.md，Memory 在 ~/.pylon/memory.md。",
+    title: "把项目经验写成技能",
+    body: "用 AGENTS.md 写下仓库约定，用 /skills 查找个人和项目技能。/refine 会根据当前会话提出修改，供你逐项审阅。",
+    detail: "批准后，技能、记忆或提示模板会写到本地。下次在同一项目工作时，模型就能读到这些约定。",
   },
   {
     tag: "/compact",
@@ -61,10 +61,14 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
 ]
 
 const COMMANDS: [string, string][] = [
-  ["/goal · /schedule", "设置跨回合目标、定时任务与验收命令"],
+  ["/goal", "给修复任务设回合预算，用 --gate 指定验收命令"],
+  ["/loop · /schedule", "立即开始轮询，或指定时间运行。用 /schedule list 查看下次执行时间"],
   ["/diff · /review", "查看工作区变更，让模型审查实际差异"],
   ["/tree · /fork", "查看对话分支，从选定节点继续"],
   ["/config", "切换模型服务、设置端点和 API Key，/models 选择模型"],
+  ["/attach · /attach-video", "给下一条消息附上图片，或用本机 ffmpeg 从录屏取帧"],
+  ["/steer · /queue", "给正在执行的任务补充指示，或把下一项工作排入队列"],
+  ["/btw", "另开旁路对话，追问结果只保留在当前连接"],
   ["/vars", "查看 Python 命名空间里的变量"],
   ["/undo · /redo", "撤销上一轮 / 重做"],
   ["/rewind", "选一轮，回到它开始之前"],
@@ -84,7 +88,7 @@ const KEYS: [string, string][] = [
   ["Ctrl+B", "后台任务与子 Agent 面板"],
   ["Shift+Enter", "输入框换行"],
   ["!", "进入 Shell 模式，直接跑你自己的命令"],
-  ["!<python>", "跳过模型，直接在内核里执行 Python"],
+  ["Ctrl+V", "把剪贴板中的截图加入当前草稿"],
 ]
 
 export function Features() {
@@ -96,17 +100,17 @@ export function Features() {
             本地运行 · PTC-first · 原型
           </p>
           <h1 style={stagger(1)}>
-            一个工具，
+            在本地改代码，
             <br />
-            <span className="nowrap">一个常驻 Python 内核。</span>
+            用测试验收结果。
           </h1>
           <p className="hero-lede" style={stagger(2)}>
-            pylon 只给模型一个工具：<code>python_repl</code>。读文件、搜代码、改代码、跑命令、派子 Agent，都是在同一个会话内核里写
-            Python。变量跨调用保留；撤销时，对话、变量和文件一起回退。
+            在终端或支持 ACP 的编辑器里交给 pylon 一个任务。它用常驻 Python 内核搜索代码、修改文件、运行测试。
+            你可以逐项审批 diff，用 <code>/goal</code> 让它根据失败输出继续修复，也可以断开终端，稍后接回会话。
           </p>
           <p className="links" style={stagger(3)}>
             <a href="#start">快速开始</a>
-            <a href="#tech">技术实现</a>
+            <a href="#workflows">按任务查看功能</a>
             <a href="#research/agent-parity">功能对照与取舍</a>
           </p>
         </div>
@@ -115,17 +119,22 @@ export function Features() {
         </div>
       </section>
 
+      <section className="section" id="workflows">
+        <h2>在项目里怎么用</h2>
+        <WorkflowList />
+      </section>
+
       <Reveal className="section">
         <h2>工具调用写成代码</h2>
         <p>
-          多工具 agent 每读一个文件、每跑一次搜索都是一次模型往返，所有中间结果都要原样塞回上下文。pylon 在一个 cell
-          里完成循环、过滤和汇总，中间结果留在变量里，只有 print 出来的东西回到模型。
+          模型通过 <code>python_repl</code> 调用工具。比如排查一个测试失败，可以在同一个 Python cell 里搜索调用点、
+          读取匹配的文件，再打印相关代码。搜索结果保存在会话变量里，下一步可以直接接着分析。
         </p>
         <RoundTrips />
       </Reveal>
 
       <Reveal className="section">
-        <h2>你在 pylon 里能做什么</h2>
+        <h2>工具、权限与会话</h2>
         <div className="feature-grid">
           {FEATURES.map((f) => (
             <article key={f.title} className="feature-card">
@@ -139,11 +148,6 @@ export function Features() {
       </Reveal>
 
       <Reveal className="section">
-        <h2>在项目里怎么用</h2>
-        <WorkflowList />
-      </Reveal>
-
-      <Reveal className="section">
         <h2>五档权限模式</h2>
         <p>
           沙箱管能碰到什么，审批管越界时谁来点头。模式按根会话生效，子 Agent 共享根会话的权限和审批队列。点一下看看每一档意味着什么：
@@ -153,7 +157,7 @@ export function Features() {
 
       <Reveal className="section two-col">
         <div>
-          <h2>命令</h2>
+          <h2>TUI 常用命令</h2>
           <dl className="kv">
             {COMMANDS.map(([k, v]) => (
               <div key={k}>
@@ -181,13 +185,21 @@ export function Features() {
       <section className="section" id="start">
         <h2>在本地跑起来</h2>
         <p>
-          需要 Bun 1.3.14+、Zig 0.16、Python 3.12。建议安装 <code>dill</code>（变量快照）、<code>git</code>（文件撤销），以及 Linux 上的{" "}
-          <code>bubblewrap</code>（沙箱）。
+          在 macOS 或使用 glibc 的 Linux 上，通过 npm 安装对应架构的可执行文件。先确认终端能找到 <code>python3</code>，再进入项目目录运行：
         </p>
+        <pre className="code"><code>{`npm install -g @madinah/pylon-agent
+pylon-agent doctor
+pylon-agent`}</code></pre>
+        <p>
+          首次打开 TUI，用 <code>/config</code> 配置 Responses 或 Anthropic Messages 的端点和密钥，
+          再用 <code>/models</code> 选择模型。在 Git 仓库里可以先输入 <code>/diff</code> 查看当前改动，再用 <code>/review</code> 发起审查。
+        </p>
+        <h3>从源码运行</h3>
+        <p>要体验当前分支的功能，在源码仓库根目录使用 Bun 1.3.14+、Zig 0.16 和 Python 3.12。</p>
         <pre className="code">
           <code>{`bun install          # 安装依赖
 bun run build:zig    # 构建 pylond
-bun dev              # 启动 TUI，用 /config 配置服务，/models 选择模型`}</code>
+bun dev              # 启动 TUI`}</code>
         </pre>
       </section>
     </>

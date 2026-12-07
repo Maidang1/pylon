@@ -71,8 +71,8 @@ const features: Feature[] = [
   },
   {
     name: "定时任务与心跳", status: "部分支持", change: "本次新增",
-    delta: "新增按会话持久调度、UTC cron 及暂停恢复。",
-    entry: "/schedule cron 0 9 * * 1-5 检查构建 · /schedule pause ID · /schedule resume ID",
+    delta: "按会话保存调度，支持 UTC cron、固定间隔，以及由模型决定复查时间的 /loop。",
+    entry: "/loop 5m 检查构建 · /schedule cron 0 9 * * 1-5 检查构建 · /schedule pause ID · /schedule resume ID",
     reason: "每天复查构建时，应由 daemon 记住下次执行时间。忙碌会话先完成当前回合。自动插话会改变正在进行的工作，需要额外规定定时消息与手动 steer 的优先级。全局心跳面板还需要跨会话索引。",
     scope: "支持一次性、固定间隔和五段 UTC cron。调度状态按会话持久化。/heartbeat 可建立周期任务。Prime 的全局心跳选择器、忙时 steer 和 follow-up 的投递选择是独立能力。",
     file: "zig/agent/cron.zig", reference: prime + "crates/pa-core/src/cron/store/heartbeat.rs",

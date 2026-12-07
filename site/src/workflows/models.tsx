@@ -5,7 +5,7 @@ import { Sequence } from "../figures/workflows"
 export const models: Workflow = {
   slug: "models",
   title: "切换模型，带截图或录屏提问",
-  summary: "在 TUI 切换 Responses 与 Anthropic Messages，选择模型，把剪贴板图片或本地视频帧随问题一起发送。",
+  summary: "用 /config 切换 Responses 与 Anthropic Messages，用 /models 选模型。排查界面问题时可以粘贴截图，或用 /attach-video 从录屏中提取最多六帧随问题发送。",
   sections: [
     { title: "从配置到原生 Messages 请求", body: <>
       <p>在 <code>/config</code> 里选择 provider、填写端点和密钥，再用 <code>/models</code> 选择模型。新安装也可在启动 daemon 的环境中设置 <code>PYLON_PROVIDER=anthropic</code> 和 <code>ANTHROPIC_API_KEY</code>。已有配置优先。模型发现按 provider 和端点匹配凭证。</p>

@@ -5,7 +5,7 @@ import { Box, Sequence } from "../figures/workflows"
 export const clients: Workflow = {
   slug: "clients",
   title: "从脚本和编辑器运行 Pylon",
-  summary: "用 exec 获取一轮的结果，用 ACP 接入编辑器，或通过 JSONL 直接订阅 daemon 事件和答复审批。",
+  summary: "脚本用 pylon-agent exec 获取回答和退出码，加 --jsonl 可逐行读取事件。支持 ACP 的编辑器可用 pylon-agent acp 打开会话、查看工具调用并答复审批。",
   sections: [
     { title: "脚本如何判断一轮已结束", body: <>
       <Example>{`pylon-agent exec --jsonl "列出最近一次提交涉及的模块"

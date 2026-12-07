@@ -5,7 +5,7 @@ import { Box } from "../figures/workflows"
 export const workspace: Workflow = {
   slug: "workspace",
   title: "为仓库配置规则、技能和审查流程",
-  summary: "查看模型实际收到的指令，用本地包分发提示模板和技能，按工作区的真实 Git 差异发起审查。",
+  summary: "在 AGENTS.md 写下项目约定，把常用提示和技能放入 .pylon。用 /diff 查看当前工作区的 Git 差异，再用 /review 让模型审查改动。",
   sections: [
     { title: "追踪一条指令从哪里来", body: <>
       <p>daemon 先读个人目录，再读工作区。每层按 AGENTS.override.md、AGENTS.md、CLAUDE.md、.claude/CLAUDE.md 的顺序选第一份非空文件。规则目录递归读取；带 paths 选择器的 Claude 规则先列出适用路径，模型可按需读取正文。模型在子目录工作时可用 <code>harness.instructions_for("packages/ui")</code> 获取沿途指令。</p>

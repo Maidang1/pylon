@@ -5,7 +5,7 @@ import { Box, Sequence } from "../figures/workflows"
 export const sessions: Workflow = {
   slug: "sessions",
   title: "从历史回合尝试另一种解法",
-  summary: "按回合分叉对话，用 Git worktree 隔离文件修改，或在主任务运行时插话、排队和追问。",
+  summary: "用 /tree 找到要重试的回合，用 /fork --turn ID 从该回合开始前分出另一条对话。要分别保留两套代码改动，可用 --worktree 在独立目录工作。",
   sections: [
     { title: "选择对话起点和工作目录", body: <>
       <Example>{`/tree

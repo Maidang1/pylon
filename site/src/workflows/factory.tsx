@@ -5,7 +5,7 @@ import { Box, Sequence } from "../figures/workflows"
 export const factory: Workflow = {
   slug: "factory",
   title: "把工作拆给多个子 Agent",
-  summary: "向已有子任务追问，或用 machine.toml 声明有先后依赖的任务，让 Factory 汇合各个子任务的结果。",
+  summary: "并行派子 Agent 调查不同模块，在 /rlm 查看进度。需要先定位文件、再交给另一个 Agent 审查时，可以用 machine.toml 声明依赖，在本机运行 Factory 工作流。",
   sections: [
     { title: "把新线索交给同一个子任务", body: <>
       <Example>{`child = await rlm.spawn("定位处理会话导出的函数")

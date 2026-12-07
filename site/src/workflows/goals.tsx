@@ -4,8 +4,8 @@ import { Box, Sequence } from "../figures/workflows"
 
 export const goals: Workflow = {
   slug: "goals",
-  title: "让 Agent 持续修复，直到测试通过",
-  summary: "给目标设定回合、token 和时间预算，用工作区里的命令验收。也可以让 daemon 按 UTC 定时发起新回合。",
+  title: "让 Agent 修复测试、跟进构建",
+  summary: "用 /goal 指定验收命令，把失败输出交给下一轮修复。用 /loop 跟进构建进度，或用 /schedule 安排工作日的例行检查。",
   sections: [
     { title: "把完成条件交给测试", body: <>
       <Example>{`/goal --turns 4 --max-gate 2 --gate-timeout 60 修复失败的测试 --gate bun test
@@ -30,6 +30,12 @@ work.budget = .{ .token_ceiling = g.token_baseline.? +| (g.max_tokens - g.tokens
       ]} caption="同一个目标连续两次收到完成标记。第一次留下可供模型读取的失败证据，第二次的退出码让 finish 把状态写成 completed。" />
       <p><code>quality_gate.execute</code> 返回包含 cwd、sandbox、exit_code、stdout、stderr 和截断标志的结构体。<code>runGate</code> 把它序列化成一条 assistant 历史记录；<code>finish</code> 把同一结果存入 <code>last_gate</code>。前者供下一轮推理，后者供状态面板和重连后的客户端读取。</p>
       <p><code>tests/long_tasks.test.ts</code> 的两次验收用例正好走这条路径。第一次命令写下 checked 后以 7 退出，第二次读到 checked 后输出 verified。用例还检查第二次模型请求确实带着第一次的失败输出。若将最大尝试次数设为 1，第一次失败就会耗尽验收预算。</p>
+    </> },
+    { title: "现在查一次构建，稍后再查", body: <>
+      <Example>{`/loop 5m 检查当前分支的构建状态`}</Example>
+      <p>会话空闲时立即检查，之后每次检查结束再等五分钟。若希望由模型决定何时复查，输入 <code>/loop 检查当前分支的构建状态</code>。每轮结束时，模型可以结束任务，或约在 1 到 60 分钟后再查。</p>
+      <p>要复用一份检查清单，可以把步骤写在项目的 <code>.pylon/loop.md</code>，然后输入 <code>/loop 5m</code>。每一轮都会重新读取文件。查找顺序为项目的 <code>.pylon/loop.md</code>、<code>.claude/loop.md</code>，最后是个人的 <code>$PYLON_HOME/loop.md</code>。都没有时，默认检查未完成的工作、待审查的变更和失败的检查。</p>
+      <p>循环由本机会话调度，断开终端后仍可随 daemon 运行，创建 30 天后到期。用 <code>/schedule list</code> 查看任务 ID 和下次检查时间，用 <code>/schedule pause ID</code> 暂停，或用 <code>/schedule remove ID</code> 取消。</p>
     </> },
     { title: "关闭终端后继续调度", body: <>
       <Example>{`/schedule cron 30 9 * * MON-FRI 检查待合并的变更
