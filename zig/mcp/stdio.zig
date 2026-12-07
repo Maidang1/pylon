@@ -111,7 +111,7 @@ pub const StdioTransport = struct {
         self.state_mutex.unlock(self.io);
         if (ch) |*c| _ = c.wait(self.io) catch {};
         self.stderr_tail.deinit(self.allocator);
-        self.allocator.destroy(self);
+        // spawn owns the allocation until it returns successfully.
     }
 
     pub fn sendLine(self: *StdioTransport, json_line: []const u8) !void {
@@ -143,27 +143,28 @@ pub const StdioTransport = struct {
     pub fn closeAndDestroy(self: *StdioTransport) void {
         self.state_mutex.lockUncancelable(self.io);
         self.closing = true;
-        const pid = self.pgid;
         self.state_mutex.unlock(self.io);
 
         self.closeStdin();
 
-        if (!self.waitReadersFor(2000) and pid > 1) {
-            std.posix.kill(-pid, .TERM) catch {};
-            if (!self.waitReadersFor(2000)) {
-                std.posix.kill(-pid, .KILL) catch {};
-            }
+        if (!self.waitReadersFor(2000) and self.signalChildGroup(.TERM)) {
+            if (!self.waitReadersFor(2000)) _ = self.signalChildGroup(.KILL);
         }
 
         self.state_mutex.lockUncancelable(self.io);
         while (self.readers_running > 0) self.state_cond.waitUncancelable(self.io, &self.state_mutex);
-        var ch = self.child;
-        self.child = null;
         self.state_mutex.unlock(self.io);
-        if (ch) |*c| _ = c.wait(self.io) catch {};
 
         self.stderr_tail.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn signalChildGroup(self: *StdioTransport, sig: std.posix.SIG) bool {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        if (self.pgid <= 1) return false;
+        std.posix.kill(-self.pgid, sig) catch {};
+        return true;
     }
 
     fn waitReadersFor(self: *StdioTransport, max_ms: u64) bool {
@@ -235,35 +236,77 @@ pub const StdioTransport = struct {
     }
 
     fn readerExited(self: *StdioTransport) void {
-        var notify_exit = false;
-        var ch_opt: ?std.process.Child = null;
-        var tail: []u8 = &.{};
-
         self.state_mutex.lockUncancelable(self.io);
+        if (self.readers_running == 1) {
+            // Keep the final reader counted while it reaps and calls back. failAll
+            // in on_exit can wake a handshake waiter that immediately starts teardown.
+            var child = self.child.?;
+            self.child = null;
+            self.state_mutex.unlock(self.io);
+            const term = child.wait(self.io) catch null;
+            const exit_code: i64 = if (term) |t| switch (t) {
+                .exited => |code| code,
+                .signal => |sig| -@as(i64, @intCast(@intFromEnum(sig))),
+                else => -1,
+            } else -1;
+
+            self.state_mutex.lockUncancelable(self.io);
+            self.pgid = 0;
+            if (!self.closing) {
+                self.state_mutex.unlock(self.io);
+                // Both pipes have finished, so the tail is immutable until teardown.
+                self.callbacks.on_exit(self.callbacks.ctx, exit_code, self.stderr_tail.items);
+                self.state_mutex.lockUncancelable(self.io);
+            }
+        }
         self.readers_running -= 1;
         self.state_cond.broadcast(self.io);
-        if (self.readers_running == 0 and !self.closing) {
-            notify_exit = true;
-            ch_opt = self.child;
-            self.child = null;
-            tail = self.allocator.dupe(u8, self.stderr_tail.items) catch &.{};
-        }
         self.state_mutex.unlock(self.io);
-
-        if (notify_exit) {
-            defer if (tail.len > 0) self.allocator.free(tail);
-            var exit_code: i64 = -1;
-            if (ch_opt) |*ch| {
-                const term = ch.wait(self.io) catch null;
-                if (term) |tm| {
-                    exit_code = switch (tm) {
-                        .exited => |c| c,
-                        .signal => |sig| -@as(i64, @intCast(@intFromEnum(sig))),
-                        else => -1,
-                    };
-                }
-            }
-            self.callbacks.on_exit(self.callbacks.ctx, exit_code, tail);
-        }
     }
 };
+
+test "stdio startup failure keeps the reader alive until the exit callback returns" {
+    const Probe = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        exit_code: i64 = 0,
+        saw_stderr: bool = false,
+
+        fn line(_: ?*anyopaque, _: []const u8) void {}
+        fn exited(ctx: ?*anyopaque, code: i64, tail: []const u8) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx.?));
+            probe.exit_code = code;
+            probe.saw_stderr = std.mem.eql(u8, tail, "startup failed\n");
+            probe.entered.set(std.testing.io);
+            probe.release.waitUncancelable(std.testing.io);
+        }
+    };
+
+    var probe: Probe = .{};
+    var tasks = TaskGroup.init(std.testing.io);
+    const transport = try StdioTransport.spawn(std.testing.allocator, std.testing.io, &tasks, &.{ "/bin/sh", "-c", "echo 'startup failed' >&2; exit 3" }, ".", null, &.{}, .{ .ctx = &probe, .on_line = Probe.line, .on_exit = Probe.exited });
+    defer {
+        probe.release.set(std.testing.io);
+        tasks.wait();
+        transport.closeAndDestroy();
+    }
+
+    probe.entered.waitUncancelable(std.testing.io);
+    try std.testing.expectEqual(@as(i64, 3), probe.exit_code);
+    try std.testing.expect(probe.saw_stderr);
+    // The handshake waiter can request teardown as soon as failAll wakes it.
+    // At that point the callback can still be using both the client and transport.
+    try std.testing.expect(!transport.waitReadersFor(0));
+}
+
+test "stdio startup failure releases the child once when reader tasks are refused" {
+    const Ignored = struct {
+        fn line(_: ?*anyopaque, _: []const u8) void {}
+        fn exited(_: ?*anyopaque, _: i64, _: []const u8) void {
+            unreachable; // No reader was started.
+        }
+    };
+    var tasks = TaskGroup.init(std.testing.io);
+    tasks.close();
+    try std.testing.expectError(error.ShuttingDown, StdioTransport.spawn(std.testing.allocator, std.testing.io, &tasks, &.{ "/bin/sh", "-c", "cat" }, ".", null, &.{}, .{ .on_line = Ignored.line, .on_exit = Ignored.exited }));
+}

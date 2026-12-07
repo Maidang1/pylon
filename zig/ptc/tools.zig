@@ -11,7 +11,6 @@ const skills_mod = @import("../harness/skills.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const MAX_RLM_DEPTH = 2;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 500;
 const MAX_SEARCH_MATCHES = 200;
@@ -134,6 +133,26 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "sh.run")) return shRun(c);
     if (eql(u8, tool, "sh.bg")) return shBg(c);
     if (eql(u8, tool, "sh.bg_status")) return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, try c.need("id")) };
+    if (eql(u8, tool, "rlm.factory.report")) {
+        if (!c.s.factory_cli or c.s.parent != null) return error.NotFactoryDriver;
+        const report = c.args.get("report") orelse return error.MissingArgument;
+        if (report != .object) return error.ExpectedObject;
+        const json = try std.json.Stringify.valueAlloc(c.a, report, .{});
+        defer c.a.free(json);
+        c.s.emit("factory.report", json, false);
+        return .{ .ok = try c.a.dupe(u8, "null") };
+    }
+    if (eql(u8, tool, "rlm.factory.context")) return .{ .ok = try c.s.rt.scheduler.factoryContext(c.s) };
+    if (eql(u8, tool, "rlm.factory.outputs")) return .{ .ok = try c.s.rt.scheduler.factoryOutputs(c.s, try c.need("id")) };
+    if (eql(u8, tool, "rlm.factory.emit")) {
+        const values = c.args.get("values") orelse return error.MissingArgument;
+        if (values != .object) return error.ExpectedObject;
+        try c.s.rt.scheduler.factoryEmit(c.s, values.object);
+        return .{ .ok = try c.a.dupe(u8, "null") };
+    }
+    if (eql(u8, tool, "rlm.agents")) return .{ .ok = try c.s.rt.scheduler.agents(c.s) };
+    if (eql(u8, tool, "rlm.send")) return .{ .ok = try c.s.rt.scheduler.send(c.s, try c.need("target"), try c.need("message")) };
+    if (eql(u8, tool, "rlm.inbox")) return .{ .ok = try c.s.rt.scheduler.readInbox(c.s) };
     if (eql(u8, tool, "rlm.collect")) return rlmCollect(c);
     if (eql(u8, tool, "rlm.messages")) return rlmMessages(c);
     if (eql(u8, tool, "rlm.gather")) return rlmGather(c);
@@ -146,6 +165,11 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "mcp.describe")) return mcpDescribe(c);
     if (eql(u8, tool, "mcp.search")) return .{ .ok = try c.s.workspace.mcp.searchJson(c.a, c.str("query") orelse "") };
     if (eql(u8, tool, "mcp.call")) return mcpCall(c);
+    if (eql(u8, tool, "harness.instructions_for")) {
+        const instructions = try c.s.workspace.harness.instructionsFor(try c.need("directory"));
+        defer c.a.free(instructions);
+        return .{ .ok = try c.jsonString(instructions) };
+    }
     if (eql(u8, tool, "harness.read_memory")) {
         const mem = try c.s.workspace.harness.readMemory();
         defer c.a.free(mem);
@@ -573,7 +597,7 @@ fn rlmMessages(c: Ctx) !Outcome {
 }
 
 fn rlmAllowed(c: Ctx) ?Outcome {
-    if (c.s.depth >= MAX_RLM_DEPTH) return fail(c, "rlm: maximum subagent depth ({d}) reached", .{MAX_RLM_DEPTH});
+    if (c.s.depth >= c.s.maxDepth()) return fail(c, "rlm: maximum subagent depth ({d}) reached", .{c.s.maxDepth()});
     return null;
 }
 
@@ -588,7 +612,7 @@ fn rlmSpawn(c: Ctx) !Outcome {
     if (rlmAllowed(c)) |o| return o;
     const task = try c.need("task");
     const background = c.flag("background") orelse true;
-    const id = try c.s.rt.scheduler.spawnSubagent(c.s, task, c.str("name"), background);
+    const id = try c.s.rt.scheduler.spawnWithContext(c.s, task, c.str("name"), background, c.args.get("factory_context"));
     defer c.a.free(id);
     if (!background) return .{ .ok = try c.s.rt.scheduler.wait(c.s, id) };
     return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, id) };
@@ -623,6 +647,7 @@ fn skillsList(c: Ctx) !Outcome {
         try o.str("name", sk.name);
         try o.str("description", sk.description);
         try o.str("source", sk.source.toString());
+        try o.optStr("entrypoint", sk.entrypoint);
         const obj = try o.finish();
         defer c.a.free(obj);
         try aw.writer.writeAll(obj);
@@ -648,12 +673,12 @@ fn skillsInvoke(c: Ctx) !Outcome {
         return fail(c, "Skill '{s}' is not available to the model (visibility: {s})", .{ name, sk.visibility.toString() });
     }
 
-    const rendered = try skills_mod.renderBody(c.a, sk.body, raw_args, sk.dir, c.s.id);
+    const rendered = try skills_mod.render(c.a, sk.kind, sk.body, raw_args, sk.dir, c.s.id);
     defer c.a.free(rendered);
 
     if (sk.context == .fork) {
-        if (c.s.depth >= MAX_RLM_DEPTH) {
-            return fail(c, "Cannot fork skill '{s}' at maximum subagent depth ({d}); execute it inline instead", .{ name, MAX_RLM_DEPTH });
+        if (c.s.depth >= c.s.maxDepth()) {
+            return fail(c, "Cannot fork skill '{s}' at maximum subagent depth ({d}); execute it inline instead", .{ name, c.s.maxDepth() });
         }
         const fork_json = c.s.rt.scheduler.spawnSkillFork(c.s, sk.name, sk.dir, rendered) catch |err| switch (err) {
             error.Interrupted => return error.Interrupted,

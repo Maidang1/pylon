@@ -32,6 +32,7 @@ const ClientConn = struct {
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
+    consult: @import("../agent/consult.zig").Chat = .{},
     workspace: *@import("../runtime.zig").Workspace,
 
     fn io(self: *ClientConn) std.Io {
@@ -118,6 +119,7 @@ const ClientConn = struct {
 
     fn deinit(self: *ClientConn) void {
         const a = self.server.allocator;
+        self.consult.deinit(self.io(), a);
         for (self.queue.items) |l| a.free(l);
         self.queue.deinit(a);
         self.stream.close(self.io());
@@ -391,11 +393,13 @@ pub const DaemonServer = struct {
     fn startModelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, payload: std.json.ObjectMap) !void {
         var snap = try self.rt.llmSnapshot();
         defer snap.deinit(self.rt.allocator);
-        const endpoint = models.Endpoint.select(snap.base_url, snap.api_key, frames.getStringField(payload, "base_url"), frames.getStringField(payload, "api_key"));
+        const provider = (try Runtime.parseProvider(payload)) orelse snap.provider;
+        const config = snap.forProvider(provider, self.rt.environ_map);
+        const endpoint = models.Endpoint.select(config, frames.getStringField(payload, "base_url"), frames.getStringField(payload, "api_key"));
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const owned_endpoint: models.Endpoint = .{ .base_url = try a.dupe(u8, endpoint.base_url), .api_key = try a.dupe(u8, endpoint.api_key) };
+        const owned_endpoint: models.Endpoint = .{ .provider = endpoint.provider, .base_url = try a.dupe(u8, endpoint.base_url), .api_key = try a.dupe(u8, endpoint.api_key) };
         const owned_id = try a.dupe(u8, request_id);
         try self.rt.tasks.spawn(modelLookup, .{ self, client_id, owned_id, owned_endpoint, arena });
     }
@@ -413,6 +417,14 @@ pub const DaemonServer = struct {
         const eql = std.mem.eql;
         const rt = self.rt;
 
+        // A stdio client reaching EOF can drain earlier synchronous replies
+        // without waiting for a running turn or resolving interactive requests.
+        if (eql(u8, cmd, "rpc.flush")) {
+            const id = frames.getStringField(p, "request_id") orelse return error.MissingRequestId;
+            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .request_id = id }, .{});
+            defer self.allocator.free(json);
+            return self.reply(conn, null, "rpc.flushed", json);
+        }
         if (eql(u8, cmd, "workspace.select")) {
             if (self.attachedSession(conn) != null) return error.AlreadyAttached;
             const path = frames.getStringField(p, "path") orelse return error.MissingPath;
@@ -425,7 +437,7 @@ pub const DaemonServer = struct {
         if (eql(u8, cmd, "session.create")) {
             const title = frames.getStringField(p, "title") orelse "New PTC Session";
             const mode = if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
-            const s = rt.sessions.create(conn.workspace, frames.getStringField(p, "session_id"), title, mode) catch |err| switch (err) {
+            const s = rt.sessions.createRoot(conn.workspace, frames.getStringField(p, "session_id"), title, mode, frames.getBoolField(p, "factory_cli") orelse false) catch |err| switch (err) {
                 error.InvalidSessionId => return self.replyError(conn, null, "Invalid session id (use letters, digits, '-' or '_')", .{}),
                 error.SessionExists => return self.replyError(conn, null, "Session already exists", .{}),
                 else => return err,
@@ -446,8 +458,8 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "config.models.list")) {
             const request_id = frames.getStringField(p, "request_id") orelse "";
-            self.startModelLookup(conn.id, request_id, p) catch {
-                self.replyModels(conn.id, .{ .request_id = request_id, .@"error" = "Could not start model lookup." });
+            self.startModelLookup(conn.id, request_id, p) catch |err| {
+                self.replyModels(conn.id, .{ .request_id = request_id, .@"error" = if (err == error.InvalidProvider) "Invalid model provider." else "Could not start model lookup." });
             };
             return;
         }
@@ -463,11 +475,13 @@ pub const DaemonServer = struct {
                     if (value != .string) return self.replyError(conn, null, "{s} must be a string", .{field});
                 }
             }
-            try rt.updateLlmConfig(
+            try rt.updateProviderConfig(
                 frames.getStringField(p, "base_url"),
                 frames.getStringField(p, "api_key"),
                 frames.getStringField(p, "model"),
                 effort,
+                try Runtime.parseTier(p),
+                try Runtime.parseProvider(p),
             );
             const json = try rt.configSnapshotJson();
             defer self.allocator.free(json);
@@ -477,14 +491,56 @@ pub const DaemonServer = struct {
         // Everything below acts on the connection's session.
         const s = self.targetSession(conn) orelse return error.NoSession;
 
+        const session_actions = @import("../session/actions.zig");
+        if (session_actions.parse(cmd)) |action| {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            switch (try session_actions.run(arena.allocator(), s, action, p)) {
+                .attach => |copy| {
+                    self.attach(conn, copy);
+                    const note = try std.fmt.allocPrint(arena.allocator(), "Opened an independent session with a fresh Python kernel in the same workspace. Return with /resume {s}.", .{s.id});
+                    const payload = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .text = note }, .{});
+                    self.reply(conn, copy.id, "system.notice", payload);
+                },
+                .reply => |r| {
+                    if (action == .rename) self.emitSnapshot(s);
+                    self.reply(conn, s.id, r.event, r.payload);
+                },
+            }
+            return;
+        }
+
+        if (eql(u8, cmd, "rlm.depth")) {
+            if (p.contains("depth")) {
+                try s.setMaxDepth(frames.getIntField(p, "depth") orelse return error.ExpectedDepth);
+            }
+            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .depth = s.maxDepth() }, .{});
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "rlm.depth_result", json);
+        }
         if (eql(u8, cmd, "long_tasks.get")) return self.sendLongTasks(conn, s);
         if (long_tasks.handles(cmd)) {
             long_tasks.command(s, cmd, p) catch |err| self.replyError(conn, s.id, "{s}: {s}", .{ cmd, @errorName(err) });
             return;
         }
+        const steering = @import("../agent/steering.zig");
+        if (eql(u8, cmd, "prompt.queue") or eql(u8, cmd, "prompt.steer")) {
+            const text = frames.getStringField(p, "text") orelse return error.MissingText;
+            const delivery = try steering.receive(s, text, eql(u8, cmd, "prompt.steer"));
+            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .delivery = @tagName(delivery) }, .{});
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "prompt.received", json);
+        }
+        if (eql(u8, cmd, "prompt.stop")) {
+            const json = try std.json.Stringify.valueAlloc(self.allocator, try steering.stop(s), .{});
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "prompt.stopped", json);
+        }
         if (eql(u8, cmd, "prompt.submit")) {
             const text = frames.getStringField(p, "text") orelse return error.MissingText;
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
+            const trimmed = std.mem.trim(u8, text, " \r\n\t");
+            const direct_python = !(frames.getBoolField(p, "literal") orelse false) and trimmed.len > 1 and trimmed[0] == '!' and p.get("images") == null;
+            if (!s.tryBeginPrompt(!direct_python)) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
             errdefer s.end();
             const images = p.get("images");
             const image_item = if (images) |v| try loop.imageMessageItem(self.allocator, text, v) else null;
@@ -494,7 +550,7 @@ pub const DaemonServer = struct {
             else
                 try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(owned);
-            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item });
+            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item, frames.getBoolField(p, "literal") orelse false });
             return self.reply(conn, s.id, "turn.accepted", "{}");
         }
         if (eql(u8, cmd, "shell.exec")) {
@@ -571,10 +627,49 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "compact.run")) {
             if (!s.tryBegin()) return self.replyError(conn, s.id, "Cannot compact while a turn is running.", .{});
-            rt.tasks.spawn(loop.compactThread, .{s}) catch |err| {
-                s.end();
-                return err;
-            };
+            errdefer s.end();
+            const focus = try self.allocator.dupe(u8, frames.getStringField(p, "focus") orelse "");
+            errdefer self.allocator.free(focus);
+            try rt.tasks.spawn(loop.compactThread, .{ s, focus });
+            return;
+        }
+        if (eql(u8, cmd, "session.paths")) {
+            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .journal = s.journal.path, .artifacts = s.artifact_dir }, .{});
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "session.paths_result", json);
+        }
+        if (eql(u8, cmd, "session.inspect")) return self.sendSnapshot(conn, s);
+        if (eql(u8, cmd, "prompt.inspect")) {
+            var result = try loop.instructions(s);
+            defer result.deinit(self.allocator);
+            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .text = result.text }, .{});
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "prompt.instructions", json);
+        }
+        if (eql(u8, cmd, "consult.ask")) {
+            const text = frames.getStringField(p, "text") orelse "";
+            conn.consult.ask(s, text, conn, replyConsult) catch |err| replyConsult(conn, s.id, "consult.error", switch (err) {
+                error.EmptyQuestion => "Provide a side question.",
+                error.ConsultationAlreadyRunning => "A side question is running. Wait for it or use /btw cancel.",
+                else => @errorName(err),
+            });
+            return;
+        }
+        if (eql(u8, cmd, "consult.clear")) {
+            conn.consult.clear(rt.io, self.allocator);
+            return replyConsult(conn, s.id, "consult.cleared", "Side conversation cleared.");
+        }
+        if (eql(u8, cmd, "consult.cancel")) {
+            if (conn.consult.cancel(rt.io)) return replyConsult(conn, s.id, "consult.cancelled", "Side question cancelled.");
+            return replyConsult(conn, s.id, "consult.error", "No side question is running.");
+        }
+        if (eql(u8, cmd, "review.run")) {
+            const input = frames.getStringField(p, "text") orelse return error.MissingText;
+            if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running.", .{});
+            errdefer s.end();
+            const owned = try self.allocator.dupe(u8, input);
+            errdefer self.allocator.free(owned);
+            try rt.tasks.spawn(loop.reviewThread, .{ s, owned });
             return;
         }
         if (eql(u8, cmd, "refine.run")) {
@@ -585,11 +680,27 @@ pub const DaemonServer = struct {
             };
             return;
         }
+        if (eql(u8, cmd, "refine.history") or eql(u8, cmd, "refine.rollback")) {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const revisions = @import("../harness/revisions.zig");
+            if (eql(u8, cmd, "refine.rollback")) {
+                const target = try revisions.rollback(a, s, frames.getStringField(p, "id") orelse return error.MissingRevisionId);
+                const state = try self.buildSkillsStateJson(s, target);
+                defer self.allocator.free(state);
+                rt.publishWorkspace(s.workspace.path, "skills.state", state);
+                self.emitSnapshot(s);
+            }
+            return self.reply(conn, s.id, "refine.revisions", try revisions.list(a, s));
+        }
         if (eql(u8, cmd, "refine.apply")) {
             const id = frames.getStringField(p, "id") orelse return error.MissingProposalId;
             var prop = s.takeProposal(id) orelse return self.replyError(conn, s.id, "Unknown or already applied proposal {s}", .{id});
             defer prop.deinit(self.allocator);
-            try s.workspace.harness.applyProposal(&prop);
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            try @import("../harness/revisions.zig").apply(arena.allocator(), s, &prop);
             const json = try self.buildSkillsStateJson(s, prop.target);
             defer self.allocator.free(json);
             rt.publishWorkspace(s.workspace.path, "skills.state", json);
@@ -694,7 +805,16 @@ pub const DaemonServer = struct {
     /// Subscribes `conn` to `s` and replays its history. Subscribing and
     /// replaying happen under the session's event lock, so the client sees
     /// every event exactly once and in seq order.
+    fn replyConsult(ctx: *anyopaque, sid: []const u8, kind: []const u8, text: []const u8) void {
+        const conn: *ClientConn = @ptrCast(@alignCast(ctx));
+        const server = conn.server;
+        const json = std.json.Stringify.valueAlloc(server.allocator, .{ .text = text }, .{}) catch return;
+        defer server.allocator.free(json);
+        server.reply(conn, sid, kind, json);
+    }
+
     fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+        if (self.attachedSession(conn) != s) conn.consult.clear(self.rt.io, self.allocator);
         const io = self.rt.io;
         {
             s.file_mutex.lockUncancelable(io);

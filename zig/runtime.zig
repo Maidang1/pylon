@@ -30,6 +30,8 @@ pub const PublishWorkspaceFn = *const fn (ctx: ?*anyopaque, workspace_path: []co
 
 /// Owned snapshot of the LLM settings, safe to use outside the config lock.
 pub const LlmSettings = struct {
+    provider: llm.Provider,
+    tier: llm.ServiceTier,
     base_url: []u8,
     api_key: []u8,
     model: []u8,
@@ -42,11 +44,15 @@ pub const LlmSettings = struct {
         errdefer allocator.free(api_key);
         const model = try allocator.dupe(u8, cfg.model);
         errdefer allocator.free(model);
-        return .{ .base_url = base_url, .api_key = api_key, .model = model, .reasoning_effort = try allocator.dupe(u8, cfg.reasoning_effort) };
+        return .{ .provider = cfg.provider, .tier = cfg.tier, .base_url = base_url, .api_key = api_key, .model = model, .reasoning_effort = try allocator.dupe(u8, cfg.reasoning_effort) };
     }
 
     pub fn config(self: *const LlmSettings) llm.Config {
-        return .{ .base_url = self.base_url, .api_key = self.api_key, .model = self.model, .reasoning_effort = self.reasoning_effort };
+        return .{ .provider = self.provider, .tier = self.tier, .base_url = self.base_url, .api_key = self.api_key, .model = self.model, .reasoning_effort = self.reasoning_effort };
+    }
+
+    pub fn forProvider(self: *const LlmSettings, provider: llm.Provider, env: ?*const std.process.Environ.Map) llm.Config {
+        return if (provider == self.provider) self.config() else llm.providerDefaults(provider, env);
     }
 
     pub fn deinit(self: *LlmSettings, allocator: Allocator) void {
@@ -114,7 +120,7 @@ pub const Runtime = struct {
         errdefer self.llm_settings.deinit(allocator);
         self.scheduler = RlmScheduler.init(self);
         self.sessions = SessionManager.init(self);
-        self.loadPersistedConfig();
+        try self.loadPersistedConfig();
     }
 
     /// Stops all work, waits for every tracked thread, then frees state.
@@ -190,7 +196,7 @@ pub const Runtime = struct {
     }
 
     fn broadcastMcpFn(ctx: ?*const anyopaque, workspace_path: []const u8, msg_type: []const u8, payload_json: []const u8) void {
-        const self: *Runtime = @constCast(@ptrCast(@alignCast(ctx.?)));
+        const self: *Runtime = @ptrCast(@alignCast(@constCast(ctx.?)));
         self.publishWorkspace(workspace_path, msg_type, payload_json);
     }
 
@@ -229,7 +235,7 @@ pub const Runtime = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/config.json", .{self.paths.home_dir});
     }
 
-    fn loadPersistedConfig(self: *Runtime) void {
+    fn loadPersistedConfig(self: *Runtime) !void {
         const path = self.configFilePath() catch return;
         defer self.allocator.free(path);
         const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(64 * 1024)) catch return;
@@ -239,12 +245,16 @@ pub const Runtime = struct {
         if (parsed.value != .object) return;
         const obj = parsed.value.object;
         const effort = parseReasoningEffort(obj) catch null;
-        const restored = self.updatedSettings(
+        // Settings saved before the provider field existed belong to Responses.
+        const provider = (try parseProvider(obj)) orelse if (obj.contains("base_url") or obj.contains("api_key") or obj.contains("model")) llm.Provider.responses else self.llm_settings.provider;
+        const restored = try self.updatedSettings(
             frames.getStringField(obj, "base_url"),
-            frames.getStringField(obj, "api_key") orelse self.llm_settings.api_key,
+            frames.getStringField(obj, "api_key"),
             frames.getStringField(obj, "model"),
             effort,
-        ) catch return;
+            parseTier(obj) catch null,
+            provider,
+        );
         self.llm_settings.deinit(self.allocator);
         self.llm_settings = restored;
     }
@@ -255,31 +265,50 @@ pub const Runtime = struct {
         return value.string;
     }
 
-    fn updatedSettings(self: *Runtime, base_url: ?[]const u8, api_key: []const u8, model: ?[]const u8, effort: ?[]const u8) !LlmSettings {
-        const current = self.llm_settings;
+    pub fn parseTier(obj: std.json.ObjectMap) !?llm.ServiceTier {
+        const v = obj.get("service_tier") orelse return null;
+        if (v != .string) return error.InvalidServiceTier;
+        return std.meta.stringToEnum(llm.ServiceTier, v.string) orelse error.InvalidServiceTier;
+    }
+
+    pub fn parseProvider(obj: std.json.ObjectMap) !?llm.Provider {
+        const value = obj.get("provider") orelse return null;
+        if (value != .string) return error.InvalidProvider;
+        return std.meta.stringToEnum(llm.Provider, value.string) orelse error.InvalidProvider;
+    }
+
+    fn updatedSettings(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier, provider: llm.Provider) !LlmSettings {
+        const current = self.llm_settings.forProvider(provider, self.environ_map);
+        const endpoint = @import("llm/models.zig").Endpoint.select(current, trimmedSetting(base_url), api_key);
         return LlmSettings.init(self.allocator, .{
-            .base_url = trimmedSetting(base_url) orelse current.base_url,
-            .api_key = api_key,
+            .provider = provider,
+            .base_url = endpoint.base_url,
+            .api_key = api_key orelse endpoint.api_key,
             .model = trimmedSetting(model) orelse current.model,
             .reasoning_effort = effort orelse current.reasoning_effort,
+            .tier = tier orelse current.tier,
         });
     }
 
     /// Updates the LLM settings and persists them to `<home>/config.json`
     /// with owner-only permissions (preserving unrelated keys like skills/mcpServers/mcp_trust).
-    pub fn updateLlmConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8) !void {
+    pub fn updateLlmConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier) !void {
+        return self.updateProviderConfig(base_url, api_key, model, effort, tier, null);
+    }
+
+    pub fn updateProviderConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier, provider: ?llm.Provider) !void {
         const path = try self.configFilePath();
         defer self.allocator.free(path);
         self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
-        const current = self.llm_settings;
-        const endpoint = @import("llm/models.zig").Endpoint.select(current.base_url, current.api_key, trimmedSetting(base_url), trimmedSetting(api_key));
-        var next = try self.updatedSettings(base_url, endpoint.api_key, model, effort);
+        var next = try self.updatedSettings(base_url, if (api_key) |key| std.mem.trim(u8, key, " \r\n\t") else null, model, effort, tier, provider orelse self.llm_settings.provider);
         errdefer next.deinit(self.allocator);
         try patchConfigJson(self.allocator, self.io, path, .fromMode(0o600), next, struct {
             fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: LlmSettings) !void {
+                try root.put(arena, "provider", .{ .string = @tagName(c.provider) });
                 try root.put(arena, "base_url", .{ .string = try arena.dupe(u8, c.base_url) });
                 try root.put(arena, "api_key", .{ .string = try arena.dupe(u8, c.api_key) });
+                try root.put(arena, "service_tier", .{ .string = @tagName(c.tier) });
                 try root.put(arena, "reasoning_effort", .{ .string = c.reasoning_effort });
                 try root.put(arena, "model", .{ .string = try arena.dupe(u8, c.model) });
             }
@@ -414,9 +443,11 @@ pub const Runtime = struct {
             std.fmt.bufPrint(&masked_buf, "{s}...{s}", .{ key[0..3], key[key.len - 4 ..] }) catch "****";
         var o = try frames.JsonObject.init(self.allocator);
         defer o.deinit();
+        try o.str("provider", @tagName(snap.provider));
         try o.str("base_url", snap.base_url);
         try o.str("model", snap.model);
         try o.str("reasoning_effort", snap.reasoning_effort);
+        try o.str("service_tier", @tagName(snap.tier));
         try o.boolean("has_api_key", key.len > 0);
         try o.str("api_key_masked", masked);
         return o.finish();
@@ -498,8 +529,8 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     defer rt.deinit();
 
     try std.testing.expectEqualStrings("default", rt.llm_settings.reasoning_effort);
-    try rt.updateLlmConfig(null, null, null, "xhigh");
-    try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4", null);
+    try rt.updateLlmConfig(null, null, null, "xhigh", .flex);
+    try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4", null, null);
     try rt.setSkillVisibilityConfig(.user, ws, "deploy", "manual");
     try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, null);
     try rt.setMcpServerEnabledConfig(.user, ws, "sqlite", false);

@@ -12,15 +12,44 @@ Run `pylon-agent update` to install the latest global npm release and restart th
 
 For a one-off run, use `npx @madinah/pylon-agent`. npm installs the binary for your architecture on macOS or glibc-based Linux, with arm64 and x64 builds available. Keep `python3` on `PATH` for the embedded PTC kernel.
 
+## Use Anthropic Messages
+
+Pylon defaults to Responses. To start a daemon with Anthropic Messages, set these variables in the shell that starts it. Replace the example value with your API key.
+
+```bash
+export PYLON_PROVIDER=anthropic
+export ANTHROPIC_API_KEY='<your-api-key>'
+pylon-agent
+```
+
+| Optional variable | Pylon default | What it selects |
+| --- | --- | --- |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Versioned API base. Pylon appends `/messages` or `/models`. |
+| `ANTHROPIC_MODEL` | `claude-sonnet-4-6` | Model ID for Messages requests. |
+
+A saved `provider` in `$PYLON_HOME/config.json` (normally `~/.pylon/config.json`) takes precedence over `PYLON_PROVIDER`. Older files containing `base_url`, `model`, or `api_key` without a provider select Responses. To switch an existing daemon, use `/config` to select Anthropic and enter its key, then `/models` to choose a model. Model discovery reuses credentials only for the same provider and base URL.
+
+For Anthropic, `/effort default` leaves thinking up to the model and `/effort none` disables it. The levels `low`, `medium`, `high`, `xhigh`, and `max` request adaptive thinking with the selected effort. Support varies by model. `/tier auto` uses the API default and `/tier default` requests `standard_only`.
+
 ## Local workflows
 
 | Task | Entry point |
 | --- | --- |
+| Run one turn from a script | `pylon-agent exec --jsonl "summarize the staged changes"` |
+| Reopen a conversation | `pylon-agent session list`, then `pylon-agent resume ID` |
+| Continue in an isolated checkout | `pylon-agent --worktree review` |
+| Review the current diff | `/review` in the TUI, or `pylon-agent review` |
+| Investigate another line of thought | `/tree` lists turns, `/fork --turn ID` starts before a turn, and `/tree ID` continues after it |
+| Keep working until a check passes | `/goal --turns 4 Fix the failing tests --gate bun test` |
 | Poll a build immediately and then every 5 minutes | `/loop 5m Check the build` or `/loop Check the build every 5 minutes` |
+| Run a prompt on weekdays at 09:30 UTC | `/schedule cron 30 9 * * MON-FRI Summarize pending changes` |
+| Connect an ACP editor | Configure the local agent command as `pylon-agent acp` |
 
 With `/loop Check the build`, the model checks now and chooses a delay of 1–60 minutes or stops when the work is done. Fixed intervals accept seconds, minutes, hours, and days (`s`, `m`, `h`, `d`) and start counting again after each run finishes. A busy session runs the check when it next becomes idle.
 
 A bare `/loop` or `/loop 15m` uses the first available instructions from `.pylon/loop.md`, `.claude/loop.md`, or `$PYLON_HOME/loop.md` (default `~/.pylon/loop.md`). Each iteration rereads the file. With no file, Pylon checks unfinished work, pending reviews, and failing checks. Loops belong to the local daemon session and can continue after the TUI detaches. They expire after 30 days. Use `/schedule list` to see the job ID and next run, `/schedule pause ID` to pause, or `/schedule remove ID` to cancel.
+
+The feature comparison is under **技术调研分析 → Prime Agent 与 Pylon 功能对照** in the project site at `#research/agent-parity`. It links the upstream sources and explains the implementation status and trade-offs. See [workspace instructions and skills](docs/workspace-customization.md) and [local Factory machines](docs/local-factory.md) for runnable examples.
 
 ## Develop
 

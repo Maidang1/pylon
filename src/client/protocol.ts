@@ -17,10 +17,12 @@ export function modeUsesSandbox(mode: PermissionMode): boolean {
 export type ApprovalDecision = "allow" | "always" | "reject"
 
 export type SkillVisibility = "auto" | "manual" | "model" | "off"
-export type SkillSource = "user" | "claude_user" | "project" | "claude_project"
+export type SkillSource = "user" | "claude_user" | "project" | "claude_project" | "agents_project" | "prime_project" | "bundled"
 export type SkillVisibilityScope = "session" | "project" | "user"
 
 export interface SkillSummary {
+  kind?: "skill" | "prompt" | "command"
+  entrypoint?: string | null
   name: string
   source: SkillSource | string
   dir: string
@@ -89,10 +91,12 @@ export interface McpTrustRequest {
 }
 
 export interface SessionSnapshot {
+  factory_cli?: boolean
   session_id: string
   workspace: string
   title: string
   parent_id: string | null
+  max_depth?: number
   mode: PermissionMode
   sandbox: SandboxBackend
   model: string
@@ -177,6 +181,8 @@ export interface RefineProposal {
 }
 
 export interface ConfigSnapshot {
+  provider?: "responses" | "anthropic"
+  service_tier?: string
   reasoning_effort?: string
   base_url: string
   model: string

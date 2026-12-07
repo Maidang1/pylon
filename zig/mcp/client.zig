@@ -163,7 +163,7 @@ pub const McpClient = struct {
                 };
             },
         }
-        errdefer self.destroyTransport();
+        defer if (!transferred) self.destroyTransport();
 
         // Handshake: initialize -> notifications/initialized -> tools/list
         const init_params =
@@ -171,7 +171,6 @@ pub const McpClient = struct {
         ;
         var init_res = self.sendRpc("initialize", init_params, HANDSHAKE_TIMEOUT_MS, null) catch |err| {
             const msg = self.formatTransportError("initialize", err) catch try allocator.dupe(u8, @errorName(err));
-            self.destroyTransport();
             return .{ .err = msg };
         };
         defer init_res.deinit(allocator);
@@ -190,25 +189,21 @@ pub const McpClient = struct {
             },
             .rpc_err => |e| {
                 const msg = try std.fmt.allocPrint(allocator, "initialize failed ({d}): {s}", .{ e.code, e.message });
-                self.destroyTransport();
                 return .{ .err = msg };
             },
             .transport_err => |m| {
                 const msg = try allocator.dupe(u8, m);
-                self.destroyTransport();
                 return .{ .err = msg };
             },
         }
 
         self.sendNotification("notifications/initialized", "{}") catch |err| {
             const msg = self.formatTransportError("notifications/initialized", err) catch try allocator.dupe(u8, @errorName(err));
-            self.destroyTransport();
             return .{ .err = msg };
         };
 
         var tools_list = self.listTools() catch |err| {
             const msg = self.formatTransportError("tools/list", err) catch try allocator.dupe(u8, @errorName(err));
-            self.destroyTransport();
             return .{ .err = msg };
         };
         errdefer {
@@ -235,8 +230,8 @@ pub const McpClient = struct {
     fn destroyTransport(self: *McpClient) void {
         self.pending.failAll("MCP client closed");
         if (self.stdio) |st| {
-            self.stdio = null;
             st.closeAndDestroy();
+            self.stdio = null;
         }
         if (self.http) |h| {
             self.http = null;

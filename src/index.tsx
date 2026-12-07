@@ -1,5 +1,7 @@
 /** @jsxImportSource @opentui/react */
-import { createCliRenderer, type TextareaRenderable } from "@opentui/core"
+import { getChangelog } from "./client/embedded-runtime"
+import { createTerminalStatusRenderer, type TerminalStatus } from "./client/terminal-status"
+import { type TextareaRenderable } from "@opentui/core"
 import {
   createRoot,
   useKeyboard,
@@ -7,11 +9,14 @@ import {
   useRenderer,
   useTerminalDimensions,
 } from "@opentui/react"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { clipboardImage, imageFromPaste, type PastedImage } from "./client/image-paste"
-import { handleCliArgs } from "./client/cli"
 import type { LongTasksState } from "./client/long-tasks"
 import { TASK_COMMANDS, describeTasks, runTaskCommand } from "./client/task-commands"
+import { SESSION_COMMANDS, handleSessionEvent, runSessionCommand } from "./client/session-actions"
+import { MEDIA_COMMANDS, isMediaCommand, loadMediaAttachments } from "./client/media-attachments"
+import { workspaceDiff, workspaceFiles } from "./client/workspace-tools"
+import { handleCliArgs } from "./client/cli"
 import { DaemonClient, type ConnectionState } from "./client/daemon-client"
 import type {
   BackgroundTaskInfo,
@@ -59,29 +64,63 @@ import { type PtcViewMode, Timeline } from "./components/Timeline"
 import { WorkspaceHeader } from "./components/WorkspaceHeader"
 import { VarsDrawer } from "./components/VarsDrawer"
 
+const serviceTiers = {
+  responses: ["auto", "default", "flex", "priority"],
+  anthropic: ["auto", "default"],
+}
+
 export const SLASH_COMMANDS: PaletteOption[] = [
-  { cmd: "/config", desc: "Configure Base URL and API key" },
+  { cmd: "/config", desc: "Configure provider, base URL and API key" },
   { cmd: "/models", desc: "Browse and select a model" },
   { cmd: "/vars", desc: "Toggle Python 3.12 persistent namespace inspector" },
   { cmd: "/tasks", desc: "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
   { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
   { cmd: "/skills", desc: "Inspect & toggle discovered Skills (auto/manual/model/off)" },
   { cmd: "/mcp", desc: "Inspect & manage MCP servers, tools, and trust" },
-  { cmd: "/refine", desc: "Propose Continual Harness Skills / Memory diffs" },
-  { cmd: "/compact", desc: "Compact earlier conversation (preserves Python vars)" },
+  { cmd: "/refine", takesArgs: true, desc: "Propose Continual Harness Skills / Memory diffs" },
+  { cmd: "/compact", takesArgs: true, desc: "Compact earlier conversation (preserves Python vars)" },
   { cmd: "/undo", desc: "Undo the last turn: conversation, Python vars and workspace files" },
   { cmd: "/redo", desc: "Redo what the last /undo took back" },
   { cmd: "/rewind", desc: "Pick a turn and go back to before it" },
   { cmd: "/clear", desc: "Start a fresh session (the current one is kept in /sessions)" },
   { cmd: "/rlm", desc: "Open RLM Subagent tree & drill-down view" },
   { cmd: "/reset", desc: "Alias of /clear" },
+  { cmd: "/help", desc: "Show keyboard shortcuts" },
+  { cmd: "/context", desc: "Inspect token usage and compaction threshold" },
+  { cmd: "/system-prompt", desc: "Inspect instructions assembled for this session" },
+  { cmd: "/diff", desc: "Show staged, unstaged and untracked workspace changes" },
+  { cmd: "/review", desc: "Review current Git changes [focus]", takesArgs: true },
+  { cmd: "/btw", desc: "Ask a private follow-up, clear its history, or cancel it", takesArgs: true },
+  { cmd: "/tier", desc: `Show or set service tier: ${serviceTiers.responses.join(", ")}`, takesArgs: true },
+  { cmd: "/fast", desc: "Toggle priority service tier" },
+  { cmd: "/speed", desc: "Inspect latest response throughput" },
+  { cmd: "/effort", desc: "Inspect or set the provider reasoning level", takesArgs: true },
+  { cmd: "/plan", desc: "Switch to read-only planning mode" },
+  { cmd: "/resume", desc: "Browse sessions or attach by ID", takesArgs: true },
+  { cmd: "/new", desc: "Create a fresh session" },
+  { cmd: "/reload", desc: "Refresh skills, MCP state and provider settings" },
+  ...MEDIA_COMMANDS,
+  { cmd: "/steer", takesArgs: true, desc: "Deliver guidance at the next model step" },
+  { cmd: "/queue", takesArgs: true, desc: "Queue a follow-up after this turn" },
+  { cmd: "/provider", takesArgs: true, desc: "Inspect or select responses / anthropic" },
+  { cmd: "/rlm-max-depth", takesArgs: true, desc: "Show or set this session’s subagent depth (0–8)" },
+  { cmd: "/share", takesArgs: true, desc: "Publish the Markdown transcript to a secret GitHub gist: /share gist" },
+  { cmd: "/logout", desc: "Clear the current provider API key" },
+  { cmd: "/changelog", desc: "Show the recent Pylon commits included in this build" },
+  { cmd: "/logs", desc: "Show journal and artifact paths" },
   ...TASK_COMMANDS,
+  ...SESSION_COMMANDS,
   { cmd: "/detach", desc: "Detach TUI (keeps pylond & Python kernel alive)" },
 ]
 
+const SLASH_ALIASES: Record<string, string> = {
+  "/settings": "/config", "/model": "/models", "/thinking": "/effort", "/usage": "/context",
+  "/side": "/btw", "/hotkeys": "/help", "/heartbeats": "/schedule", "/quit": "/detach",
+}
+
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
-export function App() {
+export function App({ initialSessionId, terminalStatus }: { initialSessionId?: string; terminalStatus?: TerminalStatus } = {}) {
   const renderer = useRenderer()
   const { width } = useTerminalDimensions()
   const syntaxStyle = useMemo(() => createTuiSyntaxStyle(renderer.nativeScene), [renderer])
@@ -105,12 +144,13 @@ export function App() {
   const [mcpState, setMcpState] = useState<McpState | null>(null)
   const [trustQueue, setTrustQueue] = useState<McpTrustRequest[]>([])
   const [trustChoice, setTrustChoice] = useState<0 | 1>(0)
+  const historyCursor = useRef<{ at: number; draft: string; items: string[] } | null>(null)
+  const requestedTaskState = useRef(false)
+  const taskState = useRef<LongTasksState | undefined>(undefined)
+  const latestSpeed = useRef<number | null>(null)
   const [ctxPercent, setCtxPercent] = useState(0)
   const [streaming, setStreaming] = useState(false)
   const [spinnerIdx, setSpinnerIdx] = useState(0)
-
-  const requestedTaskState = useRef(false)
-  const taskState = useRef<LongTasksState | undefined>(undefined)
 
   const [entries, setEntries] = useState<TimelineEntry[]>([])
   const [vars, setVars] = useState<PyVarInfo[]>([])
@@ -178,27 +218,47 @@ export function App() {
     return () => clearInterval(timer)
   }, [streaming])
 
+  const [filePaths, setFilePaths] = useState<string[]>([])
+  const browsingFiles = paletteMode === "file"
+  useEffect(() => {
+    if (!browsingFiles) return
+    let active = true
+    setFilePaths([])
+    workspaceFiles(workspace).then(paths => {
+      if (active) setFilePaths(paths)
+    }).catch(err => { if (active) notice(String(err), "error") })
+    return () => { active = false }
+  }, [workspace, browsingFiles])
+
+  function notice(text: string, tone: "info" | "error" = "info") {
+    setEntries(prev => [...prev, { id: crypto.randomUUID(), kind: "system", text, tone }])
+  }
+
+  function btwNotice(text: string, tone: "info" | "error" = "info") {
+    setEntries(prev => [...prev, { id: `btw-${crypto.randomUUID()}`, kind: "system", text: `/btw · ${text}`, tone }])
+  }
+
   function updateCtx(p: Record<string, any>) {
     const used = Number(p.history_bytes)
     const limit = Number(p.compact_threshold)
     if (Number.isFinite(used) && limit > 0) setCtxPercent(Math.min(100, Math.round((used / limit) * 100)))
   }
 
-  function notice(text: string, tone: "info" | "error" = "info") {
-    setEntries(prev => [...prev, { id: crypto.randomUUID(), kind: "system", text, tone }])
-  }
-
   function handleDaemonEvent(ev: DaemonEnvelope) {
+    terminalStatus?.onEvent(ev)
     const p = ev.payload ?? {}
+    if (handleSessionEvent(ev, notice, text => renderer.copyToClipboardOSC52(text))) return
     switch (ev.type) {
       case "session.attached": {
         // A (re)attach replays the whole session: start from a clean slate.
         if (typeof p.session_id === "string") {
           attachedRef.current = p.session_id
         }
+        pendingDraft.current = null
+        latestSpeed.current = null
         requestedTaskState.current = false
         taskState.current = undefined
-        pendingDraft.current = null
+        historyCursor.current = null
         setEntries([])
         setVars([])
         setApprovals([])
@@ -224,18 +284,8 @@ export function App() {
         break
       }
       case "llm.usage": {
+        if (p.elapsed_ms > 0) latestSpeed.current = p.output_tokens * 1000 / p.elapsed_ms
         updateCtx(p)
-        break
-      }
-      case "long_tasks.state": {
-        const next = ev.payload as LongTasksState
-        const previous = taskState.current
-        const changedGoal = next.goal && previous?.goal?.status !== next.goal.status
-        const finishedJob = next.schedules.some(job =>
-          previous?.schedules.some(old => old.id === job.id && old.status === "running" && job.status !== "running"))
-        if (requestedTaskState.current || changedGoal || finishedJob) notice(describeTasks(next))
-        requestedTaskState.current = false
-        taskState.current = next
         break
       }
       case "llm.reasoning_done": {
@@ -249,6 +299,42 @@ export function App() {
         })
         break
       }
+      case "long_tasks.state": {
+        const next = ev.payload as LongTasksState
+        const previous = taskState.current
+        const changedGoal = next.goal && previous?.goal?.status !== next.goal.status
+        const finishedJob = next.schedules.some(job =>
+          previous?.schedules.some(old => old.id === job.id && old.status === "running" && job.status !== "running"))
+        if (requestedTaskState.current || changedGoal || finishedJob) notice(describeTasks(next))
+        requestedTaskState.current = false
+        taskState.current = next
+        break
+      }
+      case "refine.revisions": {
+        const rows = (p.revisions ?? []) as Array<{ id: string; target: string; reason: string; restored: boolean }>
+        notice(rows.map(r => `${r.id} · ${r.restored ? "restored" : "applied"} · ${r.target}\n${r.reason}`).join("\n\n") || "No refinements applied in this session.")
+        break
+      }
+      case "session.paths_result":
+        notice(`Session journal: ${p.journal}\nArtifacts: ${p.artifacts}`)
+        break
+      case "rlm.depth_result":
+        notice(`Maximum subagent depth: ${p.depth}`)
+        break
+      case "prompt.received": {
+        notice(`Message delivery: ${p.delivery}`)
+        break
+      }
+      case "consult.error":
+        return btwNotice(String(p.text ?? "Side question failed."), "error")
+      case "consult.cleared":
+        setEntries(prev => prev.filter(entry => !entry.id.startsWith("btw-")))
+        return btwNotice(String(p.text))
+      case "consult.cancelled":
+        return btwNotice(String(p.text))
+      case "consult.answer":
+        return ev.seq === 0 ? btwNotice(String(p.text)) : notice(String(p.text))
+      case "prompt.instructions":
       case "system.notice": {
         const text = String(p.text ?? "")
         if (text) setEntries((prev) => [...prev, { id: `ntc-${ev.seq}-${Date.now()}`, kind: "system", text, tone: "info" }])
@@ -677,6 +763,8 @@ export function App() {
           base_url: String(p.base_url ?? "https://api.openai.com/v1"),
           model: String(p.model ?? ""),
           reasoning_effort: p.reasoning_effort,
+          service_tier: p.service_tier,
+          provider: p.provider,
           has_api_key: Boolean(p.has_api_key),
           api_key_masked: String(p.api_key_masked ?? ""),
         }
@@ -733,9 +821,12 @@ export function App() {
       onEvent: handleDaemonEvent,
       onStateChange: (next) => {
         setConnState(next)
-        if (next !== "connected") pendingDraft.current = null
+        if (next !== "connected") {
+          pendingDraft.current = null
+          if (next === "reconnecting") terminalStatus?.disconnect()
+        }
         if (next === "connected") {
-          client.attachSession(attachedRef.current ?? "latest")
+          client.attachSession(attachedRef.current ?? initialSessionId ?? "latest")
           client.requestVars()
           client.listBgTasks()
           client.getConfig()
@@ -837,15 +928,102 @@ export function App() {
 
   async function dispatchSlash(cmd: string, args: string) {
     const client = clientRef.current
+    if (isMediaCommand(cmd)) {
+      const session = attachedRef.current
+      const images = await loadMediaAttachments(cmd, args, workspace)
+      if (session === attachedRef.current) for (const image of images) attachImage(image)
+      return
+    }
     if (TASK_COMMANDS.some(c => c.cmd === cmd)) {
       if (!client) throw new Error("Connect to pylond first.")
       runTaskCommand(client, cmd, args)
       requestedTaskState.current = true
       return
     }
+    if (runSessionCommand([cmd, args].filter(Boolean).join(" "), client, notice)) return
+    if (cmd === "/steer" || cmd === "/queue") {
+      if (!args) return notice(`Usage: ${cmd} <message>`, "error")
+      return client?.send("prompt." + cmd.slice(1), { text: args })
+    }
+    if (cmd === "/provider") {
+      if (!args) return notice(`Provider: ${configSnap.provider ?? "responses"}`)
+      if (args !== "responses" && args !== "anthropic") return notice("Use /provider responses | anthropic", "error")
+      return saveConfigFromModal({ provider: args })
+    }
+    if (cmd === "/help") return setShowHelp(true)
+    if (cmd === "/share") {
+      if (args !== "gist") return notice("Use /export transcript.md to inspect the content. /share gist sends this conversation and tool output to an unlisted GitHub gist accessible to anyone with its URL.")
+      if (!client || !Bun.which("gh")) throw new Error("Sharing requires GitHub CLI (gh) and an authenticated GitHub account.")
+      const sessionId = attachedRef.current
+      const response = client.waitForEvent(e => e.type === "session.transcript" || e.type === "error")
+      client.send("session.transcript")
+      const event = await response
+      if (event.type === "error") throw new Error(event.payload.message)
+      if (sessionId !== attachedRef.current) return
+      const proc = Bun.spawn(["gh", "gist", "create", "--filename", `${sessionId}.md`, "-"], {
+        stdin: new Blob([event.payload.text]), stdout: "pipe", stderr: "pipe",
+      })
+      const [exit, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+      if (exit !== 0) throw new Error(err.trim() || "Gist creation failed")
+      return notice(out.trim())
+    }
+    if (cmd === "/logout") return saveConfigFromModal({ api_key: "" })
+    if (cmd === "/changelog") return notice(getChangelog())
+    if (cmd === "/logs") return client?.send("session.paths")
+    if (cmd === "/rlm-max-depth") {
+      if (args && !/^[0-8]$/.test(args)) return notice("Usage: /rlm-max-depth [0–8]", "error")
+      return client?.send("rlm.depth", args ? { depth: Number(args) } : {})
+    }
+    if (cmd === "/plan") return client?.setMode("plan")
+    if (cmd === "/system-prompt") return client?.send("prompt.inspect")
+    if (cmd === "/reload") {
+      client?.skillsList()
+      client?.mcpList()
+      client?.getConfig()
+      return
+    }
+    if (cmd === "/context" && client) {
+      const response = client.waitForEvent(ev => ev.type === "session.snapshot" || ev.type === "error")
+      client.send("session.inspect")
+      const { type, payload } = await response
+      if (type === "error") throw new Error(payload.message)
+      return notice(`${payload.title} · ${payload.model} · ${payload.mode}\n${payload.total_tokens} tokens · history ${payload.history_bytes} / ${payload.compact_threshold} bytes · ${payload.turn_count} turns`)
+    }
+    if (cmd === "/speed") return notice(latestSpeed.current === null
+      ? "No response measured since attaching." : `Last response: ${latestSpeed.current.toFixed(1)} output tokens/s (includes request latency).`)
+    if (cmd === "/tier" || cmd === "/fast") {
+      const current = configSnap.service_tier ?? "auto"
+      const tiers = serviceTiers[configSnap.provider ?? "responses"]
+      if (cmd === "/fast" && !tiers.includes("priority")) return notice("Anthropic supports /tier auto or default.", "error")
+      const tier = cmd === "/fast" ? current === "priority" ? "auto" : "priority" : args
+      if (!tier) return notice(`Service tier: ${current} · available: ${tiers.join(", ")}`)
+      if (!tiers.includes(tier)) return notice(`Use /tier ${tiers.join(" | ")}`, "error")
+      return saveConfigFromModal({ service_tier: tier })
+    }
+    if (cmd === "/effort") {
+      if (args) return saveConfigFromModal({ reasoning_effort: args })
+      return notice(`Reasoning effort: ${configSnap.reasoning_effort ?? "default"}`)
+    }
+    if (cmd === "/btw") {
+      if (!args) return notice("Usage: /btw <question> | clear | cancel")
+      if (!client || connState !== "connected") return notice("Connect to pylond before asking a side question.", "error")
+      if (args === "clear" || args === "cancel") return client.send(`consult.${args}`)
+      client.send("consult.ask", { text: args })
+      return btwNotice(args)
+    }
+    if (cmd === "/diff" || cmd === "/review") {
+      const session = attachedRef.current
+      const patch = await workspaceDiff(workspace)
+      if (session !== attachedRef.current) return
+      if (!patch) return notice("No workspace changes.")
+      if (cmd === "/diff") return notice(patch)
+      return client?.send("review.run", { text: [args, patch].filter(Boolean).join("\n\n") })
+    }
+    if (cmd === "/resume" && args) return client?.attachSession(args)
+    if (cmd === "/resume") cmd = "/sessions"
+    if (cmd === "/new") cmd = "/clear"
     if (cmd === "/config" || cmd === "/models") {
       if (connState === "connected") client?.getConfig()
-      if (cmd === "/models") refreshModels()
       setConfigCommand(cmd)
       return
     }
@@ -877,11 +1055,15 @@ export function App() {
       return
     }
     if (cmd === "/refine") {
+      if (args === "history") return client?.send("refine.history")
+      const rollback = /^rollback\s+(\S+)$/.exec(args)
+      if (rollback) return client?.send("refine.rollback", { id: rollback[1] })
+      if (args) return notice("Usage: /refine [history | rollback ID]", "error")
       client?.runRefine()
       return
     }
     if (cmd === "/compact") {
-      client?.runCompact()
+      client?.send("compact.run", args ? { focus: args } : {})
       return
     }
     if (cmd === "/clear" || cmd === "/reset") {
@@ -935,11 +1117,13 @@ export function App() {
   }
 
   function submitText(raw: string) {
+    historyCursor.current = null
     const text = raw.trim()
-    if (!shellMode && !pasteChips.some((p) => p.imageUrl) && text.startsWith("/")) {
+    if (!shellMode && (!pasteChips.some((p) => p.imageUrl) || /^\/attach(?:-video)?(?:\s|$)/.test(text)) && text.startsWith("/")) {
       const spaceIdx = text.search(/\s/)
-      const head = spaceIdx === -1 ? text : text.slice(0, spaceIdx)
+      const typed = spaceIdx === -1 ? text : text.slice(0, spaceIdx)
       const restArgs = spaceIdx === -1 ? "" : text.slice(spaceIdx + 1).trim()
+      const head = typed === "/name" ? (restArgs ? "/rename" : "/session") : SLASH_ALIASES[typed] ?? typed
       const builtin = SLASH_COMMANDS.find(c => c.cmd === head)
       if (builtin) {
         if (restArgs && !builtin.takesArgs) return notice(`${head} takes no arguments.`, "error")
@@ -1299,6 +1483,16 @@ export function App() {
 
     // 8. Handle palette navigation & `?` shortcut
     const curVal = textareaRef.current?.plainText ?? ""
+    if (promptFocused && !shellMode && !paletteMode && !pasteChips.length && key.ctrl && ["p", "n"].includes(key.name)) {
+      key.preventDefault()
+      const items = entries.flatMap(entry => entry.kind === "user" ? [entry.text] : [])
+      const cursor = historyCursor.current ?? { at: items.length, draft: curVal, items }
+      cursor.at = Math.max(0, Math.min(cursor.items.length, cursor.at + (key.name === "p" ? -1 : 1)))
+      textareaRef.current?.setText(cursor.items[cursor.at] ?? cursor.draft)
+      textareaRef.current?.gotoBufferEnd()
+      historyCursor.current = cursor.at < cursor.items.length ? cursor : null
+      return
+    }
     if (paletteMode && (key.name === "up" || key.name === "down")) {
       key.preventDefault()
       const len = paletteOptions.length
@@ -1370,22 +1564,22 @@ export function App() {
     }))
   }, [userVisibleSkills])
 
+  const availableCommands = useMemo(() => configSnap.provider === "anthropic"
+    ? SLASH_COMMANDS.filter(c => c.cmd !== "/fast").map(c => c.cmd === "/tier"
+      ? { ...c, desc: `Show or set service tier: ${serviceTiers.anthropic.join(", ")}` }
+      : c)
+    : SLASH_COMMANDS, [configSnap.provider])
   const paletteOptions: PaletteOption[] =
     paletteMode === "slash"
-      ? [...SLASH_COMMANDS, ...slashSkillOptions].filter((c) => c.cmd.startsWith(paletteQuery))
+      ? [...availableCommands, ...slashSkillOptions].filter((c) => c.cmd.startsWith(paletteQuery))
       : paletteMode === "file"
-        ? [
-            { cmd: "@zig/llm/responses.zig", desc: "Responses API streaming client" },
-            { cmd: "@zig/agent/loop.zig", desc: "Agent loop (model ↔ python_repl)" },
-            { cmd: "@zig/daemon/server.zig", desc: "Unix socket daemon" },
-            { cmd: "@python/ptc_worker/runtime.py", desc: "Persistent Python REPL" },
-            { cmd: "@docs/DESIGN.md", desc: "Core design specification" },
-          ].filter((f) => f.cmd.startsWith(paletteQuery))
+        ? filePaths.filter(path => path.toLowerCase().includes(paletteQuery.slice(1).toLowerCase())).slice(0, 100)
+            .map(path => ({ cmd: "@" + path, desc: path }))
         : []
 
   const bgRunningCount = bgTasks.filter((t) => t.status === "running").length
 
-  function refreshModels() {
+  const refreshModels = useCallback(() => {
     const request_id = crypto.randomUUID()
     modelRequest.current = request_id
     setModels([])
@@ -1395,8 +1589,12 @@ export function App() {
       return
     }
     setModelStatus("Loading models…")
-    clientRef.current.listModels({ request_id })
-  }
+    clientRef.current.listModels({ request_id, provider: configSnap.provider })
+  }, [connState, configSnap.provider])
+
+  useEffect(() => {
+    if (configCommand === "/models") refreshModels()
+  }, [configCommand, refreshModels, configSnap.base_url])
 
   function closeConfig() {
     modelRequest.current = null
@@ -1418,19 +1616,20 @@ export function App() {
       return
     }
 
-    const ackPromise = client.waitForEvent((ev) => ev.type === "config.snapshot", 3000)
+    const ackPromise = client.waitForEvent((ev) => ev.type === "config.snapshot" || (ev.seq === 0 && ev.type === "error"), 3000)
     client.setConfig(cfg)
     closeConfig()
 
     try {
       const ev = await ackPromise
+      if (ev.type === "error") return notice(String(ev.payload.message), "error")
       const p = ev.payload ?? {}
       setEntries((prev) => [
         ...prev,
         {
           id: `cfg-${Date.now()}`,
           kind: "system",
-          text: `Saved API config (~/.pylon/config.json): model=${String(p.model ?? modelName)} · effort=${String(p.reasoning_effort ?? "default")} · base_url=${String(p.base_url ?? configSnap.base_url)} · api_key=${p.has_api_key ? String(p.api_key_masked ?? "set") : "NOT SET"}`,
+          text: `Saved API config (~/.pylon/config.json): model=${String(p.model ?? modelName)} · effort=${String(p.reasoning_effort ?? "default")} · tier=${String(p.service_tier ?? "auto")} · base_url=${String(p.base_url ?? configSnap.base_url)} · api_key=${p.has_api_key ? String(p.api_key_masked ?? "set") : "NOT SET"}`,
           tone: p.has_api_key ? "success" : "warn",
         },
       ])
@@ -1531,6 +1730,7 @@ export function App() {
       />
 
       {configCommand === "/models" && <ModelPicker
+        key={`${configSnap.provider ?? "responses"}:${configSnap.base_url}`}
         config={configSnap}
         models={models}
         reasoningLevels={reasoningLevels}
@@ -1540,6 +1740,7 @@ export function App() {
         onClose={closeConfig}
       />}
       {configCommand === "/config" && <ConfigModal
+        key={`${configSnap.provider ?? "responses"}:${configSnap.base_url}`}
         config={configSnap}
         onSave={saveConfigFromModal}
         onClose={closeConfig}
@@ -1625,9 +1826,14 @@ export function App() {
 }
 
 if (import.meta.main) {
-  if (await handleCliArgs()) {
-    process.exit(0)
+  try {
+    const cli = await handleCliArgs()
+    if (cli !== true) {
+      const { renderer, status } = await createTerminalStatusRenderer({ exitOnCtrlC: true })
+      createRoot(renderer).render(<App terminalStatus={status} initialSessionId={cli ? cli.sessionId : undefined} />)
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exitCode = 1
   }
-  const renderer = await createCliRenderer({ exitOnCtrlC: true })
-  createRoot(renderer).render(<App />)
 }

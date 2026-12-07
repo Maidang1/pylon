@@ -1,15 +1,49 @@
+import { FACTORY_HELP, factoryCommand } from "./factory-cli"
+import { TASK_HELP, startGoal, taskCli } from "./task-cli"
+import { namedWorktree } from "./workspace-tools"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { daemonLogs, daemonStatus } from "./daemon-diagnostics"
+import { checkNpmRelease } from "./release-check"
 import { DaemonClient } from "./daemon-client"
+import { headlessCommand } from "./headless-cli"
+import { handleInspectCli } from "./inspect-cli"
+import { MANAGE_HELP, runManageCommand } from "./manage-cli"
+import { archiveCommand, controlCommand, sessionCommand } from "./session-cli"
 import { ensureEmbeddedRuntime, getPylonVersion, hasEmbeddedRuntime } from "./embedded-runtime"
 
 function printHelp(): void {
   console.log(`pylon ${getPylonVersion()}
 
 Usage:
+  pylon-agent rpc           Bridge local pylond JSONL over stdio (rpc --help for the wire format)
+  pylon-agent acp           Serve ACP v1 over stdin/stdout for local editors
+  pylon-agent --daemon-socket <path> [command]   Select the local Unix socket
+  pylon-agent --cwd <path> [command]    Run in a specific workspace
+  pylon-agent --worktree <name> [command]   Create or reopen an isolated Git worktree
   pylon-agent              Launch the interactive TUI
+  pylon-agent exec|print [--session ID] [--jsonl] [PROMPT|-]
+                           Run one turn. Reads stdin when PROMPT is omitted or "-".
+                           -p and --print are aliases. Pending approvals are rejected.
+  pylon-agent --fork ID                         Open an independent copy in the TUI
+  pylon-agent session export ID [PATH] | session import PATH
+  pylon-agent session fork ID [TITLE] [--turn ID] | session rename ID TITLE
+  pylon-agent session list [--all] [--json]      List workspace sessions
+  pylon-agent list|agents [--all] [--json]      Aliases for session list
+  pylon-agent session status [ID] [--json]       Inspect a session (default: latest)
+  pylon-agent resume|attach [ID]                 Open the session in the TUI
+  pylon-agent -r ID | -c                        Resume by ID or continue the latest session
+  pylon-agent send ID [--steer|--follow-up] MESSAGE   Submit user input (default: steer)
+  pylon-agent stop ID                           Clear pending inputs and interrupt the turn
+  pylon-agent prompt|skills|model list|diff|review   Inspect or review the workspace
+${FACTORY_HELP}
+${TASK_HELP}
+${MANAGE_HELP}
   pylon-agent update       Install the latest npm release globally and restart pylond
+  pylon-agent update --check  Compare the current version with npm latest
+  pylon-agent daemon status [--json]   Probe the existing socket and inspect its PID file
+  pylon-agent daemon logs [--lines N]  Read the local daemon log (default: last 100 lines)
   pylon-agent daemon restart  Restart pylond using this installation
   pylon-agent doctor       Verify embedded/local runtime, python3, and pylond startup
   pylon-agent --version    Print version
@@ -17,8 +51,12 @@ Usage:
 
 Environment variables:
   PYLON_HOME       State and extracted runtime directory (default: ~/.pylon)
+  PYLON_DAEMON_LOG  Local daemon log path (default: $PYLON_HOME/pylond.log)
   PYLON_SOCK       Unix socket path for pylond (default: $PYLON_HOME/pylond.sock)
-  OPENAI_API_KEY   API key for the model provider
+  PYLON_TERMINAL_STATUS  Set to 1 to report TUI status to supporting terminals
+  PYLON_PROVIDER   Default model protocol: responses or anthropic
+  ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL   Anthropic Messages defaults
+  OPENAI_API_KEY   API key for the Responses provider
   OPENAI_BASE_URL  OpenAI-compatible base URL
   OPENAI_MODEL     Model identifier`)
 }
@@ -138,8 +176,26 @@ function runUpdate(): void {
   if (restart.exitCode !== 0) throw new Error("Installed the npm release, but daemon restart failed")
 }
 
-export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Promise<boolean> {
+export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Promise<boolean | { sessionId: string }> {
   const arg = argv[0]
+  if (!arg) return false
+  if (arg === "--mode" && (argv[1] === "text" || argv[1] === "json")) {
+    return handleCliArgs(["exec", ...(argv[1] === "json" ? ["--jsonl"] : []), ...argv.slice(2)])
+  }
+  if (arg === "--daemon-socket") {
+    if (!argv[1] || argv[1].startsWith("-")) throw new Error("Missing socket path")
+    process.env.PYLON_SOCK = resolve(argv[1])
+    return handleCliArgs(argv.slice(2))
+  }
+  if (arg === "--goal") return startGoal(argv.slice(1))
+  if (arg === "--fork") return archiveCommand("fork", argv.slice(1), true)
+  if (arg === "--cwd" || arg === "--worktree") {
+    const value = argv[1]
+    if (!value || value.startsWith("-")) throw new Error(`Missing argument to ${arg}`)
+    if (arg === "--cwd") process.chdir(value)
+    else process.chdir(await namedWorktree(process.cwd(), process.env.PYLON_HOME ?? join(homedir(), ".pylon"), value))
+    return handleCliArgs(argv.slice(2))
+  }
   if (arg === "-v" || arg === "--version") {
     console.log(`pylon ${getPylonVersion()}`)
     return true
@@ -148,11 +204,17 @@ export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Pro
     printHelp()
     return true
   }
-  if (arg === "update" || (arg === "daemon" && argv[1] === "restart")) {
+  if (arg === "update" || arg === "daemon") {
     try {
       if (arg === "update") {
-        runUpdate()
-      } else {
+        if (argv.length === 1) runUpdate()
+        else if (argv.length === 2 && argv[1] === "--check") checkNpmRelease()
+        else throw new Error("Usage: pylon-agent update [--check]")
+      } else if (argv[1] === "status") {
+        process.exitCode = await daemonStatus(argv.slice(2))
+      } else if (argv[1] === "logs") {
+        process.exitCode = daemonLogs(argv.slice(2))
+      } else if (argv[1] === "restart" && argv.length === 2) {
         const client = new DaemonClient({ autoSpawn: false, workspace: process.cwd() })
         try {
           await client.restartDaemon()
@@ -160,16 +222,65 @@ export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Pro
         } finally {
           client.close()
         }
-      }
+      } else throw new Error("Usage: pylon-agent daemon status [--json] | logs [--lines N] | restart")
       return true
     } catch (error) {
       console.error(`pylon ${argv.join(" ")} failed: ${error instanceof Error ? error.message : error}`)
       process.exit(1)
     }
   }
+  if (arg === "rpc" || (arg === "--mode" && argv[1] === "rpc")) {
+    const { runRpc } = await import("./rpc-cli")
+    await runRpc(argv.slice(arg === "rpc" ? 1 : 2))
+    return true
+  }
+  if (arg === "acp" || (arg === "--mode" && argv[1] === "acp")) {
+    const { runAcp } = await import("./acp")
+    await runAcp()
+    return true
+  }
   if (arg === "doctor") {
     const code = await runDoctor()
     process.exit(code)
   }
-  return false
+  const printCommands = ["exec", "print", "-p", "--print"]
+  if (printCommands.includes(arg)) {
+    process.exitCode = await headlessCommand(argv.slice(1))
+    return true
+  }
+  if (arg === "factory") {
+    process.exitCode = await factoryCommand(argv.slice(1))
+    return true
+  }
+  if (arg === "mcp" || arg === "package") {
+    process.exitCode = await runManageCommand(argv)
+    return true
+  }
+  if (arg === "session" || arg === "sessions") {
+    const command = argv[1] ?? "list"
+    if (arg === "sessions" && command.startsWith("-")) return sessionCommand("list", argv.slice(1))
+    if (["export", "import", "fork", "rename"].includes(command)) return archiveCommand(command, argv.slice(2))
+    if (!["list", "status", "resume", "attach"].includes(command)) throw new Error(`Unknown session command: ${command}`)
+    return sessionCommand(command, argv.slice(2))
+  }
+  if (arg === "send" || arg === "stop") return controlCommand(arg, argv.slice(1))
+  if (arg === "list" || arg === "agents") return sessionCommand("list", argv.slice(1))
+  if (arg === "resume" || arg === "attach" || arg === "status") return sessionCommand(arg, argv.slice(1))
+  if (["-r", "--resume", "-c", "--continue"].includes(arg)) {
+    const byId = (arg === "-r" || arg === "--resume") && argv[1] && !argv[1].startsWith("-")
+    const id = byId ? argv[1]! : "latest"
+    const rest = argv.slice(byId ? 2 : 1)
+    if (rest[0] && printCommands.includes(rest[0])) {
+      process.exitCode = await headlessCommand(["--session", id, ...rest.slice(1)])
+      return true
+    }
+    if (rest.length) throw new Error(`Unexpected arguments to ${arg}`)
+    return sessionCommand("resume", [id])
+  }
+  if (arg === "goal" || arg === "schedule") {
+    await taskCli(argv)
+    return true
+  }
+  if (await handleInspectCli(argv)) return true
+  throw new Error(`Unknown command: ${arg}. See pylon-agent --help.`)
 }

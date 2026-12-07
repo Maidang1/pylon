@@ -4,7 +4,7 @@ export function ArchDiagram() {
     ["daemon/server", "socket、收发线程、路由"],
     ["session/*", "会话、树形日志、撤销、shadow git"],
     ["agent/loop", "agent loop、compact、refine"],
-    ["llm/responses", "Responses API 流式客户端"],
+    ["llm/*", "Responses / Messages 流式客户端"],
     ["policy + sandbox", "权限门、路径 jail、沙箱参数"],
     ["ptc/bridge + tools", "内核 RPC、工具实现"],
     ["rlm/scheduler", "子 Agent、后台 shell"],
@@ -23,8 +23,8 @@ export function ArchDiagram() {
         {/* TUI clients */}
         <rect x="24" y="178" width="196" height="104" rx="6" className="d-box d-box-shadow" />
         <rect x="16" y="170" width="196" height="104" rx="6" className="d-box" />
-        <text x="32" y="200" className="d-title">TUI 客户端</text>
-        <text x="32" y="222" className="d-mono">Bun · OpenTUI · React</text>
+        <text x="32" y="200" className="d-title">本机客户端</text>
+        <text x="32" y="222" className="d-mono">TUI · CLI · ACP 编辑器</text>
         <text x="32" y="246" className="d-muted">可以有多个同时 attach，</text>
         <text x="32" y="264" className="d-muted">也可以随时 detach</text>
 
@@ -52,8 +52,8 @@ export function ArchDiagram() {
         {/* LLM */}
         <rect x="738" y="24" width="206" height="84" rx="6" className="d-box" />
         <text x="754" y="54" className="d-title">LLM</text>
-        <text x="754" y="76" className="d-mono">Responses API</text>
-        <text x="754" y="95" className="d-muted d-small">store:false，历史由 daemon 维护</text>
+        <text x="754" y="76" className="d-mono">Responses / Messages</text>
+        <text x="754" y="95" className="d-muted d-small">会话历史由 daemon 维护</text>
         <path d="M634 66 H736" className="d-line" markerEnd="url(#arrow)" />
         <text x="686" y="56" textAnchor="middle" className="d-label">HTTPS · SSE</text>
 
@@ -77,7 +77,7 @@ export function ArchDiagram() {
         <text x="754" y="380" className="d-mono d-small">session-artifacts/&lt;id&gt;/</text>
         <text x="754" y="398" className="d-mono d-small">shadow/&lt;ws&gt;.git</text>
         <path d="M634 364 H736" className="d-line" markerEnd="url(#arrow)" />
-        <text x="686" y="354" textAnchor="middle" className="d-label">只追加</text>
+        <text x="686" y="354" textAnchor="middle" className="d-label">本地存储</text>
       </svg>
     </div>
   )

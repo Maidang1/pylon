@@ -117,7 +117,12 @@ pub const PtcBridge = struct {
         const profile = rt.sandboxProfile(self.session.policy().getMode());
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const inner: []const []const u8 = &.{ "python3", "-u", rt.paths.python_script };
+        // A CLI machine is data. Keep project import paths and Python environment
+        // hooks out of the trusted driver and its child worker startup.
+        const inner: []const []const u8 = if (self.session.root().factory_cli)
+            &.{ "python3", "-I", "-u", rt.paths.python_script }
+        else
+            &.{ "python3", "-u", rt.paths.python_script };
         const argv = if (profile == .none) inner else blk: {
             // Snapshots are written by the kernel itself.
             try std.Io.Dir.cwd().createDirPath(self.io, self.session.artifact_dir);
@@ -351,9 +356,7 @@ pub const PtcBridge = struct {
         try o.raw("restored", restored_json.written());
         try o.raw("skipped", skipped_json.written());
 
-        const notice = try std.fmt.allocPrint(a,
-            "[pylon] The Python kernel was restarted and restored from its latest snapshot. Restored: {s}. Not restored: {s}. Effects of code that ran after that snapshot are lost.",
-            .{ if (restored.written().len > 0) restored.written() else "nothing", if (skipped.written().len > 0) skipped.written() else "nothing" });
+        const notice = try std.fmt.allocPrint(a, "[pylon] The Python kernel was restarted and restored from its latest snapshot. Restored: {s}. Not restored: {s}. Effects of code that ran after that snapshot are lost.", .{ if (restored.written().len > 0) restored.written() else "nothing", if (skipped.written().len > 0) skipped.written() else "nothing" });
         defer a.free(notice);
         self.session.queueNotice(notice);
     }

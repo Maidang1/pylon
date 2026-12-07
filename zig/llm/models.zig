@@ -1,14 +1,16 @@
 const std = @import("std");
+const llm = @import("responses.zig");
 
 pub const Endpoint = struct {
+    provider: llm.Provider,
     base_url: []const u8,
     api_key: []const u8,
 
-    pub fn select(saved_url: []const u8, saved_key: []const u8, draft_url: ?[]const u8, draft_key: ?[]const u8) Endpoint {
-        const base = std.mem.trimEnd(u8, draft_url orelse saved_url, "/");
-        const same = std.mem.eql(u8, base, std.mem.trimEnd(u8, saved_url, "/"));
+    pub fn select(config: llm.Config, draft_url: ?[]const u8, draft_key: ?[]const u8) Endpoint {
+        const base = std.mem.trimEnd(u8, draft_url orelse config.base_url, "/");
+        const same = std.mem.eql(u8, base, std.mem.trimEnd(u8, config.base_url, "/"));
         const key = draft_key orelse "";
-        return .{ .base_url = base, .api_key = if (key.len != 0) key else if (same) saved_key else "" };
+        return .{ .provider = config.provider, .base_url = base, .api_key = if (key.len != 0) key else if (same) config.api_key else "" };
     }
 };
 
@@ -35,8 +37,12 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, endpoint: Endpoint) !Catalog {
         .stderr = .ignore,
     });
     defer child.kill(io);
+    if (endpoint.provider == .anthropic) {
+        try child.stdin.?.writeStreamingAll(io, "anthropic-version: " ++ llm.anthropic_version ++ "\n");
+    }
     if (endpoint.api_key.len != 0) {
-        const header = try std.fmt.allocPrint(arena, "Authorization: Bearer {s}\n", .{endpoint.api_key});
+        const prefix: []const u8 = if (endpoint.provider == .anthropic) "x-api-key: " else "Authorization: Bearer ";
+        const header = try std.fmt.allocPrint(arena, "{s}{s}\n", .{ prefix, endpoint.api_key });
         try child.stdin.?.writeStreamingAll(io, header);
     }
     child.stdin.?.close(io);
@@ -95,10 +101,10 @@ pub fn message(err: anyerror) []const u8 {
 }
 
 test "saved credential is scoped to the normalized provider base URL" {
-    const url = "https://example.com/v1/";
-    try std.testing.expectEqualStrings("saved", Endpoint.select(url, "saved", "https://example.com/v1", null).api_key);
-    try std.testing.expectEqualStrings("", Endpoint.select(url, "saved", "https://example.com/v2", "").api_key);
-    try std.testing.expectEqualStrings("draft", Endpoint.select(url, "saved", "https://example.org", "draft").api_key);
+    const cfg: llm.Config = .{ .base_url = "https://example.com/v1/", .api_key = "saved", .model = "model" };
+    try std.testing.expectEqualStrings("saved", Endpoint.select(cfg, "https://example.com/v1", null).api_key);
+    try std.testing.expectEqualStrings("", Endpoint.select(cfg, "https://example.com/v2", "").api_key);
+    try std.testing.expectEqualStrings("draft", Endpoint.select(cfg, "https://example.org", "draft").api_key);
 }
 
 test "parse OpenAI model IDs" {

@@ -1,3 +1,4 @@
+import { WorkflowList } from "./Workflows"
 import { ModeExplorer, RoundTrips } from "../components/Demos"
 import { Reveal, stagger } from "../components/Motion"
 import { Terminal } from "../components/Terminal"
@@ -19,7 +20,7 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
     tag: "bwrap · Seatbelt",
     title: "系统级沙箱",
     body: "Linux 用 bubblewrap，macOS 用 sandbox-exec。默认断网，只有工作区和 /tmp 可写，工作区里的 .git 保持只读。",
-    detail: "沙箱不可用时不会静默降级：每个 cell 都要你批准，状态栏显示红色“无沙箱”。",
+    detail: "沙箱不可用时状态栏会提示。在需要审批的模式下，模型提交的 cell 交给用户或 auto 模式的审查模型。",
   },
   {
     tag: "edit.replace",
@@ -37,7 +38,7 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
     tag: "rlm.gather",
     title: "子 Agent 与后台任务",
     body: "在 Python 里 await rlm.gather([...]) 并行派出子 Agent，每个都跑完整的 agent loop。sh.bg 启动后台命令，Ctrl+B 查看进度。",
-    detail: "最多 4 个子 Agent 并行，深度上限 2；/rlm 打开子 Agent 树。",
+    detail: "默认递归深度为 2，可以用 /rlm-max-depth 调整。/rlm 打开任务树，rlm.send 可向已有子任务追问。",
   },
   {
     tag: "pylond",
@@ -48,7 +49,7 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
   {
     tag: "/refine",
     title: "Continual Harness",
-    body: "AGENTS.md、用户 Memory 和项目 Skills 索引注入每次请求。/refine 让模型根据这次会话提出 Skill 或 Memory 修改，你按提案批准后才落盘。",
+    body: "AGENTS.md、用户 Memory 和项目 Skills 索引注入每次请求。/refine 让模型根据这次会话提出技能、记忆、提示模板或子 Agent 修改，你按提案批准后才落盘。",
     detail: "Skills 放在 <workspace>/.pylon/skills/<name>/SKILL.md，Memory 在 ~/.pylon/memory.md。",
   },
   {
@@ -60,7 +61,10 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
 ]
 
 const COMMANDS: [string, string][] = [
-  ["/config", "设置 Base URL、API Key 和模型"],
+  ["/goal · /schedule", "设置跨回合目标、定时任务与验收命令"],
+  ["/diff · /review", "查看工作区变更，让模型审查实际差异"],
+  ["/tree · /fork", "查看对话分支，从选定节点继续"],
+  ["/config", "切换模型服务、设置端点和 API Key，/models 选择模型"],
   ["/vars", "查看 Python 命名空间里的变量"],
   ["/undo · /redo", "撤销上一轮 / 重做"],
   ["/rewind", "选一轮，回到它开始之前"],
@@ -103,6 +107,7 @@ export function Features() {
           <p className="links" style={stagger(3)}>
             <a href="#start">快速开始</a>
             <a href="#tech">技术实现</a>
+            <a href="#research/agent-parity">功能对照与取舍</a>
           </p>
         </div>
         <div className="hero-term" style={stagger(4)}>
@@ -131,6 +136,11 @@ export function Features() {
             </article>
           ))}
         </div>
+      </Reveal>
+
+      <Reveal className="section">
+        <h2>在项目里怎么用</h2>
+        <WorkflowList />
       </Reveal>
 
       <Reveal className="section">
@@ -177,7 +187,7 @@ export function Features() {
         <pre className="code">
           <code>{`bun install          # 安装依赖
 bun run build:zig    # 构建 pylond
-bun dev              # 启动 TUI，然后用 /config 填好模型`}</code>
+bun dev              # 启动 TUI，用 /config 配置服务，/models 选择模型`}</code>
         </pre>
       </section>
     </>

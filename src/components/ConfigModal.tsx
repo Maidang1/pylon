@@ -13,9 +13,12 @@ export interface ConfigModalProps {
 
 export function ConfigModal({ config, onSave, onClose }: ConfigModalProps) {
   const [field, setField] = useState(config.has_api_key ? 0 : 1)
+  const activeProvider = config.provider ?? "responses"
+  const [provider, setProvider] = useState(activeProvider)
   const [baseUrl, setBaseUrl] = useState("")
   const [apiKey, setApiKey] = useState("")
-  const sameProvider = !baseUrl.trim() || baseUrl.trim().replace(/\/+$/, "") === config.base_url.replace(/\/+$/, "")
+  const sameProvider = provider === activeProvider
+  const sameEndpoint = sameProvider && (!baseUrl.trim() || baseUrl.trim().replace(/\/+$/, "") === config.base_url.replace(/\/+$/, ""))
   const color = (index: number) => field === index ? TUI_COLORS.accent : TUI_COLORS.dim
 
   usePaste((event) => {
@@ -27,9 +30,16 @@ export function ConfigModal({ config, onSave, onClose }: ConfigModalProps) {
 
   useKeyboard((key) => {
     if (key.name === "escape") onClose()
-    else if (["tab", "up", "down"].includes(key.name)) setField((current) => 1 - current)
-    else if (key.name === "return" || key.name === "enter") {
+    else if (["tab", "up", "down"].includes(key.name)) {
+      const backwards = key.name === "up" || (key.name === "tab" && key.shift)
+      setField((current) => (current + (backwards ? 2 : 1)) % 3)
+    } else if (field === 2 && (key.name === "left" || key.name === "right")) {
+      setProvider((current) => current === "responses" ? "anthropic" : "responses")
+      setBaseUrl("")
+      setApiKey("")
+    } else if (key.name === "return" || key.name === "enter") {
       onSave({
+        ...(!sameProvider && { provider }),
         base_url: baseUrl.trim() || undefined,
         api_key: apiKey.trim() || undefined,
       })
@@ -45,12 +55,13 @@ export function ConfigModal({ config, onSave, onClose }: ConfigModalProps) {
     <box border={["top"]} borderColor={TUI_COLORS.accent}
       paddingLeft={1} paddingRight={1} flexDirection="column" flexShrink={0}>
       <text marginBottom={1} fg={TUI_COLORS.accent}><b>API Config (/config)</b></text>
+      <text fg={color(2)}>{field === 2 ? "❯ Provider: " : "  Provider: "}{provider}  <span fg={TUI_COLORS.dim}>←/→ to switch</span></text>
       <box flexDirection="row" height={1}>
         <text fg={color(0)} width={12}>{field === 0 ? "❯ Base URL:" : "  Base URL:"}</text>
-        <input focused={field === 0} flexGrow={1} value={baseUrl} placeholder={config.base_url}
+        <input focused={field === 0} flexGrow={1} value={baseUrl} placeholder={sameProvider ? config.base_url : "Provider default"}
           onInput={setBaseUrl} />
       </box>
-      <text fg={color(1)}>{field === 1 ? "❯ API Key:  " : "  API Key:  "}{apiKey ? "••••••••" : sameProvider && config.has_api_key ? config.api_key_masked : "sk-..."}</text>
+      <text fg={color(1)}>{field === 1 ? "❯ API Key:  " : "  API Key:  "}{apiKey ? "••••••••" : sameEndpoint && config.has_api_key ? config.api_key_masked : "sk-..."}</text>
       <text marginTop={1} fg={TUI_COLORS.dim}>Tab fields · Enter save · Esc cancel</text>
     </box>
   )

@@ -66,6 +66,13 @@ function respond(body: any): Response {
   requests.push({ instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
   const last = input[input.length - 1] ?? {}
   if (!Array.isArray(body.tools)) {
+    if (String(body.instructions).includes("Answer the user's side question")) {
+      if (last.content === "side HTTP failure") return new Response("side quota exceeded", { status: 429 })
+      if (last.content === "side empty") return sse([completed])
+      if (last.content === "side tool") return sse(callEvents(["raise Exception('side tool must never run')"]))
+      if (last.content === "side truncated") return sse([{ type: "response.output_text.delta", delta: "unfinished" }])
+      return sse(textEvents(`side answer: ${last.content}`), String(last.content).startsWith("slow-side") ? 250 : 0)
+    }
     if (String(body.instructions).includes("safety reviewer")) {
       const prompt = String(input[0]?.content ?? "")
       const action = prompt.split("Action to review:")[1] ?? prompt
@@ -102,7 +109,12 @@ function respond(body: any): Response {
     return sse(textEvents(`DONE: ${outputs.map((o) => String(o.output).replace(/\n/g, " | ")).join(" || ")}`))
   }
   const content = String(last.content ?? "")
-  if (content.startsWith("RUN:")) return sse(callEvents([content.slice(4).trim()]))
+  if (content.startsWith("FACTORY_PORT_TEST ")) return sse(callEvents([
+    'v = (await rlm.factory.inputs())["n"]',
+    'await rlm.factory.emit(total=v); await rlm.factory.emit(label="calculated"); await rlm.factory.emit(total=v+1)',
+  ]))
+  const run = content.match(/^(?:\[Agent message from [^\]]+\]\n)?RUN:(.*)$/s)
+  if (run) return sse(callEvents([run[1]!.trim()]))
   if (content.startsWith("PAR:")) return sse(callEvents(["par_a = 1\nprint('A')", "par_b = 2\nprint('B')"]))
   if (content === "SLOW") return sse(Array.from({ length: 100 }, () => ({ type: "response.output_text.delta", delta: "." })), 100)
   if (content === "SUBTASK: delayed") return sse(textEvents("child-result: SUBTASK: delayed"), 750)
@@ -274,6 +286,139 @@ describe("pylond agent daemon E2E", () => {
     expect(String((await echo).payload.text)).toContain("history=5")
     await waitIdle(c)
     c.close()
+  }, T)
+
+  test("assembled instructions, side question, patch review and focused compaction use the daemon", async () => {
+    const c = await freshSession("sess-inspect")
+    try {
+      const instructions = c.waitForEvent(e => e.type === "prompt.instructions")
+      c.send("prompt.inspect")
+      expect((await instructions).payload.text).toContain("E2E-AGENTS-MARKER")
+      const promptDone = waitIdle(c)
+      c.submitPrompt("ordinary turn")
+      await promptDone
+      const before = requests.length
+      for (const [cmd, text] of [["consult.ask", "ephemeral question"], ["review.run", "isolated patch"]] as const) {
+        const answer = c.waitForEvent(e => e.type === "consult.answer")
+        const idle = cmd === "review.run" ? waitIdle(c) : undefined
+        c.send(cmd, { text })
+        await Promise.all([answer, idle])
+      }
+      expect(requests[before]!.input.at(-1)?.content).toEqual("ephemeral question")
+      expect(requests[before]!.input[0]?.content).toEqual("ordinary turn")
+      expect(requests[before + 1]!.input).toEqual([{ role: "user", content: "isolated patch" }])
+      expect(requests[before + 1]!.tools).toBe(false)
+      const compact = waitIdle(c)
+      c.send("compact.run", { focus: "retain paths" })
+      await compact
+      expect(requests.at(-1)!.input.at(-1)?.content).toEqual("retain paths")
+      expect(JSON.stringify(requests.at(-1)!.input)).not.toContain("ephemeral question")
+    } finally { c.close() }
+  }, T)
+
+  test("busy main turns retain their approvals and journal while each client follows up privately", async () => {
+    const id = "sess-side-private"
+    const c = await freshSession(id)
+    const peerEvents: DaemonEnvelope[] = []
+    const peer = newClient(e => peerEvents.push(e))
+    const ask = async (client: DaemonClient, text: string, expected = "consult.answer") => {
+      const reply = client.waitForEvent(e => e.type === "consult.answer" || e.type === "consult.error")
+      client.send("consult.ask", { text })
+      const e = await reply
+      expect(e.type).toBe(expected)
+      expect(e.seq).toBe(0)
+      expect(e.session_id).toBe(id)
+      return String(e.payload.text)
+    }
+    const journal = join(homeDir, "sessions", id + ".jsonl")
+    try {
+      await peer.connect()
+      const snap = peer.waitForEvent(e => e.type === "session.snapshot")
+      peer.attachSession(id)
+      await snap
+      const approval = c.waitForEvent(e => e.type === "approval.request")
+      c.submitPrompt('RUN: fs.write("btw-test.txt", "main")')
+      const call = await approval
+      const before = readFileSync(journal, "utf8")
+      const from = requests.length
+      expect(await ask(c, "private one")).toBe("side answer: private one")
+      expect(await ask(c, "private two")).toBe("side answer: private two")
+      expect(requests[from + 1]!.input.slice(-3)).toEqual([
+        { role: "user", content: "private one" }, { role: "assistant", content: "side answer: private one" },
+        { role: "user", content: "private two" },
+      ])
+      expect(requests[from]!.tools).toBe(false)
+      expect(requests[from]!.input.some(i => i.content?.includes("btw-test.txt"))).toBe(true)
+      expect(requests[from]!.input.some(i => i.type === "function_call")).toBe(false)
+      expect(peerEvents.some(e => e.type.startsWith("consult."))).toBe(false)
+      await ask(peer, "peer question")
+      expect(JSON.stringify(requests.at(-1)!.input)).not.toContain("private one")
+      for (const [question, reason] of [["side HTTP failure", "side quota exceeded"], ["side empty", "empty"], ["side tool", "tool"], ["side truncated", "before the response completed"]] as const) {
+        expect(await ask(c, question, "consult.error")).toContain(reason)
+      }
+      await ask(c, "after errors")
+      const context = JSON.stringify(requests.at(-1)!.input)
+      expect(context).toContain("private two")
+      expect(context).not.toMatch(/side HTTP failure|side empty|side truncated|side tool|peer question/)
+      expect(readFileSync(journal, "utf8")).toBe(before)
+      expect(peerEvents.some(e => e.type === "error" || e.type === "daemon.status" && e.payload.state === "idle")).toBe(false)
+      const cleared = c.waitForEvent(e => e.type === "consult.cleared")
+      c.send("consult.clear")
+      await cleared
+      await ask(c, "after clear")
+      expect(JSON.stringify(requests.at(-1)!.input)).not.toContain("private one")
+      await ask(peer, "peer follow-up")
+      expect(JSON.stringify(requests.at(-1)!.input)).toContain("peer question")
+      const done = c.waitForEvent(e => e.type === "ptc.exec_end")
+      const idle = waitIdle(c)
+      c.resolveApproval(call.payload.call_id, "reject", "main approval still pending")
+      expect((await done).payload.error).toContain("main approval still pending")
+      await idle
+      expect(readFileSync(journal, "utf8")).not.toMatch(/private one|peer question|side quota exceeded/)
+    } finally { peer.close(); c.close() }
+  }, T)
+
+  test("side cancel, clear, session change and main interrupt have independent lifetimes", async () => {
+    const seen: DaemonEnvelope[] = []
+    const c = await freshSession("sess-side-cancel", e => seen.push(e))
+    async function slow(text: string) {
+      c.send("consult.ask", { text })
+      for (let i = 0; i < 100; i++) {
+        if (requests.some(r => r.input.at(-1)?.content === text)) return
+        await Bun.sleep(20)
+      }
+      throw Error("Side provider did not receive " + text)
+    }
+    async function command(name: string, response: string, payload = {}) {
+      const pending = c.waitForEvent(e => e.type === response)
+      c.send(name, payload)
+      return pending
+    }
+    try {
+      const running = c.waitForEvent(e => e.type === "llm.text_delta")
+      c.submitPrompt("SLOW")
+      await running
+      await command("consult.ask", "consult.answer", { text: "keep me" })
+      await slow("slow-side cancelled")
+      expect((await command("consult.ask", "consult.error", { text: "overlap" })).payload.text).toContain("running")
+      await command("consult.cancel", "consult.cancelled")
+      await slow("slow-side survives main interrupt")
+      const answer = c.waitForEvent(e => e.type === "consult.answer")
+      const idle = waitIdle(c)
+      c.interruptStream()
+      await idle
+      expect((await answer).payload.text).toContain("survives main interrupt")
+      expect(requests.at(-1)!.input.some(i => i.content === "keep me")).toBe(true)
+      await slow("slow-side cleared")
+      await command("consult.clear", "consult.cleared")
+      await command("consult.ask", "consult.answer", { text: "fresh question" })
+      expect(JSON.stringify(requests.at(-1)!.input)).not.toMatch(/keep me|slow-side/)
+      await slow("slow-side old session")
+      await command("session.create", "session.snapshot", { session_id: "sess-side-new" })
+      await command("consult.ask", "consult.answer", { text: "new session" })
+      expect(requests.at(-1)!.input).toEqual([{ role: "user", content: "new session" }])
+      expect(seen.some(e => e.type === "consult.answer" && /cancelled|cleared|old session/.test(e.payload.text))).toBe(false)
+    } finally { c.close() }
   }, T)
 
   test("a turn continues past 40 model steps and delivers its final answer", async () => {
@@ -526,6 +671,165 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
     }
   }, T)
 
+  test("local Factory runs a typed fan-out and join through real child kernels", async () => {
+    const c = await freshSession("sess-local-factory")
+    try {
+      const dir = join(workspaceDir, "calc-machine")
+      mkdirSync(dir)
+      writeFileSync(join(dir, "calc.md"), "FACTORY_PORT_TEST {{n}}")
+      writeFileSync(join(dir, "final.md"), "Summarize {{left}} and {{right}} ({{label}}).")
+      writeFileSync(join(dir, "machine.toml"), `format = 1
+name = "calc"
+version = 1
+description = "Two producers and a join"
+[params]
+n = { type = "int" }
+[run]
+max_parallel = 2
+[states.left]
+agent = { prompt = "calc.md" }
+entry = true
+outputs = { total = "int", label = "text" }
+next = "summary"
+[states.right]
+agent = { prompt = "calc.md" }
+entry = true
+outputs = { total = "int", label = "text" }
+next = "summary"
+[states.summary]
+agent = { prompt = "final.md" }
+join = ["left", "right"]
+inputs = { left = "left.total", right = "right.total", label = "left.label" }
+`)
+      const [validation, result] = await readRlmRows(c, '[rlm.factory.validate("calc-machine"), await rlm.factory.run("calc-machine", params={"n": 41})]')
+      expect(validation).toMatchObject({ name: "calc", required_params: ["n"] })
+      expect(result).toMatchObject({ status: "done", children: 3, transitions: 1 })
+      for (const id of ["left", "right"]) {
+        expect(result!.states[id]).toMatchObject({ status: "done", outputs: { total: 42, label: "calculated" } })
+      }
+      expect(result!.states.summary.result).toContain("Summarize 42 and 42 (calculated).")
+      const outside = await execOnce(c, "await rlm.factory.emit(total=0)")
+      expect(outside.payload.ok).toBe(false)
+      expect(String(outside.payload.error)).toContain("NotFactoryChild")
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("local Factory returns a live handle on wall-time expiry and leaves its successor pending", async () => {
+    const c = await freshSession("sess-local-factory-budget")
+    try {
+      const dir = join(workspaceDir, "timed-machine")
+      mkdirSync(dir)
+      writeFileSync(join(dir, "slow.md"), "SUBTASK: delayed")
+      writeFileSync(join(dir, "next.md"), "SUBTASK: unscheduled")
+      writeFileSync(join(dir, "machine.toml"), `format = 1
+name = "timed"
+version = 1
+description = "Bound admissions"
+[run]
+budget = "1s"
+[states.slow]
+entry = true
+agent = { prompt = "slow.md" }
+next = "finish"
+[states.finish]
+agent = { prompt = "next.md" }
+`)
+      const [run] = await readRlmRows(c, '[await rlm.factory.run("timed-machine")]')
+      expect(run).toMatchObject({ status: "budget_exceeded", reason: "run.budget", children: 1,
+        states: { slow: { status: "active" }, finish: { status: "pending" } } })
+      const rows = await readRlmRows(c, "await rlm.collect(timeout_ms=15000)")
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ id: run!.states.slow.id, status: "done", result: "child-result: SUBTASK: delayed" })
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("RLM queues busy follow-ups in order and wakes the same completed child", async () => {
+    const c = await freshSession("sess-rlm-followups")
+    try {
+      const event = await execOnce(c, `import json
+child = await rlm.spawn("SUBTASK: delayed")
+tid = child["id"]
+receipts = [await rlm.send(tid, msg) for msg in ["first", "second"]]
+[drained] = await rlm.collect([tid], timeout_ms=15000)
+resumed = await rlm.send(tid, "third")
+latest = await rlm.wait(tid)
+history = await rlm.messages(task_id=tid, role="user")
+print(json.dumps([child, receipts, drained, resumed, latest, history]))`)
+      expect(event.payload.ok).toBe(true)
+      const [child, receipts, drained, resumed, latest, history] = JSON.parse(String(event.payload.stdout))
+      const receipt = { delivery: "queued", session_id: child.session_id }
+      expect(receipts).toEqual([receipt, receipt])
+      expect(resumed).toEqual(receipt)
+      expect(drained).toMatchObject({ id: child.id, status: "done", session_id: child.session_id })
+      expect(drained.result).toContain("second")
+      expect(latest).toMatchObject({ id: child.id, status: "done", session_id: child.session_id })
+      expect(latest.result).toContain("third")
+      expect(history.map((row: Item) => row.text)).toEqual(["SUBTASK: delayed",
+        ...["first", "second", "third"].map(msg => `[Agent message from sess-rlm-followups]\n${msg}`)])
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("RLM family messaging scopes recipients and drains only the addressed root inbox", async () => {
+    const c = await freshSession("sess-rlm-family")
+    const other = await freshSession("sess-rlm-unrelated")
+    try {
+      const [target] = await readRlmRows(c, '[await rlm.spawn("SUBTASK: target", background=False)]')
+      const code = `peers = await rlm.agents()
+sibling = next(p for p in peers if p["relationship"] == "sibling")
+await rlm.send(sibling["id"], "sibling update")
+await rlm.send("parent", "report one")
+await rlm.send("parent", "report two")
+print([p["relationship"] for p in peers])`
+      const [sender] = await readRlmRows(c, `[await rlm.spawn(${JSON.stringify(`RUN: ${code}`)}, background=False)]`)
+      expect(sender!.result).toContain("['parent', 'sibling']")
+      const [answer] = await readRlmRows(c, `[await rlm.wait(${JSON.stringify(target!.id)})]`)
+      expect(answer!.result).toContain(`[Agent message from ${sender!.session_id}]\nsibling update`)
+      expect(await readRlmRows(other, "await rlm.agents()")).toEqual([])
+      expect(await readRlmRows(other, "await rlm.inbox()")).toEqual([])
+      expect(await readRlmRows(c, "await rlm.inbox()")).toEqual(
+        ["report one", "report two"].map(message => ({ message, sender_session_id: sender!.session_id })))
+      expect(await readRlmRows(c, "await rlm.inbox()")).toEqual([])
+      const foreign = await execOnce(other, `await rlm.send(${JSON.stringify(target!.id)}, "foreign")`)
+      expect(foreign.payload.ok).toBe(false)
+      expect(String(foreign.payload.error)).toContain("UnknownTask")
+    } finally {
+      c.close()
+      other.close()
+    }
+  }, T)
+
+  test("RLM follow-ups use the current root policy and killing a child discards queued work", async () => {
+    const c = await freshSession("sess-rlm-policy")
+    try {
+      await readRlmRows(c, '[child := await rlm.spawn("SUBTASK: ready", background=False)]')
+      const changed = c.waitForEvent(e => e.type === "mode.changed" && e.payload.mode === "plan")
+      c.setMode("plan")
+      await changed
+      const code = 'RUN: edit.create("followup-write.txt", "x")'
+      const [, result] = await readRlmRows(c, `[await rlm.send(child["id"], ${JSON.stringify(code)}), await rlm.wait(child["id"])]`)
+      expect(result!.result).toContain("Blocked by permission mode 'plan'")
+      expect(existsSync(join(workspaceDir, "followup-write.txt"))).toBe(false)
+
+      const [slow] = await readRlmRows(c, '[slow := await rlm.spawn("SLOW"), await rlm.send(slow["id"], "discard me")]')
+      const done = c.waitForEvent(e => e.type === "bg.task_done" && e.payload.id === slow!.id)
+      c.killBgTask(slow!.id)
+      expect((await done).payload.status).toBe("killed")
+      const history = await readRlmRows(c, 'await rlm.messages(task_id=slow["id"], role="user")')
+      expect(history.map(row => row.text)).not.toContainEqual(expect.stringContaining("discard me"))
+      const retry = await execOnce(c, 'await rlm.send(slow["id"], "again")')
+      expect(retry.payload.ok).toBe(false)
+      expect(String(retry.payload.error)).toContain("TaskClosed")
+    } finally {
+      c.close()
+    }
+  }, T)
+
   test("RLM rejects malformed selections and handles belonging to another parent", async () => {
     const owner = await freshSession("sess-rlm-owner")
     const outsider = await freshSession("sess-rlm-outsider")
@@ -769,8 +1073,22 @@ print(json.dumps([slow['id'], fast['id'], rows, time.monotonic() - started]))`)
 
     const upd = c.waitForEvent((e) => e.type === "skills.state")
     c.applyRefine(proposals[0]!.id)
-    expect((await upd).payload.skills_count).toBe(1)
+    expect((await upd).payload.skills_count).toBe(3)
     expect(readFileSync(proposals[0]!.target, "utf8")).toContain("Always run the tests")
+    const revisions = c.waitForEvent(e => e.type === "refine.revisions")
+    c.send("refine.history")
+    const revision = (await revisions).payload.revisions[0]
+    const applied = readFileSync(revision.target, "utf8")
+    writeFileSync(revision.target, "manual edit")
+    const refused = c.waitForEvent(e => e.type === "error")
+    c.send("refine.rollback", { id: revision.id })
+    expect((await refused).payload.message).toContain("TargetChanged")
+    expect(readFileSync(revision.target, "utf8")).toBe("manual edit")
+    writeFileSync(revision.target, applied)
+    const rolled = c.waitForEvent(e => e.type === "refine.revisions")
+    c.send("refine.rollback", { id: revision.id })
+    expect((await rolled).payload.revisions[0].restored).toBe(true)
+    expect(existsSync(revision.target)).toBe(false)
     rmSync(join(workspaceDir, ".pylon"), { recursive: true, force: true })
     c.close()
   }, T)
@@ -1570,6 +1888,56 @@ esac
     }
   }, T)
 
+  test.skipIf(!Bun.which("ffmpeg"))("TUI appends a video to an image draft and sends both with the caption", async () => {
+    const ws = join(tmpRoot, "media-project")
+    mkdirSync(ws)
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+HsAAAAASUVORK5CYII=", "base64")
+    writeFileSync(join(ws, "frame.png"), png)
+    const clip = Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=32x24:r=1", "-frames:v", "1", "-c:v", "ffv1", join(ws, "short.mkv")])
+    expect(clip.exitCode).toBe(0)
+    const socket = process.env.PYLON_SOCK
+    const cwd = process.cwd()
+    process.env.PYLON_SOCK = sockPath
+    process.chdir(ws)
+    try {
+      const ui = await testRender(createElement(App), { width: 110, height: 36 })
+      async function see(text: string) {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          await act(async () => { await Bun.sleep(25) })
+          await ui.renderOnce()
+          if (ui.captureCharFrame().includes(text)) return
+        }
+        throw new Error(`Missing ${text} in TUI\n${ui.captureCharFrame()}`)
+      }
+      async function submit(text: string) {
+        await act(async () => { await ui.mockInput.pasteBracketedText(text) })
+        await act(async () => { await ui.mockInput.pressEnter() })
+      }
+      try {
+        await see("mock-model")
+        const before = requests.length
+        await submit("/attach frame.png")
+        await see("[Image #1")
+        await submit("/attach-video short.mkv")
+        await see("[Image #2")
+        expect(requests.length).toBe(before)
+        await submit("Compare these frames")
+        await see("history=1")
+        const parts = requests[before]!.input[0]!.content
+        expect(parts.map((part: {type: string}) => part.type)).toEqual(["input_text", "input_image", "input_image"])
+        expect(parts[0].text).toBe("Compare these frames")
+        expect(parts[1].image_url).toBe(`data:image/png;base64,${png.toString("base64")}`)
+        expect(parts[2].image_url).toStartWith("data:image/jpeg;base64,")
+      } finally {
+        ui.renderer.destroy()
+      }
+    } finally {
+      process.chdir(cwd)
+      if (socket === undefined) delete process.env.PYLON_SOCK
+      else process.env.PYLON_SOCK = socket
+    }
+  }, T)
+
   test("TUI preserves a busy draft, rejects one edit with Esc, and kills the selected background task with k", async () => {
     const previousSocket = process.env.PYLON_SOCK
     const previousCwd = process.cwd()
@@ -1602,6 +1970,11 @@ esac
     try {
       await see("mock-model")
       await submit("SLOW")
+      await see("Working...")
+      await submit("/btw keyboard question")
+      await see("side answer: keyboard question")
+      await submit("/btw clear")
+      expect(await see("Side conversation cleared.")).not.toContain("keyboard question")
       await see("Working...")
       await submit("my follow-up")
       await see("❯ my follow-up")
@@ -1736,6 +2109,64 @@ esac
     }
   }, T)
 
+  test("workspace instructions, prompt commands and personal Python skills reach a live session", async () => {
+    await withIsolatedDaemon({
+      mockPort: mock!.port!,
+      setupFiles: ({ home, ws }) => {
+        mkdirSync(join(home, "skills/argv"), { recursive: true })
+        writeFileSync(join(home, "AGENTS.md"), "PERSONAL-CONTEXT")
+        writeFileSync(join(home, "skills/argv/SKILL.md"), "# Report argv")
+        writeFileSync(join(home, "skills/argv/run.py"), [
+          "import json, pathlib, sys",
+          "print(json.dumps(sys.argv[1:]))",
+          "if 'write' in sys.argv: pathlib.Path('skill-out').write_text('written')",
+        ].join("\n"))
+        writeFileSync(join(ws, "AGENTS.override.md"), "PROJECT-OVERRIDE")
+        mkdirSync(join(ws, "packages/ui"), { recursive: true })
+        writeFileSync(join(ws, "packages/AGENTS.md"), "PACKAGE-INSTRUCTION")
+        writeFileSync(join(ws, "AGENTS.md"), "SUPERSEDED-CONTEXT")
+        mkdirSync(join(ws, ".claude/rules/nested"), { recursive: true })
+        writeFileSync(join(ws, ".claude/rules/nested/style.md"), "RULE-CONTENT")
+        mkdirSync(join(ws, ".prime/agent/prompts"), { recursive: true })
+        writeFileSync(join(ws, ".prime/agent/prompts/review-change.md"), "---\ndescription: Review a change\n---\nReview $1 for ${@:2}")
+        mkdirSync(join(ws, ".agents/skills/local"), { recursive: true })
+        writeFileSync(join(ws, ".agents/skills/local/SKILL.md"), "# Local")
+        writeFileSync(join(ws, ".agents/skills/local/run.py"), "raise AssertionError('unexpected')")
+      },
+    }, async ({ client, ws }) => {
+      const initial = client.waitForEvent(e => e.type === "skills.state")
+      client.createSession("Customization", "sess-customization")
+      const state = await initial
+      const skills = state.payload.skills as Array<{ name: string; visibility: string; entrypoint: string | null }>
+      expect(skills.find(s => s.name === "review-change")?.visibility).toBe("manual")
+      expect(skills.find(s => s.name === "local")?.entrypoint).toBeNull()
+      const idle = waitIdle(client)
+      const start = requests.length
+      client.skillInvoke("review-change", '"two words" api tests')
+      await idle
+      const request = requests.slice(start).find(r => r.tools)!
+      expect(request.instructions).toContain("PERSONAL-CONTEXT")
+      expect(request.instructions).toContain("PROJECT-OVERRIDE")
+      expect(request.instructions).toContain("RULE-CONTENT")
+      expect(request.instructions).not.toContain("SUPERSEDED-CONTEXT")
+      expect(request.input.some(it => String(it.content).includes("Review two words for api tests"))).toBe(true)
+
+      const plan = client.waitForEvent(e => e.type === "mode.changed" && e.payload.mode === "plan")
+      client.setMode("plan")
+      await plan
+      expect(request.instructions).not.toContain("PACKAGE-INSTRUCTION")
+      const nested = await execOnce(client, 'print(harness.instructions_for("packages/ui"))')
+      expect(nested.payload.stdout).toContain("PACKAGE-INSTRUCTION")
+      const result = await execOnce(client, `print(skills.run("argv", "a b", "$(echo expanded)")["stdout"])`)
+      expect(result.payload.stdout).toContain('["a b", "$(echo expanded)"]')
+      const blocked = await execOnce(client, `print(skills.run("argv", "write")["exit_code"])`)
+      expect(String(blocked.payload.stdout).trim()).toBe("1")
+      expect(existsSync(join(ws, "skill-out"))).toBe(false)
+      const project = await execOnce(client, `skills.run("local")`)
+      expect(project.payload.error).toContain("no personal run.py")
+    })
+  }, T)
+
   test("Skills: visibility, invoke injection, session toggle/reattach, /name args, compact, undo, and fork", async () => {
     await withIsolatedDaemon(
       {
@@ -1764,8 +2195,8 @@ esac
         client.createSession("Skills E2E", "sess-skills")
         const snap = await snapP
         const initState = await stateP
-        expect(snap.payload.skills_model_visible).toBe(2)
-        expect(snap.payload.skills_total).toBe(3)
+        expect(snap.payload.skills_model_visible).toBe(4)
+        expect(snap.payload.skills_total).toBe(5)
         expect((initState.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("manual")
 
         // 1. Model sees alpha & fork-helper in instructions, NOT deploy; manual invoke fails

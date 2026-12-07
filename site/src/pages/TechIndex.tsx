@@ -1,3 +1,4 @@
+import { WorkflowList } from "./Workflows"
 import { POSTS } from "./Blog"
 import { EPISODES, UPCOMING_EPISODES } from "./Podcast"
 
@@ -7,8 +8,13 @@ export function TechIndex() {
       <section className="intro">
         <h1>pylon 是怎么做出来的</h1>
         <p>
-          同一批主题，两种读法。文章配图、讲得通俗，适合第一次了解；播客是一问一答，细节和取舍更多。内容对应仓库当前的代码。
+          从一个具体任务出发，可以沿着命令、会话和内核追到负责执行的源码。文章和播客另有权限、持久化等主题的完整推演。
         </p>
+      </section>
+
+      <section className="section">
+        <h2>工作流实现</h2>
+        <WorkflowList />
       </section>
 
       <section className="section">

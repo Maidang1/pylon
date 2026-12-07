@@ -1,6 +1,7 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const llm = @import("../llm/responses.zig");
+const steering = @import("steering.zig");
 const tools = @import("../ptc/tools.zig");
 const shell = @import("../ptc/shell.zig");
 const harness_mod = @import("../harness/harness.zig");
@@ -51,13 +52,17 @@ pub fn runSkillThread(s: *Session, payload_ptr: *SkillInvokePayload) void {
 pub const TurnOutcome = enum { completed, interrupted, failed };
 
 /// Thread entry for a user turn; the caller already holds `s.tryBegin()`.
-pub fn runTurnThread(s: *Session, prompt: []u8, image_item: ?[]u8) void {
+pub fn runTurnThread(s: *Session, prompt: []u8, image_item: ?[]u8, literal_text: bool) void {
     defer if (image_item) |item| s.allocator.free(item);
     defer s.allocator.free(prompt);
     defer s.end();
     const checkpoint = rewind.beginTurn(s, "prompt", prompt);
-    defer rewind.endTurn(s, checkpoint);
-    _ = runPrompt(s, prompt, image_item);
+    const outcome = if (literal_text) blk: {
+        s.emitMessage("user.message", "text", prompt, true);
+        break :blk recordAndRun(s, prompt, image_item, null);
+    } else runPrompt(s, prompt, image_item);
+    rewind.endTurn(s, checkpoint);
+    s.emitMessage("turn.finished", "outcome", @tagName(outcome), false);
 }
 
 /// Thread entry for a direct `!` shell execution; the caller already holds `s.tryBegin()`.
@@ -272,7 +277,7 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
         s.emitError("Failed to record shell command in history: {s}", .{@errorName(err)});
         return if (res.cancelled) .interrupted else .failed;
     };
-    emitUsage(s, 0, 0);
+    emitUsage(s, 0, 0, 0);
 
     if (res.cancelled or s.isCancelled()) return interrupted(s);
     return runModelLoop(s);
@@ -314,9 +319,12 @@ fn runPrompt(s: *Session, prompt: []const u8, image_item: ?[]const u8) TurnOutco
             s.emitError("PTC exec failed: {s}", .{@errorName(err)});
             return .failed;
         };
-        s.allocator.free(res);
+        defer s.allocator.free(res);
         s.flushNotices();
-        return .completed;
+        if (s.isCancelled()) return .interrupted;
+        var result = std.json.parseFromSlice(std.json.Value, s.allocator, res, .{}) catch return .failed;
+        defer result.deinit();
+        return if (result.value == .object and (frames.getBoolField(result.value.object, "ok") orelse false)) .completed else .failed;
     }
 
     return recordAndRun(s, prompt, image_item, null);
@@ -410,7 +418,7 @@ fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []cons
         return .failed;
     }
 
-    const rendered = skills_mod.renderBody(a, sk.body, args, sk.dir, s.id) catch return .failed;
+    const rendered = skills_mod.render(a, sk.kind, sk.body, args, sk.dir, s.id) catch return .failed;
     defer a.free(rendered);
 
     {
@@ -476,22 +484,26 @@ fn runModelLoop(s: *Session) TurnOutcome {
 }
 
 fn runModelLoopBounded(s: *Session, managed: ?*ManagedTurn) TurnOutcome {
+    steering.open(s);
     while (true) {
         // Between steps every function call has its output, so queued
         // notices (e.g. a kernel revive) can be added.
         s.flushNotices();
         if (s.isCancelled()) return if (managed != null) .interrupted else interrupted(s);
         if (managed) |turn| {
+            // Steering may request a new step after a provisional final answer.
+            turn.observeAnswer("");
             if (turn.exhausted(s)) return .interrupted;
         }
         if (s.historyBytes() > AUTO_COMPACT_BYTES) {
-            compactHistory(s) catch |err| s.emitError("Automatic compaction failed: {s}", .{@errorName(err)});
+            compactHistory(s, "") catch |err| s.emitError("Automatic compaction failed: {s}", .{@errorName(err)});
             if (managed) |turn| {
                 if (turn.exhausted(s)) return .interrupted;
             }
         }
+        _ = steering.inject(s, false) orelse return .failed;
         switch (modelStep(s, managed)) {
-            .done => return .completed,
+            .done => if (!(steering.inject(s, true) orelse return .failed)) return .completed,
             .more => {},
             .interrupted => return if (managed != null) .interrupted else interrupted(s),
             .failed => return .failed,
@@ -507,23 +519,28 @@ fn interrupted(s: *Session) TurnOutcome {
 
 const StepResult = enum { done, more, interrupted, failed };
 
-fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
+pub fn instructions(s: *Session) !harness_mod.InstructionsResult {
     const a = s.allocator;
-    var settings = s.rt.llmSnapshot() catch return .failed;
-    defer settings.deinit(a);
     const mode = s.policy().getMode();
-    const rules = s.copySkillVisibility(a) catch return .failed;
+    const rules = try s.copySkillVisibility(a);
     defer freeVisibilityRules(a, rules);
-    const mcp_index = s.workspace.mcp.formatPromptIndex(a) catch return .failed;
+    const mcp_index = try s.workspace.mcp.formatPromptIndex(a);
     defer a.free(mcp_index);
-    var instr_res = s.workspace.harness.buildInstructions(
-        s.depth < tools.MAX_RLM_DEPTH,
+    return s.workspace.harness.buildInstructions(
+        s.depth < s.maxDepth(),
         mode,
         s.rt.sandboxProfile(mode),
         rules,
         mcp_index,
         s.skill_dir_note,
-    ) catch return .failed;
+    );
+}
+
+fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
+    const a = s.allocator;
+    var settings = s.rt.llmSnapshot() catch return .failed;
+    defer settings.deinit(a);
+    var instr_res = instructions(s) catch return .failed;
     defer instr_res.deinit(a);
 
     var mcp_diags = s.workspace.mcp.copyDiagnostics(a) catch std.ArrayList([]u8).empty;
@@ -537,6 +554,7 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     for (mcp_diags.items) |d| all_diags.append(a, d) catch {};
     s.syncDiagnostics(all_diags.items);
 
+    const started_ms = s.rt.nowMs();
     var outcome = llm.stream(a, s.rt.io, settings.config(), .{
         .instructions = instr_res.text,
         .items = s.historyItems(),
@@ -560,8 +578,9 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     };
 
     s.addUsage(r.input_tokens, r.output_tokens);
-    emitUsage(s, r.input_tokens, r.output_tokens);
+    emitUsage(s, r.input_tokens, r.output_tokens, s.rt.nowMs() - started_ms);
     if (r.reasoning.len > 0) s.emitMessage("llm.reasoning_done", "text", r.reasoning, true);
+    if (r.native_history) |item| s.appendHistory(item) catch return .failed;
     if (r.text.len > 0) {
         const item = messageItem(a, "assistant", r.text) catch return .failed;
         defer a.free(item);
@@ -611,10 +630,11 @@ fn onText(ctx: ?*anyopaque, delta: []const u8) void {
     s.emitMessage("llm.text_delta", "delta", delta, false);
 }
 
-fn emitUsage(s: *Session, input: u64, output: u64) void {
+fn emitUsage(s: *Session, input: u64, output: u64, elapsed_ms: i64) void {
     var o = frames.JsonObject.init(s.allocator) catch return;
     defer o.deinit();
     o.int("input_tokens", @intCast(input)) catch return;
+    o.int("elapsed_ms", elapsed_ms) catch return;
     o.int("output_tokens", @intCast(output)) catch return;
     o.int("total_tokens", @intCast(s.totalTokens())) catch return;
     o.int("history_bytes", @intCast(s.historyBytes())) catch return;
@@ -725,12 +745,12 @@ const COMPACT_INSTRUCTIONS =
 ;
 
 /// One-shot model call without tools; returns the owned response text.
-fn complete(s: *Session, instructions: []const u8, items: []const []const u8) ![]u8 {
+fn complete(s: *Session, system_text: []const u8, items: []const []const u8) ![]u8 {
     const a = s.allocator;
     var settings = try s.rt.llmSnapshot();
     defer settings.deinit(a);
     var outcome = try llm.stream(a, s.rt.io, settings.config(), .{
-        .instructions = instructions,
+        .instructions = system_text,
         .items = items,
         .with_tools = false,
     }, .{}, &s.cancel);
@@ -750,7 +770,7 @@ fn complete(s: *Session, instructions: []const u8, items: []const []const u8) ![
 /// Appends a model-written summary as a `compaction` entry; the history then
 /// starts over from it, re-injecting recently invoked still-visible skills.
 /// Caller holds the turn.
-pub fn compactHistory(s: *Session) !void {
+pub fn compactHistory(s: *Session, focus: []const u8) !void {
     const a = s.allocator;
     const history = s.historyItems();
     if (history.len == 0) return;
@@ -815,7 +835,7 @@ pub fn compactHistory(s: *Session) !void {
         }
     }
 
-    const request = try messageItem(a, "user", "Summarize the conversation above for your own continuation.");
+    const request = try messageItem(a, "user", if (focus.len == 0) "Summarize the conversation above for your own continuation." else focus);
     defer a.free(request);
     const items = try std.mem.concat(a, []const u8, &.{ history, &.{request} });
     defer a.free(items);
@@ -848,17 +868,36 @@ pub fn compactHistory(s: *Session) !void {
 }
 
 /// Thread entry for `/compact`; caller holds `s.tryBegin()`.
-pub fn compactThread(s: *Session) void {
+pub fn compactThread(s: *Session, focus: []u8) void {
+    defer s.allocator.free(focus);
     defer s.end();
     if (s.historyItems().len == 0) {
         s.emitMessage("system.notice", "text", "Nothing to compact yet.", false);
         return;
     }
-    compactHistory(s) catch |err| switch (err) {
+    compactHistory(s, focus) catch |err| switch (err) {
         error.Cancelled => s.emitMessage("system.notice", "text", "Compaction interrupted.", false),
         error.ModelFailed => {},
         else => s.emitError("Compaction failed: {s}", .{@errorName(err)}),
     };
+}
+
+/// A review sees only the supplied patch. The caller owns the main turn.
+pub fn reviewThread(s: *Session, input: []u8) void {
+    const a = s.allocator;
+    defer a.free(input);
+    defer s.end();
+    const request = messageItem(a, "user", input) catch |err| {
+        s.emitError("Review failed: {s}", .{@errorName(err)});
+        return;
+    };
+    defer a.free(request);
+    const answer = complete(s, "Review the supplied Git changes. Report actionable regressions with file and line evidence, highest impact first. Mark omitted or unreviewable files. If there are no findings, say so.", &.{request}) catch |err| {
+        if (err != error.ModelFailed) s.emitError("Review failed: {s}", .{@errorName(err)});
+        return;
+    };
+    defer a.free(answer);
+    s.emitMessage("consult.answer", "text", answer, false);
 }
 
 // ------------------------------------------------------------ refine
@@ -867,7 +906,8 @@ const REFINE_INSTRUCTIONS =
     \\You improve the long-term harness of a coding agent. From the transcript, extract durable lessons:
     \\repeated corrections from the user, recurring failures and their fixes, project conventions, useful commands.
     \\Respond with JSON only, no prose and no code fences:
-    \\{"proposals":[{"kind":"skill"|"memory","name":"kebab-case-skill-name (skills only)","reason":"why","content":"full new file content in Markdown"}]}
+    \\{"proposals":[{"kind":"skill"|"memory"|"prompt"|"subagent","name":"kebab-case-skill-name (skills only)","reason":"why","content":"full new file content in Markdown"}]}
+    \\A prompt is a reusable Markdown slash template. A subagent is a skill with context: fork in its frontmatter. Supply a kebab-case name for either.
     \\A skill's content MUST start with YAML frontmatter (---, `name` matching [a-z0-9-]{1,64}, and `description` <=1024 chars explaining what it does and when to use it, ---) followed by Markdown instructions. Memory content replaces the whole user memory file,
     \\so merge it with the current memory shown below. Return {"proposals":[]} if nothing is worth keeping.
 ;
@@ -892,14 +932,18 @@ fn refine(s: *Session) !void {
     // Feed the most recent ~60KB of the transcript.
     var start = history.len;
     var bytes: usize = 0;
-    while (start > 0 and bytes + history[start - 1].len < 60 * 1024) {
+    while (start > 0) {
+        const item = history[start - 1];
+        const size = if (llm.isNativeHistory(item)) 0 else item.len;
+        if (bytes + size >= 60 * 1024) break;
         start -= 1;
-        bytes += history[start].len;
+        bytes += size;
     }
     var transcript: std.Io.Writer.Allocating = .init(a);
     defer transcript.deinit();
     try transcript.writer.writeAll("Transcript (JSON items, oldest first):\n");
     for (history[start..]) |h| {
+        if (llm.isNativeHistory(h)) continue;
         try transcript.writer.writeAll(h);
         try transcript.writer.writeByte('\n');
     }
@@ -967,9 +1011,21 @@ fn parseProposals(s: *Session, answer: []const u8, dropped: *std.ArrayList([]u8)
         const o = item.object;
         const kind_s = frames.getStringField(o, "kind") orelse continue;
         const content = frames.getStringField(o, "content") orelse continue;
-        const kind: harness_mod.ProposalKind = if (std.ascii.eqlIgnoreCase(kind_s, "skill")) .skill else if (std.ascii.eqlIgnoreCase(kind_s, "memory")) .memory else continue;
+        const kind: harness_mod.ProposalKind = if (std.ascii.eqlIgnoreCase(kind_s, "skill")) .skill else if (std.ascii.eqlIgnoreCase(kind_s, "memory")) .memory else if (std.ascii.eqlIgnoreCase(kind_s, "prompt")) .prompt else if (std.ascii.eqlIgnoreCase(kind_s, "subagent")) .subagent else continue;
         const name = frames.getStringField(o, "name") orelse "";
-        if (kind == .skill) {
+        if (kind != .memory and !skills_mod.isValidSkillName(name)) {
+            try dropped.append(a, try a.dupe(u8, "invalid capability name"));
+            continue;
+        }
+        if (kind == .subagent) {
+            var doc = skills_mod.parseSkillDocument(a, name, content, .{ .require_frontmatter = true });
+            defer doc.deinit(a);
+            if (doc != .ok or doc.ok.context != .fork) {
+                try dropped.append(a, try std.fmt.allocPrint(a, "{s}: subagent requires context: fork", .{name}));
+                continue;
+            }
+        }
+        if (kind == .skill or kind == .subagent) {
             if (try s.workspace.harness.validateSkillProposal(name, content)) |reason| {
                 defer a.free(reason);
                 try dropped.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ if (name.len > 0) name else "(unnamed)", reason }));

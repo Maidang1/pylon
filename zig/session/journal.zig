@@ -46,6 +46,20 @@ pub const Node = struct {
     }
 };
 
+/// Entries keep the id directly after the type so replay can scan ids before
+/// parsing payloads. Both live appends and imported histories use this layout.
+pub fn writeEntry(w: *std.Io.Writer, kind: Kind, id: u64, parent: ?u64, ts_ms: i64, extra: []const u8) !void {
+    try w.print("{{\"type\":\"{s}\",\"id\":{d},\"parent_id\":", .{ @tagName(kind), id });
+    if (parent) |p| try w.print("{d}", .{p}) else try w.writeAll("null");
+    try w.print(",\"ts_ms\":{d}", .{ts_ms});
+    const inner = std.mem.trim(u8, extra, " \t\r\n");
+    if (inner.len > 2) {
+        try w.writeByte(',');
+        try w.writeAll(inner[1 .. inner.len - 1]);
+    }
+    try w.writeByte('}');
+}
+
 /// First line of a session file.
 pub const Header = struct {
     id: []u8,
@@ -64,6 +78,7 @@ pub const Header = struct {
 
 /// Values folded over the whole file in write order; undo does not change them.
 pub const Meta = struct {
+    max_depth: u8 = 2,
     title: ?[]u8 = null,
     title_auto: bool = true,
     first_prompt: ?[]u8 = null,
@@ -135,9 +150,13 @@ pub const Journal = struct {
 
     /// Ids on the current path (leaf back to the first entry).
     pub fn pathSet(self: *const Journal, a: Allocator) !IdSet {
+        return self.pathSetFrom(a, self.leaf());
+    }
+
+    pub fn pathSetFrom(self: *const Journal, a: Allocator, leaf_id: ?u64) !IdSet {
         var set: IdSet = .empty;
         errdefer set.deinit(a);
-        var cur = self.leaf();
+        var cur = leaf_id;
         var guard: usize = 0;
         while (cur) |id| : (guard += 1) {
             if (guard > self.nodes.items.len) break; // corrupt cycle
@@ -353,6 +372,9 @@ pub const Journal = struct {
         meta.updated_at_ms = @max(meta.updated_at_ms, ts);
         switch (kind) {
             .session_info => {
+                if (frames.getIntField(obj, "max_depth")) |n| {
+                    if (n >= 0 and n <= 8) meta.max_depth = @intCast(n);
+                }
                 if (frames.getStringField(obj, "title")) |t| {
                     if (meta.title) |old| a.free(old);
                     meta.title = try a.dupe(u8, t);

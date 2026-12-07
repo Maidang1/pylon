@@ -4,7 +4,10 @@ import { useState } from "react"
 import type { ConfigModalProps } from "./ConfigModal"
 import { TUI_COLORS as colors } from "./theme"
 
-const fallbackLevels = ["none", "minimal", "low", "medium", "high", "xhigh"]
+const fallbackLevels = {
+  responses: ["none", "minimal", "low", "medium", "high", "xhigh"],
+  anthropic: ["none", "low", "medium", "high", "xhigh", "max"],
+}
 
 interface Props extends ConfigModalProps {
   reasoningLevels: Record<string, string[]>
@@ -24,8 +27,10 @@ export function ModelPicker({ config, models, reasoningLevels, modelStatus, onRe
   const model = selected ?? custom.trim()
   const savedEffort = config.reasoning_effort ?? "default"
   const reported = Object.hasOwn(reasoningLevels, model) ? reasoningLevels[model] : undefined
-  const levels = reported ?? (model === config.model ? [...fallbackLevels, savedEffort] : fallbackLevels)
-  const efforts = [...new Set(["default", ...levels.filter(Boolean)])]
+  const provider = config.provider ?? "responses"
+  const levels = reported ?? fallbackLevels[provider]
+  const savedCustomEffort = !reported && provider === "responses" && model === config.model ? [savedEffort] : []
+  const efforts = [...new Set(["default", ...levels.filter(Boolean), ...savedCustomEffort])]
   const preferred = effortDraft ?? savedEffort
   const effort = efforts.includes(preferred) ? preferred : "default"
   const index = options.indexOf(selected ?? null)
@@ -51,7 +56,7 @@ export function ModelPicker({ config, models, reasoningLevels, modelStatus, onRe
 
   return (
     <box border={["top"]} borderColor={colors.accent} flexDirection="column" flexShrink={0} paddingX={1}>
-      <text fg={colors.accent}><b>Select model</b></text>
+      <text fg={colors.accent}><b>Select model</b> · {provider}</text>
       <text fg={colors.muted}>Choose the default model for new sessions.</text>
       <box marginTop={1} flexDirection="column">
         {options.slice(start, start + count).map((id, offset) => {

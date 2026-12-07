@@ -1,4 +1,5 @@
 const std = @import("std");
+const llm = @import("llm/responses.zig");
 const Runtime = @import("runtime.zig").Runtime;
 const DaemonServer = @import("daemon/server.zig").DaemonServer;
 const sandbox = @import("sandbox/sandbox.zig");
@@ -120,17 +121,14 @@ pub fn main(init: std.process.Init) !void {
 
     const rt = try alloc.create(Runtime);
     defer alloc.destroy(rt);
+    const provider = std.meta.stringToEnum(llm.Provider, init.environ_map.get("PYLON_PROVIDER") orelse "responses") orelse return error.InvalidProvider;
     try rt.init(alloc, io, .{
         .home_dir = home_dir,
         .workspace = workspace,
         .python_script = python_script.?,
         .claude_home = claude_home,
         .environ_map = init.environ_map,
-    }, .{
-        .base_url = init.environ_map.get("OPENAI_BASE_URL") orelse "https://api.openai.com/v1",
-        .api_key = init.environ_map.get("OPENAI_API_KEY") orelse "",
-        .model = init.environ_map.get("OPENAI_MODEL") orelse "gpt-5.2-codex",
-    });
+    }, llm.providerDefaults(provider, init.environ_map));
     // PYLON_SANDBOX=off runs as if no sandbox were installed.
     const sandbox_off = if (init.environ_map.get("PYLON_SANDBOX")) |v| std.mem.eql(u8, v, "off") else false;
     rt.sandbox = if (sandbox_off) .unavailable else sandbox.detect(alloc, io);

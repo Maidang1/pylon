@@ -36,7 +36,7 @@ export class DaemonClient {
   private reconnectAttempt = 0
   private onEvent?: (ev: DaemonEnvelope) => void
   private onStateChange?: (state: ConnectionState) => void
-  private waiters: Array<(ev: DaemonEnvelope) => boolean> = []
+  private waiters = new Set<{ receive: (ev: DaemonEnvelope) => void; disconnect: () => void }>()
 
   constructor(opts: DaemonClientOptions = {}) {
     const home = opts.homeDir ?? process.env.PYLON_HOME ?? join(homedir(), ".pylon")
@@ -226,17 +226,19 @@ export class DaemonClient {
 
   private async openUnixSocket(): Promise<void> {
     this.recvBuf = ""
+    const decoder = new TextDecoder()
     const self = this
     const sock = await Bun.connect({
       unix: this.socketPath,
       socket: {
         data(_socket, data) {
-          self.handleChunk(Buffer.from(data).toString("utf8"))
+          self.handleChunk(decoder.decode(data, { stream: true }))
         },
         drain(socket) {
           self.flushWrites(socket)
         },
         close() {
+          for (const waiter of self.waiters) waiter.disconnect()
           self.unsent = []
           self.socket = null
           if (!self.disposed) {
@@ -282,13 +284,8 @@ export class DaemonClient {
   }
 
   private dispatchEvent(ev: DaemonEnvelope): void {
-    if (ev.type !== "workspace.selected") this.onEvent?.(ev)
-    const remaining: Array<(ev: DaemonEnvelope) => boolean> = []
-    for (const waiter of this.waiters) {
-      const matched = waiter(ev)
-      if (!matched) remaining.push(waiter)
-    }
-    this.waiters = remaining
+    if (ev.type !== "workspace.selected" || this.state === "connected") this.onEvent?.(ev)
+    for (const waiter of this.waiters) waiter.receive(ev)
   }
 
   send(type: string, payload: Record<string, unknown> = {}): void {
@@ -314,21 +311,29 @@ export class DaemonClient {
 
   waitForEvent<T = Record<string, any>>(
     predicate: (ev: DaemonEnvelope) => boolean,
-    timeoutMs = 5000,
+    timeoutMs: number | null = 5000,
   ): Promise<DaemonEnvelope<T>> {
     return new Promise((resolvePromise, rejectPromise) => {
-      const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter((w) => w !== handler)
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        this.waiters.delete(waiter)
+      }
+      const waiter = {
+        receive: (ev: DaemonEnvelope) => {
+          if (!predicate(ev)) return
+          cleanup()
+          resolvePromise(ev as DaemonEnvelope<T>)
+        },
+        disconnect: () => {
+          cleanup()
+          rejectPromise(new Error("Daemon disconnected while waiting for a reply"))
+        },
+      }
+      const timer = timeoutMs === null ? null : setTimeout(() => {
+        cleanup()
         rejectPromise(new Error(`Timed out waiting for daemon event after ${timeoutMs}ms`))
       }, timeoutMs)
-
-      const handler = (ev: DaemonEnvelope): boolean => {
-        if (!predicate(ev)) return false
-        clearTimeout(timer)
-        resolvePromise(ev as DaemonEnvelope<T>)
-        return true
-      }
-      this.waiters.push(handler)
+      this.waiters.add(waiter)
     })
   }
 
@@ -433,11 +438,11 @@ export class DaemonClient {
     this.send("config.get", {})
   }
 
-  listModels(query: { request_id: string; base_url?: string; api_key?: string }): void {
+  listModels(query: { request_id: string; provider?: "responses" | "anthropic"; base_url?: string; api_key?: string }): void {
     this.send("config.models.list", query)
   }
 
-  setConfig(cfg: { base_url?: string; api_key?: string; model?: string; reasoning_effort?: string }): void {
+  setConfig(cfg: { base_url?: string; api_key?: string; model?: string; reasoning_effort?: string; provider?: "responses" | "anthropic"; service_tier?: string }): void {
     this.send("config.set", cfg)
   }
 

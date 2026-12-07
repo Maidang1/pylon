@@ -1,0 +1,81 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { DaemonClient } from "../../src/client/daemon-client"
+import type { DaemonEnvelope } from "../../src/client/protocol"
+
+function sessionDaemon() {
+  const root = mkdtempSync(join(tmpdir(), "pylon-fork-"))
+  const home = join(root, "home")
+  const ws = join(root, "workspace")
+  const sock = join(root, "daemon.sock")
+  mkdirSync(home)
+  mkdirSync(ws)
+  const modelInputs: Array<Array<Record<string, unknown>>> = []
+  const mock = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const { input } = await req.json() as { input: Array<{ role: string; content: string }> }
+      modelInputs.push(input)
+      const events = [
+        { type: "response.output_text.delta", delta: `answer: ${input.at(-1)?.content}` },
+        { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 2 } } },
+      ]
+      return new Response(events.map(ev => `data: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } })
+    },
+  })
+  writeFileSync(join(home, "config.json"), JSON.stringify({ api_key: "test", model: "mock", base_url: `http://127.0.0.1:${mock.port}/v1` }))
+  const bin = resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
+  const start = () => Bun.spawn([bin, "--socket", sock, "--home", home, "--workspace", ws], { stdout: "ignore", stderr: "inherit" })
+  const replay: DaemonEnvelope[] = []
+  const client = () => new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false, onEvent: e => replay.push(e) })
+  let daemon = start()
+  let c = client()
+  const request = async (cmd: string, payload: Record<string, unknown>, type: string) => {
+    const pending = c.waitForEvent(ev => ev.type === type || ev.type === "error")
+    c.send(cmd, payload)
+    const ev = await pending
+    if (type !== "error" && ev.type === "error") throw Error(String(ev.payload.message))
+    return ev
+  }
+  const prompt = async (text: string) => {
+    let answered = false
+    const completed = c.waitForEvent(ev => {
+      if (ev.type === "llm.text_done" && ev.payload.text === `answer: ${text}`) answered = true
+      return answered && ev.type === "daemon.status" && ev.payload.state === "idle"
+    })
+    await Promise.all([completed, request("prompt.submit", { text }, "turn.accepted")])
+  }
+  const undo = async () => {
+    const idle = c.waitForEvent(ev => ev.type === "daemon.status" && ev.payload.state === "idle")
+    await Promise.all([idle, request("session.undo", { restore_files: false }, "session.restore_result")])
+  }
+  const snapshot = (cmd: string, payload: Record<string, unknown> = {}) => request(cmd, payload, "session.snapshot")
+  const restart = async () => {
+    c.close()
+    daemon.kill("SIGTERM")
+    await daemon.exited
+    daemon = start()
+    replay.length = 0
+    c = client()
+    await c.connect()
+  }
+  const dispose = async () => {
+    c.close()
+    daemon.kill("SIGKILL")
+    await daemon.exited
+    mock.stop(true)
+    rmSync(root, { recursive: true, force: true })
+  }
+  return { home, ws, modelInputs, replay, request, prompt, snapshot, undo, restart, connect: () => c.connect(), dispose }
+}
+
+export async function withSessionDaemon(run: (f: ReturnType<typeof sessionDaemon>) => Promise<void>) {
+  const fixture = sessionDaemon()
+  try {
+    await fixture.connect()
+    await run(fixture)
+  } finally {
+    await fixture.dispose()
+  }
+}

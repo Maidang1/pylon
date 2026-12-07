@@ -2,6 +2,8 @@ const std = @import("std");
 const SseReader = @import("sse.zig");
 const frames = @import("../protocol/frames.zig");
 
+const anthropic = @import("anthropic.zig");
+pub const isNativeHistory = anthropic.isNativeHistory;
 const Allocator = std.mem.Allocator;
 
 pub const PTC_TOOL_SCHEMA_JSON =
@@ -19,7 +21,27 @@ pub const PTC_TOOL_SCHEMA_JSON =
     \\}]
 ;
 
+pub const ServiceTier = enum { auto, default, flex, priority };
+
+pub const anthropic_version = "2023-06-01";
+pub const Provider = enum { responses, anthropic };
+
+pub fn providerDefaults(provider: Provider, env: ?*const std.process.Environ.Map) Config {
+    const native = provider == .anthropic;
+    const base = if (env) |e| e.get(if (native) "ANTHROPIC_BASE_URL" else "OPENAI_BASE_URL") else null;
+    const key = if (env) |e| e.get(if (native) "ANTHROPIC_API_KEY" else "OPENAI_API_KEY") else null;
+    const model = if (env) |e| e.get(if (native) "ANTHROPIC_MODEL" else "OPENAI_MODEL") else null;
+    return .{
+        .provider = provider,
+        .base_url = base orelse if (native) "https://api.anthropic.com/v1" else "https://api.openai.com/v1",
+        .api_key = key orelse "",
+        .model = model orelse if (native) "claude-sonnet-4-6" else "gpt-5.2-codex",
+    };
+}
+
 pub const Config = struct {
+    provider: Provider = .responses,
+    tier: ServiceTier = .auto,
     base_url: []const u8,
     api_key: []const u8,
     model: []const u8,
@@ -40,6 +62,7 @@ pub const FunctionCall = struct {
 };
 
 pub const TurnResult = struct {
+    native_history: ?[]u8 = null,
     text: []u8,
     reasoning: []u8,
     calls: std.ArrayList(FunctionCall),
@@ -47,6 +70,7 @@ pub const TurnResult = struct {
     output_tokens: u64 = 0,
 
     pub fn deinit(self: *TurnResult, allocator: Allocator) void {
+        if (self.native_history) |item| allocator.free(item);
         allocator.free(self.text);
         allocator.free(self.reasoning);
         for (self.calls.items) |*c| c.deinit(allocator);
@@ -134,16 +158,20 @@ pub fn stream(
     hooks: Hooks,
     cancel: *Cancel,
 ) !Outcome {
+    const native = cfg.provider == .anthropic;
     if (cfg.api_key.len == 0) {
-        return .{ .failed = try allocator.dupe(u8, "No API key configured. Use /config (or OPENAI_API_KEY) to set one; `!<python>` runs code directly without the model.") };
+        const variable = if (native) "ANTHROPIC_API_KEY" else "OPENAI_API_KEY";
+        return .{ .failed = try std.fmt.allocPrint(allocator, "No API key configured. Use /config or {s} to set one.", .{variable}) };
     }
-
-    const url = try std.fmt.allocPrint(allocator, "{s}/responses", .{std.mem.trimEnd(u8, cfg.base_url, "/")});
+    for (cfg.api_key) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidKey;
+    const url = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, cfg.base_url, "/"), if (native) "messages" else "responses" });
     defer allocator.free(url);
-    const payload = try buildPayload(allocator, cfg, req);
+    const payload = if (native) try anthropic.buildPayload(allocator, cfg, req) else try buildPayload(allocator, cfg, req);
     defer allocator.free(payload);
-    const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{cfg.api_key});
-    defer allocator.free(auth);
+    const bearer = if (native) null else try std.fmt.allocPrint(allocator, "Bearer {s}", .{cfg.api_key});
+    defer if (bearer) |value| allocator.free(value);
+    const accept: std.http.Header = .{ .name = "Accept", .value = "text/event-stream" };
+    const native_headers = [_]std.http.Header{ accept, .{ .name = "x-api-key", .value = cfg.api_key }, .{ .name = "anthropic-version", .value = anthropic_version } };
 
     // A private client per request: requests from different sessions never
     // share a pooled connection, so aborting one stream cannot affect another.
@@ -153,10 +181,11 @@ pub fn stream(
     const uri = try std.Uri.parse(url);
     var request = try http_client.request(.POST, uri, .{
         .headers = .{
-            .authorization = .{ .override = auth },
+            .authorization = if (bearer) |value| .{ .override = value } else .omit,
             .content_type = .{ .override = "application/json" },
         },
-        .extra_headers = &.{.{ .name = "Accept", .value = "text/event-stream" }},
+        .extra_headers = if (native) &native_headers else &.{accept},
+        .redirect_behavior = .unhandled,
         .keep_alive = false,
     });
     defer request.deinit();
@@ -181,6 +210,8 @@ pub fn stream(
         defer allocator.free(err_body);
         return .{ .failed = try std.fmt.allocPrint(allocator, "HTTP {d}: {s}", .{ status, err_body }) };
     }
+
+    if (native) return anthropic.readStream(allocator, body_reader, hooks, cancel) catch |err| return mapCancel(cancel, err);
 
     var collector = Collector.init(allocator);
     defer collector.deinit();
@@ -214,6 +245,10 @@ fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
     const w = &out.writer;
     try w.writeAll("{\"model\":");
     try frames.writeJsonString(w, cfg.model);
+    if (cfg.tier != .auto) {
+        try w.writeAll(",\"service_tier\":");
+        try frames.writeJsonString(w, @tagName(cfg.tier));
+    }
     if (!std.mem.eql(u8, cfg.reasoning_effort, "default")) {
         try w.writeAll(",\"reasoning\":{\"effort\":");
         try frames.writeJsonString(w, cfg.reasoning_effort);
@@ -222,8 +257,11 @@ fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
     try w.writeAll(",\"instructions\":");
     try frames.writeJsonString(w, req.instructions);
     try w.writeAll(",\"input\":[");
-    for (req.items, 0..) |item, idx| {
-        if (idx > 0) try w.writeByte(',');
+    var comma = false;
+    for (req.items) |item| {
+        if (anthropic.isNativeHistory(item)) continue;
+        if (comma) try w.writeByte(',');
+        comma = true;
         try w.writeAll(item);
     }
     try w.writeAll("],\"stream\":true,\"store\":false");
@@ -462,4 +500,22 @@ test "Collector surfaces response.failed" {
     , .{})).?;
     defer alloc.free(msg);
     try std.testing.expectEqualStrings("quota", msg);
+}
+
+test "Responses resumes a Messages session using its portable history and configured tier" {
+    const a = std.testing.allocator;
+    const payload = try buildPayload(a, .{ .model = "model", .base_url = "", .api_key = "", .tier = .priority }, .{
+        .instructions = "test",
+        .items = &.{
+            "{\"type\":\"pylon_anthropic_content\",\"content\":[{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}]}",
+            "{\"role\":\"assistant\",\"content\":\"worked\"}",
+            "{\"role\":\"user\",\"content\":\"continue\"}",
+        },
+    });
+    defer a.free(payload);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.object.get("input").?.array.items.len);
+    try std.testing.expectEqualStrings("priority", frames.getStringField(parsed.value.object, "service_tier").?);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "opaque") == null);
 }

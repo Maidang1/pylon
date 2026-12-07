@@ -118,6 +118,8 @@ pub const Session = struct {
     title: []u8,
     parent: ?*Session,
     depth: u8,
+    factory_cli: bool,
+    max_depth: std.atomic.Value(u8) = .init(2),
     created_at_ms: i64,
 
     /// Only the root's policy is used (see `policy()`).
@@ -143,6 +145,7 @@ pub const Session = struct {
     user_messages: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
     busy: bool = false,
+    steering: @import("../agent/steering.zig").Queue = .{},
     approvals: std.ArrayList(Approval) = .empty,
     proposals: std.ArrayList(RefineProposal) = .empty,
     input_tokens: u64 = 0,
@@ -180,6 +183,7 @@ pub const Session = struct {
         mode: frames.PermissionMode = .ask,
         created_at_ms: i64,
         title_auto: bool = true,
+        factory_cli: bool = false,
     };
 
     fn alloc(rt: *Runtime, opts: Init, path: []const u8) !*Session {
@@ -201,6 +205,7 @@ pub const Session = struct {
             .id = id,
             .title = title,
             .parent = opts.parent,
+            .factory_cli = opts.factory_cli,
             .depth = if (opts.parent) |p| p.depth + 1 else 0,
             .created_at_ms = opts.created_at_ms,
             .policy_storage = Policy.init(allocator, rt.io, opts.mode),
@@ -244,6 +249,7 @@ pub const Session = struct {
         const m = &loaded.meta;
         if (m.title) |t| self.setTitle(t);
         self.title_auto = m.title_auto;
+        self.max_depth.store(m.max_depth, .release);
         if (m.first_prompt) |f| self.first_prompt = try a.dupe(u8, f);
         if (m.mode) |mode| self.policy_storage.setMode(mode);
         {
@@ -267,6 +273,7 @@ pub const Session = struct {
     /// Frees the session. The kernel must already be stopped.
     pub fn destroy(self: *Session) void {
         const a = self.allocator;
+        self.steering.clear(a);
         self.kernel.deinit();
         for (self.history.items) |h| a.free(h);
         self.history.deinit(a);
@@ -317,6 +324,21 @@ pub const Session = struct {
         self.title = dup;
     }
 
+    pub fn maxDepth(self: *Session) u8 {
+        return self.root().max_depth.load(.acquire);
+    }
+
+    pub fn setMaxDepth(self: *Session, value: i64) !void {
+        if (value < 0 or value > 8) return error.DepthMustBeZeroToEight;
+        const r = self.root();
+        const json = try std.json.Stringify.valueAlloc(r.allocator, .{ .max_depth = value }, .{});
+        defer r.allocator.free(json);
+        r.file_mutex.lockUncancelable(r.rt.io);
+        defer r.file_mutex.unlock(r.rt.io);
+        _ = try r.appendEntryLocked(.{ .kind = .session_info }, json, .leaf);
+        r.max_depth.store(@intCast(value), .release);
+    }
+
     pub fn titleDup(self: *Session) ![]u8 {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
@@ -343,26 +365,44 @@ pub const Session = struct {
         const first_line = trimmed[0 .. std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len];
         const title = journal_mod.utf8Prefix(std.mem.trim(u8, first_line, " \r\t"), 60);
         const first = journal_mod.utf8Prefix(trimmed, 200);
-        const first_dup = self.allocator.dupe(u8, first) catch return;
-        {
-            self.mutex.lockUncancelable(self.rt.io);
-            defer self.mutex.unlock(self.rt.io);
-            if (!self.title_auto or self.first_prompt != null) {
-                self.allocator.free(first_dup);
-                return;
-            }
-            self.first_prompt = first_dup;
-        }
-        self.setTitle(title);
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        if (self.first_prompt != null) return;
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
-        o.str("title", title) catch return;
-        o.boolean("title_auto", true) catch return;
+        if (self.title_auto) {
+            o.str("title", title) catch return;
+            o.boolean("title_auto", true) catch return;
+        }
         o.str("first_prompt", first) catch return;
         const extra = o.finish() catch return;
         defer self.allocator.free(extra);
-        _ = self.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err|
+        _ = self.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err| {
             std.log.warn("session_info append failed for {s}: {s}", .{ self.id, @errorName(err) });
+            return;
+        };
+        self.first_prompt = self.allocator.dupe(u8, first) catch return;
+        if (self.title_auto) {
+            const dup = self.allocator.dupe(u8, title) catch return;
+            self.allocator.free(self.title);
+            self.title = dup;
+        }
+    }
+
+    pub fn rename(self: *Session, title: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, title);
+        errdefer self.allocator.free(dup);
+        const extra = try std.json.Stringify.valueAlloc(self.allocator, .{ .title = title, .title_auto = false }, .{});
+        defer self.allocator.free(extra);
+        {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            _ = try self.appendEntry(.{ .kind = .session_info }, extra, .leaf);
+            self.allocator.free(self.title);
+            self.title = dup;
+            self.title_auto = false;
+        }
+        self.updateIndex();
     }
 
     /// Records a permission-mode change (root sessions only).
@@ -520,18 +560,8 @@ pub const Session = struct {
 
         var aw: std.Io.Writer.Allocating = .init(a);
         defer aw.deinit();
-        const w = &aw.writer;
-        try w.writeAll("{\"type\":");
-        try frames.writeJsonString(w, @tagName(n.kind));
-        try w.print(",\"id\":{d},\"parent_id\":", .{n.id});
-        if (n.parent) |p| try w.print("{d}", .{p}) else try w.writeAll("null");
-        try w.print(",\"ts_ms\":{d}", .{now});
-        const inner = std.mem.trim(u8, extra, " \t\r\n");
-        if (inner.len > 2) {
-            try w.writeByte(',');
-            try w.writeAll(inner[1 .. inner.len - 1]);
-        }
-        try w.writeByte('}');
+        try journal_mod.writeEntry(&aw.writer, n.kind, n.id, n.parent, now, extra);
+
         try self.journal.appendLine(aw.written());
 
         const id = n.id;
@@ -694,6 +724,8 @@ pub const Session = struct {
         try o.str("session_id", self.id);
         try o.str("workspace", self.workspace.path);
         try o.str("title", title);
+        try o.int("max_depth", self.maxDepth());
+        if (self.factory_cli) try o.boolean("factory_cli", true);
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.str("mode", self.policy().getMode().toString());
         try o.str("sandbox", self.rt.sandbox.toString());
@@ -1002,31 +1034,29 @@ pub const Session = struct {
     /// Claims exclusive use of the session (one turn / compaction / refine at
     /// a time). Returns false when something is already running.
     pub fn tryBegin(self: *Session) bool {
+        return self.tryBeginPrompt(false);
+    }
+
+    pub fn tryBeginPrompt(self: *Session, accepts_steer: bool) bool {
         {
             self.mutex.lockUncancelable(self.rt.io);
             defer self.mutex.unlock(self.rt.io);
             if (self.busy) return false;
             self.busy = true;
+            self.steering.accepts_steer = accepts_steer;
+            self.cancel.reset();
+            self.shell_cancel.reset();
         }
-        self.cancel.reset();
-        self.shell_cancel.reset();
         self.emit("daemon.status", "{\"state\":\"running\"}", false);
         return true;
     }
 
     pub fn end(self: *Session) void {
-        {
-            self.mutex.lockUncancelable(self.rt.io);
-            defer self.mutex.unlock(self.rt.io);
-            self.busy = false;
-            self.cond.broadcast(self.rt.io);
-        }
         if (self.parent == null) {
-            // Asynchronous: the next turn waits for it before using the snapshot.
             self.kernel.scheduleSnapshot();
             self.updateIndex();
         }
-        self.emit("daemon.status", "{\"state\":\"idle\"}", false);
+        @import("../agent/steering.zig").finish(self);
     }
 
     pub fn isBusy(self: *Session) bool {

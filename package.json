@@ -18,6 +18,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1",
     "@opentui/core": "^0.9.9",
     "@opentui/react": "^0.9.9",
     "@types/react": "^19.3.1",

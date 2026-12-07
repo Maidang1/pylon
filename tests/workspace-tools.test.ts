@@ -1,5 +1,44 @@
 import { expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { workspaceDiff, workspaceFiles, namedWorktree } from "../src/client/workspace-tools"
 import { runTaskCommand } from "../src/client/task-commands"
+
+test("workspace picker, review and isolated worktree use the selected repository", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pylon-workspace-")))
+  const cwd = join(root, "project")
+  mkdirSync(cwd)
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" })
+  try {
+    git("init", "-q")
+    writeFileSync(join(cwd, ".gitignore"), "ignored\n")
+    writeFileSync(join(cwd, "tracked.txt"), "base\n")
+    git("add", ".")
+    expect(await workspaceDiff(cwd)).toContain("+base")
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+    writeFileSync(join(cwd, "tracked.txt"), "staged\n")
+    git("add", "tracked.txt")
+    // Restoring the working copy to HEAD leaves two real changes on opposite sides of the index.
+    writeFileSync(join(cwd, "tracked.txt"), "base\n")
+    writeFileSync(join(cwd, "new file.md"), "你好\n")
+    writeFileSync(join(cwd, "ignored"), "ignored payload")
+    const diff = await workspaceDiff(cwd)
+    expect(diff).toContain("+staged")
+    expect(diff).toContain("Unstaged changes")
+    expect(diff).toContain("-staged")
+    expect(diff).toContain("+你好")
+    expect(diff).not.toContain("ignored payload")
+    expect(await workspaceFiles(cwd)).toEqual([".gitignore", "new file.md", "tracked.txt"])
+    const checkout = await namedWorktree(cwd, root, "fix")
+    expect(await workspaceDiff(checkout)).toBe("")
+    expect(await namedWorktree(cwd, root, "fix")).toBe(checkout)
+    expect(git("status", "--short")).toContain("tracked.txt")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test("budget and heartbeat CLI forms map to the durable task protocol", () => {
   const sent: unknown[] = []

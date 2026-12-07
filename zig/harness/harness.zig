@@ -3,18 +3,23 @@ const frames = @import("../protocol/frames.zig");
 const diff = @import("../ptc/diff.zig");
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const sandbox = @import("../sandbox/sandbox.zig");
+const context = @import("context.zig");
 pub const skills = @import("skills.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const ProposalKind = enum {
     skill,
+    prompt,
+    subagent,
     memory,
 
     pub fn toString(self: ProposalKind) []const u8 {
         return switch (self) {
             .skill => "Skill",
             .memory => "Memory",
+            .prompt => "Prompt",
+            .subagent => "Subagent",
         };
     }
 };
@@ -29,6 +34,7 @@ pub const RefineProposal = struct {
     reason: []u8,
     diff: []u8,
     new_content: []u8,
+    before: ?[]u8,
 
     pub fn deinit(self: *RefineProposal, allocator: Allocator) void {
         allocator.free(self.id);
@@ -36,6 +42,7 @@ pub const RefineProposal = struct {
         allocator.free(self.reason);
         allocator.free(self.diff);
         allocator.free(self.new_content);
+        if (self.before) |old| allocator.free(old);
         self.* = undefined;
     }
 };
@@ -49,13 +56,21 @@ const BASE_INSTRUCTIONS =
     \\- edit.replace(path, old, new, replace_all=False) (old must match exactly once unless replace_all); edit.create(path, content)
     \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}]
     \\- sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None, escalate=False, justification=None) -> {'id'}; sh.bg_status(id)
-    \\- skills.list() -> list[{'name','description','source'}]; await skills.invoke(name, args=None)
+    \\- skills.list() -> list[{'name','description','source','entrypoint'}]; await skills.invoke(name, args=None); skills.run(name, *args, timeout=120) runs a personal run.py through sh.run if entrypoint is present
     \\- mcp.servers(); mcp.tools(server); mcp.describe(server, tool); mcp.search(query); await mcp.call(server, tool, arguments=None) (or await mcp.<server>.<tool>(**kwargs))
-    \\- harness.read_memory() -> str
+    \\- harness.read_memory() -> str; before working in a subdirectory, read its additional instructions with harness.instructions_for(directory)
+    \\
+;
+
+const RLM_MESSAGING =
+    \\- await rlm.agents() lists message targets with id, session_id and relationship (parent/sibling/child).
+    \\- await rlm.send(target, message) accepts a child/sibling task id or "parent". Subagents run queued messages in order as follow-up turns in the same conversation, with fresh Python locals. Use wait/collect on your child for its latest result.
+    \\- Messages to a root go to its inbox. await rlm.inbox() reads and drains them in arrival order with sender_session_id and message.
     \\
 ;
 
 const RLM_INSTRUCTIONS =
+    \\- rlm.factory.validate(path) checks a local machine.toml. await rlm.factory.run(path, params={...}) runs its agent DAG and returns status and child handles. In a factory child use await rlm.factory.inputs() and await rlm.factory.emit(port=value).
     \\- await rlm.gather([task, ...]) runs subagents in parallel and returns [{'name','ok','result',...}]
     \\- await rlm.spawn(task, name=None, background=True) -> {'id'}; await rlm.wait(id) -> result
     \\- await rlm.collect(task_ids=None, timeout_ms=0) snapshots direct children; a positive timeout waits up to that many milliseconds for all selected tasks.
@@ -135,6 +150,13 @@ pub const SkillCounts = struct {
     total: usize,
 };
 
+pub fn readPrior(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
 pub const HarnessManager = struct {
     allocator: Allocator,
     io: std.Io,
@@ -189,10 +211,8 @@ pub const HarnessManager = struct {
         return skills.isInsideDiscoveredSkillDir(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home, real_path);
     }
 
-    pub fn readAgentsMd(self: *HarnessManager) ?[]u8 {
-        const path = std.fmt.allocPrint(self.allocator, "{s}/AGENTS.md", .{self.workspace}) catch return null;
-        defer self.allocator.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 * 1024)) catch null;
+    pub fn instructionsFor(self: *HarnessManager, directory: []const u8) ![]u8 {
+        return context.forDirectory(self.allocator, self.io, self.workspace, directory);
     }
 
     pub fn readMemory(self: *HarnessManager) ![]u8 {
@@ -219,22 +239,13 @@ pub const HarnessManager = struct {
         errdefer aw.deinit();
         const w = &aw.writer;
         try w.writeAll(BASE_INSTRUCTIONS);
-        if (allow_rlm) try w.writeAll(RLM_INSTRUCTIONS) else try w.writeAll("- rlm is unavailable at this subagent depth.\n");
+        try w.writeAll(RLM_MESSAGING);
+        if (allow_rlm) try w.writeAll(RLM_INSTRUCTIONS) else try w.writeAll("- Maximum subagent depth reached. You can still message your parent or siblings.\n");
         try w.writeAll(TAIL_INSTRUCTIONS);
         try writeModeInstructions(w, mode, profile);
         try w.print("\nWorkspace root: {s}\n", .{self.workspace});
         if (extra_note) |note| {
             if (note.len > 0) try w.print("{s}\n", .{note});
-        }
-
-        if (self.readAgentsMd()) |agents| {
-            defer self.allocator.free(agents);
-            try w.print("\n## Project instructions (AGENTS.md)\n{s}\n", .{agents});
-        }
-        const memory = self.readMemory() catch try self.allocator.dupe(u8, "");
-        defer self.allocator.free(memory);
-        if (std.mem.trim(u8, memory, " \r\n\t").len > 0) {
-            try w.print("\n## User memory\n{s}\n", .{memory});
         }
 
         var diags: std.ArrayList([]u8) = .empty;
@@ -246,6 +257,13 @@ pub const HarnessManager = struct {
         var disc = self.discoverSkills(session_rules) catch skills.DiscoveryResult{};
         defer disc.deinit(self.allocator);
         std.mem.swap(std.ArrayList([]u8), &diags, &disc.diagnostics);
+
+        try context.write(self.allocator, self.io, w, &diags, self.home_dir, self.workspace);
+        const memory = self.readMemory() catch try self.allocator.dupe(u8, "");
+        defer self.allocator.free(memory);
+        if (std.mem.trim(u8, memory, " \r\n\t").len > 0) {
+            try w.print("\n## User memory\n{s}\n", .{memory});
+        }
 
         var idx_res = try skills.formatPromptIndex(self.allocator, &disc);
         defer idx_res.deinit(self.allocator);
@@ -276,21 +294,23 @@ pub const HarnessManager = struct {
     /// Turns a model-suggested change into a proposal with a daemon-chosen
     /// target path and a diff against the current file.
     pub fn makeProposal(self: *HarnessManager, id: []const u8, kind: ProposalKind, name: []const u8, reason: []const u8, content: []const u8) !RefineProposal {
-        if (kind == .skill) {
+        if (kind == .skill or kind == .subagent) {
             if (try self.validateSkillProposal(name, content)) |err_reason| {
                 self.allocator.free(err_reason);
                 return error.InvalidSkillFrontmatter;
             }
         }
         const target = switch (kind) {
-            .skill => try self.skillPath(name),
+            .skill, .subagent => try self.skillPath(name),
+            .prompt => if (skills.isValidSkillName(name)) try std.fmt.allocPrint(self.allocator, "{s}/.pylon/prompts/{s}.md", .{ self.workspace, name }) else return error.InvalidSkillName,
             .memory => try self.memoryPath(),
         };
         errdefer self.allocator.free(target);
-        const current = std.Io.Dir.cwd().readFileAlloc(self.io, target, self.allocator, .limited(256 * 1024)) catch try self.allocator.dupe(u8, "");
-        defer self.allocator.free(current);
+        try self.checkTarget(kind, target);
+        const current = try readPrior(self.allocator, self.io, target);
+        errdefer if (current) |old| self.allocator.free(old);
         const display = if (std.mem.startsWith(u8, target, self.workspace)) std.mem.trimStart(u8, target[self.workspace.len..], "/") else target;
-        const d = try diff.unifiedDiff(self.allocator, display, current, content);
+        const d = try diff.unifiedDiff(self.allocator, display, current orelse "", content);
         errdefer self.allocator.free(d);
         const id_dup = try self.allocator.dupe(u8, id);
         errdefer self.allocator.free(id_dup);
@@ -303,11 +323,23 @@ pub const HarnessManager = struct {
             .reason = reason_dup,
             .diff = d,
             .new_content = try self.allocator.dupe(u8, content),
+            .before = current,
         };
     }
 
+    pub fn checkTarget(self: *HarnessManager, kind: ProposalKind, target: []const u8) !void {
+        var path = try @import("../policy/policy.zig").resolvePath(self.allocator, self.io, if (kind == .memory) self.home_dir else self.workspace, target);
+        defer path.deinit(self.allocator);
+        if (!path.inside or path.protected_git) return error.InvalidRefinementTarget;
+    }
+
     pub fn applyProposal(self: *HarnessManager, p: *const RefineProposal) !void {
-        try atomicWriteFile(self.allocator, self.io, p.target, p.new_content, .default_file);
+        try self.checkTarget(p.kind, p.target);
+        const current = try readPrior(self.allocator, self.io, p.target);
+        defer if (current) |old| self.allocator.free(old);
+        if ((current == null) != (p.before == null) or !std.mem.eql(u8, current orelse "", p.before orelse "")) return error.TargetChanged;
+        const permissions: std.Io.File.Permissions = if (current != null) (try std.Io.Dir.cwd().statFile(self.io, p.target, .{})).permissions else .fromMode(0o600);
+        try atomicWriteFile(self.allocator, self.io, p.target, p.new_content, permissions);
     }
 
     pub fn proposalsToJson(self: *HarnessManager, proposals: []const RefineProposal) ![]u8 {
@@ -364,8 +396,8 @@ test "HarnessManager applies a skill proposal with frontmatter and injects it in
     try std.testing.expect(std.mem.indexOf(u8, p.diff, "+name: zig-tips") != null);
     try hm.applyProposal(&p);
     const counts = hm.skillsCounts(&.{});
-    try std.testing.expectEqual(@as(usize, 1), counts.model_visible);
-    try std.testing.expectEqual(@as(usize, 1), counts.total);
+    try std.testing.expectEqual(@as(usize, 3), counts.model_visible);
+    try std.testing.expectEqual(@as(usize, 3), counts.total);
 
     var instr = try hm.buildInstructions(true, .ask, .workspace_write, &.{}, "", null);
     defer instr.deinit(alloc);

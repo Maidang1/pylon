@@ -1,4 +1,5 @@
 export interface EmbeddedRuntimeBundle {
+  readonly history: string
   readonly version: string
   readonly buildId: string
   readonly daemonAssetPath: string

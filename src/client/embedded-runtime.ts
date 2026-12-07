@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { readBuildHistory } from "./build-history"
 import { EMBEDDED_RUNTIME } from "./embedded-assets"
 
 export interface RuntimePaths {
@@ -14,6 +15,11 @@ export function hasEmbeddedRuntime(): boolean {
 
 export function getPylonVersion(): string {
   return EMBEDDED_RUNTIME?.version ?? "dev"
+}
+
+export function getChangelog(): string {
+  const history = EMBEDDED_RUNTIME?.history ?? readBuildHistory(join(import.meta.dir, "../.."))
+  return history ? `Pylon ${getPylonVersion()} · recent commits\n${history}` : "This build has no recorded commit history."
 }
 
 export function getEmbeddedRuntimePaths(homeDir: string): RuntimePaths | null {

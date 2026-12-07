@@ -1,3 +1,4 @@
+import { readBuildHistory } from "../src/client/build-history"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
     "",
     "export const EMBEDDED_RUNTIME = {",
     `  version: ${JSON.stringify(opts.version)},`,
+    `  history: ${JSON.stringify(readBuildHistory(repoRoot))},`,
     `  buildId: ${JSON.stringify(buildId)},`,
     "  daemonAssetPath,",
     "  pythonFiles: [",

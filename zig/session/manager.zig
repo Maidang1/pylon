@@ -81,6 +81,10 @@ pub const SessionManager = struct {
     /// Creates a root session (in memory until its first entry is written).
     /// `id` defaults to a timestamp-based id.
     pub fn create(self: *SessionManager, workspace: *Workspace, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode) !*Session {
+        return self.createRoot(workspace, id_opt, title, mode, false);
+    }
+
+    pub fn createRoot(self: *SessionManager, workspace: *Workspace, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode, factory_cli: bool) !*Session {
         const now = self.rt.nowMs();
         var id_buf: [64]u8 = undefined;
         const id = id_opt orelse try std.fmt.bufPrint(&id_buf, "sess-{x}", .{@as(u64, @intCast(@max(now, 1)))});
@@ -89,7 +93,7 @@ pub const SessionManager = struct {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         if (self.findLocked(id) != null or self.rt.store.exists(id)) return error.SessionExists;
-        const s = try Session.create(self.rt, .{ .workspace = workspace, .id = id, .title = title, .mode = mode, .created_at_ms = now });
+        const s = try Session.create(self.rt, .{ .workspace = workspace, .id = id, .title = title, .mode = mode, .created_at_ms = now, .factory_cli = factory_cli });
         errdefer s.destroy();
         try self.sessions.append(self.rt.allocator, s);
         return s;
@@ -97,6 +101,7 @@ pub const SessionManager = struct {
 
     /// Creates a subagent session under `parent`.
     pub fn createChild(self: *SessionManager, parent: *Session, title: []const u8) !*Session {
+        if (parent.depth >= parent.maxDepth()) return error.MaxSubagentDepth;
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         const n = self.next_child;

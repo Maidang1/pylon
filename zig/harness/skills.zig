@@ -14,6 +14,9 @@ pub const Source = enum {
     claude_user,
     project,
     claude_project,
+    agents_project,
+    prime_project,
+    bundled,
 
     pub fn toString(self: Source) []const u8 {
         return @tagName(self);
@@ -23,7 +26,10 @@ pub const Source = enum {
         return switch (self) {
             .user => "user (~/.pylon/skills)",
             .claude_user => "claude_user (~/.claude/skills)",
-            .project => "project (.pylon/skills)",
+            .bundled => "bundled (pylond)",
+            .agents_project => "project (.agents/skills)",
+            .prime_project => "project (.prime/agent/prompts)",
+            .project => "project (.pylon)",
             .claude_project => "claude_project (.claude/skills)",
         };
     }
@@ -83,7 +89,12 @@ pub const VisibilityRule = struct {
     }
 };
 
+pub const Kind = enum { skill, prompt, command };
+
 pub const SkillRecord = struct {
+    kind: Kind = .skill,
+    /// Explicitly invoked user-owned Python entry point.
+    entrypoint: ?[]u8 = null,
     name: []u8,
     source: Source,
     dir: []u8,
@@ -101,6 +112,7 @@ pub const SkillRecord = struct {
 
     pub fn deinit(self: *SkillRecord, a: Allocator) void {
         a.free(self.name);
+        if (self.entrypoint) |path| a.free(path);
         a.free(self.dir);
         a.free(self.path);
         a.free(self.description);
@@ -136,7 +148,10 @@ pub const DiscoveryResult = struct {
 
     pub fn findActive(self: *const DiscoveryResult, name: []const u8) ?*const SkillRecord {
         for (self.skills.items) |*sk| {
-            if (sk.shadowed_by == null and std.mem.eql(u8, sk.name, name)) return sk;
+            if (sk.valid and sk.shadowed_by == null and std.mem.eql(u8, sk.name, name)) return sk;
+        }
+        for (self.skills.items) |*sk| {
+            if (!sk.valid and std.mem.eql(u8, sk.name, name)) return sk;
         }
         return null;
     }
@@ -711,71 +726,71 @@ pub fn discover(
 
     const ScanRoot = struct {
         source: Source,
-        root_path: []const u8,
-        rel_prefix: ?[]const u8,
+        base: ?[]const u8,
+        directory: []const u8,
+        kind: Kind = .skill,
+        project: bool = false,
     };
+    const claude_user = if (claude_compat) claude_home else null;
+    const claude_project = if (claude_compat) workspace else null;
+    // Resolve names across all formats with the same personal-before-project order.
+    const roots = [_]ScanRoot{
+        .{ .source = .user, .base = home_dir, .directory = "skills" },
+        .{ .source = .user, .base = home_dir, .directory = "prompts", .kind = .prompt },
+        .{ .source = .claude_user, .base = claude_user, .directory = "skills" },
+        .{ .source = .claude_user, .base = claude_user, .directory = "commands", .kind = .command },
+        .{ .source = .project, .base = workspace, .directory = ".pylon/skills", .project = true },
+        .{ .source = .project, .base = workspace, .directory = ".pylon/prompts", .kind = .prompt, .project = true },
+        .{ .source = .agents_project, .base = workspace, .directory = ".agents/skills", .project = true },
+        .{ .source = .claude_project, .base = claude_project, .directory = ".claude/skills", .project = true },
+        .{ .source = .claude_project, .base = claude_project, .directory = ".claude/commands", .kind = .command, .project = true },
+        .{ .source = .prime_project, .base = workspace, .directory = ".prime/agent/prompts", .kind = .prompt, .project = true },
+    };
+    var catalog = Catalog{
+        .a = a,
+        .io = io,
+        .home = home_dir,
+        .records = &res.skills,
+        .user_rules = user_layer.rules.items,
+        .project_rules = proj_layer.rules.items,
+        .session_rules = session_rules,
+    };
+    defer catalog.winners.deinit(a);
 
-    var roots_buf: [4]ScanRoot = undefined;
-    var root_count: usize = 0;
-
-    const user_root = try std.fmt.allocPrint(a, "{s}/skills", .{home_dir});
-    defer a.free(user_root);
-    roots_buf[root_count] = .{ .source = .user, .root_path = user_root, .rel_prefix = null };
-    root_count += 1;
-
-    var claude_user_root: ?[]u8 = null;
-    defer if (claude_user_root) |p| a.free(p);
-    if (claude_compat and claude_home != null) {
-        claude_user_root = try std.fmt.allocPrint(a, "{s}/skills", .{claude_home.?});
-        roots_buf[root_count] = .{ .source = .claude_user, .root_path = claude_user_root.?, .rel_prefix = null };
-        root_count += 1;
-    }
-
-    const proj_root = try std.fmt.allocPrint(a, "{s}/.pylon/skills", .{workspace});
-    defer a.free(proj_root);
-    roots_buf[root_count] = .{ .source = .project, .root_path = proj_root, .rel_prefix = ".pylon/skills" };
-    root_count += 1;
-
-    var claude_proj_root: ?[]u8 = null;
-    defer if (claude_proj_root) |p| a.free(p);
-    if (claude_compat) {
-        claude_proj_root = try std.fmt.allocPrint(a, "{s}/.claude/skills", .{workspace});
-        roots_buf[root_count] = .{ .source = .claude_project, .root_path = claude_proj_root.?, .rel_prefix = ".claude/skills" };
-        root_count += 1;
-    }
-
-    var winners: std.StringHashMapUnmanaged(Source) = .empty;
-    defer winners.deinit(a);
-
-    for (roots_buf[0..root_count]) |scan| {
-        var dir = std.Io.Dir.cwd().openDir(io, scan.root_path, .{ .iterate = true }) catch continue;
+    for (roots) |scan| {
+        const base = scan.base orelse continue;
+        var root = try policy.resolvePath(a, io, base, scan.directory);
+        defer root.deinit(a);
+        if (scan.project and !root.inside) continue;
+        var dir = std.Io.Dir.cwd().openDir(io, root.full, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => {
+                try res.diagnostics.append(a, try std.fmt.allocPrint(a, "Cannot open {s}: {s}", .{ root.full, @errorName(err) }));
+                continue;
+            },
+        };
         defer dir.close(io);
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (entry.kind != .directory and entry.kind != .sym_link) continue;
-            if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-            if (std.mem.indexOfScalar(u8, entry.name, '/') != null) continue;
-
-            if (scan.rel_prefix) |rel_prefix| {
-                const rel_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ rel_prefix, entry.name });
-                defer a.free(rel_dir);
-                var rp_dir = policy.resolvePath(a, io, workspace, rel_dir) catch continue;
-                const inside_dir = rp_dir.inside;
-                rp_dir.deinit(a);
-                if (!inside_dir) continue;
-
-                const rel_file = try std.fmt.allocPrint(a, "{s}/{s}/SKILL.md", .{ rel_prefix, entry.name });
-                defer a.free(rel_file);
-                var rp_file = policy.resolvePath(a, io, workspace, rel_file) catch continue;
-                const inside_file = rp_file.inside;
-                rp_file.deinit(a);
-                if (!inside_file) continue;
-            }
-
-            const skill_dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ scan.root_path, entry.name });
+            const flat = scan.kind != .skill;
+            if (flat) {
+                if (entry.kind != .file and entry.kind != .sym_link) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+            } else if (entry.kind != .directory and entry.kind != .sym_link) continue;
+            const default_name = if (flat) std.fs.path.stem(entry.name) else entry.name;
+            const skill_dir = if (flat) try a.dupe(u8, root.full) else try std.fs.path.join(a, &.{ root.full, entry.name });
             errdefer a.free(skill_dir);
-            const skill_path = try std.fmt.allocPrint(a, "{s}/SKILL.md", .{skill_dir});
+            const skill_path = try std.fs.path.join(a, &.{ skill_dir, if (flat) entry.name else "SKILL.md" });
             errdefer a.free(skill_path);
+            if (scan.project) {
+                var resolved = try policy.resolvePath(a, io, workspace, skill_path);
+                defer resolved.deinit(a);
+                if (!resolved.inside) {
+                    a.free(skill_dir);
+                    a.free(skill_path);
+                    continue;
+                }
+            }
 
             const content = std.Io.Dir.cwd().readFileAlloc(io, skill_path, a, .limited(MAX_SKILL_BYTES)) catch |err| {
                 if (err == error.FileNotFound or err == error.IsDir) {
@@ -783,75 +798,21 @@ pub fn discover(
                     a.free(skill_path);
                     continue;
                 }
-                const err_msg = if (err == error.StreamTooLong)
-                    try std.fmt.allocPrint(a, "SKILL.md exceeds {d}KB limit", .{MAX_SKILL_BYTES / 1024})
-                else
-                    try std.fmt.allocPrint(a, "Failed to read SKILL.md: {s}", .{@errorName(err)});
-                try res.skills.append(a, .{
-                    .name = try a.dupe(u8, entry.name),
-                    .source = scan.source,
-                    .dir = skill_dir,
-                    .path = skill_path,
-                    .description = try a.dupe(u8, ""),
-                    .body = try a.dupe(u8, ""),
-                    .valid = false,
-                    .error_msg = err_msg,
-                });
+                const parse_error = parseErr(a, "Failed to read Markdown file (limit {d} KiB): {s}", .{ MAX_SKILL_BYTES / 1024, @errorName(err) });
+                try catalog.add(scan.source, scan.kind, skill_dir, skill_path, default_name, parse_error);
                 continue;
             };
             defer a.free(content);
-
-            var parsed = parseSkillDocument(a, entry.name, content, .{});
-            switch (parsed) {
-                .err => |err_msg| {
-                    try res.skills.append(a, .{
-                        .name = try a.dupe(u8, entry.name),
-                        .source = scan.source,
-                        .dir = skill_dir,
-                        .path = skill_path,
-                        .description = try a.dupe(u8, ""),
-                        .body = try a.dupe(u8, ""),
-                        .valid = false,
-                        .error_msg = err_msg,
-                    });
-                },
-                .ok => |*ok| {
-                    // Ownership of ok fields transfers to rec (or freed via parsed.deinit if only on error).
-                    const vis = resolveVisibility(
-                        ok.name,
-                        ok.fm_visibility,
-                        ok.has_fm_visibility,
-                        user_layer.rules.items,
-                        proj_layer.rules.items,
-                        session_rules,
-                    );
-                    var shadowed: ?Source = null;
-                    if (winners.get(ok.name)) |winner| {
-                        shadowed = winner;
-                    } else {
-                        try winners.put(a, ok.name, scan.source);
-                    }
-                    const rec = SkillRecord{
-                        .name = ok.name,
-                        .source = scan.source,
-                        .dir = skill_dir,
-                        .path = skill_path,
-                        .description = ok.description,
-                        .argument_hint = ok.argument_hint,
-                        .context = ok.context,
-                        .body = ok.body,
-                        .visibility = vis.value,
-                        .visibility_origin = vis.origin,
-                        .valid = true,
-                        .shadowed_by = shadowed,
-                        .ignored_fields = ok.ignored_fields,
-                    };
-                    // Zero out transferred fields on ok so we don't double-free.
-                    ok.* = undefined;
-                    try res.skills.append(a, rec);
-                },
-            }
+            try catalog.add(scan.source, scan.kind, skill_dir, skill_path, default_name, parseSkillDocument(a, default_name, content, .{}));
         }
+    }
+    inline for (.{ "skill-creator", "review-evidence" }) |name| {
+        const dir = try a.dupe(u8, "builtin://skills/" ++ name);
+        errdefer a.free(dir);
+        const path = try a.dupe(u8, "builtin://skills/" ++ name ++ "/SKILL.md");
+        errdefer a.free(path);
+        const content = @embedFile("bundled/" ++ name ++ "/SKILL.md");
+        try catalog.add(.bundled, .skill, dir, path, name, parseSkillDocument(a, name, content, .{ .require_frontmatter = true }));
     }
 
     std.mem.sort(SkillRecord, res.skills.items, {}, struct {
@@ -867,6 +828,75 @@ pub fn discover(
     return res;
 }
 
+const Catalog = struct {
+    a: Allocator,
+    io: std.Io,
+    home: []const u8,
+    records: *std.ArrayList(SkillRecord),
+    winners: std.StringHashMapUnmanaged(Source) = .empty,
+    user_rules: []const VisibilityRule,
+    project_rules: []const VisibilityRule,
+    session_rules: []const VisibilityRule,
+
+    /// The record takes ownership of dir and path on success, and of input in all cases.
+    fn add(self: *Catalog, source: Source, kind: Kind, dir: []u8, path: []u8, fallback: []const u8, input: ParseResult) !void {
+        var parsed = input;
+        errdefer parsed.deinit(self.a);
+        try self.records.ensureUnusedCapacity(self.a, 1);
+        switch (parsed) {
+            .err => |message| {
+                const name = try self.a.dupe(u8, fallback);
+                self.records.appendAssumeCapacity(.{
+                    .name = name,
+                    .dir = dir,
+                    .path = path,
+                    .source = source,
+                    .kind = kind,
+                    .valid = false,
+                    .error_msg = message,
+                    .description = &.{},
+                    .body = &.{},
+                });
+            },
+            .ok => |ok| {
+                const vis = resolveVisibility(ok.name, if (kind != .skill and !ok.has_fm_visibility) .manual else ok.fm_visibility, ok.has_fm_visibility, self.user_rules, self.project_rules, self.session_rules);
+                const entry = if (source == .user and kind == .skill) try userEntrypoint(self.a, self.io, self.home, dir) else null;
+                errdefer if (entry) |ep| self.a.free(ep);
+                const winner = try self.winners.getOrPut(self.a, ok.name);
+                const shadowed = if (winner.found_existing) winner.value_ptr.* else null;
+                if (!winner.found_existing) winner.value_ptr.* = source;
+                self.records.appendAssumeCapacity(.{
+                    .name = ok.name,
+                    .source = source,
+                    .kind = kind,
+                    .dir = dir,
+                    .path = path,
+                    .entrypoint = entry,
+                    .description = ok.description,
+                    .argument_hint = ok.argument_hint,
+                    .context = ok.context,
+                    .body = ok.body,
+                    .visibility = vis.value,
+                    .visibility_origin = vis.origin,
+                    .shadowed_by = shadowed,
+                    .ignored_fields = ok.ignored_fields,
+                });
+            },
+        }
+    }
+};
+
+fn userEntrypoint(a: Allocator, io: std.Io, home_dir: []const u8, dir: []const u8) !?[]u8 {
+    const path = try std.fs.path.join(a, &.{ dir, "run.py" });
+    defer a.free(path);
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    if (st.kind != .file) return null;
+    var resolved = try policy.resolvePath(a, io, home_dir, path);
+    defer resolved.deinit(a);
+    if (!resolved.inside) return null;
+    return try a.dupe(u8, resolved.real);
+}
+
 pub fn isInsideDiscoveredSkillDir(
     a: Allocator,
     io: std.Io,
@@ -878,7 +908,7 @@ pub fn isInsideDiscoveredSkillDir(
     var disc = discover(a, io, workspace, home_dir, claude_home, &.{}) catch return false;
     defer disc.deinit(a);
     for (disc.skills.items) |sk| {
-        if (!sk.valid or sk.shadowed_by != null) continue;
+        if (!sk.valid or sk.source == .bundled or sk.kind != .skill or sk.shadowed_by != null) continue;
         const real_dir = std.Io.Dir.realPathFileAbsoluteAlloc(io, sk.dir, a) catch continue;
         defer a.free(real_dir);
         if (isWithinPath(real_dir, real_path)) return true;
@@ -954,12 +984,18 @@ pub fn renderBody(
     skill_dir: []const u8,
     session_id: []const u8,
 ) ![]u8 {
+    return render(a, .skill, body, raw_args, skill_dir, session_id);
+}
+
+pub fn render(a: Allocator, kind: Kind, body: []const u8, raw_args: []const u8, skill_dir: []const u8, session_id: []const u8) ![]u8 {
     const trimmed_args = std.mem.trim(u8, raw_args, " \r\n\t");
     var positional = try splitShellArgs(a, trimmed_args);
     defer {
         for (positional.items) |p| a.free(p);
         positional.deinit(a);
     }
+
+    if (kind == .prompt) return renderPrompt(a, body, positional.items);
 
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
@@ -1041,6 +1077,50 @@ pub fn renderBody(
     return out.toOwnedSlice();
 }
 
+/// Prime prompt templates number arguments from one, including slice starts.
+fn renderPrompt(a: Allocator, body: []const u8, args: []const []u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, body, i, '$')) |start| {
+        try out.writer.writeAll(body[i..start]);
+        const rest = body[start..];
+        var values = args;
+        if (std.mem.startsWith(u8, rest, "$ARGUMENTS")) {
+            i = start + "$ARGUMENTS".len;
+        } else if (std.mem.startsWith(u8, rest, "$@")) {
+            i = start + 2;
+        } else if (rest.len > 1 and std.ascii.isDigit(rest[1])) {
+            var end: usize = 2;
+            while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+            const n = std.fmt.parseInt(usize, rest[1..end], 10) catch std.math.maxInt(usize);
+            if (n -| 1 < args.len) try out.writer.writeAll(args[n -| 1]);
+            i = start + end;
+            continue;
+        } else if (std.mem.startsWith(u8, rest, "${@:") and std.mem.indexOfScalar(u8, rest, '}') != null) {
+            const end = std.mem.indexOfScalar(u8, rest, '}').?;
+            var parts = std.mem.splitScalar(u8, rest[4..end], ':');
+            const n = std.fmt.parseInt(usize, parts.first(), 10) catch 1;
+            values = args[@min(n -| 1, args.len)..];
+            if (parts.next()) |raw| {
+                const len = std.fmt.parseInt(usize, raw, 10) catch values.len;
+                values = values[0..@min(values.len, len)];
+            }
+            i = start + end + 1;
+        } else {
+            try out.writer.writeByte('$');
+            i = start + 1;
+            continue;
+        }
+        for (values, 0..) |value, n| {
+            if (n > 0) try out.writer.writeByte(' ');
+            try out.writer.writeAll(value);
+        }
+    }
+    try out.writer.writeAll(body[i..]);
+    return out.toOwnedSlice();
+}
+
 // ------------------------------------------------------------ index & json
 
 pub const PromptIndex = struct {
@@ -1079,6 +1159,7 @@ pub fn formatPromptIndex(a: Allocator, disc: *const DiscoveryResult) !PromptInde
         defer a.free(clean);
         try full.writer.print("- {s}: ", .{sk.name});
         try writeCappedChars(&full.writer, clean, MAX_INDEX_DESC_CHARS);
+        if (sk.entrypoint != null) try full.writer.writeAll(" (Python entry point: skills.run)");
         try full.writer.writeByte('\n');
     }
     if (full.written().len <= MAX_INDEX_BYTES) {
@@ -1169,6 +1250,8 @@ pub fn stateJson(a: Allocator, disc: *const DiscoveryResult, index_truncated: bo
         defer o.deinit();
         try o.str("name", sk.name);
         try o.str("source", sk.source.toString());
+        try o.str("kind", @tagName(sk.kind));
+        try o.optStr("entrypoint", sk.entrypoint);
         try o.str("dir", sk.dir);
         try o.str("path", sk.path);
         try o.str("description", sk.description);
@@ -1382,7 +1465,7 @@ test "discover handles multi-source precedence, symlinks outside workspace, and 
     defer disc.deinit(a);
 
     // escape symlink outside workspace was skipped; shared (user), shared (project shadowed), claude-only remain
-    try std.testing.expectEqual(@as(usize, 3), disc.skills.items.len);
+    try std.testing.expectEqual(@as(usize, 5), disc.skills.items.len);
     const active_shared = disc.findActive("shared").?;
     try std.testing.expectEqual(Source.user, active_shared.source);
     try std.testing.expectEqualStrings("user wins", active_shared.description);
@@ -1414,4 +1497,60 @@ test "discover handles multi-source precedence, symlinks outside workspace, and 
     defer idx_res.deinit(a);
     try std.testing.expect(idx_res.truncated);
     try std.testing.expect(std.mem.indexOf(u8, idx_res.text, "Descriptions omitted: call `skills.list()`") != null);
+}
+
+test "Prime templates keep quoted arguments, one-based slices and literal argument values" {
+    const a = std.testing.allocator;
+    const rendered = try render(a, .prompt, "$1|$2|$4|$@|$ARGUMENTS|${@:2:1}|${@:9}|$HOME", "\"two words\" '$1' end", "", "");
+    defer a.free(rendered);
+    try std.testing.expectEqualStrings("two words|$1||two words $1 end|two words $1 end|$1||$HOME", rendered);
+}
+
+test "flat commands share visibility and shadowing but never authorize their whole directory for reads" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "ws/.claude/commands", "ws/.pylon/prompts", "home/prompts" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.claude/commands/greet.md", .data = "Hello $0" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/prompts/greet.md", .data = "Hello $1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/prompts/ask.md", .data = "Question: $1" });
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", a);
+    defer a.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    defer a.free(home);
+    var disc = try discover(a, io, ws, home, null, &.{});
+    defer disc.deinit(a);
+    try std.testing.expectEqual(@as(usize, 5), disc.skills.items.len);
+    try std.testing.expectEqual(Kind.prompt, disc.findActive("greet").?.kind);
+    try std.testing.expectEqual(Visibility.manual, disc.findActive("ask").?.visibility);
+    try std.testing.expect(!isInsideDiscoveredSkillDir(a, io, ws, home, null, disc.findActive("ask").?.dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/settings.json", .data = "{\"skills\":{\"claude_compat\":false}}" });
+    var refreshed = try discover(a, io, ws, home, null, &.{});
+    defer refreshed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), refreshed.skills.items.len);
+}
+
+test "bundled Markdown skills are usable without files and yield to local overrides" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/.pylon/skills/skill-creator");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/skills/skill-creator/SKILL.md", .data = "Author using our conventions." });
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", a);
+    defer a.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    defer a.free(home);
+    const rules = [_]VisibilityRule{.{ .pattern = @constCast("review-evidence"), .value = .manual }};
+    var disc = try discover(a, io, ws, home, null, &rules);
+    defer disc.deinit(a);
+    const local = disc.findActive("skill-creator").?;
+    try std.testing.expectEqual(Source.project, local.source);
+    const review = disc.findActive("review-evidence").?;
+    try std.testing.expectEqual(Source.bundled, review.source);
+    try std.testing.expect(review.valid and review.body.len > 0 and review.entrypoint == null);
+    try std.testing.expectEqual(Visibility.manual, review.visibility);
+    try std.testing.expect(!isInsideDiscoveredSkillDir(a, io, ws, home, null, review.dir));
 }

@@ -6,6 +6,8 @@ import { POSTS, PostPage } from "./pages/Blog"
 import { EPISODES, EpisodePage } from "./pages/Podcast"
 import { RESEARCH, ResearchIndex } from "./pages/Research"
 import { TechIndex } from "./pages/TechIndex"
+import { Parity } from "./pages/Parity"
+import { workflows, WorkflowPage } from "./pages/Workflows"
 import { Tech } from "./pages/Tech"
 
 const REPO_URL = "https://github.com/Maidang1/pylon"
@@ -31,11 +33,14 @@ function tabOf(route: string): Tab {
 
 function Page({ route }: { route: string }) {
   if (route === "features") return <Features />
+  if (route === "research/agent-parity") return <Parity />
   if (route.startsWith("research")) {
     const note = RESEARCH.posts.find((p) => route === `research/${p.slug}`)
     return note ? <PostPage post={note} shelf={RESEARCH} /> : <ResearchIndex />
   }
   if (route === "tech/reference") return <Tech />
+  const topic = workflows.find(topic => route === `tech/workflows/${topic.slug}`)
+  if (topic) return <WorkflowPage topic={topic} />
   const post = POSTS.find((p) => route === `tech/blog/${p.slug}`)
   if (post) return <PostPage post={post} />
   const episode = EPISODES.find((ep) => route === `tech/${ep.slug}`)

@@ -16,27 +16,34 @@ const SECTIONS = [
   ["tests", "测试"],
 ] as const
 
-const SOURCE: { path: string; lines: number; role: string }[] = [
-  { path: "zig/main.zig", lines: 151, role: "入口：参数、信号（TERM / INT / HUP 优雅退出）、有序关机" },
-  { path: "zig/runtime.zig", lines: 216, role: "进程级共享状态：配置（0600 落盘）、TaskGroup、各子系统" },
-  { path: "zig/daemon/server.zig", lines: 575, role: "Unix socket、单实例检查、每连接有界发送队列 + writer 线程、命令路由" },
-  { path: "zig/protocol/frames.zig", lines: 255, role: "NDJSON 信封、JsonObject 构建器、session id 校验" },
-  { path: "zig/session/session.zig", lines: 1082, role: "Session：history、内核、取消令牌、seq、审批队列、事件发布" },
-  { path: "zig/session/journal.zig", lines: 602, role: "树形会话文件：解析、路径、追加、尾行修复" },
-  { path: "zig/session/rewind.zig", lines: 512, role: "turn、撤销 / 重做、pending.json 前滚" },
-  { path: "zig/session/shadow_git.zig", lines: 592, role: "工作区文件快照（独立 bare 仓库）" },
-  { path: "zig/session/store.zig · manager.zig", lines: 692, role: "目录布局、index.json；加载、创建、子会话、级联中断" },
-  { path: "zig/agent/loop.zig", lines: 677, role: "Agent loop、自动 / 手动 compact、/refine" },
-  { path: "zig/agent/reviewer.zig", lines: 174, role: "auto 模式的审查模型" },
-  { path: "zig/llm/responses.zig · sse.zig", lines: 560, role: "Responses API 流式客户端：按 call_id 收集并行调用、usage、可中断" },
-  { path: "zig/policy/policy.zig", lines: 246, role: "权限判定 + workspace 路径解析（含符号链接）" },
-  { path: "zig/sandbox/sandbox.zig", lines: 173, role: "沙箱探测与 bwrap / Seatbelt 参数" },
-  { path: "zig/ptc/bridge.zig", lines: 1031, role: "Python 内核进程管理与 RPC：崩溃重启、SIGINT 中断、快照与 revive" },
-  { path: "zig/ptc/tools.zig · shell.zig · diff.zig", lines: 861, role: "Host tool 实现、进程组 + 超时 + 输出上限的命令执行、unified diff" },
-  { path: "zig/rlm/scheduler.zig", lines: 487, role: "子 Agent 与后台 shell 任务" },
-  { path: "zig/harness/harness.zig", lines: 350, role: "system prompt、AGENTS.md / Memory / Skills、refine 提案" },
-  { path: "python/ptc_worker/", lines: 971, role: "runtime.py（async REPL）、rpc.py、state.py（dill 快照）、sdk/" },
-  { path: "src/", lines: 3337, role: "OpenTUI 客户端：daemon-client、Timeline、审批弹窗、各类面板" },
+const SOURCE: { path: string; role: string }[] = [
+  { path: "zig/agent/long_tasks.zig · quality_gate.zig · cron.zig", role: "目标预算、完成检查、定时提示" },
+  { path: "zig/agent/steering.zig · consult.zig", role: "回合内投递、后续队列与连接内的旁问" },
+  { path: "zig/session/tree.zig · archive.zig", role: "按历史回合复制路径、导入导出会话" },
+  { path: "python/ptc_worker/sdk/factory.py · factory_machine.py", role: "任务图校验、子任务调度、输入输出绑定" },
+  { path: "zig/harness/context.zig · skills.zig · revisions.zig", role: "项目指令、技能发现、提案历史和回滚" },
+  { path: "src/client/acp.ts · rpc-cli.ts · headless-cli.ts", role: "编辑器、协议转发和单回合脚本入口" },
+  { path: "zig/llm/anthropic.zig", role: "Messages 请求构造、流式内容和工具调用还原" },
+  { path: "zig/main.zig", role: "入口：参数、信号（TERM / INT / HUP 优雅退出）、有序关机" },
+  { path: "zig/runtime.zig", role: "进程级共享状态：配置（0600 落盘）、TaskGroup、各子系统" },
+  { path: "zig/daemon/server.zig", role: "Unix socket、单实例检查、每连接有界发送队列 + writer 线程、命令路由" },
+  { path: "zig/protocol/frames.zig", role: "NDJSON 信封、JsonObject 构建器、session id 校验" },
+  { path: "zig/session/session.zig", role: "Session：history、内核、取消令牌、seq、审批队列、事件发布" },
+  { path: "zig/session/journal.zig", role: "树形会话文件：解析、路径、追加、尾行修复" },
+  { path: "zig/session/rewind.zig", role: "turn、撤销 / 重做、pending.json 前滚" },
+  { path: "zig/session/shadow_git.zig", role: "工作区文件快照（独立 bare 仓库）" },
+  { path: "zig/session/store.zig · manager.zig", role: "目录布局、index.json；加载、创建、子会话、级联中断" },
+  { path: "zig/agent/loop.zig", role: "Agent loop、自动 / 手动 compact、/refine" },
+  { path: "zig/agent/reviewer.zig", role: "auto 模式的审查模型" },
+  { path: "zig/llm/responses.zig · sse.zig", role: "Responses API 流式客户端：按 call_id 收集并行调用、usage、可中断" },
+  { path: "zig/policy/policy.zig", role: "权限判定 + workspace 路径解析（含符号链接）" },
+  { path: "zig/sandbox/sandbox.zig", role: "沙箱探测与 bwrap / Seatbelt 参数" },
+  { path: "zig/ptc/bridge.zig", role: "Python 内核进程管理与 RPC：崩溃重启、SIGINT 中断、快照与 revive" },
+  { path: "zig/ptc/tools.zig · shell.zig · diff.zig", role: "Host tool 实现、进程组 + 超时 + 输出上限的命令执行、unified diff" },
+  { path: "zig/rlm/scheduler.zig", role: "子 Agent 与后台 shell 任务" },
+  { path: "zig/harness/harness.zig", role: "system prompt、AGENTS.md / Memory / Skills、refine 提案" },
+  { path: "python/ptc_worker/", role: "runtime.py（async REPL）、rpc.py、state.py（dill 快照）、sdk/" },
+  { path: "src/", role: "OpenTUI 客户端：daemon-client、Timeline、审批弹窗、各类面板" },
 ]
 
 const LIMITS: [string, string, string][] = [
@@ -45,7 +52,7 @@ const LIMITS: [string, string, string][] = [
   ["MAX_STREAM_BYTES", "16 KB", "每个 cell 每路输出回传给模型的上限"],
   ["MAX_HOST_CALLS", "16", "每个内核同时进行的 host call 线程"],
   ["MAX_PARALLEL_SUBAGENTS", "4", "全局并行子 Agent 数"],
-  ["MAX_RLM_DEPTH", "2", "子 Agent 派生深度"],
+  ["/rlm-max-depth", "0–8", "根会话共享的派生深度，默认 2"],
   ["MAX_REVIEW_BLOCKS", "3", "auto 模式连续拦截后改为询问用户"],
   ["MAX_QUEUE_BYTES", "64 MB", "单个客户端发送积压上限，超出即断开"],
   ["快照上限", "16 MB / 256 MB", "单变量 / 单次内核快照"],
@@ -90,7 +97,7 @@ export function Tech() {
         <p className="lede">
           三个进程各管一层：TUI 只负责显示和输入；Zig 写的 <code>pylond</code> 持有会话、调用模型、执行权限判定；
           每个会话一个常驻 Python 内核，模型写的代码在里面运行，所有副作用经 RPC 回到 daemon 执行。
-          本页内容对应 <code>feat/persistence</code> 分支当前的实现。
+          脚本和编辑器也能连接同一个 daemon。各入口的执行过程见<a href="#tech/workflows/clients">脚本与编辑器接入</a>。
         </p>
       </header>
 
@@ -128,13 +135,11 @@ export function Tech() {
           </Section>
 
           <Section id="source" eyebrow="02 · 代码" title="源码地图">
-            <p>行数取自当前工作区。Zig 部分约 9,300 行，Python 内核约 970 行，TUI 约 3,300 行。</p>
             <div className="table-scroll">
               <table className="data">
                 <thead>
                   <tr>
                     <th>路径</th>
-                    <th className="num">行数</th>
                     <th>职责</th>
                   </tr>
                 </thead>
@@ -142,7 +147,6 @@ export function Tech() {
                   {SOURCE.map((s) => (
                     <tr key={s.path}>
                       <td className="mono nowrap">{s.path}</td>
-                      <td className="num">{s.lines.toLocaleString("en-US")}</td>
                       <td>{s.role}</td>
                     </tr>
                   ))}
@@ -154,14 +158,14 @@ export function Tech() {
           <Section id="loop" eyebrow="03 · agent/loop.zig" title="Agent Loop">
             <p>
               模型 → <code>python_repl</code> 调用 → 执行结果作为 <code>function_call_output</code> 回传 → 模型 ……
-              直到模型不再调用工具。对话历史由 daemon 自己维护，请求带 <code>store:false</code>，不依赖{" "}
+              直到模型不再调用工具。对话历史由 daemon 自己维护。使用 Responses 时，请求带 <code>store:false</code>，不依赖{" "}
               <code>previous_response_id</code>，所以能真正压缩和撤销。
             </p>
             <ol className="numbered">
               <li>写入 <code>user.message</code> 事件，把 user item 追加到 history。</li>
               <li>history 超过 400KB 时先自动 compact。</li>
               <li>
-                用 AGENTS.md + Memory + Skills 索引 + 当前权限模式说明拼出 instructions，发起流式请求（
+                用 AGENTS.md + Memory + Skills 索引 + 当前权限模式说明拼出 instructions，发起流式请求（Responses 使用
                 <code>parallel_tool_calls:true</code>）。
               </li>
               <li>文本和推理增量实时推送；最终文本写入 history，发出 <code>llm.text_done</code> 和 <code>llm.usage</code>。</li>
@@ -307,6 +311,8 @@ harness.list_skills() · harness.load_skill(name) · harness.read_memory()`}</Co
 ├── session-artifacts/<id>/
 │   ├── kernel-state.dill · .json      最新内核快照，revive 读它
 │   ├── kernel/<entry>.dill · .json    turn 开始时保留的快照
+│   ├── long-tasks.json                目标预算、调度和验收结果
+│   ├── refinements/<id>.json          已批准的提案修订
 │   ├── pending.json                   进行中的撤销 / 重做
 │   ├── rlm/<child>.jsonl              子会话文件
 │   └── bg-N.log                       后台 shell 输出
@@ -328,7 +334,7 @@ harness.list_skills() · harness.load_skill(name) · harness.read_memory()`}</Co
                 <tbody>
                   <tr>
                     <td className="mono">item</td>
-                    <td>一个 Responses API input item</td>
+                    <td>模型历史条目，可包含 Messages 原生内容块</td>
                     <td>是</td>
                   </tr>
                   <tr>
@@ -422,7 +428,7 @@ git update-ref refs/pylon/<session_id>/<entry_id> $commit`}</Code>
           <Section id="rlm" eyebrow="10 · rlm/scheduler.zig" title="子 Agent 与后台任务">
             <ul className="bullets">
               <li>每个子 Agent 是一个子会话（id 形如 <code>&lt;root&gt;-subXXXX</code>），运行完整的 agent loop，结果为其最终回答；结束后停止其内核。</li>
-              <li>全局最多 4 个子 Agent 并行，深度上限 2。子 Agent 共享根会话的 policy 和审批队列，审批弹窗出现在根会话。</li>
+              <li>全局最多 4 个子 Agent 并行。根会话的递归深度默认为 2，可用 <code>/rlm-max-depth</code> 在 0 到 8 之间调整。子 Agent 共享根会话的 policy 和审批队列，审批弹窗出现在根会话。</li>
               <li>
                 <code>rlm.gather</code> 阻塞等待全部完成；<code>rlm.spawn(background=True)</code> 立即返回，<code>rlm.wait(id)</code> 取结果，完成时发出{" "}
                 <code>bg.task_done</code>。
@@ -463,7 +469,7 @@ bun run test:py     # Python 内核：REPL 回显、SIGINT 中断、host call �
 bun test            # 端到端 + UI 布局
 bun run typecheck`}</Code>
             <p>
-              端到端测试用 <code>Bun.serve</code> 模拟 Responses API，覆盖 agent loop、多轮历史、并行调用、中断、审批与权限、RLM、会话隔离、内核崩溃恢复、compact、refine、clear、单实例检查和 SIGTERM 关机。
+              端到端测试用 <code>Bun.serve</code> 模拟 Responses API 和 Anthropic Messages，覆盖 agent loop、多轮历史、并行调用、中断、审批与权限、RLM、会话隔离、内核崩溃恢复、compact、refine、clear、单实例检查和 SIGTERM 关机。
             </p>
           </Section>
         </div>
