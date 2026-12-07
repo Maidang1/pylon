@@ -4,7 +4,8 @@ import { TUI_COLORS } from "./theme"
 
 const shortcuts = [
   ["Shift+Enter / Ctrl+J", "输入换行"],
-  ["Ctrl+P / Ctrl+N", "浏览本会话输入，回到当前草稿"],
+  ["↑ / ↓", "首行向上、末行向下浏览本会话输入"],
+  ["Ctrl+P / Ctrl+N", "浏览输入历史，向下回到草稿"],
   ["Ctrl+V", "粘贴图片"],
   ["!", "Shell 模式，Esc 退出"],
   ["Shift+Tab", "切换权限模式"],

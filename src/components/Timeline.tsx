@@ -200,7 +200,7 @@ export function Timeline({
     return (
       <box flexGrow={1} minHeight={0} overflow="hidden" flexDirection="column" justifyContent="flex-end" paddingX={1}>
         <text fg={TUI_COLORS.fgBright}>Ready.</text>
-        <text fg={TUI_COLORS.muted} marginBottom={1} wrapMode="word">/ 命令　 @ 文件　 ! Shell　 Ctrl+V 贴图</text>
+        <text fg={TUI_COLORS.muted} marginBottom={1} wrapMode="word">/ 命令　 @ 文件　 ! Shell　 ↑/↓ 历史　 Ctrl+V 贴图</text>
       </box>
     )
   }

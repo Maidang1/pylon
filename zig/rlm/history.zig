@@ -103,7 +103,65 @@ const Row = struct {
     }
 };
 
-fn descendants(root: *Session, a: Allocator, parent: []const u8, rows: *std.ArrayList(Row)) !void {
+/// Index the links and display metadata without repairing a torn journal tail.
+/// Journal.pathSet and forEachIn then replay just the active branch.
+fn readIndex(j: *journal.Journal) !journal.Loaded {
+    const a = j.allocator;
+    var header = journal.readHeader(a, j.io, j.path) catch |err| switch (err) {
+        error.UnexpectedEndOfInput => return error.MissingHeader,
+        else => return err,
+    };
+    errdefer header.deinit(a);
+    var meta: journal.Meta = .{};
+    errdefer meta.deinit(a);
+    var file = try std.Io.Dir.cwd().openFile(j.io, j.path, .{});
+    defer file.close(j.io);
+    var buf: [16 * 1024]u8 = undefined;
+    var fr = file.reader(j.io, &buf);
+    var line: std.Io.Writer.Allocating = .init(a);
+    defer line.deinit();
+    var eof = false;
+    while (!eof) {
+        line.clearRetainingCapacity();
+        eof = blk: {
+            _ = fr.interface.streamDelimiter(&line.writer, '\n') catch |err| switch (err) {
+                error.EndOfStream => break :blk true,
+                else => return err,
+            };
+            fr.interface.toss(1);
+            break :blk false;
+        };
+        const parsed = std.json.parseFromSlice(std.json.Value, a, line.written(), .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const kind = journal.Kind.parse(frames.getStringField(obj, "type") orelse "") orelse continue;
+        const id = frames.getIntField(obj, "id") orelse continue;
+        if (id < 0 or j.get(@intCast(id)) != null) continue;
+        const parent = frames.getIntField(obj, "parent_id") orelse -1;
+        try j.add(.{ .kind = kind, .id = @intCast(id), .parent = if (parent >= 0) @intCast(parent) else null });
+        meta.updated_at_ms = @max(meta.updated_at_ms, frames.getIntField(obj, "ts_ms") orelse 0);
+        if (kind == .session_info) {
+            if (frames.getStringField(obj, "title")) |title| {
+                const copy = try a.dupe(u8, title);
+                if (meta.title) |old| a.free(old);
+                meta.title = copy;
+            }
+        } else if (kind == .usage) {
+            meta.input_tokens += @intCast(@max(0, frames.getIntField(obj, "input_tokens") orelse 0));
+            meta.output_tokens += @intCast(@max(0, frames.getIntField(obj, "output_tokens") orelse 0));
+        }
+    }
+    j.exists = true;
+    return .{ .header = header, .meta = meta };
+}
+
+const Selection = enum { all, legacy };
+
+fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Selection, rows: *std.ArrayList(Row)) !void {
     const io = root.rt.io;
     const path = try std.fmt.allocPrint(a, "{s}/session-artifacts/{s}/rlm", .{ root.rt.store.home_dir, parent });
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
@@ -120,7 +178,7 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, rows: *std.Arra
         defer root.allocator.free(file);
         var j = try journal.Journal.init(root.allocator, io, file);
         defer j.deinit();
-        var loaded = j.load() catch |err| switch (err) {
+        var loaded = readIndex(&j) catch |err| switch (err) {
             error.MissingHeader => {
                 std.log.warn("skipping child journal without a session header: {s}", .{file});
                 continue;
@@ -136,6 +194,8 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, rows: *std.Arra
         defer scan.deinit();
         try j.forEachIn(&set, &scan, Scan.visit);
         if (scan.err) |err| return err;
+        try descendants(root, a, id, selection, rows);
+        if (selection == .legacy and scan.state != null) continue;
         const tokens = loaded.meta.input_tokens + loaded.meta.output_tokens;
         const ms = @max(0, loaded.meta.updated_at_ms - loaded.header.created_at_ms);
         var duration: [32]u8 = undefined;
@@ -165,16 +225,35 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, rows: *std.Arra
         for (logs, scan.logs.items) |*out, line| out.* = try a.dupe(u8, line);
         node.logs = logs;
         try rows.append(a, .{ .created = loaded.header.created_at_ms, .node = node });
-        try descendants(root, a, id, rows);
     }
 }
 
 /// The caller owns the arena for this reconstruction.
 pub fn loadNodes(root: *Session, arena: Allocator) ![]TreeNode {
     var rows: std.ArrayList(Row) = .empty;
-    try descendants(root, arena, root.id, &rows);
+    try descendants(root, arena, root.id, .all, &rows);
     std.mem.sort(Row, rows.items, {}, Row.less);
     const nodes = try arena.alloc(TreeNode, rows.items.len);
     for (rows.items, nodes) |row, *out| out.* = row.node;
+    return nodes;
+}
+
+/// Old child journals have no persisted task handle. Their session ID identifies
+/// the inspector row. All returned JSON, including activity lines, belongs to allocator.
+pub fn legacyNodes(root: *Session, allocator: std.mem.Allocator) ![]std.json.Value {
+    var rows: std.ArrayList(Row) = .empty;
+    try descendants(root, allocator, root.id, .legacy, &rows);
+    std.mem.sort(Row, rows.items, {}, Row.less);
+    const nodes = try allocator.alloc(std.json.Value, rows.items.len);
+    for (rows.items, nodes) |row, *node| {
+        var object: std.json.ObjectMap = .empty;
+        inline for (std.meta.fields(TreeNode)) |field| {
+            if (field.type == []const u8) try object.put(allocator, field.name, .{ .string = @field(row.node, field.name) });
+        }
+        var logs = std.json.Array.init(allocator);
+        for (row.node.logs.?) |line| try logs.append(.{ .string = line });
+        try object.put(allocator, "logs", .{ .array = logs });
+        node.* = .{ .object = object };
+    }
     return nodes;
 }

@@ -822,7 +822,9 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
           if (next === "reconnecting") terminalStatus?.disconnect()
         }
         if (next === "connected") {
-          client.attachSession(attachedRef.current ?? initialSessionId ?? "latest")
+          const sessionId = attachedRef.current ?? initialSessionId
+          if (sessionId) client.attachSession(sessionId)
+          else client.createSession("New PTC Session")
           client.requestVars()
           client.listBgTasks()
           client.getConfig()
@@ -1098,7 +1100,8 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
   }
 
   function handlePromptContentChange(val: string) {
-    if (shellMode) {
+    const cursor = historyCursor.current
+    if (shellMode || (cursor && val === cursor.items[cursor.at])) {
       if (paletteMode !== null) setPaletteMode(null)
       return
     }
@@ -1480,16 +1483,31 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
       return
     }
 
-    // 8. Handle palette navigation & `?` shortcut
-    const curVal = textareaRef.current?.plainText ?? ""
-    if (promptFocused && !shellMode && !paletteMode && !pasteChips.length && key.ctrl && ["p", "n"].includes(key.name)) {
+    // 8. Prompt history, palette navigation and `?` shortcut
+    const textarea = textareaRef.current
+    const curVal = textarea?.plainText ?? ""
+    const historyArrow = (key.name === "up" || key.name === "down") &&
+      !key.ctrl && !key.shift && !key.meta && !key.option && !key.super && !key.hyper
+    const historyShortcut = key.ctrl && (key.name === "p" || key.name === "n")
+    if (textarea && promptFocused && !shellMode && !paletteMode && !pasteChips.length && (historyArrow || historyShortcut)) {
+      const older = key.name === "up" || key.name === "p"
+      if (historyArrow) {
+        const row = textarea.scrollY + textarea.visualCursor.visualRow
+        if (older ? row > 0 : row < textarea.editorView.getTotalVirtualLineCount() - 1) return
+      }
+      let cursor = historyCursor.current
+      if (!cursor) {
+        if (!older) return
+        const items = entries.flatMap(entry => entry.kind === "user" ? [entry.text] : [])
+        if (!items.length) return
+        cursor = { at: items.length, draft: curVal, items }
+      }
       key.preventDefault()
-      const items = entries.flatMap(entry => entry.kind === "user" ? [entry.text] : [])
-      const cursor = historyCursor.current ?? { at: items.length, draft: curVal, items }
-      cursor.at = Math.max(0, Math.min(cursor.items.length, cursor.at + (key.name === "p" ? -1 : 1)))
-      textareaRef.current?.setText(cursor.items[cursor.at] ?? cursor.draft)
-      textareaRef.current?.gotoBufferEnd()
+      if (older && cursor.at === 0) return
+      cursor.at += older ? -1 : 1
       historyCursor.current = cursor.at < cursor.items.length ? cursor : null
+      textarea.setText(cursor.items[cursor.at] ?? cursor.draft)
+      textarea.gotoBufferEnd()
       return
     }
     if (paletteMode && (key.name === "up" || key.name === "down")) {

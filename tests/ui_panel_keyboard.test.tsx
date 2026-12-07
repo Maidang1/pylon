@@ -1,4 +1,5 @@
 /** @jsxImportSource @opentui/react */
+import type { TextareaRenderable } from "@opentui/core"
 import { testRender } from "@opentui/react/test-utils"
 import { expect, spyOn, test } from "bun:test"
 import { act } from "react"
@@ -7,6 +8,7 @@ import { App } from "../src/index"
 
 async function renderApp() {
   let client!: DaemonClient
+  let seq = 0
   const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
     client = this
     client["setState"]("connected")
@@ -21,8 +23,9 @@ async function renderApp() {
   await setup.renderOnce()
   return {
     keys, send, input, render: setup.renderOnce, frame: setup.captureCharFrame,
+    promptText: () => (setup.renderer.currentFocusedRenderable as TextareaRenderable).plainText,
     emit(type: string, payload: Record<string, unknown>) {
-      act(() => client["dispatchEvent"]({ type, payload, seq: 1, session_id: null }))
+      act(() => client["dispatchEvent"]({ type, payload, seq: ++seq, session_id: null }))
     },
     async clickText(text: string, button: 0 | 2 = 0) {
       const rows = setup.captureCharFrame().split("\n")
@@ -49,6 +52,65 @@ async function renderApp() {
     },
   }
 }
+
+test("prompt arrows browse this session's inputs and restore the draft", async () => {
+  const app = await renderApp()
+  const { keys, input } = app
+  try {
+    app.emit("user.message", { text: "first question" })
+    app.emit("user.message", { text: "second question" })
+    await input(() => keys.typeText("unfinished draft"))
+    await input(() => keys.pressArrow("up"))
+    expect(app.promptText()).toBe("second question")
+    await input(() => keys.pressArrow("up"))
+    expect(app.promptText()).toBe("first question")
+    await input(() => keys.pressArrow("down"))
+    expect(app.promptText()).toBe("second question")
+    await input(() => keys.pressArrow("down"))
+    expect(app.promptText()).toBe("unfinished draft")
+  } finally {
+    app.close()
+  }
+})
+
+test.each([
+  ["multiline", "first line\nlast line"],
+  ["soft-wrapped", "字".repeat(70)],
+])("%s prompt arrows move between rows before browsing history", async (_kind, twoRows) => {
+  const app = await renderApp()
+  const { keys, input } = app
+  try {
+    app.emit("user.message", { text: "oldest" })
+    app.emit("user.message", { text: twoRows })
+    await input(() => keys.pressArrow("up"))
+    await input(() => keys.pressArrow("up"))
+    expect(app.promptText()).toBe(twoRows)
+    await input(() => keys.pressArrow("up"))
+    expect(app.promptText()).toBe("oldest")
+    await input(() => keys.pressArrow("down"))
+    await input(() => keys.pressArrow("up"))
+    await input(() => keys.pressArrow("down"))
+    expect(app.promptText()).toBe(twoRows)
+    await input(() => keys.pressArrow("down"))
+    expect(app.promptText()).toBe("")
+  } finally {
+    app.close()
+  }
+})
+
+test("recalling a file mention keeps the arrows available for history", async () => {
+  const app = await renderApp()
+  try {
+    app.emit("user.message", { text: "older input" })
+    app.emit("user.message", { text: "read @README.md" })
+    await app.input(() => app.keys.pressArrow("up"))
+    expect(app.promptText()).toBe("read @README.md")
+    await app.input(() => app.keys.pressArrow("up"))
+    expect(app.promptText()).toBe("older input")
+  } finally {
+    app.close()
+  }
+})
 
 test("/tasks only kills the highlighted active task on k", async () => {
   const app = await renderApp()

@@ -22,7 +22,7 @@ Usage:
   pylon-agent --daemon-socket <path> [command]   Select the local Unix socket
   pylon-agent --cwd <path> [command]    Run in a specific workspace
   pylon-agent --worktree <name> [command]   Create or reopen an isolated Git worktree
-  pylon-agent              Launch the interactive TUI
+  pylon-agent              Start a new session in the interactive TUI
   pylon-agent exec|print [--session ID] [--jsonl] [PROMPT|-]
                            Run one turn. Reads stdin when PROMPT is omitted or "-".
                            -p and --print are aliases. Pending approvals are rejected.

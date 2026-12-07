@@ -458,6 +458,33 @@ describe("CLI entry", () => {
     }
   }, limit)
 
+  test("plain TUI launches start independent conversations", async () => {
+    const prompts = ["first-launch-marker", "second-launch-marker"]
+    for (const prompt of prompts) {
+      let screen = ""
+      const proc = Bun.spawn(entry, {
+        cwd: workspace, env: { ...env, TERM: "xterm-256color" },
+        terminal: { cols: 120, rows: 40, data(_tty, data) { screen += Buffer.from(data).toString() } },
+      })
+      try {
+        for (let i = 0; i < 150 && !screen.includes("cli-mock"); i++) await Bun.sleep(40)
+        expect(screen).toContain("cli-mock")
+        proc.terminal!.write(prompt)
+        await Bun.sleep(40)
+        proc.terminal!.write("\r")
+        for (let i = 0; i < 150 && !screen.includes(`reply=${prompt}`); i++) await Bun.sleep(40)
+        expect(screen).toContain(`reply=${prompt}`)
+        if (prompt === prompts[1]) expect(screen).not.toContain(prompts[0]!)
+        const input = requests.find(items => items.at(-1)?.content === prompt)!
+        expect(input.filter(item => item.role === "user").map(item => item.content)).toEqual([prompt])
+      } finally {
+        proc.kill()
+        await proc.exited
+        proc.terminal?.close()
+      }
+    }
+  }, limit)
+
   test("resume opens the requested conversation in the real TUI", async () => {
     const first = await cli(["exec", "--jsonl", "resume-marker-123"])
     const sid = JSON.parse(first.out.split("\n")[0]!).session_id
