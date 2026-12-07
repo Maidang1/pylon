@@ -57,7 +57,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused={false}
             streaming={false}
-            spinnerChar="⠋"
             pasteChips={[]}
             paletteMode={null}
             paletteOptions={[]}
@@ -117,7 +116,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused
             streaming={false}
-            spinnerChar="⠋"
             pasteChips={[]}
             paletteMode={null}
             paletteOptions={[]}
@@ -250,7 +248,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused={promptFocused}
             streaming={false}
-            spinnerChar="⠋"
             pasteChips={pasteChips}
             paletteMode={null}
             paletteOptions={[]}
@@ -356,6 +353,33 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     } finally {
       setup.renderer.destroy()
       send.mockRestore()
+      connect.mockRestore()
+    }
+  })
+
+  test("/rlm groups descendants under their parent and shows restored activity", async () => {
+    let client!: DaemonClient
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      client = this
+    })
+    const ui = await testRender(<App />, { width: 100, height: 28 })
+    const node = (name: string, parent: string) => ({ id: `task-${name}`, session_id: name, parent_session_id: parent, name, task: `Inspect ${name}`, status: "done" })
+    try {
+      await ui.renderOnce()
+      const nodes = [node("alpha", "root"), node("beta", "root"), { ...node("leaf", "alpha"), logs: ["restored leaf activity"] }]
+      act(() => client["dispatchEvent"]({ type: "rlm.tree_update", session_id: "root", seq: 1, payload: { nodes } }))
+      await act(async () => { await ui.mockInput.typeText("/rlm") })
+      act(() => ui.mockInput.pressEnter())
+      await ui.renderOnce()
+      const rows = ui.captureCharFrame().split("\n").filter(line => line.includes("(done"))
+      expect(rows.map(line => line.match(/(alpha|beta|leaf) \(done/)?.[1])).toEqual(["alpha", "leaf", "beta"])
+      expect(rows[1]!.indexOf("✓")).toBeGreaterThan(rows[0]!.indexOf("✓"))
+      act(() => ui.mockInput.pressArrow("down"))
+      act(() => ui.mockInput.pressEnter())
+      await ui.renderOnce()
+      expect(ui.captureCharFrame()).toContain("restored leaf activity")
+    } finally {
+      await act(async () => ui.renderer.destroy())
       connect.mockRestore()
     }
   })
@@ -582,7 +606,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused
             streaming={false}
-            spinnerChar="⠋"
             pasteChips={[]}
             paletteMode="slash"
             paletteOptions={SLASH_COMMANDS.filter((c) => c.cmd.startsWith("/cl"))}
@@ -1152,7 +1175,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused
             streaming={false}
-            spinnerChar="⠋"
             pasteChips={[]}
             paletteMode={null}
             paletteOptions={[]}
@@ -1236,7 +1258,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused
             streaming={false}
-            spinnerChar="⠋"
             shellMode={shellMode}
             pasteChips={[]}
             paletteMode={paletteMode}
@@ -1509,7 +1530,6 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
             textareaRef={textareaRef}
             focused
             streaming={false}
-            spinnerChar="⠋"
             pasteChips={[]}
             paletteMode={null}
             paletteOptions={[]}

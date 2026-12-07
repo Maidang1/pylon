@@ -2,6 +2,7 @@ const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const shell = @import("../ptc/shell.zig");
 const loop = @import("../agent/loop.zig");
+const history = @import("history.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("../session/session.zig").Session;
 
@@ -105,6 +106,12 @@ pub const RlmScheduler = struct {
     fn newTask(self: *RlmScheduler, owner: *Session, kind: TaskKind, prefix: []const u8, name_opt: ?[]const u8, cmd: []const u8, background: bool) !*Task {
         const a = self.rt.allocator;
         self.lock();
+        if (kind == .subagent) {
+            self.loadHistoryLocked(owner.root()) catch |err| {
+                self.unlock();
+                return err;
+            };
+        }
         const seq = self.next_seq;
         self.next_seq += 1;
         self.unlock();
@@ -133,6 +140,10 @@ pub const RlmScheduler = struct {
         self.lock();
         defer self.unlock();
         try self.tasks.append(self.rt.allocator, t);
+        if (t.kind == .subagent) {
+            _ = t.owner.spawned_subagents.fetchAdd(1, .monotonic);
+            self.recordStateLocked(t);
+        }
     }
 
     fn findLocked(self: *RlmScheduler, root: *Session, id: []const u8) ?*Task {
@@ -228,6 +239,7 @@ pub const RlmScheduler = struct {
             t.terminal.store(0, .release);
             a.free(t.result);
             t.result = &.{};
+            self.recordStateLocked(t);
             changed = t.owner;
         } else {
             try t.followups.append(a, prompt);
@@ -580,6 +592,7 @@ pub const RlmScheduler = struct {
         }
         t.pgid = 0;
         self.cond.broadcast(self.rt.io);
+        self.recordStateLocked(t);
         const done_json = if (t.background) self.taskJsonLocked(t, false) catch null else null;
         self.unlock();
 
@@ -602,6 +615,7 @@ pub const RlmScheduler = struct {
         }
         const was_queued = t.status == .queued;
         t.status = .killed;
+        self.recordStateLocked(t);
         self.signalTerminal(t);
         const pgid = t.pgid;
         const child = t.child;
@@ -720,40 +734,96 @@ pub const RlmScheduler = struct {
         return aw.toOwnedSlice();
     }
 
-    pub fn treeJson(self: *RlmScheduler, root: *Session) ![]u8 {
+    const NodeFormat = enum { snapshot, journal };
+
+    fn nodeJsonLocked(self: *RlmScheduler, t: *Task, format: NodeFormat) ![]u8 {
+        const child = t.child.?;
         const a = self.rt.allocator;
+        const elapsed = @max((t.finished_ms orelse self.rt.nowMs()) - t.started_ms, 0);
+        const tokens = child.totalTokens();
+        var dur_buf: [32]u8 = undefined;
+        var tok_buf: [32]u8 = undefined;
+        const node = history.TreeNode{
+            .id = t.id,
+            .session_id = child.id,
+            .parent_session_id = t.owner.id,
+            .name = t.name,
+            .task = t.cmd,
+            .status = t.status.toString(),
+            .duration = try std.fmt.bufPrint(&dur_buf, "{d}.{d}s", .{ @divTrunc(elapsed, 1000), @divTrunc(@mod(elapsed, 1000), 100) }),
+            .tokens = try std.fmt.bufPrint(&tok_buf, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }),
+            .result = if (format == .snapshot) history.resultPreview(t.result) else t.result,
+            .logs = if (format == .snapshot) child.activity_lines.items else null,
+        };
+        return std.json.Stringify.valueAlloc(a, node, .{ .emit_null_optional_fields = false });
+    }
+
+    /// Save lifecycle transitions alongside the child's original activity events.
+    fn recordStateLocked(self: *RlmScheduler, t: *Task) void {
+        const child = t.child orelse return;
+        const json = self.nodeJsonLocked(t, .journal) catch return;
+        defer self.rt.allocator.free(json);
+        child.emit("rlm.task_state", json, true);
+    }
+
+    fn loadHistoryLocked(self: *RlmScheduler, root: *Session) !void {
+        if (root.archived_nodes_json != null) return;
+        var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
+        defer arena.deinit();
+        const nodes = try history.loadNodes(root, arena.allocator());
+        // Reserve old handles before allocating the first new task in this root.
+        for (nodes) |node| {
+            const id = node.id;
+            if (std.mem.startsWith(u8, id, "rlm-")) {
+                const seq = std.fmt.parseInt(u64, id[4..], 10) catch continue;
+                self.next_seq = @max(self.next_seq, seq + 1);
+            }
+        }
+        root.archived_nodes_json = try std.json.Stringify.valueAlloc(self.rt.allocator, nodes, .{});
+    }
+
+    pub fn publishActivity(self: *RlmScheduler, child: *Session, parent: *Session, line: []const u8, json: []const u8) void {
         self.lock();
         defer self.unlock();
-        var aw: std.Io.Writer.Allocating = .init(a);
-        errdefer aw.deinit();
-        try aw.writer.writeAll("{\"nodes\":[");
-        var first = true;
+        const a = self.rt.allocator;
+        if (child.activity_lines.items.len == history.max_activity_lines) a.free(child.activity_lines.orderedRemove(0));
+        const copy = a.dupe(u8, line) catch return;
+        child.activity_lines.append(a, copy) catch {
+            a.free(copy);
+            return;
+        };
+        parent.emit("rlm.child_event", json, false);
+    }
+
+    /// Snapshot delivery and live activity share the same ordering lock.
+    pub fn sendTree(self: *RlmScheduler, root: *Session, ctx: anytype, comptime deliver: fn (@TypeOf(ctx), []const u8) void) !void {
+        self.lock();
+        defer self.unlock();
+        try self.loadHistoryLocked(root);
+        const archived = root.archived_nodes_json.?;
+        var aw: std.Io.Writer.Allocating = .init(self.rt.allocator);
+        defer aw.deinit();
+        try aw.writer.writeAll("{\"nodes\":");
+        try aw.writer.writeAll(archived[0 .. archived.len - 1]);
+        var first = archived.len == 2;
         for (self.tasks.items) |t| {
             if (t.kind != .subagent or t.owner.root() != root) continue;
-            const child = t.child orelse continue;
             if (!first) try aw.writer.writeByte(',');
             first = false;
-            const elapsed = @max((t.finished_ms orelse self.rt.nowMs()) - t.started_ms, 0);
-            const tokens = child.totalTokens();
-            var dur_buf: [32]u8 = undefined;
-            var tok_buf: [32]u8 = undefined;
-            var o = try frames.JsonObject.init(a);
-            defer o.deinit();
-            try o.str("id", t.id);
-            try o.str("session_id", child.id);
-            try o.str("parent_session_id", t.owner.id);
-            try o.str("name", t.name);
-            try o.str("task", t.cmd);
-            try o.str("status", t.status.toString());
-            try o.str("duration", std.fmt.bufPrint(&dur_buf, "{d}.{d}s", .{ @divTrunc(elapsed, 1000), @divTrunc(@mod(elapsed, 1000), 100) }) catch "?");
-            try o.str("tokens", std.fmt.bufPrint(&tok_buf, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }) catch "?");
-            try o.str("result", t.result[0..@min(t.result.len, 2000)]);
-            const obj = try o.finish();
-            defer a.free(obj);
-            try aw.writer.writeAll(obj);
+            const node = try self.nodeJsonLocked(t, .snapshot);
+            defer self.rt.allocator.free(node);
+            try aw.writer.writeAll(node);
         }
         try aw.writer.writeAll("]}");
-        return aw.toOwnedSlice();
+        deliver(ctx, aw.written());
+    }
+
+    pub fn broadcastTree(self: *RlmScheduler, root: *Session) void {
+        self.sendTree(root, root, struct {
+            fn send(s: *Session, json: []const u8) void {
+                s.emit("rlm.tree_update", json, false);
+            }
+        }.send) catch |err| std.log.warn("cannot publish subagent tree: {s}", .{@errorName(err)});
     }
 
     fn emitUpdates(self: *RlmScheduler, owner: *Session) void {
@@ -762,9 +832,6 @@ pub const RlmScheduler = struct {
             defer self.rt.allocator.free(j);
             r.emit("bg.task_update", j, false);
         } else |_| {}
-        if (self.treeJson(r)) |j| {
-            defer self.rt.allocator.free(j);
-            r.emit("rlm.tree_update", j, false);
-        } else |_| {}
+        self.broadcastTree(r);
     }
 };

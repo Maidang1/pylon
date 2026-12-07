@@ -149,6 +149,8 @@ async function main(): Promise<void> {
     entrypoints: [resolve(repoRoot, "src/index.tsx")],
     compile: { outfile: outPath },
     minify: true,
+    // Without this the bundle inlines a non-production NODE_ENV and ships React's development build.
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
     plugins: [
       {
         name: "pylon-embed-runtime",

@@ -6,6 +6,7 @@ import {
 } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/react"
 import type { RefObject } from "react"
+import { useSpinnerChar } from "./spinner"
 import { TUI_COLORS } from "./theme"
 
 const PROMPT_KEY_BINDINGS: KeyBinding[] = [
@@ -62,11 +63,27 @@ function SlashPalette({ options, index, onSelect }: {
   )
 }
 
+// Owns the spinner so its ticks re-render only this line.
+function WorkingLine({ width }: { width: number }) {
+  const spinnerChar = useSpinnerChar(true)
+  return (
+    <box
+      flexDirection="row"
+      justifyContent="space-between"
+      paddingLeft={1}
+      paddingRight={1}
+      flexShrink={0}
+    >
+      <text fg={TUI_COLORS.amber}>{`${spinnerChar} Working...`}</text>
+      <text fg={TUI_COLORS.dim}>{width >= 60 ? "send your draft when idle · esc to interrupt" : "Esc 中断"}</text>
+    </box>
+  )
+}
+
 export interface PromptBoxProps {
   textareaRef: RefObject<TextareaRenderable | null>
   focused: boolean
   streaming: boolean
-  spinnerChar: string
   shellMode?: boolean
   pasteChips: Array<{ id: number; lines?: number; bytes: number }>
   paletteMode: "slash" | "file" | null
@@ -81,7 +98,6 @@ export function PromptBox({
   textareaRef,
   focused,
   streaming,
-  spinnerChar,
   shellMode = false,
   pasteChips,
   paletteMode,
@@ -95,18 +111,7 @@ export function PromptBox({
   const showPalette = !shellMode && paletteMode !== null && paletteOptions.length > 0
   return (
     <box flexDirection="column" flexShrink={0}>
-      {streaming ? (
-        <box
-          flexDirection="row"
-          justifyContent="space-between"
-          paddingLeft={1}
-          paddingRight={1}
-          flexShrink={0}
-        >
-          <text fg={TUI_COLORS.amber}>{`${spinnerChar} Working...`}</text>
-          <text fg={TUI_COLORS.dim}>{width >= 60 ? "send your draft when idle · esc to interrupt" : "Esc 中断"}</text>
-        </box>
-      ) : null}
+      {streaming ? <WorkingLine width={width} /> : null}
 
       {showPalette && paletteMode === "file" ? (
         <box

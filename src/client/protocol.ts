@@ -152,9 +152,10 @@ export interface RestoreResult {
 export interface RlmNode {
   id: string
   session_id: string
+  parent_session_id: string
   name: string
   task: string
-  status: "queued" | "running" | "done" | "failed" | "killed"
+  status: "queued" | "running" | "done" | "failed" | "killed" | "unknown"
   duration: string
   tokens: string
   result: string
@@ -229,6 +230,7 @@ export type TimelineEntry =
       error: string
       truncated: boolean
       durationMs: number
+      spawnedSubagents?: number
       ok: boolean | null
     }
   | {

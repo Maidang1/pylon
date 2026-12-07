@@ -1,28 +1,37 @@
 /** @jsxImportSource @opentui/react */
+import type { SelectRenderable } from "@opentui/core"
+import { useRef } from "react"
 import type { BackgroundTaskInfo } from "../client/protocol"
+import { taskStatusStyle } from "./task-status"
 import { TUI_COLORS } from "./theme"
+
+export type BackgroundTaskToast = Pick<BackgroundTaskInfo, "name" | "status" | "summary">
 
 export interface BackgroundTasksPanelProps {
   focused?: boolean
   visible: boolean
   tasks: BackgroundTaskInfo[]
-  toast: string | null
+  toast: BackgroundTaskToast | null
   onKill: (taskId: string) => void
 }
 
 export function BackgroundTasksPanel({ visible, focused = true, tasks, toast, onKill }: BackgroundTasksPanelProps) {
+  const selectRef = useRef<SelectRenderable>(null)
+  const toastStyle = toast && taskStatusStyle(toast.status)
   return (
     <box flexDirection="column" flexShrink={0}>
-      {toast ? (
+      {toast && toastStyle ? (
         <box
-          backgroundColor={TUI_COLORS.greenBg}
+          backgroundColor={toastStyle.bg}
           marginLeft={0}
           marginRight={0}
           marginBottom={0}
           paddingLeft={1}
           paddingRight={1}
         >
-          <text fg={TUI_COLORS.green}>{`✓ ${toast}`}</text>
+          <text fg={toastStyle.fg}>
+            {`${toastStyle.glyph} Background task [${toast.name}] ${toast.status}${toast.summary ? `: ${toast.summary}` : ""}`}
+          </text>
         </box>
       ) : null}
 
@@ -48,20 +57,23 @@ export function BackgroundTasksPanel({ visible, focused = true, tasks, toast, on
             <select
               backgroundColor="transparent"
               focusedBackgroundColor="transparent"
+              ref={selectRef}
               focused={focused}
-              keyBindings={[{ name: "k", action: "select-current" }]}
+              onKeyDown={(key) => {
+                if (!focused || key.name !== "k" || key.ctrl || key.meta || key.shift || key.super) return
+                key.preventDefault()
+                const id = selectRef.current?.getSelectedOption()?.value
+                const task = tasks.find(task => task.id === id)
+                if (task?.status === "queued" || task?.status === "running") onKill(task.id)
+              }}
               options={tasks.map((t) => ({
-                name: `${t.status === "running" ? "●" : "✓"} ${t.name} [${t.status}]`,
+                name: `${taskStatusStyle(t.status).glyph} ${t.name} [${t.status}]`,
                 description: `${t.cmd} · ${(t.elapsed_ms / 1000).toFixed(1)}s`,
                 value: t.id,
               }))}
               height={Math.min(6, Math.max(2, tasks.length * 2))}
               selectedBackgroundColor={TUI_COLORS.selBg}
               selectedTextColor={TUI_COLORS.selFg}
-              onSelect={(_idx, opt) => {
-                const task = tasks.find((t) => t.id === opt?.value)
-                if (task?.status === "queued" || task?.status === "running") onKill(task.id)
-              }}
             />
           )}
         </box>

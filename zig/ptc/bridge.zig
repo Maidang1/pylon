@@ -473,6 +473,7 @@ pub const PtcBridge = struct {
             self.session.emit("ptc.exec_start", json, true);
         }
 
+        const children_before = self.session.spawned_subagents.load(.monotonic);
         const raw = self.execInner(id, code) catch |err| blk: {
             const tail = self.stderrTailDup() catch try self.allocator.dupe(u8, "");
             defer self.allocator.free(tail);
@@ -480,7 +481,8 @@ pub const PtcBridge = struct {
             defer self.allocator.free(msg);
             break :blk try failedResult(self.allocator, id, msg);
         };
-        const result = self.withChildOutput(raw) catch raw;
+        const spawned = self.session.spawned_subagents.load(.monotonic) - children_before;
+        const result = self.withExecDetails(raw, spawned) catch raw;
         errdefer self.allocator.free(result);
         {
             self.state_mutex.lockUncancelable(self.io);
@@ -627,9 +629,8 @@ pub const PtcBridge = struct {
         }
     }
 
-    /// Adds the captured child-process output of the last exec to its
-    /// `exec_result` object as `subprocess_output`. Takes ownership of `raw`.
-    fn withChildOutput(self: *PtcBridge, raw: []u8) ![]u8 {
+    /// Adds host-side measurements to the kernel's `exec_result`. Takes ownership of `raw`.
+    fn withExecDetails(self: *PtcBridge, raw: []u8, spawned: u64) ![]u8 {
         var captured: std.Io.Writer.Allocating = .init(self.allocator);
         defer captured.deinit();
         {
@@ -638,7 +639,6 @@ pub const PtcBridge = struct {
             try captured.writer.writeAll(self.child_output.items);
             if (self.child_output_dropped) try captured.writer.writeAll("...(subprocess output truncated)\n");
         }
-        if (captured.written().len == 0) return raw;
         const close = std.mem.lastIndexOfScalar(u8, raw, '}') orelse return raw;
         const head = std.mem.trimEnd(u8, raw[0..close], " \t\r\n");
         if (head.len == 0) return raw;
@@ -647,8 +647,11 @@ pub const PtcBridge = struct {
         errdefer aw.deinit();
         try aw.writer.writeAll(head);
         if (head[head.len - 1] != '{') try aw.writer.writeByte(',');
-        try aw.writer.writeAll("\"subprocess_output\":");
-        try frames.writeJsonString(&aw.writer, captured.written());
+        try aw.writer.print("\"spawned_subagents\":{d}", .{spawned});
+        if (captured.written().len > 0) {
+            try aw.writer.writeAll(",\"subprocess_output\":");
+            try frames.writeJsonString(&aw.writer, captured.written());
+        }
         try aw.writer.writeAll(raw[close..]);
         const out = try aw.toOwnedSlice();
         self.allocator.free(raw);

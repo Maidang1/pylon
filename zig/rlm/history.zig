@@ -1,0 +1,180 @@
+//! Reconstruct the task inspector from each descendant's own journal. Archived
+//! rows are display data. The scheduler never starts workers for these rows.
+const std = @import("std");
+const journal = @import("../session/journal.zig");
+const Session = @import("../session/session.zig").Session;
+const frames = @import("../protocol/frames.zig");
+const Allocator = std.mem.Allocator;
+const eq = std.mem.eql;
+
+pub const max_activity_lines = 200;
+
+pub fn resultPreview(text: []const u8) []const u8 {
+    return journal.utf8Prefix(text, 2000);
+}
+
+/// Shared schema for live tree updates and journal lifecycle records.
+pub const TreeNode = struct {
+    id: []const u8,
+    session_id: []const u8,
+    parent_session_id: []const u8,
+    name: []const u8,
+    task: []const u8,
+    status: []const u8,
+    result: []const u8,
+    duration: []const u8,
+    tokens: []const u8,
+    logs: ?[]const []const u8 = null,
+};
+
+const Scan = struct {
+    a: Allocator,
+    task: ?[]const u8 = null,
+    result: []const u8 = "",
+    status: []const u8 = "unknown",
+    state: ?std.json.Parsed(TreeNode) = null,
+    logs: std.ArrayList([]const u8) = .empty,
+    err: ?anyerror = null,
+
+    fn deinit(s: *Scan) void {
+        if (s.task) |task| s.a.free(task);
+        s.a.free(s.result);
+        if (s.state) |state| state.deinit();
+        for (s.logs.items) |line| s.a.free(line);
+        s.logs.deinit(s.a);
+    }
+
+    fn visit(s: *Scan, _: u64, kind: journal.Kind, obj: std.json.ObjectMap) void {
+        if (s.err == null) s.fold(kind, obj) catch |err| {
+            s.err = err;
+        };
+    }
+
+    fn fold(s: *Scan, kind: journal.Kind, obj: std.json.ObjectMap) !void {
+        // A legacy response may include both text and a tool call. A task
+        // still waiting on a tool at shutdown has no final answer yet.
+        if (kind == .item) {
+            const item = frames.getObjectField(obj, "item") orelse return;
+            if (eq(u8, frames.getStringField(item, "type") orelse "", "function_call")) {
+                s.status = "unknown";
+                s.a.free(s.result);
+                s.result = "";
+            }
+            return;
+        }
+        if (kind != .event) return;
+        const event = frames.getStringField(obj, "event") orelse return;
+        const payload = frames.getObjectField(obj, "payload") orelse return;
+        const text = frames.getStringField(payload, "text") orelse "";
+        if (eq(u8, event, "rlm.task_state")) {
+            const state = try std.json.parseFromValue(TreeNode, s.a, .{ .object = payload }, .{ .ignore_unknown_fields = true });
+            if (s.state) |old| old.deinit();
+            s.state = state;
+        } else if (s.state == null and eq(u8, event, "user.message")) {
+            if (s.task == null) s.task = try s.a.dupe(u8, text);
+            s.status = "unknown";
+            s.a.free(s.result);
+            s.result = "";
+        } else if (s.state == null and eq(u8, event, "llm.text_done")) {
+            const answer = try s.a.dupe(u8, resultPreview(text));
+            s.status = "done";
+            s.a.free(s.result);
+            s.result = answer;
+        } else if (eq(u8, event, "error")) {
+            s.status = "failed";
+        } else if (eq(u8, event, "system.notice") and eq(u8, text, "Interrupted by user.")) {
+            s.status = "killed";
+        }
+        if (try Session.activityLine(s.a, event, payload)) |line| {
+            errdefer s.a.free(line);
+            if (s.logs.items.len == max_activity_lines) s.a.free(s.logs.orderedRemove(0));
+            try s.logs.append(s.a, line);
+        }
+    }
+};
+
+const Row = struct {
+    created: i64,
+    node: TreeNode,
+
+    fn less(_: void, left: Row, right: Row) bool {
+        if (left.created != right.created) return left.created < right.created;
+        return std.mem.lessThan(u8, left.node.id, right.node.id);
+    }
+};
+
+fn descendants(root: *Session, a: Allocator, parent: []const u8, rows: *std.ArrayList(Row)) !void {
+    const io = root.rt.io;
+    const path = try std.fmt.allocPrint(a, "{s}/session-artifacts/{s}/rlm", .{ root.rt.store.home_dir, parent });
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
+        const id = entry.name[0 .. entry.name.len - ".jsonl".len];
+        if (!frames.isValidSessionId(id)) continue;
+        const file = try root.rt.store.childFile(parent, id);
+        defer root.allocator.free(file);
+        var j = try journal.Journal.init(root.allocator, io, file);
+        defer j.deinit();
+        var loaded = j.load() catch |err| switch (err) {
+            error.MissingHeader => {
+                std.log.warn("skipping child journal without a session header: {s}", .{file});
+                continue;
+            },
+            else => return err,
+        };
+        defer loaded.header.deinit(root.allocator);
+        defer loaded.meta.deinit(root.allocator);
+        if (!eq(u8, loaded.header.id, id) or !eq(u8, loaded.header.parent_id orelse "", parent)) return error.InvalidChildJournal;
+        var set = try j.pathSet(root.allocator);
+        defer set.deinit(root.allocator);
+        var scan = Scan{ .a = root.allocator };
+        defer scan.deinit();
+        try j.forEachIn(&set, &scan, Scan.visit);
+        if (scan.err) |err| return err;
+        const tokens = loaded.meta.input_tokens + loaded.meta.output_tokens;
+        const ms = @max(0, loaded.meta.updated_at_ms - loaded.header.created_at_ms);
+        var duration: [32]u8 = undefined;
+        var token_count: [32]u8 = undefined;
+        var node = if (scan.state) |state| state.value else TreeNode{
+            .id = id,
+            .session_id = id,
+            .parent_session_id = parent,
+            .name = loaded.meta.title orelse id,
+            .task = scan.task orelse "",
+            .status = scan.status,
+            .result = scan.result,
+            .duration = try std.fmt.bufPrint(&duration, "{d}.{d}s", .{ @divTrunc(ms, 1000), @divTrunc(@mod(ms, 1000), 100) }),
+            .tokens = try std.fmt.bufPrint(&token_count, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }),
+        };
+        if (eq(u8, node.status, "queued") or eq(u8, node.status, "running")) {
+            node.status = "killed";
+            node.result = "Daemon stopped before the task finished.";
+        }
+        node.result = resultPreview(node.result);
+        // Retain only the final row in the caller's arena. Discard intermediate
+        // answers, lifecycle records and older log lines as the scan advances.
+        inline for (std.meta.fields(TreeNode)) |field| {
+            if (field.type == []const u8) @field(node, field.name) = try a.dupe(u8, @field(node, field.name));
+        }
+        const logs = try a.alloc([]const u8, scan.logs.items.len);
+        for (logs, scan.logs.items) |*out, line| out.* = try a.dupe(u8, line);
+        node.logs = logs;
+        try rows.append(a, .{ .created = loaded.header.created_at_ms, .node = node });
+        try descendants(root, a, id, rows);
+    }
+}
+
+/// The caller owns the arena for this reconstruction.
+pub fn loadNodes(root: *Session, arena: Allocator) ![]TreeNode {
+    var rows: std.ArrayList(Row) = .empty;
+    try descendants(root, arena, root.id, &rows);
+    std.mem.sort(Row, rows.items, {}, Row.less);
+    const nodes = try arena.alloc(TreeNode, rows.items.len);
+    for (rows.items, nodes) |row, *out| out.* = row.node;
+    return nodes;
+}

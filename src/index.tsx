@@ -38,7 +38,7 @@ import type {
   TimelineEntry,
 } from "./client/protocol"
 import { nextPermissionMode } from "./client/protocol"
-import { BackgroundTasksPanel } from "./components/BackgroundTasksPanel"
+import { BackgroundTasksPanel, type BackgroundTaskToast } from "./components/BackgroundTasksPanel"
 import { ModelPicker } from "./components/ModelPicker"
 import { ConfigModal } from "./components/ConfigModal"
 import {
@@ -118,8 +118,6 @@ const SLASH_ALIASES: Record<string, string> = {
   "/side": "/btw", "/hotkeys": "/help", "/heartbeats": "/schedule", "/quit": "/detach",
 }
 
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-
 export function App({ initialSessionId, terminalStatus }: { initialSessionId?: string; terminalStatus?: TerminalStatus } = {}) {
   const renderer = useRenderer()
   const { width } = useTerminalDimensions()
@@ -150,7 +148,6 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
   const latestSpeed = useRef<number | null>(null)
   const [ctxPercent, setCtxPercent] = useState(0)
   const [streaming, setStreaming] = useState(false)
-  const [spinnerIdx, setSpinnerIdx] = useState(0)
 
   const [entries, setEntries] = useState<TimelineEntry[]>([])
   const [vars, setVars] = useState<PyVarInfo[]>([])
@@ -159,7 +156,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
   const [rewindRestoreFiles, setRewindRestoreFiles] = useState(true)
   const [rlmNodes, setRlmNodes] = useState<RlmNode[]>([])
   const [bgTasks, setBgTasks] = useState<BackgroundTaskInfo[]>([])
-  const [bgToast, setBgToast] = useState<string | null>(null)
+  const [bgToast, setBgToast] = useState<BackgroundTaskToast | null>(null)
   const [approvals, setApprovals] = useState<PendingApproval[]>([])
   const [proposals, setProposals] = useState<RefineProposal[]>([])
 
@@ -210,14 +207,6 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
     setCellExpanded(false)
   }, [approvals[0]?.call_id])
 
-  useEffect(() => {
-    if (!streaming) return
-    const timer = setInterval(() => {
-      setSpinnerIdx((prev) => (prev + 1) % SPINNER.length)
-    }, 90)
-    return () => clearInterval(timer)
-  }, [streaming])
-
   const [filePaths, setFilePaths] = useState<string[]>([])
   const browsingFiles = paletteMode === "file"
   useEffect(() => {
@@ -263,6 +252,8 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         setVars([])
         setApprovals([])
         setTrustQueue([])
+        setBgTasks([])
+        setBgToast(null)
         setRlmNodes([])
         setSelectedRlmId(null)
         break
@@ -442,6 +433,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
       case "ptc.exec_end": {
         const execId = String(p.id ?? "")
         const ok = Boolean(p.ok)
+        const spawnedSubagents = typeof p.spawned_subagents === "number" ? p.spawned_subagents : undefined
         const durationMs = Number(p.duration_ms ?? 0)
         const truncated = Boolean(p.truncated)
         const error = String(p.error ?? "")
@@ -452,7 +444,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
           if (idx >= 0) {
             return prev.map((e, i) =>
               i === idx && e.kind === "ptc"
-                ? { ...e, ok, durationMs, truncated, error, stdout: e.stdout || finalOut }
+                ? { ...e, ok, spawnedSubagents, durationMs, truncated, error, stdout: e.stdout || finalOut }
                 : e,
             )
           }
@@ -464,6 +456,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
               execId: execId || `exec-${ev.seq}`,
               code: String(p.code ?? ""),
               stdout: finalOut,
+              spawnedSubagents,
               error,
               truncated,
               durationMs,
@@ -620,13 +613,14 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
             p.nodes.map((n: any) => ({
               id: String(n.id),
               session_id: String(n.session_id ?? ""),
+              parent_session_id: String(n.parent_session_id ?? ""),
               name: String(n.name),
               task: String(n.task),
               status: (n.status ?? "running") as RlmNode["status"],
               duration: String(n.duration ?? ""),
               tokens: String(n.tokens ?? ""),
               result: String(n.result ?? ""),
-              logs: prev.find((old) => old.id === String(n.id))?.logs ?? [],
+              logs: Array.isArray(n.logs) ? n.logs : prev.find((old) => old.session_id === n.session_id)?.logs ?? [],
             })),
           )
         }
@@ -645,9 +639,11 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         break
       }
       case "bg.task_done": {
-        const name = String(p.name ?? p.id ?? "task")
-        const summary = String(p.summary ?? "completed")
-        setBgToast(`Background task [${name}] finished: ${summary}`)
+        setBgToast({
+          name: String(p.name ?? p.id ?? "task"),
+          status: String(p.status ?? "unknown"),
+          summary: String(p.summary ?? ""),
+        })
         break
       }
       case "harness.refine_proposal": {
@@ -856,6 +852,9 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
     setRejectMode(false)
     setRejectReason("")
   }, [activeApprovalCallId])
+
+  const taskPanelsFocused = approvals.length === 0 && trustQueue.length === 0 && !configCommand &&
+    !showHelp && !showRefine && !showSkills && !showMcp && !showSessions && !showRewind
 
   const promptFocused =
     approvals.length === 0 &&
@@ -1244,14 +1243,14 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         return
       }
       if (showHelp) return setShowHelp(false)
-      if (selectedRlmId) return setSelectedRlmId(null)
-      if (showRlm) return setShowRlm(false)
       if (showSessions) return setShowSessions(false)
       if (showRewind) return setShowRewind(false)
       if (showRefine) return setShowRefine(false)
       if (showSkills) return setShowSkills(false)
       if (showMcp) return setShowMcp(false)
       if (showBgPanel) return setShowBgPanel(false)
+      if (selectedRlmId) return setSelectedRlmId(null)
+      if (showRlm) return setShowRlm(false)
       if (showVars) return setShowVars(false)
       if (bgToast) return setBgToast(null)
       if (paletteMode) return setPaletteMode(null)
@@ -1569,13 +1568,13 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
       ? { ...c, desc: `Show or set service tier: ${serviceTiers.anthropic.join(", ")}` }
       : c)
     : SLASH_COMMANDS, [configSnap.provider])
-  const paletteOptions: PaletteOption[] =
-    paletteMode === "slash"
-      ? [...availableCommands, ...slashSkillOptions].filter((c) => c.cmd.startsWith(paletteQuery))
-      : paletteMode === "file"
-        ? filePaths.filter(path => path.toLowerCase().includes(paletteQuery.slice(1).toLowerCase())).slice(0, 100)
-            .map(path => ({ cmd: "@" + path, desc: path }))
-        : []
+  const paletteOptions: PaletteOption[] = useMemo(() => {
+    if (paletteMode === "slash") return [...availableCommands, ...slashSkillOptions].filter((c) => c.cmd.startsWith(paletteQuery))
+    if (paletteMode !== "file") return []
+    const needle = paletteQuery.slice(1).toLowerCase()
+    return filePaths.filter(path => path.toLowerCase().includes(needle)).slice(0, 100)
+      .map(path => ({ cmd: "@" + path, desc: path }))
+  }, [paletteMode, paletteQuery, availableCommands, slashSkillOptions, filePaths])
 
   const bgRunningCount = bgTasks.filter((t) => t.status === "running").length
 
@@ -1663,6 +1662,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} minWidth={0}>
           {showRlm ? (
             <SubagentPanel
+              focused={taskPanelsFocused && !showBgPanel}
               nodes={rlmNodes}
               bgTasks={bgTasks}
               selectedId={selectedRlmId}
@@ -1675,7 +1675,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
               entries={entries}
               ptcViewMode={ptcViewMode}
               thinkingExpanded={thinkingExpanded}
-              spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
+              streaming={streaming}
               syntaxStyle={syntaxStyle}
             />
           )}
@@ -1763,7 +1763,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
 
       <BackgroundTasksPanel
         visible={showBgPanel}
-        focused={approvals.length === 0 && trustQueue.length === 0 && !configCommand && !showRefine && !showSkills && !showMcp && !showSessions && !showRewind && !showRlm}
+        focused={taskPanelsFocused}
         tasks={bgTasks}
         toast={bgToast}
         onKill={(id) => clientRef.current?.killBgTask(id)}
@@ -1776,7 +1776,6 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
           textareaRef={textareaRef}
           focused={promptFocused}
           streaming={streaming}
-          spinnerChar={SPINNER[spinnerIdx] ?? "⠋"}
           shellMode={shellMode}
           pasteChips={pasteChips}
           paletteMode={paletteMode}

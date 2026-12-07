@@ -845,10 +845,8 @@ pub const DaemonServer = struct {
             self.reply(conn, s.id, "mcp.state", j);
         } else |_| {}
         s.workspace.mcp.forEachPendingTrust(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.mcpTrust);
-        if (self.rt.scheduler.treeJson(s.root())) |j| {
-            defer self.allocator.free(j);
-            self.reply(conn, s.id, "rlm.tree_update", j);
-        } else |_| {}
+        self.rt.scheduler.sendTree(s.root(), ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.tree) catch |err|
+            self.replyError(conn, s.id, "Cannot read subagent history: {s}", .{@errorName(err)});
         if (self.rt.scheduler.tasksJson(s.root())) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "bg.task_update", j);
@@ -872,6 +870,9 @@ pub const DaemonServer = struct {
         server: *DaemonServer,
         conn: *ClientConn,
         sid: []const u8,
+        fn tree(c: ReplyCtx, json: []const u8) void {
+            c.server.reply(c.conn, c.sid, "rlm.tree_update", json);
+        }
         fn approval(c: ReplyCtx, json: []const u8) void {
             c.server.reply(c.conn, c.sid, "approval.request", json);
         }

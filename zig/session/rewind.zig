@@ -423,10 +423,7 @@ fn finish(s: *Session, op: []const u8, entry_id: u64, turn_id: u64, res: *const 
         } else |_| {}
     }
     s.republish();
-    if (s.rt.scheduler.treeJson(s)) |j| {
-        defer s.allocator.free(j);
-        s.emit("rlm.tree_update", j, false);
-    } else |_| {}
+    s.rt.scheduler.broadcastTree(s);
     const json = restoreResultJson(s, op, entry_id, turn_id, res) catch return;
     defer s.allocator.free(json);
     s.emit("session.restore_result", json, false);

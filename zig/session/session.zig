@@ -135,6 +135,12 @@ pub const Session = struct {
     git_last: LastCommit = .{},
     /// Set by a root turn only when it executes Python or a shell.
     executed_code: bool = false,
+    /// Direct children registered by this session, including foreground gathers and skill forks.
+    spawned_subagents: std.atomic.Value(u64) = .init(0),
+
+    /// Task history owned by the scheduler, under its mutex. Archived nodes belong to the root.
+    archived_nodes_json: ?[]u8 = null,
+    activity_lines: std.ArrayList([]u8) = .empty,
 
     /// Guards the fields below.
     mutex: std.Io.Mutex = .init,
@@ -295,6 +301,9 @@ pub const Session = struct {
         if (self.skill_dir_note) |note| a.free(note);
         self.policy_storage.deinit();
         self.journal.deinit();
+        if (self.archived_nodes_json) |json| a.free(json);
+        for (self.activity_lines.items) |line| a.free(line);
+        self.activity_lines.deinit(a);
         self.git_last.deinit(a);
         if (self.first_prompt) |f| a.free(f);
         a.free(self.artifact_dir);
@@ -780,7 +789,7 @@ pub const Session = struct {
     /// Assigns the next seq, optionally records the event as an entry of the
     /// session file (its id is the seq), and publishes to subscribed clients.
     /// Child sessions also forward a one-line summary of notable events to
-    /// their parent as `rlm.child_event`.
+    /// their ancestors as `rlm.child_event`.
     pub fn emit(self: *Session, event_type: []const u8, payload_json: []const u8, persist: bool) void {
         {
             self.file_mutex.lockUncancelable(self.rt.io);
@@ -829,25 +838,15 @@ pub const Session = struct {
     }
 
     fn forwardToParent(self: *Session, parent: *Session, event_type: []const u8, payload_json: []const u8) void {
-        const notable = std.mem.eql(u8, event_type, "llm.text_done") or
-            std.mem.eql(u8, event_type, "ptc.exec_start") or
-            std.mem.eql(u8, event_type, "ptc.exec_end") or
-            std.mem.eql(u8, event_type, "error");
-        if (!notable) return;
+        if (std.mem.eql(u8, event_type, "rlm.child_event")) {
+            parent.emit(event_type, payload_json, false);
+            return;
+        }
+        if (!isActivity(event_type)) return;
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload_json, .{}) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
-        const obj = parsed.value.object;
-        const detail = frames.getStringField(obj, "text") orelse
-            frames.getStringField(obj, "code") orelse
-            frames.getStringField(obj, "message") orelse
-            (if (frames.getBoolField(obj, "ok")) |ok| (if (ok) "ok" else "failed") else "");
-        const max = 240;
-        const line = std.fmt.allocPrint(self.allocator, "[{s}] {s}{s}", .{
-            event_type,
-            detail[0..@min(detail.len, max)],
-            if (detail.len > max) "…" else "",
-        }) catch return;
+        const line = (activityLine(self.allocator, event_type, parsed.value.object) catch return) orelse return;
         defer self.allocator.free(line);
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
@@ -856,7 +855,20 @@ pub const Session = struct {
         o.str("line", line) catch return;
         const json = o.finish() catch return;
         defer self.allocator.free(json);
-        parent.emit("rlm.child_event", json, false);
+        self.rt.scheduler.publishActivity(self, parent, line, json);
+    }
+
+    fn isActivity(event: []const u8) bool {
+        return std.mem.eql(u8, event, "llm.text_done") or std.mem.eql(u8, event, "ptc.exec_start") or
+            std.mem.eql(u8, event, "ptc.exec_end") or std.mem.eql(u8, event, "error");
+    }
+
+    pub fn activityLine(a: Allocator, event: []const u8, obj: std.json.ObjectMap) !?[]u8 {
+        if (!isActivity(event)) return null;
+        const detail = frames.getStringField(obj, "text") orelse frames.getStringField(obj, "code") orelse
+            frames.getStringField(obj, "message") orelse (if (frames.getBoolField(obj, "ok")) |ok| (if (ok) "ok" else "failed") else "");
+        const prefix = journal_mod.utf8Prefix(detail, 240);
+        return try std.fmt.allocPrint(a, "[{s}] {s}{s}", .{ event, prefix, if (detail.len > prefix.len) "…" else "" });
     }
 
     // --------------------------------------------------------------- history

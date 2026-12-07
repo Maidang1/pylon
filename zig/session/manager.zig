@@ -104,11 +104,14 @@ pub const SessionManager = struct {
         if (parent.depth >= parent.maxDepth()) return error.MaxSubagentDepth;
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
-        const n = self.next_child;
-        self.next_child += 1;
         var id_buf: [64]u8 = undefined;
         const base = parent.root().id;
-        const id = try std.fmt.bufPrint(&id_buf, "{s}-sub{x}{d}", .{ base[0..@min(base.len, 40)], @as(u64, @intCast(@max(self.rt.nowMs(), 1))) & 0xffff, n });
+        const id = while (true) {
+            const n = self.next_child;
+            self.next_child += 1;
+            const candidate = try std.fmt.bufPrint(&id_buf, "{s}-sub{x}{d}", .{ base[0..@min(base.len, 40)], @as(u64, @intCast(@max(self.rt.nowMs(), 1))) & 0xffff, n });
+            if (self.findLocked(candidate) == null and !self.rt.store.exists(candidate)) break candidate;
+        };
         const s = try Session.create(self.rt, .{
             .id = id,
             .title = title,

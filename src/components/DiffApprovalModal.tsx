@@ -1,6 +1,6 @@
 /** @jsxImportSource @opentui/react */
 import { useTerminalDimensions } from "@opentui/react"
-import type { ReactNode } from "react"
+import { type ReactNode, useMemo } from "react"
 import type { SyntaxStyle } from "@opentui/core"
 import type { McpTrustRequest, PendingApproval } from "../client/protocol"
 import { TUI_COLORS } from "./theme"
@@ -52,14 +52,16 @@ export function getApprovalOptionCount(item: PendingApproval): number {
   return isReadApproval(item) || isAutoFallbackApproval(item) || isRestrictedWriteApproval(item) ? 2 : 3
 }
 
+const PREVIEW_CONTENT_OPTIONS = { paddingX: 1 }
+
 function ApprovalPreview({ text, children }: { text: string; children: ReactNode }) {
   const { width, height } = useTerminalDimensions()
   const maxRows = Math.max(2, height - 11)
   const columns = Math.max(1, width - 5) // Outer and inner insets, plus the scrollbar.
-  const rows = Bun.wrapAnsi(text, columns, { hard: true }).split("\n").length
+  const rows = useMemo(() => Bun.wrapAnsi(text, columns, { hard: true }).split("\n").length, [text, columns])
   if (rows <= maxRows) return <box flexDirection="column" paddingX={1}>{children}</box>
   return (
-    <scrollbox focusable={false} height={maxRows} contentOptions={{ paddingX: 1 }}>
+    <scrollbox focusable={false} height={maxRows} contentOptions={PREVIEW_CONTENT_OPTIONS}>
       {children}
     </scrollbox>
   )

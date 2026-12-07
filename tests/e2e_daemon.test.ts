@@ -625,6 +625,7 @@ describe("pylond agent daemon E2E", () => {
     )
     const r = await execOnce(c, `res = await rlm.gather(["SUBTASK: alpha", {"task": "SUBTASK: beta", "name": "beta"}])\n[x["result"] for x in res]`)
     expect(r.payload.ok).toBe(true)
+    expect(r.payload.spawned_subagents).toBe(2)
     expect(String(r.payload.stdout)).toContain("child-result: SUBTASK: alpha")
     expect(String(r.payload.stdout)).toContain("child-result: SUBTASK: beta")
     const nodes = (await tree).payload.nodes as any[]
@@ -634,11 +635,41 @@ describe("pylond agent daemon E2E", () => {
     const bgDone = c.waitForEvent((e) => e.type === "bg.task_done", 20_000)
     const spawn = await execOnce(c, `h = await rlm.spawn("SUBTASK: audit", name="bg-audit")\nh["status"]`)
     expect(spawn.payload.ok).toBe(true)
+    expect(spawn.payload.spawned_subagents).toBe(1)
     const done = await bgDone
     expect(done.payload.name).toBe("bg-audit")
     expect(done.payload.status).toBe("done")
     expect(String(done.payload.result)).toContain("child-result")
+
+    const empty = await execOnce(c, "await rlm.gather([])")
+    expect(empty.payload.spawned_subagents).toBe(0)
+    const partial = await execOnce(c, `await rlm.gather(["SUBTASK: gamma"])
+raise ValueError("after spawn")`)
+    expect(partial.payload.ok).toBe(false)
+    expect(partial.payload.spawned_subagents).toBe(1)
     c.close()
+  }, T)
+
+  test("the root receives a nested subagent's activity once, with its own session ID", async () => {
+    const events: DaemonEnvelope[] = []
+    const root = "sess-rlm-nested"
+    const c = await freshSession(root, event => events.push(event))
+    try {
+      const task = 'RUN: await rlm.gather([{"task": "SUBTASK: leaf", "name": "leaf"}])'
+      const result = await execOnce(c, `await rlm.gather([{"task": ${JSON.stringify(task)}, "name": "branch"}])`)
+      expect(result.payload.ok).toBe(true)
+      expect(result.payload.spawned_subagents).toBe(1)
+      const tree = events.findLast(event => event.type === "rlm.tree_update")
+      const nodes = tree?.payload.nodes as Array<{ name: string; session_id: string; parent_session_id: string }>
+      const branch = nodes.find(node => node.name === "branch")!
+      const leaf = nodes.find(node => node.name === "leaf")!
+      expect(branch.parent_session_id).toBe(root)
+      expect(leaf.parent_session_id).toBe(branch.session_id)
+      const leafEvents = events.filter(event => event.type === "rlm.child_event" && event.payload.session_id === leaf.session_id)
+      expect(leafEvents.map(event => event.payload.line)).toEqual(["[llm.text_done] child-result: SUBTASK: leaf"])
+    } finally {
+      c.close()
+    }
   }, T)
 
   async function readRlmRows(c: DaemonClient, expression: string): Promise<Item[]> {

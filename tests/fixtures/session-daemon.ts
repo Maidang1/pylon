@@ -51,9 +51,9 @@ function sessionDaemon() {
     await Promise.all([idle, request("session.undo", { restore_files: false }, "session.restore_result")])
   }
   const snapshot = (cmd: string, payload: Record<string, unknown> = {}) => request(cmd, payload, "session.snapshot")
-  const restart = async () => {
+  const restart = async (signal: "SIGTERM" | "SIGKILL" = "SIGTERM") => {
     c.close()
-    daemon.kill("SIGTERM")
+    daemon.kill(signal)
     await daemon.exited
     daemon = start()
     replay.length = 0
