@@ -317,7 +317,7 @@ pub const Journal = struct {
         self.exists = true;
         if (torn) {
             std.log.warn("{s}: truncating torn last line at byte {d}", .{ self.path, good_end });
-            const z = try a.dupeZ(u8, self.path);
+            const z = try a.dupeSentinel(u8, self.path, 0);
             defer a.free(z);
             if (truncate(z, @intCast(good_end)) != 0) return error.TruncateFailed;
         } else if (missing_newline) {

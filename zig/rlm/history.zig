@@ -218,8 +218,8 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Sele
         node.result = resultPreview(node.result);
         // Retain only the final row in the caller's arena. Discard intermediate
         // answers, lifecycle records and older log lines as the scan advances.
-        inline for (std.meta.fields(TreeNode)) |field| {
-            if (field.type == []const u8) @field(node, field.name) = try a.dupe(u8, @field(node, field.name));
+        inline for (@typeInfo(TreeNode).@"struct".field_names) |name| {
+            if (@FieldType(TreeNode, name) == []const u8) @field(node, name) = try a.dupe(u8, @field(node, name));
         }
         const logs = try a.alloc([]const u8, scan.logs.items.len);
         for (logs, scan.logs.items) |*out, line| out.* = try a.dupe(u8, line);
@@ -247,8 +247,8 @@ pub fn legacyNodes(root: *Session, allocator: std.mem.Allocator) ![]std.json.Val
     const nodes = try allocator.alloc(std.json.Value, rows.items.len);
     for (rows.items, nodes) |row, *node| {
         var object: std.json.ObjectMap = .empty;
-        inline for (std.meta.fields(TreeNode)) |field| {
-            if (field.type == []const u8) try object.put(allocator, field.name, .{ .string = @field(row.node, field.name) });
+        inline for (@typeInfo(TreeNode).@"struct".field_names) |name| {
+            if (@FieldType(TreeNode, name) == []const u8) try object.put(allocator, name, .{ .string = @field(row.node, name) });
         }
         var logs = std.json.Array.init(allocator);
         for (row.node.logs.?) |line| try logs.append(.{ .string = line });

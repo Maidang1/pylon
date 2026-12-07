@@ -1928,7 +1928,7 @@ test "McpRegistry formatPromptIndex degrades to tool counts over 6KB" {
         .transport = .stdio,
         .status = .ready,
     };
-    const d120 = "x" ** 120;
+    const d120 = &@as([120]u8, @splat('x'));
     for (0..65) |idx| {
         try e.tools.append(a, .{
             .name = try std.fmt.allocPrint(a, "tool_{d:0>2}", .{idx}),

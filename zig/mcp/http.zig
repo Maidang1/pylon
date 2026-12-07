@@ -248,7 +248,7 @@ pub const HttpTransport = struct {
         var transfer_buf: [16 * 1024]u8 = undefined;
         const body_reader = resp.reader(&transfer_buf);
 
-        const status = @intFromEnum(resp.head.status);
+        const status = @backingInt(resp.head.status);
         if (status == 404 and sid != null) {
             self.clearSessionId();
             return error.InvalidSession;

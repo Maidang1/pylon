@@ -3,6 +3,7 @@ export interface EmbeddedRuntimeBundle {
   readonly version: string
   readonly buildId: string
   readonly daemonAssetPath: string
+  readonly tuiAssetPath: string
   readonly pythonFiles: ReadonlyArray<{
     readonly relPath: string
     readonly assetPath: string

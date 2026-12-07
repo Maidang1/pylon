@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { createHash } from "node:crypto"
 import { resolve, join } from "node:path"
-import { mkdir, readdir, realpath } from "node:fs/promises"
+import { mkdir, realpath } from "node:fs/promises"
 
 const exec = promisify(execFile)
 
@@ -14,23 +14,6 @@ async function git(cwd: string, args: string[], allowDifferences = false): Promi
     if (allowDifferences && failure.code === 1) return failure.stdout ?? ""
     throw new Error(failure.stderr?.trim() || failure.message)
   }
-}
-
-/** Paths relative to the workspace, respecting gitignore, also outside Git repositories. */
-export async function workspaceFiles(cwd: string): Promise<string[]> {
-  if (Bun.which("rg")) {
-    try {
-      const result = await exec("rg", ["--files", "--hidden", "--null", "-g", "!.git"], { cwd, maxBuffer: 16 * 1024 * 1024 })
-      return result.stdout.split("\0").filter(Boolean).sort()
-    } catch (err) {
-      if ((err as { code?: number }).code === 1) return []
-      throw err
-    }
-  }
-  if (Bun.which("git") && await git(cwd, ["rev-parse", "--is-inside-work-tree"]).catch(() => "") === "true\n") {
-    return (await git(cwd, ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."])).split("\0").filter(Boolean).sort()
-  }
-  return (await readdir(cwd, { withFileTypes: true })).filter(entry => entry.isFile()).map(entry => entry.name).sort()
 }
 
 export async function workspaceDiff(cwd: string): Promise<string> {

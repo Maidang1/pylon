@@ -24,18 +24,18 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/hot-reload.sh [OPTIONS]
 
-Hot-reload Zig code, restart the background pylond daemon, and refresh the React TUI.
+Hot-reload Zig code, restart the background pylond daemon, and refresh the native TUI.
 
 Options:
-  --watch   Build Zig, start pylond, watch zig/ for changes, and run React TUI (default)
-  --once    Build Zig, restart pylond once, and signal an active hot-reload React session
+  --watch   Build Zig, start pylond, watch zig/ for changes, and run native TUI (default)
+  --once    Build Zig, restart pylond once, and signal an active hot-reload TUI session
   -h, --help
 EOF
 }
 
 build_zig() {
-  log "Building Zig (libagent + pylond)..."
-  if (cd "$ZIG_DIR" && zig build); then
+  log "Building Zig (pylond + pylon-tui)..."
+  if (cd "$ZIG_DIR" && bash ../scripts/prepare-opentui.sh && zig build); then
     log "Zig build succeeded."
     return 0
   else
@@ -118,23 +118,23 @@ restart_daemon() {
   start_daemon
 }
 
-refresh_react() {
+refresh_tui() {
   if [[ -f "$BUN_PID_FILE" ]]; then
     local bun_pid
     bun_pid="$(tr -d '[:space:]' < "$BUN_PID_FILE" 2>/dev/null || true)"
     if [[ "$bun_pid" =~ ^[0-9]+$ ]] && kill -0 "$bun_pid" 2>/dev/null; then
-      log "Refreshing React TUI (PID: $bun_pid)..."
+      log "Refreshing native TUI (PID: $bun_pid)..."
       touch "$RELOAD_FLAG"
       kill -TERM "$bun_pid" 2>/dev/null || true
       return 0
     fi
   fi
-  log "No managed React TUI PID found; if running 'bun dev' separately, DaemonClient will auto-reconnect."
+  log "No managed native TUI PID found."
 }
 
 zig_fingerprint() {
   find "$ZIG_DIR" -maxdepth 4 \
-    \( -path "$ZIG_DIR/zig-out" -o -path "$ZIG_DIR/.zig-cache" \) -prune -o \
+    \( -path "$ZIG_DIR/zig-out" -o -path "$ZIG_DIR/.zig-cache" -o -path "$ZIG_DIR/.cache" \) -prune -o \
     \( -name '*.zig' -o -name 'build.zig.zon' \) -type f -print0 \
     | sort -z \
     | xargs -0 stat -f '%m:%N' 2>/dev/null \
@@ -155,7 +155,7 @@ watch_zig_loop() {
       log "Detected Zig file change."
       if build_zig; then
         restart_daemon || true
-        refresh_react
+        refresh_tui
       fi
     fi
   done
@@ -188,7 +188,7 @@ run_watch_mode() {
   cd "$ROOT_DIR"
   while true; do
     rm -f "$RELOAD_FLAG"
-    bun run --watch src/index.tsx &
+    bun src/index.ts <&0 &
     local bun_pid=$!
     echo "$bun_pid" > "$BUN_PID_FILE"
 
@@ -200,7 +200,7 @@ run_watch_mode() {
     rm -f "$BUN_PID_FILE"
     if [[ -f "$RELOAD_FLAG" ]]; then
       rm -f "$RELOAD_FLAG"
-      log "Restarting React TUI..."
+      log "Restarting native TUI..."
       continue
     fi
     exit "$exit_code"
@@ -210,7 +210,7 @@ run_watch_mode() {
 run_once_mode() {
   build_zig
   restart_daemon
-  refresh_react
+  refresh_tui
 }
 
 MODE="watch"

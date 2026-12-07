@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from "node:path"
 
 const command = process.env.PYLON_CLI_BINARY ? [process.env.PYLON_CLI_BINARY]
-  : [process.execPath, resolve(import.meta.dir, "../src/index.tsx")]
+  : [process.execPath, resolve(import.meta.dir, "../src/index.ts")]
 const root = mkdtempSync("/tmp/pylon-factory-cli-")
 const workspace = join(root, "project")
 const home = join(root, "home")

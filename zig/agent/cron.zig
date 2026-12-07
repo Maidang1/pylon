@@ -126,7 +126,7 @@ pub const Cron = struct {
             } else {
                 month_day.day_index = 0;
                 if (month == 12) year += 1;
-                month_day.month = if (month == 12) .jan else @enumFromInt(month + 1);
+                month_day.month = if (month == 12) .jan else @fromBackingInt(@intCast(month + 1));
             }
         }
         return error.NoMatchingCronDate;

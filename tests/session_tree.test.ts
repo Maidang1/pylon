@@ -1,35 +1,7 @@
 import { expect, test } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { handleSessionEvent, runSessionCommand } from "../src/client/session-actions"
 import { withSessionDaemon } from "./fixtures/session-daemon"
-
-test("fork and clone accept historical turn ids, and tree separates inspection from navigation", () => {
-  const calls: unknown[] = []
-  const notices: string[] = []
-  const client = { send: (type: string, payload?: unknown) => calls.push([type, payload]) }
-  for (const cmd of ["/fork --turn 12 named branch", "/clone --turn 5", "/clone", "/tree", "/tree 9", "/fork --turn", "/tree -1"]) {
-    expect(runSessionCommand(cmd, client, s => notices.push(s))).toBe(true)
-  }
-  expect(calls).toEqual([
-    ["session.fork", { turn_id: 12, title: "named branch" }],
-    ["session.fork", { turn_id: 5 }],
-    ["session.fork", {}],
-    ["session.tree", undefined],
-    ["session.tree", { turn_id: 9 }],
-  ])
-  expect(notices).toEqual(["Usage: /fork --turn <id> [title]", "Usage: /tree [turn-id]"])
-  const turns = [
-    { id: 2, parent_turn_id: null, label: "first", active: true },
-    { id: 6, parent_turn_id: 2, label: "discarded", active: false },
-    { id: 13, parent_turn_id: 2, label: "alternative", active: true },
-  ]
-  expect(handleSessionEvent(
-    { type: "session.tree_result", session_id: "main", seq: 0, payload: { turns, current_turn_id: 13 } },
-    text => notices.push(text), () => false,
-  )).toBe(true)
-  expect(notices.at(-1)).toContain("#2 first\n├─ #6 discarded (off branch)\n└─ #13 alternative (current)")
-})
 
 test("branch before or after an off-path turn without changing the source journal or workspace", async () => {
   await withSessionDaemon(async ({ undo, snapshot, home, ws, request, prompt, restart, modelInputs }) => {

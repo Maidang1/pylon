@@ -266,7 +266,7 @@ test "buildPrompt preserves oldest user constraint when truncated and formats ac
 
 test "exceedsSizeLimit flags actions larger than 16 KiB" {
     try std.testing.expect(!exceedsSizeLimit(.{ .kind = "ptc.exec", .command = "print(1)" }));
-    const big = "x" ** (MAX_CODE_BYTES + 1);
+    const big = &@as([MAX_CODE_BYTES + 1]u8, @splat('x'));
     try std.testing.expect(exceedsSizeLimit(.{ .kind = "ptc.exec", .command = big }));
     try std.testing.expect(exceedsSizeLimit(.{ .kind = "fs.write", .diff = big }));
 }

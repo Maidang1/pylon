@@ -76,7 +76,7 @@ pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Resu
         },
         .@"export", .import => {
             const raw_path = frames.getStringField(p, "path") orelse if (cmd == .@"export") try std.fmt.allocPrint(a, "{s}.html", .{s.id}) else return error.MissingPath;
-            const path = try std.fs.path.resolve(a, &.{ s.workspace.path, raw_path });
+            const path = try std.fs.path.resolveAlloc(a, &.{ s.workspace.path, raw_path });
             const ext = std.fs.path.extension(path);
             const md = std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown");
             const html = cmd == .@"export" and std.ascii.eqlIgnoreCase(ext, ".html");

@@ -246,7 +246,7 @@ pub const StdioTransport = struct {
             const term = child.wait(self.io) catch null;
             const exit_code: i64 = if (term) |t| switch (t) {
                 .exited => |code| code,
-                .signal => |sig| -@as(i64, @intCast(@intFromEnum(sig))),
+                .signal => |sig| -@as(i64, @intCast(@backingInt(sig))),
                 else => -1,
             } else -1;
 

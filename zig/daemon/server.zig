@@ -924,7 +924,7 @@ pub const DaemonServer = struct {
 };
 
 fn chmodPath(allocator: Allocator, path: []const u8, mode: std.posix.mode_t) void {
-    const z = allocator.dupeZ(u8, path) catch return;
+    const z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(z);
     _ = std.c.chmod(z, mode);
 }

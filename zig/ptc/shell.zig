@@ -131,7 +131,7 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     const term = try child.wait(io);
     result.exit_code = switch (term) {
         .exited => |c| c,
-        .signal => |sig| -@as(i64, @intCast(@intFromEnum(sig))),
+        .signal => |sig| -@as(i64, @intCast(@backingInt(sig))),
         else => -1,
     };
     result.stdout = try out.toOwnedSlice(allocator);

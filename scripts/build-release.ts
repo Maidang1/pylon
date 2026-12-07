@@ -3,12 +3,17 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
 
-type OptimizeMode = "ReleaseSafe" | "ReleaseFast" | "Debug"
+// Retain release-script aliases alongside the Zig 0.17.1 optimization modes.
+const optimizeModes = new Map<string, string>([
+  ["ReleaseSafe", "safe"], ["release-safe", "safe"], ["safe", "safe"],
+  ["ReleaseFast", "fast"], ["release-fast", "fast"], ["fast", "fast"],
+  ["Debug", "debug"], ["debug", "debug"], ["small", "small"],
+])
 
 interface BuildOptions {
   version: string
   outfile: string
-  optimize: OptimizeMode
+  optimize: string
   skipZig: boolean
 }
 
@@ -30,7 +35,7 @@ function defaultVersion(repoRoot: string): string {
 function parseArgs(argv: string[], repoRoot: string): BuildOptions {
   let version = ""
   let outfile = "dist/pylon-agent"
-  let optimize: OptimizeMode = "ReleaseSafe"
+  let optimize = "safe"
   let skipZig = false
 
   for (let i = 0; i < argv.length; i++) {
@@ -45,10 +50,11 @@ function parseArgs(argv: string[], repoRoot: string): BuildOptions {
       outfile = next
     } else if (arg === "--optimize") {
       const next = argv[++i]
-      if (next !== "ReleaseSafe" && next !== "ReleaseFast" && next !== "Debug") {
+      const mode = next && optimizeModes.get(next)
+      if (!mode) {
         throw new Error(`Invalid --optimize mode: ${String(next)}`)
       }
-      optimize = next
+      optimize = mode
     } else if (arg === "--skip-zig") {
       skipZig = true
     } else {
@@ -85,20 +91,19 @@ async function main(): Promise<void> {
 
   const zigDir = resolve(repoRoot, "zig")
   if (!opts.skipZig) {
-    const zigBuild = Bun.spawnSync(["zig", "build", "-Dcpu=baseline", `-Doptimize=${opts.optimize}`], {
-      cwd: zigDir,
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    })
-    if (zigBuild.exitCode !== 0) {
-      process.exit(zigBuild.exitCode || 1)
+    for (const command of [
+      ["bash", "../scripts/prepare-opentui.sh"],
+      ["zig", "build", "-Dcpu=baseline", `-Doptimize=${opts.optimize}`],
+    ]) {
+      const result = Bun.spawnSync(command, { cwd: zigDir, stdio: ["inherit", "inherit", "inherit"] })
+      if (result.exitCode !== 0) process.exit(result.exitCode || 1)
     }
   }
 
   const daemonPath = resolve(zigDir, "zig-out/bin/pylond")
-  if (!existsSync(daemonPath)) {
-    throw new Error(`Expected pylond binary at ${daemonPath}`)
+  const tuiPath = resolve(zigDir, "zig-out/bin/pylon-tui")
+  for (const binary of [daemonPath, tuiPath]) {
+    if (!existsSync(binary)) throw new Error(`Expected native binary at ${binary}`)
   }
 
   const pyRoot = resolve(repoRoot, "python/ptc_worker")
@@ -109,6 +114,7 @@ async function main(): Promise<void> {
 
   const hash = createHash("sha256")
   hash.update(readFileSync(daemonPath))
+  hash.update(readFileSync(tuiPath))
   for (const relPath of pythonRelPaths) {
     hash.update(relPath)
     hash.update("\0")
@@ -122,6 +128,7 @@ async function main(): Promise<void> {
 
   const lines: string[] = [
     `import daemonAssetPath from ${JSON.stringify(daemonPath)} with { type: "file" }`,
+    `import tuiAssetPath from ${JSON.stringify(tuiPath)} with { type: "file" }`,
     ...pythonRelPaths.map(
       (relPath, idx) =>
         `import py${idx} from ${JSON.stringify(join(pyRoot, relPath))} with { type: "file" }`,
@@ -132,6 +139,7 @@ async function main(): Promise<void> {
     `  history: ${JSON.stringify(readBuildHistory(repoRoot))},`,
     `  buildId: ${JSON.stringify(buildId)},`,
     "  daemonAssetPath,",
+    "  tuiAssetPath,",
     "  pythonFiles: [",
     ...pythonRelPaths.map(
       (relPath, idx) => `    { relPath: ${JSON.stringify(relPath)}, assetPath: py${idx} },`,
@@ -146,10 +154,9 @@ async function main(): Promise<void> {
   mkdirSync(dirname(outPath), { recursive: true })
 
   const result = await Bun.build({
-    entrypoints: [resolve(repoRoot, "src/index.tsx")],
+    entrypoints: [resolve(repoRoot, "src/index.ts")],
     compile: { outfile: outPath },
     minify: true,
-    // Without this the bundle inlines a non-production NODE_ENV and ships React's development build.
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
     plugins: [
       {

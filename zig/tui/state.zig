@@ -1,0 +1,428 @@
+const std = @import("std");
+const json = @import("state_json.zig");
+const timeline = @import("state_timeline.zig");
+const sessions = @import("state_session.zig");
+pub const commands = @import("state_commands.zig");
+pub const panels_api = @import("state_panels.zig");
+pub const Panel = panels_api.Panel;
+pub const Entry = timeline.Entry;
+pub const TerminalStatus = enum { idle, working, done, @"error" };
+pub const Connection = enum { disconnected, selecting, connected };
+const Val = std.json.Value;
+const Allocator = std.mem.Allocator;
+const eq = std.mem.eql;
+
+pub const State = struct {
+    allocator: Allocator,
+    io: ?std.Io = null,
+    arena: std.heap.ArenaAllocator,
+    entries: std.ArrayList(Entry) = .empty,
+    panels: panels_api.Panels,
+    panel: Panel = .none,
+    theme: @import("theme.zig").Theme = .dark,
+    vars_visible: bool = false,
+    connection: Connection = .disconnected,
+    session_id: []const u8 = "",
+    workspace: []const u8 = "",
+    model: []const u8 = "",
+    mode: []const u8 = "ask",
+    sandbox: []const u8 = "",
+    title: []const u8 = "",
+    changelog: []const u8 = "",
+    busy: bool = false,
+    terminal_status: TerminalStatus = .idle,
+    settled_status: TerminalStatus = .idle,
+    session_attached: bool = false,
+    want_detach: bool = false,
+    latest_speed: ?f64 = null,
+    ctx_percent: u8 = 0,
+    skills_count: i64 = 0,
+    skills_total: i64 = 0,
+    mcp_ready: i64 = 0,
+    mcp_enabled: i64 = 0,
+    mcp_failed: i64 = 0,
+    pending_turn: bool = false,
+    turn_accepted: bool = false,
+    /// Incremented on each attach, including an undo/redo replay of the same ID.
+    attachment_generation: usize = 0,
+    /// Changes to existing rows, including removals later offset by appends in one frame.
+    transcript_revision: usize = 0,
+    /// Row positions can be reused after a transcript is compacted or private entries are removed.
+    timeline_generation: usize = 0,
+    show_context: bool = false,
+    requested_tasks: bool = false,
+    awaiting_config_save: bool = false,
+    share_pending: bool = false,
+    clipboard: ?[]const u8 = null,
+    task_state: ?std.json.Parsed(Val) = null,
+    outbound: std.ArrayList(u8) = .empty,
+    requested_session: ?[]const u8 = null,
+
+    pub fn init(allocator: Allocator) State {
+        return .{ .allocator = allocator, .arena = .init(allocator), .panels = .init(allocator) };
+    }
+
+    pub fn deinit(s: *State) void {
+        s.entries.deinit(s.allocator);
+        s.panels.deinit();
+        s.outbound.deinit(s.allocator);
+        if (s.task_state) |tasks| tasks.deinit();
+        s.arena.deinit();
+    }
+
+    pub fn a(s: *State) Allocator {
+        return s.arena.allocator();
+    }
+
+    pub fn str(s: *State, text: []const u8) ![]const u8 {
+        return s.a().dupe(u8, text);
+    }
+
+    pub fn notice(s: *State, text: []const u8) !void {
+        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(text) });
+    }
+
+    pub fn noticeFmt(s: *State, comptime fmt: []const u8, args: anytype) !void {
+        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.a().print(fmt, args) });
+    }
+
+    /// Appends one complete frame atomically. Each payload is an object even when empty.
+    pub fn request(s: *State, event: []const u8, payload: anytype) !void {
+        var out: std.Io.Writer.Allocating = .init(s.allocator);
+        defer out.deinit();
+        const P = @TypeOf(payload);
+        const wire = if (@typeInfo(P) == .@"struct" and @typeInfo(P).@"struct".is_tuple and @typeInfo(P).@"struct".field_names.len == 0) struct {}{} else payload;
+        std.json.Stringify.value(.{ .type = event, .payload = wire }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+        try out.writer.writeByte('\n');
+        try s.outbound.appendSlice(s.allocator, out.written());
+    }
+
+    pub fn saveConfig(s: *State, fields: anytype) !void {
+        if (s.connection != .connected) return s.notice("Daemon is not connected; cannot save /config.");
+        // A config.get from opening the panel can still be in flight. The daemon
+        // processes these frames in order, so only the following snapshot confirms a save.
+        const start = s.outbound.items.len;
+        errdefer s.outbound.shrinkRetainingCapacity(start);
+        try s.request("rpc.flush", .{ .request_id = "config.save" });
+        try s.request("config.set", fields);
+        s.panel = .none;
+    }
+
+    pub fn selectWorkspace(s: *State, workspace: []const u8, resume_id: ?[]const u8) !void {
+        s.workspace = try s.str(workspace);
+        s.requested_session = if (s.session_id.len > 0) s.session_id else if (resume_id) |id| try s.str(id) else null;
+        try s.request("workspace.select", .{ .path = workspace });
+        s.connection = .selecting;
+    }
+
+    pub fn disconnected(s: *State) void {
+        s.connection = .disconnected;
+        s.session_attached = false;
+        s.panels.clearDecisions();
+        s.terminal_status = .idle;
+        s.settled_status = .idle;
+        s.busy = false;
+        s.awaiting_config_save = false;
+        s.pending_turn = false;
+        s.requested_tasks = false;
+        s.show_context = false;
+        s.share_pending = false;
+        if (s.panels.model_loading) {
+            s.panels.model_loading = false;
+            s.panels.model_error = "Daemon disconnected · Ctrl+R to retry";
+        }
+        // Never resend an operation whose delivery is unknown after disconnect.
+        s.outbound.clearRetainingCapacity();
+    }
+
+    fn attach(s: *State, id: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(s.allocator);
+        errdefer arena.deinit();
+        const new_id = try arena.allocator().dupe(u8, id);
+        const workspace = try arena.allocator().dupe(u8, s.workspace);
+        s.panels.clearSession();
+        s.entries.clearRetainingCapacity();
+        if (s.task_state) |tasks| tasks.deinit();
+        s.task_state = null;
+        s.arena.deinit();
+        s.arena = arena;
+        s.attachment_generation += 1;
+        s.session_id = new_id;
+        s.session_attached = true;
+        s.terminal_status = .idle;
+        s.settled_status = .idle;
+        s.vars_visible = false;
+        s.workspace = workspace;
+        s.requested_session = null;
+        s.busy = false;
+        s.pending_turn = false;
+        s.turn_accepted = false;
+        s.show_context = false;
+        s.requested_tasks = false;
+        s.share_pending = false;
+        s.clipboard = null;
+        s.model = "";
+        s.mode = "ask";
+        s.title = "";
+        s.sandbox = "";
+        s.ctx_percent = 0;
+        s.latest_speed = null;
+        s.skills_count = 0;
+        s.skills_total = 0;
+        s.mcp_ready = 0;
+        s.mcp_enabled = 0;
+        s.mcp_failed = 0;
+    }
+
+    pub fn submit(s: *State, text: []const u8) !void {
+        try commands.submit(s, text);
+    }
+
+    pub fn submitShell(s: *State, text: []const u8) !void {
+        try commands.submitShell(s, text);
+    }
+
+    pub fn submitWithImages(s: *State, text: []const u8, images: []const []const u8) !void {
+        try commands.submitWithImages(s, text, images);
+    }
+
+    pub fn cycleMode(s: *State) !void {
+        const modes = [_][]const u8{ "ask", "auto_edit", "plan", "auto", "full_access" };
+        for (modes, 0..) |mode, i| {
+            if (eq(u8, s.mode, mode)) {
+                const next = modes[(i + 1) % modes.len];
+                try s.request("mode.set", .{ .mode = next });
+                s.mode = next;
+                return;
+            }
+        }
+    }
+
+    pub fn cancel(s: *State) !void {
+        if (s.busy) try s.request("stream.interrupt", .{});
+    }
+
+    /// The parser owns the envelope until this call returns. Reducers retain only display state.
+    pub fn applyLine(s: *State, line: []const u8) !bool {
+        const parsed = std.json.parseFromSlice(Val, s.allocator, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        defer parsed.deinit();
+        const event = json.text(parsed.value, "type");
+        const p = json.get(parsed.value, "payload");
+        if (event.len == 0 or p != .object) return false;
+        const seq = json.int(parsed.value, "seq");
+        const session_id = json.text(parsed.value, "session_id");
+        const requires_session = eq(u8, event, "daemon.status") or eq(u8, event, "session.snapshot") or eq(u8, event, "turn.finished");
+        if (eq(u8, event, "workspace.selected")) {
+            if (s.connection != .selecting) return false;
+            if (s.requested_session) |id| try s.request("session.attach", .{ .session_id = id }) else try s.request("session.create", .{ .title = "New PTC Session" });
+            // Session-scoped requests on an unattached socket implicitly attach "latest".
+            // Wait for the requested session's snapshot before querying its kernel.
+            try s.request("config.get", .{});
+            s.connection = .connected;
+            if (s.panel == .models) try panels_api.refreshModels(s);
+        } else if (eq(u8, event, "session.attached")) {
+            const id = json.text(p, "session_id");
+            if (id.len == 0) return false;
+            try s.attach(id);
+        } else if ((requires_session or session_id.len != 0) and (!s.session_attached or !eq(u8, session_id, s.session_id))) {
+            return false;
+        } else if (eq(u8, event, "rpc.flushed")) {
+            if (eq(u8, json.text(p, "request_id"), "config.save")) s.awaiting_config_save = true;
+            return false;
+        } else if (eq(u8, event, "session.snapshot")) {
+            inline for (.{ "workspace", "model", "mode", "sandbox", "title" }) |key| {
+                const value = json.get(p, key);
+                if (value == .string and !eq(u8, @field(s, key), value.string)) @field(s, key) = try s.str(value.string);
+            }
+            inline for (.{ "skills_total", "mcp_ready", "mcp_enabled", "mcp_failed" }) |key| {
+                const v = json.get(p, key);
+                if (v == .integer) @field(s, key) = v.integer;
+            }
+            const visible = json.get(p, "skills_model_visible");
+            if (visible == .integer) s.skills_count = visible.integer else if (json.get(p, "skills_count") == .integer) s.skills_count = json.int(p, "skills_count");
+            if (json.get(p, "busy") == .bool) {
+                const busy = json.flag(p, "busy");
+                if (busy and !s.busy) s.settled_status = .idle;
+                s.busy = busy;
+                s.terminal_status = if (busy) .working else s.settled_status;
+            }
+            if (json.flag(p, "kernel_alive")) try s.request("vars.request", .{});
+            s.updateContext(p);
+            if (s.show_context) {
+                s.show_context = false;
+                try s.noticeFmt("{s} · {s} · {s}\n{d} tokens · history {d} / {d} bytes · {d} turns", .{ s.title, s.model, s.mode, json.int(p, "total_tokens"), json.int(p, "history_bytes"), json.int(p, "compact_threshold"), json.int(p, "turn_count") });
+            }
+        } else if (eq(u8, event, "mode.changed")) {
+            s.mode = try s.str(json.text(p, "mode"));
+        } else if (eq(u8, event, "daemon.status")) {
+            const phase = json.text(p, "state");
+            if (eq(u8, phase, "running")) {
+                s.busy = true;
+                s.settled_status = .idle;
+                s.terminal_status = .working;
+            } else if (eq(u8, phase, "idle")) {
+                s.busy = false;
+                s.terminal_status = s.settled_status;
+            } else return false;
+        } else if (eq(u8, event, "turn.finished")) {
+            const outcome = json.text(p, "outcome");
+            s.settled_status = if (eq(u8, outcome, "completed"))
+                .done
+            else if (eq(u8, outcome, "failed"))
+                .@"error"
+            else if (eq(u8, outcome, "interrupted"))
+                .idle
+            else
+                return false;
+            // A queued follow-up can retain the busy slot after this turn finishes.
+            if (!s.busy) s.terminal_status = s.settled_status;
+        } else if (eq(u8, event, "turn.accepted")) {
+            s.turn_accepted = s.pending_turn;
+            s.pending_turn = false;
+        } else if (eq(u8, event, "error")) {
+            if (try panels_api.apply(s, event, p)) return true;
+            if (seq == 0) {
+                s.awaiting_config_save = false;
+                panels_api.resolutionError(&s.panels, json.text(p, "message"));
+            }
+            s.pending_turn = false;
+            s.show_context = false;
+            s.requested_tasks = false;
+            const msg = json.text(p, "message");
+            if (seq == 0 and std.mem.startsWith(u8, msg, "session.transcript failed: ")) s.share_pending = false;
+            try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(if (msg.len == 0) "Error" else msg), .tone = .@"error" });
+        } else if (try sessions.apply(s, event, p)) {} else if (try panels_api.apply(s, event, p)) {} else if (try @import("client_host.zig").apply(s, event, p)) {} else {
+            const previous_count = s.entries.items.len;
+            const changed = try timeline.apply(s, event, p, seq);
+            if (changed and (eq(u8, event, "compact.summary") or eq(u8, event, "consult.cleared"))) s.timeline_generation +%= 1;
+            if (changed and s.entries.items.len <= previous_count and !eq(u8, event, "llm.usage")) s.transcript_revision +%= 1;
+            return changed;
+        }
+        return true;
+    }
+
+    pub fn updateContext(s: *State, p: Val) void {
+        const threshold = json.int(p, "compact_threshold");
+        if (threshold > 0 and json.get(p, "history_bytes") == .integer) {
+            const used: i128 = @max(0, json.int(p, "history_bytes"));
+            s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(threshold, 2), threshold)));
+        }
+    }
+};
+
+test "terminal status events require an envelope for the attached session" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    const frames = .{
+        .{ "session.snapshot", "{\"busy\":true,\"model\":\"other\",\"kernel_alive\":true}" },
+        .{ "daemon.status", "{\"state\":\"running\"}" },
+        .{ "turn.finished", "{\"outcome\":\"failed\"}" },
+    };
+    inline for (frames) |frame| {
+        try std.testing.expect(!try s.applyLine("{\"type\":\"" ++ frame[0] ++ "\",\"session_id\":\"s\",\"payload\":" ++ frame[1] ++ "}"));
+    }
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s\",\"payload\":{\"session_id\":\"s\"}}");
+    inline for (frames) |frame| {
+        inline for (.{ "", "\"session_id\":\"\",", "\"session_id\":\"other\"," }) |session| {
+            try std.testing.expect(!try s.applyLine("{\"type\":\"" ++ frame[0] ++ "\"," ++ session ++ "\"payload\":" ++ frame[1] ++ "}"));
+        }
+    }
+    try std.testing.expectEqual(.idle, s.terminal_status);
+    try std.testing.expect(!s.busy);
+    try std.testing.expectEqualStrings("", s.model);
+    try std.testing.expectEqual(0, s.outbound.items.len);
+}
+
+test "terminal status follows the attached session and publishes outcomes when it becomes idle" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    const running = "{\"type\":\"daemon.status\",\"session_id\":\"s\",\"payload\":{\"state\":\"running\"}}";
+    const idle = "{\"type\":\"daemon.status\",\"session_id\":\"s\",\"payload\":{\"state\":\"idle\"}}";
+    const done = "{\"type\":\"turn.finished\",\"session_id\":\"s\",\"payload\":{\"outcome\":\"completed\"}}";
+    const failed = "{\"type\":\"turn.finished\",\"session_id\":\"s\",\"payload\":{\"outcome\":\"failed\"}}";
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"s\"}}");
+    _ = try s.applyLine("{\"type\":\"session.snapshot\",\"session_id\":\"s\",\"payload\":{\"busy\":true}}");
+    _ = try s.applyLine(done);
+    try std.testing.expectEqual(.working, s.terminal_status);
+    _ = try s.applyLine(running);
+    _ = try s.applyLine(failed);
+    _ = try s.applyLine(idle);
+    try std.testing.expectEqual(.@"error", s.terminal_status);
+    _ = try s.applyLine(running);
+    _ = try s.applyLine(done);
+    try std.testing.expect(!try s.applyLine("{\"type\":\"turn.finished\",\"session_id\":\"child\",\"payload\":{\"outcome\":\"failed\"}}"));
+    _ = try s.applyLine(idle);
+    try std.testing.expectEqual(.done, s.terminal_status);
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"new\"}}");
+    try std.testing.expectEqual(.idle, s.terminal_status);
+    try std.testing.expect(!try s.applyLine(failed));
+    _ = try s.applyLine("{\"type\":\"daemon.status\",\"session_id\":\"new\",\"payload\":{\"state\":\"running\"}}");
+    _ = try s.applyLine("{\"type\":\"turn.finished\",\"session_id\":\"new\",\"payload\":{\"outcome\":\"interrupted\"}}");
+    _ = try s.applyLine("{\"type\":\"daemon.status\",\"session_id\":\"new\",\"payload\":{\"state\":\"idle\"}}");
+    try std.testing.expectEqual(.idle, s.terminal_status);
+    s.disconnected();
+    try std.testing.expect(!try s.applyLine(running));
+    try std.testing.expectEqual(.idle, s.terminal_status);
+}
+
+test "reasoning and answer completions reconcile with interleaved live rows" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    _ = try s.applyLine("{\"type\":\"llm.reasoning_delta\",\"payload\":{\"delta\":\"Thinking\"}}");
+    _ = try s.applyLine("{\"type\":\"llm.text_delta\",\"payload\":{\"delta\":\"Answer\"}}");
+    _ = try s.applyLine("{\"type\":\"consult.answer\",\"payload\":{\"text\":\"Side reply\"}}");
+    _ = try s.applyLine("{\"type\":\"llm.reasoning_done\",\"payload\":{\"text\":\"Thought\"}}");
+    _ = try s.applyLine("{\"type\":\"llm.text_done\",\"payload\":{\"text\":\"Final answer\"}}");
+    try std.testing.expectEqual(3, s.entries.items.len);
+    try std.testing.expectEqualStrings("Thought", s.entries.items[0].text);
+    try std.testing.expectEqualStrings("Final answer", s.entries.items[1].text);
+    try std.testing.expect(s.entries.items[0].complete and s.entries.items[1].complete);
+    try std.testing.expectEqual(2, s.transcript_revision);
+    _ = try s.applyLine("{\"type\":\"consult.cleared\",\"payload\":{\"text\":\"cleared\"}}");
+    try std.testing.expectEqual(3, s.entries.items.len);
+    try std.testing.expectEqualStrings("/btw · cleared", s.entries.getLast().text);
+    try std.testing.expectEqual(3, s.transcript_revision);
+}
+
+test "transcript revision covers edits, empty completions, and replacements within a frame" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    const delta = "{\"type\":\"llm.text_delta\",\"payload\":{\"delta\":\"Hello\"}}";
+    const done = "{\"type\":\"llm.text_done\",\"payload\":{}}";
+    const compact = "{\"type\":\"compact.summary\",\"payload\":{\"summary\":\"recap\"}}";
+    _ = try s.applyLine(delta);
+    try std.testing.expectEqual(0, s.transcript_revision);
+    _ = try s.applyLine(delta);
+    try std.testing.expectEqual(1, s.transcript_revision);
+    try std.testing.expect(try s.applyLine(done));
+    try std.testing.expectEqual(2, s.transcript_revision);
+    try std.testing.expect(s.entries.getLast().complete);
+    try std.testing.expectEqualStrings("HelloHello", s.entries.getLast().text);
+    try std.testing.expect(!try s.applyLine(done));
+    _ = try s.applyLine("{\"type\":\"llm.usage\",\"payload\":{\"output_tokens\":1,\"elapsed_ms\":10}}");
+    try std.testing.expectEqual(2, s.transcript_revision);
+    _ = try s.applyLine(compact);
+    try std.testing.expectEqual(3, s.transcript_revision);
+    try std.testing.expectEqual(1, s.entries.items.len);
+    _ = try s.applyLine("{\"type\":\"ptc.exec_start\",\"payload\":{\"id\":\"a\"}}");
+    _ = try s.applyLine("{\"type\":\"ptc.stdout_delta\",\"payload\":{\"id\":\"a\",\"chunk\":\"output\"}}");
+    try std.testing.expectEqual(4, s.transcript_revision);
+    _ = try s.applyLine("{\"type\":\"ptc.exec_end\",\"payload\":{\"id\":\"a\",\"ok\":true}}");
+    try std.testing.expectEqual(5, s.transcript_revision);
+    try std.testing.expect(s.entries.getLast().complete);
+    _ = try s.applyLine(compact);
+    _ = try s.applyLine(delta);
+    try std.testing.expectEqual(2, s.entries.items.len);
+    try std.testing.expectEqual(6, s.transcript_revision);
+}
+
+test {
+    _ = @import("state_commands.zig");
+    _ = @import("state_timeline.zig");
+    _ = @import("state_session.zig");
+    _ = @import("state_panels.zig");
+    _ = @import("client_host.zig");
+}

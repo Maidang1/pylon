@@ -1,0 +1,1256 @@
+const std = @import("std");
+const ot = @import("opentui");
+const view = @import("view.zig");
+const state = @import("state.zig");
+const Reply = @import("terminal_markdown.zig").Reply;
+const Host = @import("terminal_io.zig").Host;
+const Allocator = std.mem.Allocator;
+const Handle = ot.context.Handle;
+const Attr = ot.TextAttributes;
+
+const Appearance = @import("theme.zig");
+const Theme = Appearance.Theme;
+
+const spinner_frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+const rounded_border = [11]u32{ '╭', '╮', '╰', '╯', '─', '│', '┬', '┴', '├', '┤', '┼' };
+
+fn spinnerGlyph(frame: usize) []const u8 {
+    return spinner_frames[frame % spinner_frames.len];
+}
+
+fn hasRunningEntry(s: *const state.State) bool {
+    for (s.entries.items) |e| switch (e.kind) {
+        .ptc, .mcp => if (e.ok == null) return true,
+        .shell => if (e.exit_code == null) return true,
+        else => {},
+    };
+    return false;
+}
+
+// OpenTUI's rope treats CR, CRLF and LF as one logical line break. Use the
+// same representation for text ranges, visual previews and mouse hit mapping.
+fn normalized(a: Allocator, bytes: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, bytes, '\r') == null) return bytes;
+    const copy = try std.mem.replaceOwned(u8, a, bytes, "\r\n", "\n");
+    std.mem.replaceScalar(u8, copy, '\r', '\n');
+    return copy;
+}
+
+fn countLineCells(line: []const u8) !u32 {
+    return ot.Context.measureEditText(line, 4, .hidden, .unicode);
+}
+
+const Content = struct {
+    a: Allocator,
+    text: std.ArrayList(u8) = .empty,
+    chunks: std.ArrayList(ot.context.StyledTextChunk) = .empty,
+    owners: std.ArrayList(view.Hit) = .empty,
+
+    fn span(c: *Content, bytes: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32) !void {
+        if (bytes.len == 0) return;
+        try c.text.appendSlice(c.a, bytes);
+        try c.chunks.append(c.a, .{ .byte_count = @intCast(bytes.len), .foreground = color, .background = bg_color, .attributes = attrs });
+    }
+    fn lineStyled(c: *Content, source: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32, entry: usize) !void {
+        const bytes = try normalized(c.a, source);
+        try c.text.appendSlice(c.a, bytes);
+        try c.text.append(c.a, '\n');
+        try c.chunks.append(c.a, .{ .byte_count = @intCast(bytes.len + 1), .foreground = color, .background = bg_color, .attributes = attrs });
+        try c.owners.appendNTimes(c.a, .{ .entry = entry }, std.mem.count(u8, bytes, "\n") + 1);
+    }
+    fn line(c: *Content, source: []const u8, color: ot.RGBA, bold: bool, entry: usize) !void {
+        try c.lineStyled(source, color, null, if (bold) Attr.BOLD else 0, entry);
+    }
+    fn preview(c: *Content, t: *Terminal, source: []const u8, width: u32, limit: u32, tail: bool, color: ot.RGBA, bg_color: ?ot.RGBA, entry: usize) !void {
+        const bytes = std.mem.trimEnd(u8, try normalized(c.a, source), "\n");
+        if (bytes.len == 0) return;
+        if (limit == 0) return c.lineStyled(bytes, color, bg_color, 0, entry);
+        const ctx = t.ctx;
+        try ctx.textBufferSetText(t.detail_document, bytes);
+        try ctx.textViewSetViewport(t.detail_view, .{ .x = 0, .y = 0, .width = width, .height = limit }, false);
+        const native = (try ctx.raw().getTextBufferView(t.detail_view)).view;
+        const count = native.getVirtualLineCount();
+        if (count <= limit) return c.lineStyled(bytes, color, bg_color, 0, entry);
+
+        // Cut at the native grapheme/word-wrap boundary, including a long line
+        // of CJK output in the middle of a still-running process.
+        const cut = if (tail) count - limit else limit;
+        try ctx.textViewSetViewport(t.detail_view, .{ .x = 0, .y = cut, .width = width, .height = 1 }, false);
+        const visible = native.getVirtualLines();
+        const buffer = (try ctx.raw().getTextBuffer(t.detail_document)).buffer;
+        const byte = buffer.byteAtCell(visible[0].document_cell_offset, true);
+        const note = try c.a.print("… {d} more {s}", .{ count - limit, if (count - limit == 1) "row" else "rows" });
+        if (tail) try c.line(note, t.colors.dim, false, entry);
+        try c.lineStyled(if (tail) bytes[byte..] else std.mem.trimEnd(u8, bytes[0..byte], " \n"), color, bg_color, 0, entry);
+        if (!tail) try c.line(note, t.colors.dim, false, entry);
+    }
+    fn markdown(c: *Content, t: *Terminal, e: state.Entry, i: usize, width: u32) !void {
+        const slot = &t.replies.items[i];
+        if (slot.* == null) slot.* = .{ .arena = .init(t.a) };
+        const reply = &slot.*.?;
+        reply.update(&t.markdown_scratch, e.text, e.complete, width, t.colors) catch |err| switch (err) {
+            error.SourceLimit, error.BlockLimit => return c.line(e.text, t.colors.fg, false, i),
+            else => return err,
+        };
+        try c.text.appendSlice(c.a, reply.text);
+        try c.chunks.appendSlice(c.a, reply.chunks);
+        try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, reply.text, "\n"));
+    }
+    fn thought(c: *Content, t: *Terminal, f: view.Frame, i: usize, width: u32) !void {
+        const e = f.state.entries.items[i];
+        if (f.thoughtOpen(i)) {
+            try c.line("│ ▾ Thought", t.colors.purple, true, i);
+            try c.markdown(t, e, i, width);
+        } else {
+            const first = e.text[0 .. std.mem.findAny(u8, e.text, "\r\n") orelse e.text.len];
+            const header = try c.a.print("│ ▸ Thought · {s} (ctrl+t)", .{first});
+            const bytes = try normalized(c.a, header);
+            try c.text.appendSlice(c.a, bytes);
+            try c.text.append(c.a, '\n');
+            try c.chunks.append(c.a, .{ .byte_count = @intCast(bytes.len + 1), .foreground = t.colors.dim, .attributes = Attr.ITALIC });
+            try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, bytes, "\n") + 1);
+        }
+    }
+    fn pythonCode(c: *Content, t: *Terminal, source: []const u8, i: usize) !void {
+        const code = try normalized(c.a, source);
+        try c.text.appendSlice(c.a, code);
+        try @import("code_highlight.zig").append(c.a, &c.chunks, code, .python, t.colors);
+        try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, code, "\n"));
+        try c.line("", t.colors.fg, false, i);
+    }
+    fn pythonGroup(c: *Content, t: *Terminal, f: view.Frame, width: u32, start: usize, folded_thought: bool) !usize {
+        const summary = @import("step_summary.zig");
+        const entries = f.state.entries.items;
+        const spin = spinnerGlyph(f.spinner_frame);
+        var end = start;
+        var done: usize = 0;
+        var elapsed: i64 = 0;
+        var failed = false;
+        var any_open = false;
+        var all_open = true;
+        while (end < entries.len and entries[end].kind == .ptc) : (end += 1) {
+            const e = entries[end];
+            if (e.ok != null) done += 1;
+            elapsed += e.duration_ms;
+            failed = failed or e.ok == false or e.error_text.len != 0;
+            const open = f.toolOpen(end, start);
+            any_open = any_open or open;
+            all_open = all_open and open;
+        }
+        const n = end - start;
+        const compact = f.steps == .summary and !any_open;
+        const color = if (done < n) t.colors.cyan else if (failed) t.colors.red else t.colors.green;
+        if (folded_thought and !compact) try c.thought(t, f, start - 1, width);
+        const group_title = if (compact)
+            try c.a.print("Python · {s}{s}", .{ try summary.group(c.a, entries[start..end], folded_thought), if (elapsed != 0) try c.a.print(" · {d}ms", .{elapsed}) else "" })
+        else if (done < n) try c.a.print("Python · running ({d}/{d})", .{ done, n }) else try c.a.print("Python ({d} {s} · {d}ms)", .{ n, if (n == 1) "step" else "steps", elapsed });
+        const hint = if (width < 64) "" else if (f.steps == .code) " (ctrl+o to fold)" else " (ctrl+o to expand)";
+        const glyph = if (done < n) spin else if (all_open) "▾" else "▸";
+        try c.line(try c.a.print("{s} {s}{s}", .{ glyph, group_title, hint }), color, true, start);
+        c.owners.items[c.owners.items.len - 1] = .{ .group = start };
+        for (entries[start..end], start..) |e, i| {
+            const running = e.ok == null;
+            const err = e.ok == false or e.error_text.len != 0;
+            if (compact and !running and !err) continue;
+            const open = f.toolOpen(i, start);
+            const status = if (running) "running" else try c.a.print("{d}ms", .{e.duration_ms});
+            const step_glyph = if (running) spin else if (err) "✕" else "✓";
+            try c.line(try c.a.print("  {s} {s} · {s}", .{ step_glyph, try summary.step(c.a, e.code), status }), if (err) t.colors.red else if (running) t.colors.cyan else t.colors.fg, false, i);
+            if (open) try c.pythonCode(t, e.code, i);
+            if (open or running or (!compact and n == 1)) {
+                const trimmed = std.mem.trimEnd(u8, e.stdout, "\r\n");
+                if (trimmed.len > 0) {
+                    const out = if (open or running) trimmed else try c.a.print("  ⎿ {s}", .{trimmed});
+                    try c.preview(t, out, width, if (open) 0 else 4, running, t.colors.muted, null, i);
+                }
+            }
+            if (e.error_text.len > 0) try c.lineStyled(e.error_text, t.colors.red, t.colors.red_bg, 0, i);
+            if (e.truncated and (open or n == 1)) try c.line("[output truncated]", t.colors.amber, false, i);
+        }
+        return end;
+    }
+    fn shell(c: *Content, t: *Terminal, f: view.Frame, e: state.Entry, i: usize, width: u32, open: bool) !void {
+        const running = e.exit_code == null;
+        const result = if (running)
+            try c.a.print("{s} running", .{spinnerGlyph(f.spinner_frame)})
+        else if (e.cancelled)
+            "cancelled"
+        else if (e.timed_out)
+            "timed out"
+        else
+            try c.a.print("exit {d}", .{e.exit_code.?});
+        const duration = if (running) "" else try c.a.print(" · {d}ms", .{e.duration_ms});
+        const hdr_color = if (running or e.cancelled) t.colors.amber else if (e.ok == false) t.colors.red else t.colors.green;
+        const prefix = try c.a.print("{s} ! ", .{if (open) "▾" else "▸"});
+        const cmd = try normalized(c.a, e.command);
+        const tail = try c.a.print(" · {s}{s}\n", .{ result, duration });
+        try c.span(prefix, t.colors.pink, t.colors.shell_bg, Attr.BOLD);
+        try c.span(cmd, t.colors.fg_bright, t.colors.shell_bg, Attr.BOLD);
+        try c.span(tail, hdr_color, t.colors.shell_bg, 0);
+        try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, cmd, "\n") + 1);
+        if (running) {
+            try c.preview(t, try std.mem.concat(c.a, u8, &.{ e.stdout, e.stderr }), width, if (open) 0 else 6, true, t.colors.muted, null, i);
+        } else {
+            const has_out = std.mem.trim(u8, e.stdout, &std.ascii.whitespace).len > 0;
+            const has_err = std.mem.trim(u8, e.stderr, &std.ascii.whitespace).len > 0;
+            if (!has_out and !has_err) try c.line("  ⎿ (no output)", t.colors.dim, false, i);
+            if (has_out) {
+                const out = try c.a.print("  ⎿ {s}", .{std.mem.trimEnd(u8, e.stdout, "\r\n")});
+                try c.preview(t, out, width, if (open) 0 else 10, false, t.colors.fg, null, i);
+            }
+            if (has_err) try c.preview(t, e.stderr, width, if (open) 0 else 10, false, t.colors.red, t.colors.red_bg, i);
+        }
+        if (e.truncated) try c.line("[output truncated]", t.colors.amber, false, i);
+    }
+    fn transcript(c: *Content, t: *Terminal, frame: view.Frame, width: u32) !void {
+        const entries = frame.state.entries.items;
+        while (t.replies.items.len > entries.len) {
+            var last = t.replies.pop().?;
+            if (last) |*r| r.deinit();
+        }
+        try t.replies.appendNTimes(t.a, null, entries.len - t.replies.items.len);
+        var i: usize = 0;
+        while (i < entries.len) {
+            const e = entries[i];
+            const fold = e.kind == .thinking and frame.steps == .summary and !frame.thoughtOpen(i) and i + 1 < entries.len and entries[i + 1].kind == .ptc;
+            if (fold or e.kind == .ptc) {
+                i = try c.pythonGroup(t, frame, width, if (fold) i + 1 else i, fold);
+            } else {
+                switch (e.kind) {
+                    .user => {
+                        const body = try normalized(c.a, e.text);
+                        try c.span("▎ ❯ ", t.colors.accent, t.colors.user_bg, Attr.BOLD);
+                        try c.span(body, t.colors.fg_bright, t.colors.user_bg, 0);
+                        try c.span("\n", t.colors.fg_bright, t.colors.user_bg, 0);
+                        try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, body, "\n") + 1);
+                    },
+                    .assistant => {
+                        if (e.private) {
+                            try c.lineStyled("┆ ◇ Private reply (/btw)", t.colors.purple, t.colors.purple_bg, Attr.BOLD, i);
+                        } else {
+                            try c.line("◆ pylon", t.colors.amber, true, i);
+                        }
+                        try c.markdown(t, e, i, width);
+                    },
+                    .thinking => try c.thought(t, frame, i, width),
+                    .system => try c.line(try c.a.print("* {s}", .{e.text}), switch (e.tone) {
+                        .warn => t.colors.amber,
+                        .@"error" => t.colors.red,
+                        .success => t.colors.green,
+                        .info => t.colors.dim,
+                    }, false, i),
+                    .compact => try c.line(try c.a.print("✓ {s}", .{e.text}), t.colors.purple, false, i),
+                    .skill => try c.line(try c.a.print("✦ Skill loaded: {s} [{s}, via {s}]", .{ e.text, e.source, e.via }), t.colors.purple, false, i),
+                    .shell => try c.shell(t, frame, e, i, width, frame.toolOpen(i, null)),
+                    .mcp => {
+                        const running = e.ok == null;
+                        const glyph = if (running) spinnerGlyph(frame.spinner_frame) else if (e.ok.?) "⚡" else "✗";
+                        const status = if (running) "running" else try c.a.print("{s} · {d}ms", .{ if (e.ok.?) "done" else "failed", e.duration_ms });
+                        const hdr_color = if (running) t.colors.cyan else if (e.ok.?) t.colors.green else t.colors.red;
+                        try c.line(try c.a.print("{s} mcp.{s}.{s} [{s}] · {s}", .{ glyph, e.server, e.tool, if (e.read_only) "ro" else "rw", status }), hdr_color, true, i);
+                        if (e.args_summary.len > 0) try c.preview(t, try c.a.print("  args: {s}", .{e.args_summary}), width, if (frame.toolOpen(i, null)) 0 else 1, false, t.colors.muted, null, i);
+                        if (e.error_text.len > 0) try c.lineStyled(e.error_text, t.colors.red, t.colors.red_bg, 0, i);
+                    },
+                    .ptc => unreachable,
+                }
+                i += 1;
+            }
+            if (i < entries.len) try c.line("", t.colors.fg, false, i - 1);
+        }
+    }
+};
+
+pub const Terminal = struct {
+    a: Allocator,
+    host: Host,
+    ctx: *ot.Context,
+    canvas: Handle,
+    document: Handle,
+    viewport: Handle,
+    detail_document: Handle,
+    detail_view: Handle,
+    width: u32,
+    height: u32,
+    offset: u32 = 0,
+    max_scroll: u32 = 0,
+    home: []const u8,
+    drawer_top: u32 = 0,
+    drawer: ?struct { x: u32, y: u32, height: u32 } = null,
+    hits: std.ArrayList(?Target) = .empty,
+    markdown_scratch: std.heap.ArenaAllocator,
+    replies: std.ArrayList(?Reply) = .empty,
+    owners: std.ArrayList(view.Hit) = .empty,
+    last_chat: ?ChatKey = null,
+    theme: ?Theme = null,
+    colors: *const Appearance.Colors = Theme.dark.colors(),
+    const Target = struct { hit: view.Hit, left: u32, right: u32 };
+    const ChatKey = struct { theme: Theme, generation: usize, revision: usize, count: usize, width: u32, disclosure_revision: usize, steps: view.Steps, thinking: bool, spinner: usize };
+
+    fn clearReplies(t: *Terminal) void {
+        for (t.replies.items) |*slot| if (slot.*) |*r| r.deinit();
+        t.replies.clearRetainingCapacity();
+    }
+
+    pub fn init(a: Allocator, io: std.Io, env: *const std.process.Environ.Map) !Terminal {
+        var host = try Host.initWithEnv(a, io, env);
+        errdefer host.deinit();
+        return initSurface(a, host, env.get("HOME") orelse "");
+    }
+    fn initSurface(a: Allocator, host: Host, home: []const u8) !Terminal {
+        const ctx = host.ctx;
+        const canvas = try ctx.createBuffer(host.width, host.height, .{});
+        errdefer ctx.destroy(canvas) catch {};
+        const document = try ctx.createTextBuffer(.unicode);
+        errdefer ctx.destroy(document) catch {};
+        const vp = try ctx.createTextBufferView(document);
+        try ctx.textViewCommand(vp, .{ .wrap_mode = .word });
+        const detail_document = try ctx.createTextBuffer(.unicode);
+        errdefer ctx.destroy(detail_document) catch {};
+        const detail_view = try ctx.createTextBufferView(detail_document);
+        try ctx.textViewCommand(detail_view, .{ .wrap_mode = .word });
+        return .{ .home = home, .detail_document = detail_document, .detail_view = detail_view, .a = a, .markdown_scratch = .init(a), .host = host, .ctx = ctx, .width = host.width, .height = host.height, .canvas = canvas, .document = document, .viewport = vp };
+    }
+    fn applyTheme(t: *Terminal, theme: Theme, p: *prompt.Prompt) !void {
+        if (t.theme == theme) return;
+        const colors = theme.colors();
+        const defaults: ot.context.TextDefaults = .{ .fields = .{ .foreground = true }, .foreground = colors.fg };
+        try t.ctx.textBufferSetDefaults(t.document, defaults);
+        try t.ctx.textBufferSetDefaults(t.detail_document, defaults);
+        try t.ctx.editSetDefaults(p.editor.edit, defaults);
+        try t.ctx.setSelectionColors(colors.hl_bg, colors.fg_bright);
+        t.colors = colors;
+        t.theme = theme;
+    }
+    pub fn deinit(t: *Terminal) void {
+        t.deinitSurface();
+        t.host.deinit();
+    }
+    fn deinitSurface(t: *Terminal) void {
+        t.clearReplies();
+        t.replies.deinit(t.a);
+        t.markdown_scratch.deinit();
+        t.owners.deinit(t.a);
+        t.hits.deinit(t.a);
+        t.ctx.destroy(t.detail_document) catch {};
+        t.ctx.destroy(t.document) catch {};
+        t.ctx.destroy(t.canvas) catch {};
+    }
+    pub fn nextEvent(t: *Terminal, timeout_ms: i32) !view.Event {
+        const ev = try t.host.nextEvent(timeout_ms);
+        if (ev == .resize) try t.resizeSurface();
+        return ev;
+    }
+    fn resizeSurface(t: *Terminal) !void {
+        if (t.width == t.host.width and t.height == t.host.height) return;
+        try t.ctx.resizeBuffer(t.canvas, t.host.width, t.host.height);
+        t.width = t.host.width;
+        t.height = t.host.height;
+    }
+    pub fn copy(t: *Terminal, bytes: []const u8) !void {
+        try t.host.copy(bytes);
+    }
+    pub fn setStatus(t: *Terminal, value: state.TerminalStatus) !void {
+        try t.host.setStatus(value);
+    }
+    /// Positive lines move toward older entries. Zero offset follows the latest output.
+    pub fn scroll(t: *Terminal, delta: i32) void {
+        t.offset = @intCast(std.math.clamp(@as(i64, t.offset) + delta, 0, t.max_scroll));
+    }
+    pub fn wheel(t: *Terminal, x: u32, y: u32, up: bool) void {
+        if (t.drawer) |r| {
+            if (x >= r.x and y >= r.y and y < r.y + r.height) {
+                t.drawer_top = if (up) t.drawer_top -| 3 else t.drawer_top +| 3;
+                return;
+            }
+        }
+        t.scroll(if (up) 3 else -3);
+    }
+    pub fn click(t: *Terminal, x: u32, y: u32) ?view.Hit {
+        if (y >= t.hits.items.len) return null;
+        const target = t.hits.items[y] orelse return null;
+        if (x < target.left or x >= target.right) return null;
+        return switch (target.hit) {
+            .prompt => |pt| .{ .prompt = .{ .x = x - target.left, .y = pt.y } },
+            else => target.hit,
+        };
+    }
+    fn label(t: *Terminal, x: u32, y: u32, bytes: []const u8, color: ot.RGBA, bold: bool) !void {
+        try t.fitted(x, y, t.width -| x, bytes, color, bold);
+    }
+    fn fitted(t: *Terminal, x: u32, y: u32, width: u32, bytes: []const u8, color: ot.RGBA, bold: bool) !void {
+        try t.fittedBg(x, y, width, bytes, color, null, if (bold) Attr.BOLD else 0);
+    }
+    fn fittedBg(t: *Terminal, x: u32, y: u32, width: u32, bytes: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32) !void {
+        if (width == 0 or x >= t.width or y >= t.height) return;
+        // The native single-row draw accepts at most 64 KiB. Long modal rows
+        // (for example a file preview) can exceed that before they are fitted.
+        var end = @min(bytes.len, ot.abi.OT_BUFFER_TEXT_BYTES_MAX);
+        while (end < bytes.len and end > 0 and bytes[end] & 0xc0 == 0x80) end -= 1;
+        const line = bytes[0 .. std.mem.indexOfAny(u8, bytes[0..end], "\r\n") orelse end];
+        try t.ctx.drawBuffer(t.canvas, null, &.{
+            .operation = .text,
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .fit = .{ .max_width = @min(width, t.width - x), .ellipsis = true },
+            .foreground = color,
+            .background = bg_color,
+            .attributes = attrs,
+        }, line, "");
+    }
+    fn drawBox(t: *Terminal, x: u32, y: u32, w: u32, h: u32, border_color: ot.RGBA, fill_bg: ?ot.RGBA, title: []const u8, bottom_title: []const u8, title_color: ot.RGBA, title_align: u32, bottom_align: u32) !void {
+        if (w < 2 or h < 2 or x >= t.width or y >= t.height) return;
+        const sides = ot.abi.OT_BORDER_TOP | ot.abi.OT_BORDER_RIGHT | ot.abi.OT_BORDER_BOTTOM | ot.abi.OT_BORDER_LEFT;
+        try t.ctx.drawBuffer(t.canvas, null, &.{
+            .operation = .box,
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = w,
+            .height = h,
+            .foreground = border_color,
+            .background = fill_bg,
+            .title_color = title_color,
+            .border_chars = rounded_border,
+            .packed_options = sides | (if (fill_bg != null) @as(u32, 16) else 0) | ((title_align & 3) << 5) | ((bottom_align & 3) << 7),
+        }, title, bottom_title);
+    }
+    fn drawHLine(t: *Terminal, x: u32, y: u32, w: u32, color: ot.RGBA) !void {
+        if (w == 0 or x >= t.width or y >= t.height) return;
+        try t.ctx.drawBuffer(t.canvas, null, &.{
+            .operation = .box,
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = w,
+            .height = 1,
+            .foreground = color,
+            .border_chars = rounded_border,
+            .packed_options = ot.abi.OT_BORDER_TOP,
+        }, "", "");
+    }
+    fn drawVLine(t: *Terminal, x: u32, y: u32, h: u32, color: ot.RGBA) !void {
+        if (h == 0 or x >= t.width or y >= t.height) return;
+        try t.ctx.drawBuffer(t.canvas, null, &.{
+            .operation = .box,
+            .x = @intCast(x),
+            .y = @intCast(y),
+            .width = 1,
+            .height = h,
+            .foreground = color,
+            .border_chars = rounded_border,
+            .packed_options = ot.abi.OT_BORDER_LEFT,
+        }, "", "");
+    }
+    fn displayWorkspace(t: *const Terminal, a: Allocator, workspace: []const u8) ![]const u8 {
+        const in_home = t.home.len > 0 and std.mem.startsWith(u8, workspace, t.home) and (workspace.len == t.home.len or workspace[t.home.len] == '/');
+        return if (in_home) a.print("~{s}", .{workspace[t.home.len..]}) else workspace;
+    }
+    fn chat(t: *Terminal, f: view.Frame, a: Allocator, top: u32, rows: u32, width: u32) !void {
+        if (rows == 0) return;
+        const ctx = t.ctx;
+        if (f.state.entries.items.len == 0) {
+            t.offset = 0;
+            t.max_scroll = 0;
+            if (t.last_chat != null) {
+                t.last_chat = null;
+                t.clearReplies();
+                try ctx.textBufferClear(t.document, false);
+            }
+            if (rows >= 4 and width >= 30) {
+                const s = f.state;
+                const mid = top + rows / 2;
+                const hero = "◆ pylon  Ready";
+                const hero_w = try countLineCells(hero);
+                const hero_x = 1 + (width -| hero_w) / 2;
+                try t.fitted(hero_x, mid -| 1, width, "◆ pylon", t.colors.amber, true);
+                try t.fitted(hero_x + 9, mid -| 1, width, "Ready", t.colors.fg_bright, true);
+
+                const path = try t.displayWorkspace(a, s.workspace);
+                const meta = if (width >= 80)
+                    try a.print("{s} · Python 3.12 REPL · {d}/{d} skills · {d}/{d} MCP", .{ path, s.skills_count, s.skills_total, s.mcp_ready, s.mcp_enabled })
+                else
+                    try a.print("Python 3.12 REPL · {d} skills · {d}/{d} MCP", .{ s.skills_count, s.mcp_ready, s.mcp_enabled });
+                const meta_w = @min(width, try countLineCells(meta));
+                try t.fitted(1 + (width -| meta_w) / 2, mid, width, meta, t.colors.muted, false);
+
+                const tips = if (width >= 60) "/ 命令  @ 文件  ! Shell  ↑/↓ 历史  Ctrl+V 贴图  ? 帮助" else "/ 命令  @ 文件  ! Shell  ? 帮助";
+                const tips_w = @min(width, try countLineCells(tips));
+                try t.fitted(1 + (width -| tips_w) / 2, mid + 1, width, tips, t.colors.dim, false);
+            } else {
+                try t.fitted(1, top + rows -| 1, width, "Ready.", t.colors.fg_bright, true);
+                if (rows > 1) try t.fitted(1, top + rows -| 1, width, "/ 命令  @ 文件  ! Shell  ↑/↓ 历史  Ctrl+V 贴图", t.colors.dim, false);
+            }
+            return;
+        }
+        const native = (try ctx.raw().getTextBufferView(t.viewport)).view;
+        // A visual row number changes when the terminal rewraps. Retain the
+        // logical row and cell at the top while the user is reading history.
+        const anchor: ?struct { row: u32, col: u32 } = if (t.offset > 0 and t.last_chat != null and t.last_chat.?.generation == f.state.attachment_generation and t.last_chat.?.width != width) blk: {
+            const visible = native.getVirtualLines();
+            if (visible.len != 0) break :blk .{ .row = @intCast(visible[0].source_line), .col = visible[0].source_col_start };
+            break :blk null;
+        } else null;
+        const live_spinner = if (hasRunningEntry(f.state)) f.spinner_frame % spinner_frames.len else 0;
+        const key: ChatKey = .{ .theme = f.state.theme, .generation = f.state.attachment_generation, .revision = f.state.transcript_revision, .count = f.state.entries.items.len, .width = width, .disclosure_revision = if (f.disclosures) |d| d.revision else 0, .steps = f.steps, .thinking = f.thinking_expanded, .spinner = live_spinner };
+        if (t.last_chat == null or !std.meta.eql(t.last_chat.?, key)) {
+            if (t.last_chat != null and t.last_chat.?.generation != key.generation) {
+                t.clearReplies();
+                t.offset = 0;
+            }
+            var c: Content = .{ .a = a };
+            try c.transcript(t, f, width);
+            try ctx.textBufferSetStyledText(t.document, c.text.items, c.chunks.items);
+            t.owners.clearRetainingCapacity();
+            try t.owners.appendSlice(t.a, c.owners.items);
+            t.last_chat = key;
+        }
+        var vp: ot.text_buffer_view.Viewport = .{ .x = 0, .y = 0, .width = width, .height = rows };
+        try ctx.textViewSetViewport(t.viewport, vp, false);
+        const previous_top = if (anchor) |line| native.findVisualLineIndex(line.row, line.col) else t.max_scroll -| t.offset;
+        const line_count = native.getVirtualLineCount();
+        // The native rope includes an empty line after our final newline.
+        t.max_scroll = (line_count -| 1) -| rows;
+        vp.y = if (t.offset == 0) t.max_scroll else @min(previous_top, t.max_scroll);
+        t.offset = t.max_scroll - vp.y;
+        try ctx.textViewSetViewport(t.viewport, vp, false);
+        try ctx.drawTextBufferView(t.canvas, null, t.viewport, 1, @intCast(top));
+        for (native.getVirtualLines(), 0..) |line, y| if (line.source_line < t.owners.items.len and y + top < t.hits.items.len) {
+            t.hits.items[y + top] = .{ .left = 1, .right = width + 1, .hit = t.owners.items[line.source_line] };
+        };
+    }
+    fn variables(t: *Terminal, s: *state.State, a: Allocator, x: u32, y: u32, rows: u32, side: bool) !void {
+        if (rows == 0) return;
+        t.drawer = .{ .x = x, .y = y, .height = rows };
+        const entries = s.panels.rows(.vars);
+        const get = @import("state_json.zig").text;
+        if (side) {
+            try t.drawVLine(x, y, rows, t.colors.border_dim);
+            try t.ctx.fillBufferRect(t.canvas, x + 1, y, t.width -| (x + 1), rows, t.colors.surface);
+        } else {
+            try t.drawHLine(1, y, t.width -| 2, t.colors.border_dim);
+            if (rows > 1) try t.ctx.fillBufferRect(t.canvas, x, y + 1, t.width -| x, rows - 1, t.colors.surface);
+        }
+        const header_x = if (side) x + 2 else x + 1;
+        const header_y = if (side) y else y + 1;
+        if (header_y >= t.height) return;
+        try t.fittedBg(header_x, header_y, t.width -| header_x, try a.print("Python · {d} 变量", .{entries.len}), t.colors.purple, t.colors.surface, Attr.BOLD);
+        if (t.width -| header_x > 24) try t.fittedBg(t.width -| 9, header_y, 8, "Esc 关闭", t.colors.dim, t.colors.surface, 0);
+        const body_y = header_y + 1;
+        const body_rows = (y + rows) -| body_y;
+        if (body_rows == 0) return;
+        var text_out: std.ArrayList(u8) = .empty;
+        var spans: std.ArrayList(ot.context.StyledTextChunk) = .empty;
+        if (entries.len == 0) {
+            const msg = "暂无 Python 变量。";
+            try text_out.appendSlice(a, msg);
+            try spans.append(a, .{ .byte_count = @intCast(msg.len), .foreground = t.colors.dim, .background = t.colors.surface });
+        } else {
+            for (entries) |v| {
+                const name = get(v, "name");
+                const meta = try a.print(" · {s} {s}\n", .{ get(v, "type"), get(v, "size") });
+                const prev = try a.print("{s}\n", .{get(v, "preview")});
+                if (name.len > 0) {
+                    try text_out.appendSlice(a, name);
+                    try spans.append(a, .{ .byte_count = @intCast(name.len), .foreground = t.colors.cyan, .background = t.colors.surface, .attributes = Attr.BOLD });
+                }
+                try text_out.appendSlice(a, meta);
+                try spans.append(a, .{ .byte_count = @intCast(meta.len), .foreground = t.colors.dim, .background = t.colors.surface });
+                try text_out.appendSlice(a, prev);
+                try spans.append(a, .{ .byte_count = @intCast(prev.len), .foreground = t.colors.muted, .background = t.colors.surface });
+            }
+        }
+        const ctx = t.ctx;
+        try ctx.textBufferSetStyledText(t.detail_document, text_out.items, spans.items);
+        var vp: ot.text_buffer_view.Viewport = .{ .x = 0, .y = 0, .width = @max(1, t.width -| header_x -| 1), .height = body_rows };
+        try ctx.textViewSetViewport(t.detail_view, vp, false);
+        const native_view = (try ctx.raw().getTextBufferView(t.detail_view)).view;
+        t.drawer_top = @min(t.drawer_top, native_view.getVirtualLineCount() -| vp.height);
+        vp.y = t.drawer_top;
+        try ctx.textViewSetViewport(t.detail_view, vp, false);
+        try ctx.drawTextBufferView(t.canvas, null, t.detail_view, @intCast(header_x), @intCast(body_y));
+    }
+
+    const ModalBounds = struct { x: u32, y: u32, w: u32, h: u32 };
+    fn modalBounds(t: *const Terminal, m: view.Modal, chat_top: u32) ModalBounds {
+        const status_row = if (t.height > 1) t.height - 1 else t.height;
+        const usable_h = status_row -| chat_top;
+        const needed_details: u32 = if (m.details.len > 0) @min(16, @as(u32, @intCast(std.mem.count(u8, m.details, "\n") + 1))) else 0;
+        const needed_gap: u32 = if (m.rows_first and m.details.len > 0 and m.rows.len > 0) 1 else 0;
+        const needed_input: u32 = @intFromBool(m.search != null);
+        const needed_rows: u32 = @intCast(@min(m.rows.len, m.max_rows));
+        const needed_h = 2 + needed_input + needed_details + needed_gap + needed_rows;
+        return switch (m.placement) {
+            .docked => blk: {
+                const x: u32 = if (t.width > 12) 1 else 0;
+                const w: u32 = @max(1, t.width -| 2 * x);
+                const max_h = @min(usable_h, @max(6, t.height * 3 / 4));
+                const h: u32 = @max(1, @min(max_h, @max(4, needed_h)));
+                break :blk .{ .x = x, .y = status_row -| h, .w = w, .h = h };
+            },
+            .main_pane => blk: {
+                const x: u32 = if (t.width > 12) 1 else 0;
+                const w: u32 = @max(1, t.width -| 2 * x);
+                break :blk .{ .x = x, .y = chat_top, .w = w, .h = @max(1, usable_h) };
+            },
+            .centered => blk: {
+                const w: u32 = @max(1, @min(t.width -| (if (t.width > 20) @as(u32, 6) else 0), 100));
+                const x: u32 = (t.width -| w) / 2;
+                const avail_h = @max(1, t.height -| chat_top -| (if (t.height > 9) @as(u32, 3) else 1));
+                const h: u32 = @max(1, @min(avail_h, @max(8, needed_h)));
+                const y: u32 = chat_top + ((usable_h -| h) / 2);
+                break :blk .{ .x = x, .y = y, .w = w, .h = h };
+            },
+        };
+    }
+
+    fn appendDetailSpans(t: *Terminal, a: Allocator, spans: *std.ArrayList(ot.context.StyledTextChunk), m: view.Modal) !void {
+        var text = std.mem.splitScalar(u8, m.details, '\n');
+        while (text.next()) |line| {
+            const newline_bytes: usize = @intFromBool(text.index != null);
+            if (line.len + newline_bytes == 0) continue;
+            if (m.split_diff) {
+                if (std.mem.indexOf(u8, line, " │ ")) |sep| {
+                    const left = line[0..sep];
+                    const mid = line[sep .. sep + " │ ".len];
+                    const right_end = line.len + newline_bytes;
+                    const right = line[sep + " │ ".len ..];
+                    const left_del = std.mem.startsWith(u8, left, "-") and !std.mem.startsWith(u8, left, "--- ");
+                    const right_add = std.mem.startsWith(u8, right, "+") and !std.mem.startsWith(u8, right, "+++ ");
+                    try spans.append(a, .{ .byte_count = @intCast(left.len), .foreground = if (left_del) t.colors.red else t.colors.muted, .background = if (left_del) t.colors.red_bg else t.colors.modal_bg });
+                    try spans.append(a, .{ .byte_count = @intCast(mid.len), .foreground = t.colors.border_dim, .background = t.colors.modal_bg });
+                    try spans.append(a, .{ .byte_count = @intCast(right_end - sep - mid.len), .foreground = if (right_add) t.colors.green else t.colors.muted, .background = if (right_add) t.colors.green_bg else t.colors.modal_bg });
+                    continue;
+                }
+            }
+            const color: ot.RGBA, const line_bg: ?ot.RGBA = if (m.diff_details or m.split_diff) blk: {
+                if (std.mem.startsWith(u8, line, "+") and !std.mem.startsWith(u8, line, "+++ ")) break :blk .{ t.colors.green, t.colors.green_bg };
+                if (std.mem.startsWith(u8, line, "-") and !std.mem.startsWith(u8, line, "--- ")) break :blk .{ t.colors.red, t.colors.red_bg };
+                if (std.mem.startsWith(u8, line, "@@")) break :blk .{ t.colors.cyan, t.colors.modal_bg };
+                break :blk .{ t.colors.muted, t.colors.modal_bg };
+            } else blk: {
+                if (std.mem.startsWith(u8, line, "error:") or std.mem.startsWith(u8, line, "stderr:") or std.mem.startsWith(u8, line, "OUTSIDE")) break :blk .{ t.colors.red, t.colors.modal_bg };
+                if (std.mem.startsWith(u8, line, "⚠")) break :blk .{ t.colors.amber, t.colors.modal_bg };
+                if (std.mem.startsWith(u8, line, "Path:") or std.mem.startsWith(u8, line, "Tools on") or std.mem.startsWith(u8, line, "Background tasks")) break :blk .{ t.colors.accent, t.colors.modal_bg };
+                break :blk .{ t.colors.muted, t.colors.modal_bg };
+            };
+            try spans.append(a, .{ .byte_count = @intCast(line.len + newline_bytes), .foreground = color, .background = line_bg });
+        }
+    }
+
+    fn renderModalDetails(t: *Terminal, m: view.Modal, a: Allocator, ix: u32, iw: u32, row: u32, max_rows: u32) !u32 {
+        if (m.details.len == 0 or max_rows == 0) return row;
+        var spans: std.ArrayList(ot.context.StyledTextChunk) = .empty;
+        try t.appendDetailSpans(a, &spans, m);
+        try t.ctx.textBufferSetStyledText(t.detail_document, m.details, spans.items);
+        var vp: ot.text_buffer_view.Viewport = .{ .x = 0, .y = 0, .width = @max(1, iw), .height = max_rows };
+        try t.ctx.textViewSetViewport(t.detail_view, vp, false);
+        const native_view = (try t.ctx.raw().getTextBufferView(t.detail_view)).view;
+        const lines = native_view.getVirtualLineCount();
+        if (m.scroll) |top| {
+            top.* = @min(top.*, lines -| max_rows);
+            vp.y = @intCast(top.*);
+            try t.ctx.textViewSetViewport(t.detail_view, vp, false);
+        }
+        try t.ctx.drawTextBufferView(t.canvas, null, t.detail_view, @intCast(ix), @intCast(row));
+        const end_row = row + @min(lines, vp.height);
+        if (m.toggle_details) for (t.hits.items[row..end_row]) |*hit| {
+            hit.* = .{ .left = ix, .right = ix + iw, .hit = .modal_details };
+        };
+        return end_row;
+    }
+
+    fn renderModalRows(t: *Terminal, m: view.Modal, hx: u32, hw: u32, ix: u32, iw: u32, start_row: u32, max_rows: u32) !u32 {
+        if (m.rows.len == 0 or max_rows == 0) return start_row;
+        const count = @min(m.rows.len, m.max_rows, max_rows);
+        const start = @min(m.rows.len - count, (m.selected + 1) -| count);
+        var row = start_row;
+        for (m.rows[start..][0..count], start..) |line, i| {
+            const selected = m.selected == i;
+            if (selected) {
+                try t.ctx.fillBufferRect(t.canvas, hx, row, hw, 1, t.colors.hl_bg);
+                try t.fittedBg(ix, row, 1, "❯", t.colors.accent, t.colors.hl_bg, Attr.BOLD);
+            }
+            const text_x = ix + @min(2, iw);
+            try t.fittedBg(text_x, row, iw -| 2, line, if (selected) t.colors.fg_bright else t.colors.fg, if (selected) t.colors.hl_bg else t.colors.modal_bg, 0);
+            t.hits.items[row] = .{ .left = hx, .right = hx + hw, .hit = .{ .modal = i } };
+            row += 1;
+        }
+        return row;
+    }
+
+    fn modal(t: *Terminal, m: view.Modal, a: Allocator, chat_top: u32) !void {
+        const ctx = t.ctx;
+        @memset(t.hits.items, null);
+        const b = t.modalBounds(m, chat_top);
+        const status_row = if (t.height > 1) t.height - 1 else t.height;
+        if (m.placement == .centered and status_row > chat_top) {
+            try ctx.fillBufferRect(t.canvas, 0, chat_top, t.width, status_row - chat_top, t.colors.scrim_bg);
+        }
+        const tone_border = switch (m.tone) {
+            .amber => t.colors.border_amber,
+            .purple => t.colors.border_purple,
+            .accent => t.colors.border_active,
+        };
+        const tone_title = switch (m.tone) {
+            .amber => t.colors.amber,
+            .purple => t.colors.purple,
+            .accent => t.colors.accent,
+        };
+        if (b.w >= 4 and b.h >= 3) {
+            try t.drawBox(b.x, b.y, b.w, b.h, tone_border, t.colors.modal_bg, "", "", t.colors.modal_bg, 0, 2);
+        } else {
+            try ctx.fillBufferRect(t.canvas, b.x, b.y, b.w, b.h, t.colors.modal_bg);
+        }
+        _ = try ctx.bufferStack(t.canvas, null, .{ .operation = .push_scissor, .x = @intCast(b.x), .y = @intCast(b.y), .width = b.w, .height = b.h });
+        defer _ = ctx.bufferStack(t.canvas, null, .{ .operation = .pop_scissor }) catch unreachable;
+
+        const bordered = b.w >= 4 and b.h >= 3;
+        const hx = b.x + @intFromBool(bordered);
+        const hw = b.w -| (if (bordered) @as(u32, 2) else 0);
+        const pad: u32 = if (bordered and b.w >= 6) 2 else @intFromBool(bordered);
+        const ix = b.x + pad;
+        const iw = b.w -| (2 * pad);
+        const title_str = if (bordered) try a.print(" {s} ", .{m.title}) else m.title;
+        const title_x = b.x + (if (bordered) @as(u32, 2) else 1);
+        const title_max = b.w -| (if (bordered) @as(u32, 4) else 2);
+        try t.fittedBg(title_x, b.y, title_max, title_str, tone_title, t.colors.modal_bg, Attr.BOLD);
+        if (m.right_hint.len > 0 and bordered) {
+            const rh = try a.print(" {s} ", .{m.right_hint});
+            const rh_cells = try countLineCells(rh);
+            const title_cells = try countLineCells(title_str);
+            if (b.w > title_cells + rh_cells + 5) {
+                const rh_color = if (std.mem.indexOf(u8, m.right_hint, "OUTSIDE") != null or std.mem.indexOf(u8, m.right_hint, "PROTECTED") != null) t.colors.red else t.colors.dim;
+                try t.fittedBg(b.x + b.w - 2 - rh_cells, b.y, rh_cells, rh, rh_color, t.colors.modal_bg, Attr.BOLD);
+            }
+        }
+        if (m.toggle_details) t.hits.items[b.y] = .{ .left = b.x, .right = b.x + b.w, .hit = .modal_details };
+
+        var row = b.y + 1;
+        const bottom = b.y + b.h -| 1;
+        const content_bottom = if (bordered) bottom else if (b.h > 1) bottom else b.y + b.h;
+        if (m.search) |query| {
+            if (row < content_bottom) {
+                try ctx.fillBufferRect(t.canvas, hx, row, hw, 1, t.colors.surface);
+                const label_text = "Search  ";
+                try t.fittedBg(ix, row, iw, label_text, tone_title, t.colors.surface, 0);
+                const label_width: u32 = label_text.len;
+                const query_width = iw -| label_width;
+                if (query_width > 0) {
+                    const query_x = ix + label_width;
+                    if (query.len == 0) {
+                        try t.fittedBg(query_x, row, query_width, "Type a model name or ID", t.colors.muted, t.colors.surface, 0);
+                    } else {
+                        const input = try a.print("{s}▏", .{query});
+                        try ctx.textBufferSetText(t.detail_document, input);
+                        const buffer = (try ctx.raw().getTextBuffer(t.detail_document)).buffer;
+                        const overflow = buffer.measureText(input) -| query_width;
+                        const start = if (overflow == 0) 0 else buffer.byteAtCell(overflow, true);
+                        try t.fittedBg(query_x, row, query_width, input[start..], t.colors.fg_bright, t.colors.surface, 0);
+                    }
+                }
+                row += 1;
+            }
+        }
+        const room = content_bottom -| row;
+        if (m.rows_first) {
+            const rows_budget = if (m.details.len > 0) @min(m.rows.len, @max(2, room / 2)) else @min(m.rows.len, room);
+            row = try t.renderModalRows(m, hx, hw, ix, iw, row, @intCast(rows_budget));
+            if (m.rows.len > 0 and m.details.len > 0 and row < content_bottom) row += 1;
+            _ = try t.renderModalDetails(m, a, ix, iw, row, content_bottom -| row);
+        } else {
+            const detail_room = if (m.rows.len > 0) room -| @min(room / 2 + 1, m.rows.len) else room;
+            row = try t.renderModalDetails(m, a, ix, iw, row, detail_room);
+            _ = try t.renderModalRows(m, hx, hw, ix, iw, row, content_bottom -| row);
+        }
+        if (b.h > 1 and m.hint.len > 0) {
+            if (bordered) {
+                const bh = try a.print(" {s} ", .{m.hint});
+                const bh_cells = try countLineCells(bh);
+                if (b.w > bh_cells + 4) {
+                    try t.fittedBg(b.x + b.w - 2 - bh_cells, bottom, bh_cells, bh, t.colors.dim, t.colors.modal_bg, 0);
+                }
+            } else {
+                try t.fittedBg(b.x + 1, bottom, b.w -| 2, m.hint, t.colors.dim, t.colors.modal_bg, 0);
+            }
+        }
+    }
+
+    fn paint(t: *Terminal, f: view.Frame) !void {
+        try t.resizeSurface();
+        try t.applyTheme(f.state.theme, f.prompt);
+        var scratch = std.heap.ArenaAllocator.init(t.a);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const ctx = t.ctx;
+        try t.hits.resize(t.a, t.height);
+        @memset(t.hits.items, null);
+        try ctx.clearBuffer(t.canvas, t.colors.bg);
+        const s = f.state;
+        const p = f.prompt;
+
+        // Top header + hairline divider
+        try t.label(1, 0, "◆ pylon", t.colors.amber, true);
+        const model = std.fs.path.basename(s.model);
+        const effort_raw = @import("state_json.zig").text(s.panels.config(), "reasoning_effort");
+        const effort = if (effort_raw.len > 0 and !std.mem.eql(u8, effort_raw, "default")) try a.print(" [{s}]", .{effort_raw}) else "";
+        const model_str = if (model.len > 0) try a.print("{s}{s}", .{ model, effort }) else "";
+        const model_width = @min(try countLineCells(model_str), t.width * 2 / 5, t.width -| 10);
+        const path_width = t.width -| 12 -| model_width;
+        const display_path = try t.displayWorkspace(a, s.workspace);
+        const path = if ((try countLineCells(display_path)) > path_width) std.fs.path.basename(display_path) else display_path;
+        try t.fitted(10, 0, path_width, path, t.colors.fg_bright, true);
+        if (t.width >= 72 and s.title.len > 0 and !std.mem.eql(u8, s.title, "New PTC Session")) {
+            const p_cells = try countLineCells(path);
+            if (path_width > p_cells + 12) {
+                try t.fitted(10 + p_cells + 2, 0, path_width - p_cells - 2, try a.print("· {s}", .{s.title}), t.colors.dim, false);
+            }
+        }
+        if (model_width != 0) try t.fitted(t.width -| model_width -| 1, 0, model_width, model_str, t.colors.muted, false);
+        const chat_top: u32 = if (t.height >= 6) 2 else 1;
+        if (chat_top == 2) try t.drawHLine(1, 1, t.width -| 2, t.colors.border_dim);
+
+        const docked_modal = f.modal != null and f.modal.?.placement == .docked;
+        const status_row = if (t.height > 1) t.height - 1 else t.height;
+        var cursor_x: u32 = 0;
+        var cursor_y: u32 = 0;
+        var cursor_visible = false;
+
+        if (docked_modal) {
+            const b = t.modalBounds(f.modal.?, chat_top);
+            const room = b.y -| chat_top;
+            try t.paintTimelineAndVars(f, a, chat_top, room);
+        } else {
+            const bordered = t.height >= 8 and t.width >= 12;
+            const box_x: u32 = if (bordered) 1 else 0;
+            const box_w: u32 = t.width -| 2 * box_x;
+            const editor_x: u32 = if (bordered) 5 else 2;
+            const editor_w: u32 = @max(1, t.width -| (if (bordered) @as(u32, 7) else 4));
+            const max_rows = @max(1, @min(6, t.height / 3));
+            try p.editor.resize(editor_w, max_rows);
+            const editor_h = @min(max_rows, @max(1, (try p.editor.layout()).rows));
+            try p.editor.resize(editor_w, editor_h);
+
+            const has_palette = f.options.len > 0;
+            const file_mode = p.palette == .file and has_palette;
+            const slash_mode = p.palette == .slash and has_palette;
+            const palette_avail = t.height -| editor_h -| (if (bordered) @as(u32, 7) else 4);
+            const palette_h: u32 = if (has_palette) @intCast(@min(f.options.len, @min(8, palette_avail))) else 0;
+            const file_hdr_h: u32 = if (file_mode and palette_h > 0) 1 else 0;
+            const slash_foot_h: u32 = if (slash_mode and palette_h > 0 and f.options.len > palette_h) 1 else 0;
+            const top_pal_box_h: u32 = if (file_mode and palette_h > 0) palette_h + file_hdr_h + (if (bordered) @as(u32, 2) else 0) else 0;
+            const bot_pal_box_h: u32 = if (slash_mode and palette_h > 0) palette_h + slash_foot_h + (if (bordered) @as(u32, 2) else 0) else 0;
+            const chip_avail = status_row -| chat_top -| editor_h -| top_pal_box_h -| bot_pal_box_h -| (if (bordered) @as(u32, 3) else 1);
+            const chip_h: u32 = @intCast(@min(p.chips.items.len, chip_avail));
+            const composer_h = chip_h + editor_h + (if (bordered) @as(u32, 2) else 0);
+
+            const bot_pal_y = status_row -| bot_pal_box_h;
+            const composer_y = bot_pal_y -| composer_h;
+            const top_pal_y = composer_y -| top_pal_box_h;
+            const chip_y = composer_y + @intFromBool(bordered);
+            const editor_y = chip_y + chip_h;
+            const room = top_pal_y -| chat_top;
+
+            try t.paintTimelineAndVars(f, a, chat_top, room);
+
+            if (top_pal_box_h > 0) {
+                if (bordered) try t.drawBox(box_x, top_pal_y, box_w, top_pal_box_h, t.colors.border_dim, t.colors.surface, "", "", t.colors.border_dim, 0, 2) else try ctx.fillBufferRect(t.canvas, 0, top_pal_y, t.width, top_pal_box_h, t.colors.surface);
+                const hdr_y = top_pal_y + @intFromBool(bordered);
+                const px = box_x + @intFromBool(bordered);
+                const pw = box_w -| (if (bordered) @as(u32, 2) else 0);
+                try t.fittedBg(px + 1, hdr_y, pw -| 2, "@ 文件补全", t.colors.accent, t.colors.surface, Attr.BOLD);
+                if (pw > 38) try t.fittedBg(px + pw - 27, hdr_y, 26, "↑/↓ 选择 · Tab 补全 · Esc", t.colors.dim, t.colors.surface, 0);
+                _ = try t.paintPaletteRows(f.options, p.palette_index, px, hdr_y + 1, pw, palette_h, true, a);
+            }
+
+            if (bordered) {
+                const frame_color = if (p.shell) t.colors.border_shell else t.colors.border_active;
+                if (p.shell) {
+                    const sh_hint = " Esc / Backspace 退出 Shell ";
+                    try t.drawBox(box_x, composer_y, box_w, composer_h, frame_color, null, " ! Shell 模式 ", sh_hint, t.colors.pink, 0, 2);
+                    const sh_cells = try countLineCells(sh_hint);
+                    if (box_w >= sh_cells + 4) try t.fittedBg(box_x + box_w - 2 - sh_cells, composer_y + composer_h - 1, sh_cells, sh_hint, t.colors.dim, t.colors.bg, 0);
+                } else {
+                    const c_hint = if (t.width >= 56) " ↵ 发送 · ⇧↵ 换行 " else "";
+                    try t.drawBox(box_x, composer_y, box_w, composer_h, frame_color, null, c_hint, "", t.colors.dim, 2, 2);
+                }
+            }
+
+            for (p.chips.items[p.chips.items.len - chip_h ..], 0..) |chip, i| {
+                try t.fitted(editor_x, chip_y + @as(u32, @intCast(i)), editor_w, try chip.label(a), t.colors.cyan, false);
+            }
+            if (editor_y < status_row) {
+                try t.label(editor_x - 2, editor_y, if (p.shell) "!" else "❯", if (p.shell) t.colors.pink else t.colors.accent, true);
+                try ctx.drawEditorView(t.canvas, null, p.view, @intCast(editor_x), @intCast(editor_y));
+                if (p.text().len == 0) try t.fitted(editor_x, editor_y, editor_w, if (p.shell) "输入 Shell 命令…" else "输入任务，/ 选择命令，@ 引用文件，! Shell…", t.colors.dim, false);
+                for (0..editor_h) |i| if (editor_y + i < t.hits.items.len) {
+                    t.hits.items[editor_y + i] = .{ .left = editor_x, .right = editor_x + editor_w, .hit = .{ .prompt = .{ .x = 0, .y = @intCast(i) } } };
+                };
+            }
+
+            if (bot_pal_box_h > 0) {
+                if (bordered) try t.drawBox(box_x, bot_pal_y, box_w, bot_pal_box_h, t.colors.border_dim, t.colors.surface, "", "", t.colors.border_dim, 0, 2) else try ctx.fillBufferRect(t.canvas, 0, bot_pal_y, t.width, bot_pal_box_h, t.colors.surface);
+                const px = box_x + @intFromBool(bordered);
+                const pw = box_w -| (if (bordered) @as(u32, 2) else 0);
+                const rows_y = bot_pal_y + @intFromBool(bordered);
+                const start = try t.paintPaletteRows(f.options, p.palette_index, px, rows_y, pw, palette_h, false, a);
+                if (slash_foot_h > 0) {
+                    const remaining = f.options.len - start - palette_h;
+                    const foot = if (start > 0 and remaining > 0)
+                        try a.print("↑ {d} more  ↓ {d} more", .{ start, remaining })
+                    else if (start > 0)
+                        try a.print("↑ {d} more", .{start})
+                    else
+                        try a.print("↓ {d} more", .{remaining});
+                    const foot_y = rows_y + palette_h;
+                    try t.fittedBg(px + 2, foot_y, pw -| 4, foot, t.colors.dim, t.colors.surface, 0);
+                    if (pw > 46) try t.fittedBg(px + pw - 33, foot_y, 32, "↑/↓ 选择 · Tab 补全 · Enter 执行", t.colors.dim, t.colors.surface, 0);
+                }
+            }
+
+            const cursor = try p.editor.layout();
+            cursor_x = @min(t.width, editor_x + 1 + cursor.col);
+            cursor_y = @min(t.height, editor_y + cursor.row + 1);
+            cursor_visible = f.modal == null and t.width > 2 and editor_y < status_row;
+        }
+
+        if (t.height > 1) try t.status(f, a);
+        if (f.modal) |m| try t.modal(m, a, chat_top);
+        try ctx.controlSession(t.host.session, .{ .cursor = .{ .style = .line, .color = t.colors.fg_bright, .position = .{
+            .x = @intCast(cursor_x),
+            .y = @intCast(cursor_y),
+            .visible = cursor_visible,
+        } } });
+    }
+
+    fn paintTimelineAndVars(t: *Terminal, f: view.Frame, a: Allocator, chat_top: u32, room: u32) !void {
+        const s = f.state;
+        t.drawer = null;
+        if (!s.vars_visible) t.drawer_top = 0;
+        const drawer_width: u32 = if (s.vars_visible and t.width >= 100) 32 else 0;
+        const drawer_rows: u32 = if (s.vars_visible and drawer_width == 0) @intCast(@min(9, room / 2, @max(3, 2 + s.panels.rows(.vars).len * 2))) else 0;
+        try t.chat(f, a, chat_top, room -| drawer_rows, @max(1, t.width -| drawer_width -| 2));
+        if (s.vars_visible and room != 0) {
+            if (drawer_width > 0) {
+                try t.variables(s, a, t.width - drawer_width, chat_top, room, true);
+            } else if (drawer_rows > 0) {
+                try t.variables(s, a, 0, chat_top + (room -| drawer_rows), drawer_rows, false);
+            }
+        }
+    }
+
+    fn paintPaletteRows(t: *Terminal, options: []const prompt.Option, selected_idx: usize, px: u32, py: u32, pw: u32, palette_h: u32, file_mode: bool, _: Allocator) !usize {
+        const start = @min(options.len - palette_h, (selected_idx + 1) -| palette_h);
+        const col = if (file_mode) std.math.clamp(pw / 3, 12, 32) else std.math.clamp(pw / 5, 10, 22);
+        for (options[start..][0..palette_h], 0..) |opt, i| {
+            const row = py + @as(u32, @intCast(i));
+            const idx = start + i;
+            const selected = idx == selected_idx;
+            const row_bg = if (selected) t.colors.hl_bg else t.colors.surface;
+            if (selected) {
+                try t.ctx.fillBufferRect(t.canvas, px, row, pw, 1, t.colors.hl_bg);
+                if (pw > 2) try t.fittedBg(px + 1, row, 1, "❯", t.colors.accent, t.colors.hl_bg, Attr.BOLD);
+            }
+            const cmd_x = px + @min(3, pw);
+            try t.fittedBg(cmd_x, row, col, opt.cmd, if (selected) t.colors.accent else t.colors.fg, row_bg, if (selected) Attr.BOLD else 0);
+            if (!file_mode or pw > col + 12) {
+                const desc_x = cmd_x + col + 1;
+                try t.fittedBg(desc_x, row, pw -| (desc_x - px), opt.desc, if (selected) t.colors.fg_bright else t.colors.muted, row_bg, 0);
+            }
+            t.hits.items[row] = .{ .left = px, .right = px + pw, .hit = .{ .palette = idx } };
+        }
+        return start;
+    }
+
+    fn status(t: *Terminal, f: view.Frame, a: Allocator) !void {
+        const s = f.state;
+        const compact = t.width < 90;
+        const spin = spinnerGlyph(f.spinner_frame);
+        const Token = struct { text: []const u8, color: ot.RGBA, bold: bool = false };
+        const Mode = enum { plan, ask, auto_edit, auto, full_access };
+        const mode: Token = if (std.meta.stringToEnum(Mode, s.mode)) |known| switch (known) {
+            .plan => .{ .text = "Plan", .color = t.colors.purple, .bold = true },
+            .ask => .{ .text = "Ask", .color = t.colors.amber, .bold = true },
+            .auto_edit => .{ .text = "Auto-Edit", .color = t.colors.accent, .bold = true },
+            .auto => .{ .text = "Auto", .color = t.colors.green, .bold = true },
+            .full_access => .{ .text = "Full Access", .color = t.colors.red, .bold = true },
+        } else .{ .text = s.mode, .color = t.colors.fg, .bold = true };
+        const missing = std.mem.eql(u8, s.sandbox, "unavailable") and !std.mem.eql(u8, s.mode, "full_access");
+        const left_tokens = [_]Token{
+            .{ .text = try a.print("● {s}{s}", .{ mode.text, if (compact) "" else " ⇧Tab" }), .color = mode.color, .bold = true },
+            .{ .text = if (missing) (if (compact) "!sbx" else "无沙箱") else "", .color = t.colors.red, .bold = true },
+            if (s.busy) .{ .text = try a.print("{s} working", .{spin}), .color = t.colors.amber } else switch (s.connection) {
+                .connected => .{ .text = "●", .color = t.colors.green },
+                .disconnected => .{ .text = "○ 已断开", .color = t.colors.red },
+                .selecting => .{ .text = "连接中", .color = t.colors.amber },
+            },
+        };
+        const row = t.height - 1;
+        var left_x: u32 = 1;
+        for (left_tokens) |tok| {
+            if (tok.text.len == 0) continue;
+            const cells = try countLineCells(tok.text);
+            if (left_x + cells >= t.width) break;
+            try t.label(left_x, row, tok.text, tok.color, tok.bold);
+            left_x += cells + 2;
+        }
+
+        const bars = [_][]const u8{ "░░░░░", "█░░░░", "██░░░", "███░░", "████░", "█████" };
+        const filled: usize = @min(@as(usize, 5), (@as(usize, s.ctx_percent) * 5 + 50) / 100);
+        const ctx_color = if (s.ctx_percent >= 90) t.colors.red else if (s.ctx_percent >= 70) t.colors.amber else t.colors.green;
+        const ctx_text = if (t.width < 36)
+            try a.print("{d}%", .{s.ctx_percent})
+        else if (compact)
+            try a.print("{d}% ctx", .{s.ctx_percent})
+        else
+            try a.print("{s} {d}% ctx", .{ bars[filled], s.ctx_percent });
+        const help_text = if (compact) "?" else "? 帮助";
+
+        var running: usize = 0;
+        for (s.panels.rows(.tasks)) |v| {
+            if (std.mem.eql(u8, @import("state_json.zig").text(v, "status"), "running")) running += 1;
+        }
+        const right_tokens = [_]Token{
+            .{ .text = help_text, .color = t.colors.dim },
+            .{ .text = ctx_text, .color = ctx_color },
+            .{ .text = if (s.skills_total > 0 or s.skills_count > 0) try a.print("✦ {d}/{d} skills", .{ s.skills_count, s.skills_total }) else "", .color = t.colors.purple },
+            .{ .text = try a.print("py {d}v", .{s.panels.rows(.vars).len}), .color = t.colors.dim },
+            .{ .text = if (s.mcp_enabled > 0 or s.mcp_failed > 0) try a.print("⚡ {d}/{d} MCP", .{ s.mcp_ready, s.mcp_enabled }) else "", .color = if (s.mcp_failed > 0) t.colors.red else t.colors.cyan },
+            .{ .text = if (running > 0) try a.print("{s} {d} bg", .{ spin, running }) else "", .color = t.colors.cyan },
+        };
+        var right_edge = t.width -| 1;
+        for (right_tokens, 0..) |tok, idx| {
+            if (tok.text.len == 0) continue;
+            const cells = try countLineCells(tok.text);
+            const needed = cells + (if (idx > 0) @as(u32, 2) else 0);
+            if (right_edge < left_x + needed) {
+                if (idx < 2) {
+                    const rx = right_edge -| cells;
+                    if (rx >= left_x) {
+                        try t.label(rx, row, tok.text, tok.color, tok.bold);
+                        right_edge = rx;
+                    }
+                }
+                continue;
+            }
+            const x = right_edge - cells;
+            try t.label(x, row, tok.text, tok.color, tok.bold);
+            right_edge = x -| 2;
+        }
+    }
+    pub fn draw(t: *Terminal, f: view.Frame) !void {
+        try t.paint(f);
+        const ctx = t.ctx;
+        while (true) {
+            try ctx.drawSessionBuffer(t.host.session, t.canvas, 0, 0);
+            switch (try ctx.renderSession(t.host.session, false)) {
+                .skipped => try t.host.drain(),
+                .failed => return error.FrameEncodingFailed,
+                .pending, .presented => break,
+            }
+        }
+        try t.host.drain();
+    }
+};
+
+const prompt = @import("prompt.zig");
+
+test "native transcript previews, mouse targets, cursor and reflow share visual coordinates" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 48, 14, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 48, .height = 14, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    var f: view.Frame = .{ .state = &s, .prompt = &p };
+
+    // Centered empty state renders Ready.
+    try t.paint(f);
+    const canvas = try ctx.raw().getBuffer(t.canvas);
+    var screen: [4096]u8 = undefined;
+    const empty_screen = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, empty_screen, "Ready") != null);
+
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try output.writer.writeAll("START ");
+    for (0..85) |_| try output.writer.writeAll("结果 ");
+    try output.writer.writeAll("END");
+    try s.entries.append(a, .{ .kind = .ptc, .code = "print(42)", .stdout = output.written(), .ok = true });
+    const doc = (try ctx.raw().getTextBuffer(t.document)).buffer;
+    var buf: [2048]u8 = undefined;
+    s.sandbox = "unavailable";
+    s.ctx_percent = 97;
+    try t.paint(f);
+    const visible = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, visible, "● Ask  !sbx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, visible, "97% ctx") != null);
+    const head = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, head, "START") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "END") == null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "more rows") != null);
+    try std.testing.expectEqual(@as(usize, 0), t.click(1, 2).?.group);
+    try std.testing.expect(t.click(0, 2) == null);
+    try std.testing.expect(t.click(47, 2) == null);
+    try std.testing.expectEqual(@as(u32, 0), t.click(5, 11).?.prompt.x);
+    try std.testing.expect((try ctx.sceneGetCursorState(session)).visible);
+    var disclosures: view.Disclosures = .{};
+    defer disclosures.deinit(a);
+    f.disclosures = &disclosures;
+    try disclosures.toggle(a, s.entries.items, .{ .entry = 0 }, .steps, false);
+    try t.paint(f);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..doc.getPlainTextIntoBuffer(&buf)], output.written()) != null);
+    s.entries.items[0].ok = null;
+    disclosures.resetTools();
+    try t.paint(f);
+    const tail = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, tail, "START") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tail, "END") != null);
+
+    f.modal = .{ .title = "Choose", .rows = &.{ "first", "second" }, .selected = 1 };
+    try t.paint(f);
+    try std.testing.expect(!(try ctx.sceneGetCursorState(session)).visible);
+    try std.testing.expect(t.click(3, 4) == null);
+    try std.testing.expectEqual(@as(usize, 0), t.click(4, 4).?.modal);
+    try std.testing.expectEqual(@as(usize, 1), t.click(43, 5).?.modal);
+    try std.testing.expect(t.click(44, 5) == null);
+
+    f.modal = null;
+    s.entries.clearRetainingCapacity();
+    s.attachment_generation += 1;
+    for (0..20) |_| try s.notice(output.written());
+    try t.paint(f);
+    try std.testing.expectEqual(0, t.offset);
+    t.scroll(18);
+    try t.paint(f);
+    try std.testing.expectEqual(18, t.offset);
+    const native = (try ctx.raw().getTextBufferView(t.viewport)).view;
+    const row = native.getVirtualLines()[0].source_line;
+    const col = native.getVirtualLines()[0].source_col_start;
+    try s.notice("new streaming output");
+    try t.paint(f);
+    try std.testing.expectEqual(row, native.getVirtualLines()[0].source_line);
+    try std.testing.expectEqual(col, native.getVirtualLines()[0].source_col_start);
+    t.host.width = 33;
+    try ctx.resizeSessionRenderer(session, t.host.width, t.host.height);
+    try t.paint(f);
+    try std.testing.expectEqual(t.host.width, t.width);
+    try std.testing.expectEqual(native.findVisualLineIndex(@intCast(row), col), t.max_scroll - t.offset);
+    try std.testing.expectEqual(row, native.getVirtualLines()[0].source_line);
+    t.scroll(std.math.maxInt(i32));
+    try t.paint(f);
+    try std.testing.expectEqual(t.max_scroll, t.offset);
+    try std.testing.expectEqual(0, native.getVirtualLines()[0].source_line);
+    t.scroll(std.math.minInt(i32));
+    try t.paint(f);
+    try std.testing.expectEqual(0, t.offset);
+    t.host.width = 1;
+    t.host.height = 1;
+    try ctx.resizeSessionRenderer(session, 1, 1);
+    try t.paint(f);
+    try std.testing.expectEqual(t.host.height, t.height);
+    try std.testing.expect(!(try ctx.sceneGetCursorState(session)).visible);
+}
+
+test "docked modal preserves conversation above and split diff colors both sides" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 80, 20, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 80, .height = 20, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    try s.entries.append(a, .{ .kind = .user, .text = "visible-above-dock" });
+    const f: view.Frame = .{
+        .state = &s,
+        .prompt = &p,
+        .modal = .{
+            .title = "Approval · edit.replace demo.zig [1/1]",
+            .placement = .docked,
+            .tone = .amber,
+            .split_diff = true,
+            .details = "-old-line │ +new-line",
+            .rows = &.{"1. 允许本次修改"},
+        },
+    };
+    try t.paint(f);
+    const canvas = try ctx.raw().getBuffer(t.canvas);
+    var screen: [8192]u8 = undefined;
+    const visible = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, visible, "visible-above-dock") != null);
+    try std.testing.expect(std.mem.indexOf(u8, visible, "Approval") != null);
+
+    // Wide (>= 90) status bar renders the 5-cell progress bar cleanly without overflow.
+    t.host.width = 120;
+    t.host.height = 36;
+    try ctx.resizeSessionRenderer(session, 120, 36);
+    s.ctx_percent = 0;
+    try t.paint(f);
+    var wide_screen: [16384]u8 = undefined;
+    const wide_visible = wide_screen[0..try canvas.writeResolvedChars(&wide_screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, wide_visible, "░░░░░ 0% ctx") != null);
+
+    var spans: std.ArrayList(ot.context.StyledTextChunk) = .empty;
+    defer spans.deinit(a);
+    try t.appendDetailSpans(a, &spans, f.modal.?);
+    try std.testing.expectEqual(@as(usize, 3), spans.items.len);
+    try std.testing.expectEqual(t.colors.red, spans.items[0].foreground.?);
+    try std.testing.expectEqual(t.colors.border_dim, spans.items[1].foreground.?);
+    try std.testing.expectEqual(t.colors.green, spans.items[2].foreground.?);
+}
+
+test "busy status appears only once in the footer across layouts and becomes idle" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 100, 24, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 100, .height = 24, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    s.connection = .connected;
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    var f: view.Frame = .{ .state = &s, .prompt = &p };
+    const canvas = try ctx.raw().getBuffer(t.canvas);
+    var screen: [16384]u8 = undefined;
+    for ([_][2]u32{ .{ 100, 24 }, .{ 48, 14 }, .{ 48, 7 } }) |size| {
+        t.host.width = size[0];
+        t.host.height = size[1];
+        try ctx.resizeSessionRenderer(session, size[0], size[1]);
+        for ([_]?view.Modal{ null, .{ .title = "Approval", .placement = .docked, .rows = &.{"Allow once"} } }) |modal| {
+            f.modal = modal;
+            for ([_]bool{ true, false }) |busy| {
+                s.busy = busy;
+                try t.paint(f);
+                const visible = screen[0..try canvas.writeResolvedChars(&screen, true)];
+                const count = std.mem.count(u8, visible, "Working") + std.mem.count(u8, visible, "working");
+                try std.testing.expectEqual(@as(usize, @intFromBool(busy)), count);
+                if (busy) {
+                    const trimmed = std.mem.trimEnd(u8, visible, " \n");
+                    const footer_start = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |i| i + 1 else 0;
+                    try std.testing.expect(std.mem.indexOf(u8, trimmed[footer_start..], "working") != null);
+                }
+            }
+        }
+    }
+}

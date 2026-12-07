@@ -2,8 +2,9 @@
 
 ## Project Context
 `pylon` is a local single-user PTC-first coding agent prototype:
-- TUI client: Bun + OpenTUI + React (`src/`)
-- Daemon: Zig 0.16 (`zig/`)
+- TUI client: Zig 0.17.1 with the native OpenTUI module (`zig/tui/`)
+- CLI launcher, headless commands, ACP, RPC and trace viewer: Bun/TypeScript (`src/`, entrypoint `src/index.ts`); no React/OpenTUI JS TUI remains
+- Daemon: Zig 0.17.1 (`zig/`)
 - Execution kernel: Python 3.12 async REPL (`python/ptc_worker/`)
 
 ## Core Engineering Rule: 不要过度防御 (Do Not Over-Defend)

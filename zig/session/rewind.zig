@@ -529,9 +529,9 @@ fn hasKernelSnapshot(s: *Session, entry_id: u64) bool {
 }
 
 fn linkZ(a: Allocator, old: []const u8, new: []const u8) bool {
-    const oz = a.dupeZ(u8, old) catch return false;
+    const oz = a.dupeSentinel(u8, old, 0) catch return false;
     defer a.free(oz);
-    const nz = a.dupeZ(u8, new) catch return false;
+    const nz = a.dupeSentinel(u8, new, 0) catch return false;
     defer a.free(nz);
     return link(oz, nz) == 0;
 }

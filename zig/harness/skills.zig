@@ -821,7 +821,7 @@ pub fn discover(
             if (cmp != .eq) return cmp == .lt;
             // Active (unshadowed) before shadowed, then by source priority.
             if ((x.shadowed_by == null) != (y.shadowed_by == null)) return x.shadowed_by == null;
-            return @intFromEnum(x.source) < @intFromEnum(y.source);
+            return @backingInt(x.source) < @backingInt(y.source);
         }
     }.lt);
 
@@ -1358,7 +1358,7 @@ test "parseSkillDocument handles valid frontmatter, legacy fallback, and invalid
     try std.testing.expect(std.mem.indexOf(u8, r5.err, "Line 4") != null);
 
     // 6. Over-long description is rejected, never silently truncated
-    const long_desc = "a" ** 1025;
+    const long_desc = &@as([1025]u8, @splat('a'));
     const doc6 = try std.fmt.allocPrint(a, "---\nname: long\ndescription: {s}\n---\nBody\n", .{long_desc});
     defer a.free(doc6);
     var r6 = parseSkillDocument(a, "long", doc6, .{});
@@ -1482,7 +1482,7 @@ test "discover handles multi-source precedence, symlinks outside workspace, and 
     // Budget cap test: add enough skills to exceed 8KB
     var big_disc: DiscoveryResult = .{};
     defer big_disc.deinit(a);
-    const desc_250 = "d" ** 250;
+    const desc_250 = &@as([250]u8, @splat('d'));
     for (0..40) |idx| {
         try big_disc.skills.append(a, .{
             .name = try std.fmt.allocPrint(a, "skill-{d:0>2}", .{idx}),

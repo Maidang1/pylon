@@ -1,5 +1,40 @@
 # pylon
 
+## System Overview
+
+Pylon is a local single-user PTC-first coding agent structured as a three-tier runtime alongside build/release tooling and a static documentation site:
+
+- **Interactive terminal client (`pylon-tui`)** uses Zig 0.17.1 and the official OpenTUI native module. It opens the terminal and connects to `pylond` over Unix-socket NDJSON. [Client entry point](zig/tui/main.zig)
+- **Bun CLI (`src/`)** handles headless, ACP, RPC and the trace viewer. Interactive launches hand the foreground terminal to `pylon-tui`. [Launcher](src/index.ts)
+- **Zig Daemon (`zig/`)**: Single-owner local daemon (`[zig/main.zig:main]`, `[zig/daemon/server.zig:DaemonServer]`, `[zig/runtime.zig:Runtime]`) orchestrating agent turns (`[zig/agent/loop.zig:runTurnThread]`), permission policies (`[zig/policy/policy.zig:Policy]`), OS sandboxing (`[zig/sandbox/sandbox.zig:wrap]`), streaming LLM clients (`[zig/llm/responses.zig:stream]`), MCP registries (`[zig/mcp/registry.zig:McpRegistry]`), branching/rewindable sessions (`[zig/session/session.zig:Session]`, `[zig/session/shadow_git.zig:ShadowGit]`), RLM subagent scheduling (`[zig/rlm/scheduler.zig:RlmScheduler]`), and the Python PTC stdio bridge (`[zig/ptc/bridge.zig:PtcBridge]`).
+- **Python 3.12 PTC Execution Kernel (`python/`)**: Persistent async REPL worker (`[python/ptc_worker/runtime.py:PtcRuntime]`), NDJSON stdio RPC transport (`[python/ptc_worker/rpc.py:RpcTransport]`), dill-backed namespace snapshotting (`[python/ptc_worker/state.py:snapshot_namespace]`), and host-bridged SDKs (`python/ptc_worker/sdk/`) including workspace/shell/MCP/RLM/Factory APIs.
+
+## Subdirectories & System Boundaries
+
+- **Terminal UI** includes the prompt editor, timeline, approval and configuration panels, and socket transport. [Zig client sources](zig/tui/)
+- **CLI and diagnostics** include the noninteractive commands and HTTP trace viewer. These still use TypeScript/Bun; the removed React TUI is no longer a runtime or test dependency. [Remaining TS dependencies](src/README.md) · [CLI](src/client/) · [Trace viewer](src/trace/)
+- **Zig Daemon (`pylond`)**: [`./zig/README.md`](./zig/README.md) — Daemon binary entrypoint (`[zig/main.zig:main]`), process-wide `Runtime` (`[zig/runtime.zig:Runtime]`), Unix socket RPC server (`[./zig/daemon/README.md](./zig/daemon/README.md)`), agent loop (`[./zig/agent/README.md](./zig/agent/README.md)`), harness/skills (`[./zig/harness/README.md](./zig/harness/README.md)`), LLM clients (`[./zig/llm/README.md](./zig/llm/README.md)`), MCP (`[./zig/mcp/README.md](./zig/mcp/README.md)`), policy/protocol/sandbox (`[./zig/policy/README.md](./zig/policy/README.md)`, `[./zig/protocol/README.md](./zig/protocol/README.md)`, `[./zig/sandbox/README.md](./zig/sandbox/README.md)`), PTC bridge (`[./zig/ptc/README.md](./zig/ptc/README.md)`), RLM (`[./zig/rlm/README.md](./zig/rlm/README.md)`), sessions (`[./zig/session/README.md](./zig/session/README.md)`), and concurrency utilities (`[./zig/util/README.md](./zig/util/README.md)`).
+- **Python PTC Worker & SDKs**: [`./python/README.md`](./python/README.md) — Intermediate blueprint for the Python 3.12 async REPL worker (`[./python/ptc_worker/README.md](./python/ptc_worker/README.md)`) and host-bridged SDK modules (`[./python/ptc_worker/sdk/README.md](./python/ptc_worker/sdk/README.md)`).
+- **Build, Hot-Reload & npm Packaging**: [`./scripts/README.md`](./scripts/README.md) — Release binary compiler embedding `pylon-tui`, `pylond` and `python/ptc_worker` (`[scripts/build-release.ts:main]`), live-reload dev script (`[scripts/hot-reload.sh:--watch]`), and npm tarball/publish scripts (`[./scripts/npm/README.md](./scripts/npm/README.md)`).
+- **Documentation & Research Site**: [`./site/README.md`](./site/README.md) — Static Vite + React + TypeScript site (`[site/vite.config.ts:default]`, `[site/src/App.tsx:App]`) covering features, architecture diagrams, workflows, blog posts, research notes, and podcast transcripts.
+
+## Global Invariants
+
+- **Single-Daemon Home Ownership**: `pylond` enforces exclusive ownership of `$PYLON_HOME` via `flock(LOCK_EX | LOCK_NB)` on `<home_dir>/pylond.lock` (`[zig/main.zig:lockHome]`) and probes `UnixAddress.connect` before binding (`[zig/daemon/server.zig:DaemonServer.listenAndServe]`). Clients verify `pylond` via `ps` before restarting stale daemons (`[src/client/daemon-client.ts:DaemonClient]`).
+- **Session ID & Path Safety**: Wire protocol session IDs are restricted to 1..=64 bytes of `[A-Za-z0-9_-]` (`[zig/protocol/frames.zig:isValidSessionId]`); workspace paths are canonicalized to block symlink escapes and `.git` writes (`[zig/policy/policy.zig:resolvePath]`); and `python_repl`-only tool calls plus sandbox wrapping (`bwrap` / `sandbox-exec`) gate execution (`[zig/agent/loop.zig:modelLoop]`, `[zig/sandbox/sandbox.zig:wrap]`).
+- **Ordered Persistence & Bounded IPC**: Session `seq` assignment, JSONL journal appends, and event replay are serialized under `Session.file_mutex` (`[zig/session/session.zig:Session.file_mutex]`); outbound daemon socket queues cap at 64 MiB (`[zig/daemon/server.zig:MAX_QUEUE_BYTES]`); Python REPL protocol streams isolate fds 0/1 from user stdout (`[python/ptc_worker/runtime.py:_isolate_protocol_fds]`); and root-only `dill` snapshots (`PYLONKS1`) enforce size caps (`[python/ptc_worker/state.py:snapshot_namespace]`, `[zig/ptc/bridge.zig:PtcBridge]`).
+- **Embedded Build Integrity**: Standalone release executables embed `pylon-tui`, `pylond`, and the Python worker files. Their contents contribute to a 16-character `buildId` (`[scripts/build-release.ts:main]`) that clients verify via `.ready` markers before reusing extracted runtime directories (`[src/client/embedded-runtime.ts:ensureEmbeddedRuntime]`).
+
+## Global Side Effects
+
+- **Local Filesystem & `$PYLON_HOME`**: `pylond` and client tools create/update `<home_dir>/pylond.lock`, Unix socket `$PYLON_SOCK`, PID/log files, `config.json`, `sessions/index.json`, branch JSONL journals, bare shadow Git repos (`<home_dir>/shadow/<hash>.git`), `kernel-state.{dill,json}`, and `long-tasks.json` (`[zig/main.zig:main]`, `[zig/session/store.zig:SessionStore]`, `[zig/session/shadow_git.zig:ShadowGit.git]`, `[zig/agent/long_tasks.zig:save]`, `[src/client/embedded-runtime.ts:ensureEmbeddedRuntime]`).
+- **Subprocess & Network Boundaries**: `pylond` spawns `python3` PTC workers, `git`, `rg`, `curl` (for `/models`), shell process groups, and stdio/HTTP MCP servers, and performs streaming HTTPS requests to OpenAI Responses or Anthropic Messages APIs (`[zig/ptc/bridge.zig:ensureStarted]`, `[zig/ptc/shell.zig:run]`, `[zig/llm/responses.zig:stream]`, `[zig/llm/models.zig:list]`, `[zig/mcp/stdio.zig:StdioTransport.spawn]`, `[zig/mcp/http.zig:HttpTransport.post]`).
+
+## System Verification
+
+- Run full workspace checks: `bun run build:zig && bun run test:zig && bun run test:py && bun test && bun run typecheck`
+- Run documentation site build: `cd site && npm run build`
+
 ## Install
 
 ```bash
@@ -11,6 +46,10 @@ pylon-agent
 Run `pylon-agent update` to install the latest global npm release and restart the daemon. Finish active tasks and close open TUI clients before updating. The command respects `PYLON_HOME` and `PYLON_SOCK`.
 
 For a one-off run, use `npx @madinah/pylon-agent`. npm installs the binary for your architecture on macOS or glibc-based Linux, with arm64 and x64 builds available. Keep `python3` on `PATH` for the embedded PTC kernel.
+
+## Terminal theme
+
+Pylon starts in `dark` by default. Run `/theme light` or `/theme dark` in the TUI to change the appearance immediately, or `/theme` to see the current theme. To choose a theme at startup, run `PYLON_THEME=light pylon-agent` or export `PYLON_THEME` in your shell. Changes made with `/theme` apply until you close the TUI.
 
 ## Use Anthropic Messages
 
@@ -61,7 +100,7 @@ The feature comparison is under **技术调研分析 → Prime Agent 与 Pylon �
 
 ## Develop
 
-Requires [Bun](https://bun.sh/) 1.3.14 or later. See the [OpenTUI runtime support documentation](https://opentui.com/docs/getting-started/runtime-support/) for platform requirements.
+Install Zig 0.17.1 and Bun 1.3.14 or later. The first build downloads the pinned OpenTUI source archive. For an offline build, set `PYLON_OPENTUI_ARCHIVE` to a local copy. [Dependency preparation](scripts/prepare-opentui.sh)
 
 To install dependencies:
 
@@ -75,7 +114,7 @@ To run:
 bun dev
 ```
 
-To build the daemon (Zig 0.16) and run all tests:
+Build the terminal client and daemon, then run the tests with
 
 ```bash
 bun run build:zig

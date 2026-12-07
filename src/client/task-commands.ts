@@ -1,14 +1,6 @@
 import type { DaemonClient } from "./daemon-client"
 import { longTasks, type GoalBudget, type LongTasksState } from "./long-tasks"
 
-export const TASK_COMMANDS = [
-  { cmd: "/goal", takesArgs: true, desc: "Set an objective, inspect progress, pause, resume, complete or clear" },
-  { cmd: "/autonomous", takesArgs: true, desc: "Run a goal with --turns N, --tokens N or --seconds N" },
-  { cmd: "/loop", takesArgs: true, desc: "Repeat a prompt: /loop [5m] [prompt]. Omit the interval for model-paced checks" },
-  { cmd: "/schedule", takesArgs: true, desc: "Schedule in/every/at or five-field cron (UTC), pause/resume/remove ID" },
-  { cmd: "/heartbeat", takesArgs: true, desc: "Repeat a prompt: /heartbeat 10m check progress" },
-]
-
 export function describeTasks({ goal, schedules }: LongTasksState): string {
   const lines = [goal
     ? `Goal (${goal.status}) ${goal.objective}\n${goal.turns_used}/${goal.max_turns} turns · ${goal.tokens_used}/${goal.max_tokens} tokens · ${goal.max_seconds}s budget${goal.reason ? " · " + goal.reason : ""}`

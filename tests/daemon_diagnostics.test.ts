@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path"
 import { describeRelease } from "../src/client/release-check"
 import { withSessionDaemon } from "./fixtures/session-daemon"
 
-const entry = resolve(import.meta.dir, "../src/index.tsx")
+const entry = resolve(import.meta.dir, "../src/index.ts")
 let dir: string
 let home: string
 let socket: string

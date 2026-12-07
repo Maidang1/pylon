@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { readBuildHistory } from "./build-history"
 import { EMBEDDED_RUNTIME } from "./embedded-assets"
@@ -6,6 +6,7 @@ import { EMBEDDED_RUNTIME } from "./embedded-assets"
 export interface RuntimePaths {
   runtimeDir: string
   daemonBin: string
+  tuiBin: string
   pythonScript: string
 }
 
@@ -28,17 +29,18 @@ export function getEmbeddedRuntimePaths(homeDir: string): RuntimePaths | null {
   return {
     runtimeDir,
     daemonBin: join(runtimeDir, "pylond"),
+    tuiBin: join(runtimeDir, "pylon-tui"),
     pythonScript: join(runtimeDir, "python", "ptc_worker", "runtime.py"),
   }
 }
 
 /**
- * Extracts embedded `pylond` and `python/ptc_worker/**` assets into
+ * Extracts embedded `pylon-tui`, `pylond`, and `python/ptc_worker/**` assets into
  * `<homeDir>/runtime/<buildId>/` atomically on first use for this build ID.
  */
 export async function ensureEmbeddedRuntime(
   homeDir: string,
-): Promise<{ daemonBin: string; pythonScript: string } | null> {
+): Promise<RuntimePaths | null> {
   const bundle = EMBEDDED_RUNTIME
   if (!bundle) return null
 
@@ -46,19 +48,21 @@ export async function ensureEmbeddedRuntime(
   if (!paths) return null
 
   const readyMarker = join(paths.runtimeDir, ".ready")
-  if (existsSync(readyMarker) && existsSync(paths.daemonBin) && existsSync(paths.pythonScript)) {
-    return { daemonBin: paths.daemonBin, pythonScript: paths.pythonScript }
-  }
+  const isReady = () => [readyMarker, paths.tuiBin, paths.daemonBin, paths.pythonScript].every(path => existsSync(path))
+  if (isReady()) return paths
 
   const runtimeParent = join(homeDir, "runtime")
   mkdirSync(runtimeParent, { recursive: true })
-  const tmpDir = join(runtimeParent, `.tmp-${bundle.buildId}-${process.pid}-${Date.now()}`)
+  const tmpDir = mkdtempSync(join(runtimeParent, `.tmp-${bundle.buildId}-`))
 
   try {
-    mkdirSync(tmpDir, { recursive: true })
     const tmpDaemon = join(tmpDir, "pylond")
     await Bun.write(tmpDaemon, Bun.file(bundle.daemonAssetPath))
     chmodSync(tmpDaemon, 0o755)
+
+    const tmpTui = join(tmpDir, "pylon-tui")
+    await Bun.write(tmpTui, Bun.file(bundle.tuiAssetPath))
+    chmodSync(tmpTui, 0o755)
 
     for (const file of bundle.pythonFiles) {
       const dest = join(tmpDir, "python", "ptc_worker", file.relPath)
@@ -71,7 +75,7 @@ export async function ensureEmbeddedRuntime(
     try {
       renameSync(tmpDir, paths.runtimeDir)
     } catch (err) {
-      if (existsSync(readyMarker)) {
+      if (isReady()) {
         rmSync(tmpDir, { recursive: true, force: true })
       } else {
         throw err
@@ -82,5 +86,5 @@ export async function ensureEmbeddedRuntime(
     throw err
   }
 
-  return { daemonBin: paths.daemonBin, pythonScript: paths.pythonScript }
+  return paths
 }

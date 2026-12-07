@@ -9,7 +9,7 @@ import { join, resolve } from "node:path"
 import type { DaemonEnvelope } from "../src/client/protocol"
 
 // Set PYLON_CLI_BINARY to run the same subprocess contracts against a compiled release.
-const entry = process.env.PYLON_CLI_BINARY ? [process.env.PYLON_CLI_BINARY] : [process.execPath, resolve(import.meta.dir, "../src/index.tsx")]
+const entry = process.env.PYLON_CLI_BINARY ? [process.env.PYLON_CLI_BINARY] : [process.execPath, resolve(import.meta.dir, "../src/index.ts")]
 const limit = 30_000
 
 describe("CLI entry", () => {

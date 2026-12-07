@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { spawnSync } = require("node:child_process")
+const { spawn } = require("node:child_process")
 const { name, optionalDependencies, version } = require("./package.json")
 
 const platformPackage = `${name}-${process.platform}-${process.arch}`
@@ -20,13 +20,23 @@ function run() {
     return 1
   }
 
-  const result = spawnSync(binary, process.argv.slice(2), { stdio: "inherit" })
-  if (result.error) {
-    console.error(`Unable to start pylon-agent: ${result.error.message}`)
-    return 1
-  }
-  if (result.signal) process.kill(process.pid, result.signal)
-  return result.status ?? 1
+  const args = process.argv.slice(2)
+  if (process.execve) return process.execve(binary, [binary, ...args], process.env)
+  // Older Node versions run a child in the same terminal. Forward signals sent
+  // directly to the npm command and report the child's exit to its caller.
+  const child = spawn(binary, args, { stdio: "inherit" })
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
+  const forward = signal => child.kill(signal)
+  for (const signal of signals) process.on(signal, forward)
+  child.on("error", error => {
+    console.error(`Unable to start pylon-agent: ${error.message}`)
+    process.exitCode = 1
+  })
+  child.on("close", (status, signal) => {
+    for (const name of signals) process.off(name, forward)
+    if (signal) process.kill(process.pid, signal)
+    else process.exitCode = status ?? 1
+  })
 }
 
 process.exitCode = run()

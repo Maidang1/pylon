@@ -3,10 +3,10 @@ import { execFileSync } from "node:child_process"
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { workspaceDiff, workspaceFiles, namedWorktree } from "../src/client/workspace-tools"
+import { workspaceDiff, namedWorktree } from "../src/client/workspace-tools"
 import { runTaskCommand } from "../src/client/task-commands"
 
-test("workspace picker, review and isolated worktree use the selected repository", async () => {
+test("review and isolated worktree use the selected repository", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pylon-workspace-")))
   const cwd = join(root, "project")
   mkdirSync(cwd)
@@ -30,7 +30,6 @@ test("workspace picker, review and isolated worktree use the selected repository
     expect(diff).toContain("-staged")
     expect(diff).toContain("+你好")
     expect(diff).not.toContain("ignored payload")
-    expect(await workspaceFiles(cwd)).toEqual([".gitignore", "new file.md", "tracked.txt"])
     const checkout = await namedWorktree(cwd, root, "fix")
     expect(await workspaceDiff(checkout)).toBe("")
     expect(await namedWorktree(cwd, root, "fix")).toBe(checkout)

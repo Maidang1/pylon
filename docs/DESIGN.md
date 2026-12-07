@@ -1,6 +1,6 @@
 # pylon 核心设计文档
 
-> **定位**：基于 **OpenTUI (`@opentui/react`) + Zig (`0.16.0`)** 构建的终端编程 Agent，融合 **Claude Code 风格的 TUI 交互体验** 与 **PTC-First（Programmatic Tool Calling）架构**。
+> **定位**：基于 **OpenTUI 原生模块 + Zig 0.17.1** 构建的终端编程 Agent，融合 **Claude Code 风格的 TUI 交互体验** 与 **PTC-First（Programmatic Tool Calling）架构**。
 
 ---
 
@@ -47,7 +47,8 @@ zig/
     ├── harness.zig          # AGENTS.md / Memory / refine 提案（frontmatter 校验）
     └── skills.zig           # 多来源 Skill 发现、frontmatter 解析、可见性合并、渲染与 8KB 索引
 python/ptc_worker/           # 常驻 Python 内核（runtime.py、rpc.py、sdk/{fs,edit,search,sh,rlm,harness,skills,mcp}.py）
-src/                         # OpenTUI 客户端（含 /skills、/mcp 面板与项目 MCP 信任弹窗）
+zig/tui/                     # pylon-tui，负责终端生命周期、输入编辑、时间线与交互面板
+src/                         # Bun 启动器、非交互 CLI、ACP、RPC 和 trace viewer
 ```
 
 ---

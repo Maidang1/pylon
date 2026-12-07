@@ -9,9 +9,9 @@ const Map = std.json.ObjectMap;
 const eql = std.mem.eql;
 fn object(a: Allocator, fields: anytype) !Value {
     var result = Value{ .object = .empty };
-    inline for (std.meta.fields(@TypeOf(fields))) |field| {
-        const value = @field(fields, field.name);
-        try result.object.put(a, field.name, if (@TypeOf(value) == Value) value else .{ .string = value });
+    inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |name| {
+        const value = @field(fields, name);
+        try result.object.put(a, name, if (@TypeOf(value) == Value) value else .{ .string = value });
     }
     return result;
 }
@@ -133,8 +133,8 @@ const Usage = struct {
 
     fn merge(self: *Usage, usage: ?Map) void {
         const fields = usage orelse return;
-        inline for (std.meta.fields(Usage)) |f| {
-            if (frames.getIntField(fields, f.name)) |n| @field(self, f.name) = @intCast(@max(0, n));
+        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
+            if (frames.getIntField(fields, name)) |n| @field(self, name) = @intCast(@max(0, n));
         }
     }
 };

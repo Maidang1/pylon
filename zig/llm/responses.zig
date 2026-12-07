@@ -205,7 +205,7 @@ pub fn stream(
     const body_reader = resp.reader(&transfer_buf);
 
     if (resp.head.status != .ok) {
-        const status = @intFromEnum(resp.head.status);
+        const status = @backingInt(resp.head.status);
         const err_body = body_reader.allocRemaining(allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
         defer allocator.free(err_body);
         return .{ .failed = try std.fmt.allocPrint(allocator, "HTTP {d}: {s}", .{ status, err_body }) };

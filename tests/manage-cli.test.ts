@@ -29,7 +29,7 @@ function cli(...args: string[]) {
 }
 
 function cliAt(cwd: string, ...args: string[]) {
-  const result = Bun.spawnSync([process.execPath, join(repo, "src/index.tsx"), ...args], {
+  const result = Bun.spawnSync([process.execPath, join(repo, "src/index.ts"), ...args], {
     cwd,
     env: { ...process.env, PYLON_HOME: home },
     stdout: "pipe",

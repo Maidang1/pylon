@@ -231,7 +231,7 @@ pub const ResolvedPath = struct {
 /// longest existing prefix) and reports whether it stays inside the workspace
 /// and whether it enters `.git`.
 pub fn resolvePath(allocator: Allocator, io: std.Io, workspace: []const u8, rel: []const u8) !ResolvedPath {
-    const lexical = try std.fs.path.resolve(allocator, &.{ workspace, rel });
+    const lexical = try std.fs.path.resolveAlloc(allocator, &.{ workspace, rel });
     errdefer allocator.free(lexical);
 
     const real_ws_opt: ?[:0]u8 = std.Io.Dir.realPathFileAbsoluteAlloc(io, workspace, allocator) catch null;

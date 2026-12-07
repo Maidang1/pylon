@@ -2,33 +2,6 @@ import { expect, test } from "bun:test"
 import { readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { withSessionDaemon } from "./fixtures/session-daemon"
-import { handleSessionEvent, runSessionCommand, SESSION_COMMANDS } from "../src/client/session-actions"
-
-test("session slash commands keep full titles and paths and distinguish the two clipboard actions", () => {
-  const sent: unknown[] = []
-  const notices: string[] = []
-  const client = { send: (type: string, payload?: unknown) => sent.push([type, payload]) }
-  const notice = (message: string) => notices.push(message)
-  for (const text of ['/import "my file.md"', "/fork alternative answer", "/copy", "/copy all", "/rename", "/copy missing"]) {
-    expect(runSessionCommand(text, client, notice)).toBe(true)
-  }
-  expect(runSessionCommand("/btw question", client, notice)).toBe(false)
-  expect(sent).toEqual([
-    ["session.import", { path: "my file.md" }],
-    ["session.fork", { title: "alternative answer" }],
-    ["session.copy", { scope: "last" }],
-    ["session.copy", { scope: "all" }],
-  ])
-  expect(notices).toEqual(["Usage: /rename <title>", "Usage: /copy [all]"])
-  expect(SESSION_COMMANDS.filter(c => c.takesArgs).map(c => c.cmd).sort()).toEqual(["/clone", "/copy", "/export", "/fork", "/import", "/rename", "/tree"])
-  let clipboard = ""
-  handleSessionEvent({ type: "session.copied", seq: 0, session_id: "s", payload: { text: "hello", scope: "last" } }, notice, text => {
-    clipboard = text
-    return true
-  })
-  expect(clipboard).toBe("hello")
-  expect(notices.at(-1)).toBe("Copied last assistant reply.")
-})
 
 test("daemon forks only the active conversation and opens independent local archives", async () => {
   await withSessionDaemon(async ({ undo, home, ws, snapshot, request, prompt, modelInputs, replay, restart }) => {

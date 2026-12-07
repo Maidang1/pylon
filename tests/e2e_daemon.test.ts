@@ -2,9 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { act, createElement } from "react"
-import { testRender } from "@opentui/react/test-utils"
-import { App } from "../src/index"
+import { Terminal } from "@xterm/headless"
 import { DaemonClient } from "../src/client/daemon-client"
 import type { DaemonEnvelope } from "../src/client/protocol"
 
@@ -1263,7 +1261,7 @@ print([p["relationship"] for p in peers])`
     mkdirSync(bin)
     const sock = join(root, "custom.sock")
     const pidPath = `${sock}.pid`
-    const entry = join(REPO_ROOT, "src/index.tsx")
+    const entry = join(REPO_ROOT, "src/index.ts")
     const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, PYLON_HOME: root, PYLON_SOCK: sock, TEST_ENTRY: entry }
     const run = (args: string[], fail = false) => Bun.spawnSync([process.execPath, entry, ...args], {
       env: { ...env, FAIL_INSTALL: fail ? "1" : "0" }, stdout: "pipe", stderr: "pipe",
@@ -1958,122 +1956,110 @@ esac
     }
   }, T)
 
+  function openTui(workspace: string) {
+    const screen = new Terminal({ cols: 120, rows: 48, allowProposedApi: true })
+    const decoder = new TextDecoder()
+    const binary = process.env.PYLON_TUI_BIN ?? join(REPO_ROOT, "zig/zig-out/bin/pylon-tui")
+    const child = Bun.spawn([binary], {
+      cwd: workspace,
+      env: { ...process.env, TERM: "xterm-256color", PYLON_SOCK: sockPath, PYLON_HOME: homeDir, PYLON_DAEMON_BIN: PYLOND_BIN, PYLON_PYTHON_SCRIPT: PYTHON_SCRIPT },
+      terminal: { cols: screen.cols, rows: screen.rows, data(_tty, bytes) { screen.write(decoder.decode(bytes, { stream: true })) } },
+    })
+    const tty = child.terminal!
+    const key = (bytes: string) => tty.write(bytes)
+    return {
+      key,
+      submit(text: string) { key(`\x1b[200~${text}\x1b[201~\r`) },
+      async see(text: string, visible = true) {
+        const deadline = Date.now() + 8_000
+        let frame = ""
+        do {
+          frame = Array.from({ length: screen.rows }, (_, y) => screen.buffer.active.getLine(screen.buffer.active.viewportY + y)?.translateToString(true)).join("\n")
+          if (frame.includes(text) === visible) return frame
+          await Bun.sleep(20)
+        } while (child.exitCode === null && Date.now() < deadline)
+        throw new Error(`Expected ${text} to be ${visible ? "visible" : "hidden"} in the native TUI, exit=${child.exitCode}\n${frame}`)
+      },
+      async close() {
+        if (child.exitCode === null) child.kill()
+        await child.exited
+        tty.close()
+        screen.dispose()
+      },
+    }
+  }
+
   test.skipIf(!Bun.which("ffmpeg"))("TUI appends a video to an image draft and sends both with the caption", async () => {
     const ws = join(tmpRoot, "media-project")
     mkdirSync(ws)
-    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a+HsAAAAASUVORK5CYII=", "base64")
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64")
     writeFileSync(join(ws, "frame.png"), png)
     const clip = Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=32x24:r=1", "-frames:v", "1", "-c:v", "ffv1", join(ws, "short.mkv")])
     expect(clip.exitCode).toBe(0)
-    const socket = process.env.PYLON_SOCK
-    const cwd = process.cwd()
-    process.env.PYLON_SOCK = sockPath
-    process.chdir(ws)
+    const ui = openTui(ws)
     try {
-      const ui = await testRender(createElement(App), { width: 110, height: 36 })
-      async function see(text: string) {
-        for (let attempt = 0; attempt < 100; attempt++) {
-          await act(async () => { await Bun.sleep(25) })
-          await ui.renderOnce()
-          if (ui.captureCharFrame().includes(text)) return
-        }
-        throw new Error(`Missing ${text} in TUI\n${ui.captureCharFrame()}`)
-      }
-      async function submit(text: string) {
-        await act(async () => { await ui.mockInput.pasteBracketedText(text) })
-        await act(async () => { await ui.mockInput.pressEnter() })
-      }
-      try {
-        await see("mock-model")
-        const before = requests.length
-        await submit("/attach frame.png")
-        await see("[Image #1")
-        await submit("/attach-video short.mkv")
-        await see("[Image #2")
-        expect(requests.length).toBe(before)
-        await submit("Compare these frames")
-        await see("history=1")
-        const parts = requests[before]!.input[0]!.content
-        expect(parts.map((part: {type: string}) => part.type)).toEqual(["input_text", "input_image", "input_image"])
-        expect(parts[0].text).toBe("Compare these frames")
-        expect(parts[1].image_url).toBe(`data:image/png;base64,${png.toString("base64")}`)
-        expect(parts[2].image_url).toStartWith("data:image/jpeg;base64,")
-      } finally {
-        ui.renderer.destroy()
-      }
+      await ui.see("mock-model")
+      const before = requests.length
+      ui.submit("/attach frame.png")
+      await ui.see("[Image #1")
+      ui.submit("/attach-video short.mkv")
+      await ui.see("[Image #2")
+      expect(requests.length).toBe(before)
+      ui.submit("Compare these frames")
+      await ui.see("history=1")
+      const parts = requests[before]!.input[0]!.content
+      expect(parts.map((part: {type: string}) => part.type)).toEqual(["input_text", "input_image", "input_image"])
+      expect(parts[0].text).toBe("Compare these frames")
+      expect(parts[1].image_url).toBe(`data:image/png;base64,${png.toString("base64")}`)
+      expect(parts[2].image_url).toStartWith("data:image/jpeg;base64,")
+      const jpeg = Buffer.from(parts[2].image_url.slice("data:image/jpeg;base64,".length), "base64")
+      const decoded = Bun.spawnSync(["ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-frames:v", "1", "-f", "null", "-"], { stdin: jpeg })
+      expect(decoded.exitCode).toBe(0)
     } finally {
-      process.chdir(cwd)
-      if (socket === undefined) delete process.env.PYLON_SOCK
-      else process.env.PYLON_SOCK = socket
+      await ui.close()
     }
   }, T)
 
   test("TUI preserves a busy draft, rejects one edit with Esc, and kills the selected background task with k", async () => {
-    const previousSocket = process.env.PYLON_SOCK
-    const previousCwd = process.cwd()
     const ws = join(tmpRoot, "keyboard-project")
     mkdirSync(ws)
-    process.chdir(ws)
-    process.env.PYLON_SOCK = sockPath
-    const ui = await testRender(createElement(App), { width: 120, height: 48 })
-    async function frame() {
-      await act(async () => { await Bun.sleep(30) })
-      await ui.renderOnce()
-      return ui.captureCharFrame()
-    }
-    async function see(text: string, visible = true) {
-      let last = ""
-      for (let attempt = 0; attempt < 120; attempt++) {
-        last = await frame()
-        if (last.includes(text) === visible) return last
-      }
-      throw new Error(`Expected ${text} to be ${visible ? "visible" : "hidden"} in TUI frame\n${last}`)
-    }
-    async function key(press: () => unknown) {
-      await act(async () => { await press() })
-      await frame()
-    }
-    async function submit(text: string) {
-      await key(() => ui.mockInput.pasteBracketedText(text))
-      await key(() => ui.mockInput.pressEnter())
-    }
+    const ui = openTui(ws)
     try {
-      await see("mock-model")
-      await submit("SLOW")
-      await see("Working...")
-      await submit("/btw keyboard question")
-      await see("side answer: keyboard question")
-      await submit("/btw clear")
-      expect(await see("Side conversation cleared.")).not.toContain("keyboard question")
-      await see("Working...")
-      await submit("my follow-up")
-      await see("❯ my follow-up")
-      await key(() => ui.mockInput.pressEscape())
-      await see("Interrupted by user")
-      await see("Working...", false)
-      await key(() => ui.mockInput.pressEnter())
-      await see("echo: my follow-up")
-      await see("Working...", false)
-      await submit('RUN: fs.write("review.txt", "contents")')
-      await see("Esc 拒绝")
-      await key(() => ui.mockInput.pressEscape())
-      await see("Enter 发送理由")
-      await key(() => ui.mockInput.typeText("keep original"))
-      await key(() => ui.mockInput.pressEnter())
-      await see("keep original")
+      await ui.see("mock-model")
+      ui.submit("SLOW")
+      await ui.see("working")
+      ui.submit("/btw keyboard question")
+      await ui.see("side answer: keyboard question")
+      ui.submit("/btw clear")
+      expect(await ui.see("Side conversation cleared.")).not.toContain("keyboard question")
+      await ui.see("working")
+      ui.submit("my follow-up")
+      await ui.see("❯ my follow-up")
+      ui.key("\x1b")
+      await ui.see("Interrupted by user")
+      await ui.see("working", false)
+      ui.key("\r")
+      await ui.see("echo: my follow-up")
+      await ui.see("working", false)
+      ui.submit('RUN: fs.write("review.txt", "contents")')
+      const approval = await ui.see("Esc 拒绝")
+      if (approval.includes("Approval · ptc.exec")) ui.key("2")
+      await ui.see("Approval · fs.write")
+      ui.key("\x1b")
+      await ui.see("Enter 发送反馈")
+      ui.key("keep original")
+      ui.key("\r")
+      await ui.see("keep original")
       expect(existsSync(join(ws, "review.txt"))).toBe(false)
-      await see("Working...", false)
-      await submit('RUN: sh.bg("sleep 20", name="timer")')
-      await see("1 bg")
-      await key(() => ui.mockInput.pressKey("b", { ctrl: true }))
-      await see("timer [running]")
-      await key(() => ui.mockInput.typeText("k"))
-      expect(await see("timer [killed]")).not.toContain("❯ k")
+      await ui.see("working", false)
+      ui.submit('RUN: sh.bg("sleep 20", name="timer")')
+      await ui.see("1 bg")
+      ui.key("\x02")
+      await ui.see("timer [running")
+      ui.key("k")
+      expect(await ui.see("timer [killed")).not.toContain("❯ k")
     } finally {
-      ui.renderer.destroy()
-      process.chdir(previousCwd)
-      if (previousSocket === undefined) delete process.env.PYLON_SOCK
-      else process.env.PYLON_SOCK = previousSocket
+      await ui.close()
     }
   }, T)
 
