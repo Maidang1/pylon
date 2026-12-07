@@ -31,7 +31,7 @@ export function HelpOverlay({ visible }: { visible: boolean }) {
             <text flexGrow={1} minWidth={0} wrapMode="word">{action}</text>
           </box>
         ))}
-        <text fg={TUI_COLORS.dim} wrapMode="word">/config /models /vars /sessions /skills /mcp /refine /compact /clear /reset /tasks /rlm</text>
+        <text fg={TUI_COLORS.dim} wrapMode="word">/config /models /vars /sessions /skills /mcp /refine /compact /clear /reset /tasks /rlm /goal /loop /schedule</text>
       </scrollbox>
     </box>
   )

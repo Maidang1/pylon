@@ -23,6 +23,7 @@ const PROMPT_KEY_BINDINGS: KeyBinding[] = [
 ]
 
 export interface PaletteOption {
+  takesArgs?: boolean
   cmd: string
   desc: string
 }

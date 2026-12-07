@@ -128,6 +128,7 @@ pub const Session = struct {
 
     /// `session-artifacts/<id>`: kernel snapshots and pending.json.
     artifact_dir: []u8,
+    long_tasks: @import("../agent/long_tasks.zig").Control = .{},
     /// Last shadow git commit written for this session (turn owner only).
     git_last: LastCommit = .{},
     /// Set by a root turn only when it executes Python or a shell.
@@ -443,6 +444,22 @@ pub const Session = struct {
     }
 
     // ---------------------------------------------------------- session file
+
+    /// A schedule may exist before the first conversation turn.
+    pub fn ensureDurable(self: *Session) !void {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        if (self.journal.exists) return;
+        const meta = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .title = self.title,
+            .mode = self.policy().getMode().toString(),
+            .title_auto = self.title_auto,
+        }, .{});
+        defer self.allocator.free(meta);
+        _ = try self.appendEntryLocked(.{ .kind = .session_info }, meta, .leaf);
+    }
 
     /// Writes the header line the first time anything is recorded.
     /// Caller holds file_mutex.

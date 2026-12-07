@@ -10,6 +10,8 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react"
 import { clipboardImage, imageFromPaste, type PastedImage } from "./client/image-paste"
 import { handleCliArgs } from "./client/cli"
+import type { LongTasksState } from "./client/long-tasks"
+import { TASK_COMMANDS, describeTasks, runTaskCommand } from "./client/task-commands"
 import { DaemonClient, type ConnectionState } from "./client/daemon-client"
 import type {
   BackgroundTaskInfo,
@@ -73,6 +75,7 @@ export const SLASH_COMMANDS: PaletteOption[] = [
   { cmd: "/clear", desc: "Start a fresh session (the current one is kept in /sessions)" },
   { cmd: "/rlm", desc: "Open RLM Subagent tree & drill-down view" },
   { cmd: "/reset", desc: "Alias of /clear" },
+  ...TASK_COMMANDS,
   { cmd: "/detach", desc: "Detach TUI (keeps pylond & Python kernel alive)" },
 ]
 
@@ -105,6 +108,9 @@ export function App() {
   const [ctxPercent, setCtxPercent] = useState(0)
   const [streaming, setStreaming] = useState(false)
   const [spinnerIdx, setSpinnerIdx] = useState(0)
+
+  const requestedTaskState = useRef(false)
+  const taskState = useRef<LongTasksState | undefined>(undefined)
 
   const [entries, setEntries] = useState<TimelineEntry[]>([])
   const [vars, setVars] = useState<PyVarInfo[]>([])
@@ -178,6 +184,10 @@ export function App() {
     if (Number.isFinite(used) && limit > 0) setCtxPercent(Math.min(100, Math.round((used / limit) * 100)))
   }
 
+  function notice(text: string, tone: "info" | "error" = "info") {
+    setEntries(prev => [...prev, { id: crypto.randomUUID(), kind: "system", text, tone }])
+  }
+
   function handleDaemonEvent(ev: DaemonEnvelope) {
     const p = ev.payload ?? {}
     switch (ev.type) {
@@ -186,6 +196,8 @@ export function App() {
         if (typeof p.session_id === "string") {
           attachedRef.current = p.session_id
         }
+        requestedTaskState.current = false
+        taskState.current = undefined
         pendingDraft.current = null
         setEntries([])
         setVars([])
@@ -213,6 +225,17 @@ export function App() {
       }
       case "llm.usage": {
         updateCtx(p)
+        break
+      }
+      case "long_tasks.state": {
+        const next = ev.payload as LongTasksState
+        const previous = taskState.current
+        const changedGoal = next.goal && previous?.goal?.status !== next.goal.status
+        const finishedJob = next.schedules.some(job =>
+          previous?.schedules.some(old => old.id === job.id && old.status === "running" && job.status !== "running"))
+        if (requestedTaskState.current || changedGoal || finishedJob) notice(describeTasks(next))
+        requestedTaskState.current = false
+        taskState.current = next
         break
       }
       case "llm.reasoning_done": {
@@ -689,6 +712,7 @@ export function App() {
         break
       }
       case "error": {
+        requestedTaskState.current = false
         if (p.message === "Unknown command: config.models.list" && modelRequest.current) {
           modelRequest.current = null
           setModelStatus("Restart with the current pylond to load models, or enter a model ID.")
@@ -807,8 +831,18 @@ export function App() {
     }
   })
 
-  function runSlashCommand(cmd: string) {
+  function runSlashCommand(cmd: string, args = "") {
+    void dispatchSlash(cmd, args).catch(err => notice(String(err), "error"))
+  }
+
+  async function dispatchSlash(cmd: string, args: string) {
     const client = clientRef.current
+    if (TASK_COMMANDS.some(c => c.cmd === cmd)) {
+      if (!client) throw new Error("Connect to pylond first.")
+      runTaskCommand(client, cmd, args)
+      requestedTaskState.current = true
+      return
+    }
     if (cmd === "/config" || cmd === "/models") {
       if (connState === "connected") client?.getConfig()
       if (cmd === "/models") refreshModels()
@@ -906,10 +940,12 @@ export function App() {
       const spaceIdx = text.search(/\s/)
       const head = spaceIdx === -1 ? text : text.slice(0, spaceIdx)
       const restArgs = spaceIdx === -1 ? "" : text.slice(spaceIdx + 1).trim()
-      if (SLASH_COMMANDS.some((c) => c.cmd === text)) {
+      const builtin = SLASH_COMMANDS.find(c => c.cmd === head)
+      if (builtin) {
+        if (restArgs && !builtin.takesArgs) return notice(`${head} takes no arguments.`, "error")
         textareaRef.current?.clear()
         setPaletteMode(null)
-        runSlashCommand(text)
+        runSlashCommand(head, restArgs)
         return
       }
       if (head.startsWith("/skill:") && head.length > 7) {
@@ -1276,12 +1312,13 @@ export function App() {
       const selected = paletteOptions[paletteIndex]
       if (selected) {
         if (paletteMode === "slash") {
-          if (SLASH_COMMANDS.some((c) => c.cmd === selected.cmd)) {
+          if (SLASH_COMMANDS.some((c) => c.cmd === selected.cmd && !c.takesArgs)) {
             textareaRef.current?.clear()
             setPaletteMode(null)
             runSlashCommand(selected.cmd)
           } else {
             textareaRef.current?.setText(`${selected.cmd} `)
+            textareaRef.current?.gotoBufferEnd()
             setPaletteMode(null)
           }
         } else {
@@ -1548,12 +1585,14 @@ export function App() {
           onSubmitText={submitText}
           onSelectPalette={(cmd) => {
             if (paletteMode === "slash") {
-              if (SLASH_COMMANDS.some((c) => c.cmd === cmd)) {
+              const bareLoop = cmd === "/loop" && textareaRef.current?.plainText === cmd
+              if (bareLoop || SLASH_COMMANDS.some((c) => c.cmd === cmd && !c.takesArgs)) {
                 textareaRef.current?.clear()
                 setPaletteMode(null)
                 runSlashCommand(cmd)
               } else {
                 textareaRef.current?.setText(`${cmd} `)
+                textareaRef.current?.gotoBufferEnd()
                 setPaletteMode(null)
               }
             } else {

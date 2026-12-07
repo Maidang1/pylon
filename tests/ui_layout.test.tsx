@@ -334,6 +334,32 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     }
   })
 
+  test("/loop is discoverable and submits a fixed loop from the prompt", async () => {
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async () => {})
+    const send = spyOn(DaemonClient.prototype, "send").mockImplementation(() => {})
+    const setup = await testRender(<App />, { width: 100, height: 24 })
+    try {
+      await setup.renderOnce()
+      await act(async () => { await setup.mockInput.typeText("/loo") })
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("❯ /loop")
+      act(() => setup.mockInput.pressTab())
+      await act(async () => { await setup.mockInput.typeText("5m check CI") })
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("/loop 5m check CI")
+      act(() => setup.mockInput.pressEnter())
+      await setup.renderOnce()
+      expect(send.mock.calls).toContainEqual(["loop.add", { prompt: "check CI", every_seconds: 300 }])
+      await act(async () => { await setup.mockInput.typeText("/loop") })
+      act(() => setup.mockInput.pressEnter())
+      expect(send.mock.calls).toContainEqual(["loop.add", { prompt: "" }])
+    } finally {
+      setup.renderer.destroy()
+      send.mockRestore()
+      connect.mockRestore()
+    }
+  })
+
   test("slash commands stay below the prompt and scroll in aligned rows on a narrow terminal", async () => {
     const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async () => {})
     const setup = await testRender(<App />, { width: 46, height: 18 })
@@ -348,14 +374,14 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(first).toBeGreaterThan(prompt)
       expect(rows[first]).toContain("Configure")
       expect(rows[first]?.indexOf("Configure")).toBe(rows[first + 1]?.indexOf("Browse"))
-      expect(rows.join("\n")).toContain("↓ 8 more")
+      expect(rows.join("\n")).toContain(`↓ ${SLASH_COMMANDS.length - 8} more`)
       act(() => setup.mockInput.pressArrow("up"))
       await setup.renderOnce()
       expect(setup.captureCharFrame()).toContain("❯ /detach")
       await act(async () => { await setup.mockInput.typeText("mod") })
       await setup.renderOnce()
       expect(setup.captureCharFrame()).toContain("❯ /models")
-      expect(setup.captureCharFrame()).not.toContain("↓ 8 more")
+      expect(setup.captureCharFrame()).not.toContain(`↓ ${SLASH_COMMANDS.length - 8} more`)
     } finally {
       setup.renderer.destroy()
       connect.mockRestore()

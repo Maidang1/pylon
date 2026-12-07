@@ -1,4 +1,5 @@
 const std = @import("std");
+const long_tasks = @import("../agent/long_tasks.zig");
 const frames = @import("../protocol/frames.zig");
 const loop = @import("../agent/loop.zig");
 const skills_mod = @import("../harness/skills.zig");
@@ -251,6 +252,8 @@ pub const DaemonServer = struct {
         self.writePidFile();
 
         const default_workspace = try self.rt.workspace(self.rt.paths.workspace);
+        try long_tasks.restore(self.rt);
+        try self.rt.tasks.spawn(long_tasks.drive, .{self.rt});
         while (!self.stopping.load(.acquire)) {
             var pfd = [_]std.posix.pollfd{.{
                 .fd = self.server.?.socket.handle,
@@ -474,6 +477,11 @@ pub const DaemonServer = struct {
         // Everything below acts on the connection's session.
         const s = self.targetSession(conn) orelse return error.NoSession;
 
+        if (eql(u8, cmd, "long_tasks.get")) return self.sendLongTasks(conn, s);
+        if (long_tasks.handles(cmd)) {
+            long_tasks.command(s, cmd, p) catch |err| self.replyError(conn, s.id, "{s}: {s}", .{ cmd, @errorName(err) });
+            return;
+        }
         if (eql(u8, cmd, "prompt.submit")) {
             const text = frames.getStringField(p, "text") orelse return error.MissingText;
             if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
@@ -503,7 +511,7 @@ pub const DaemonServer = struct {
             };
             return self.reply(conn, s.id, "turn.accepted", "{}");
         }
-        if (eql(u8, cmd, "stream.interrupt")) return s.interrupt();
+        if (eql(u8, cmd, "stream.interrupt")) return long_tasks.interrupt(s);
         if (eql(u8, cmd, "approval.resolve")) {
             const call_id = frames.getStringField(p, "call_id") orelse return error.MissingCallId;
             const dec = frames.ApprovalDecision.fromString(frames.getStringField(p, "decision") orelse "") orelse return error.InvalidDecision;
@@ -706,6 +714,7 @@ pub const DaemonServer = struct {
                 self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(err)});
         }
         self.sendSnapshot(conn, s);
+        self.sendLongTasks(conn, s);
         s.forEachPendingApproval(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.approval);
         if (self.buildSkillsStateJson(s, null)) |j| {
             defer self.allocator.free(j);
@@ -724,6 +733,15 @@ pub const DaemonServer = struct {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "bg.task_update", j);
         } else |_| {}
+    }
+
+    fn sendLongTasks(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+        s.long_tasks.mutex.lockUncancelable(s.rt.io);
+        defer s.long_tasks.mutex.unlock(s.rt.io);
+        const json = long_tasks.snapshotLocked(s) catch |err|
+            return self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
+        defer self.allocator.free(json);
+        self.reply(conn, s.id, "long_tasks.state", json);
     }
 
     fn replayLine(conn: *ClientConn, frame: []const u8) void {

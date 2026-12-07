@@ -319,6 +319,53 @@ fn runPrompt(s: *Session, prompt: []const u8, image_item: ?[]const u8) TurnOutco
         return .completed;
     }
 
+    return recordAndRun(s, prompt, image_item, null);
+}
+
+pub const LoopWake = union(enum) {
+    missing,
+    stop,
+    after_seconds: u32,
+
+    fn parse(line: []const u8) LoopWake {
+        if (std.mem.eql(u8, line, "[LOOP_STOP]")) return .stop;
+        const prefix = "[LOOP_WAIT ";
+        if (!std.mem.startsWith(u8, line, prefix) or !std.mem.endsWith(u8, line, "]")) return .missing;
+        const value = std.fmt.parseInt(u32, line[prefix.len .. line.len - 1], 10) catch return .missing;
+        return if (value >= 60 and value <= 3600) .{ .after_seconds = value } else .missing;
+    }
+};
+
+pub const ManagedTurn = union(enum) {
+    goal: struct {
+        token_ceiling: u64,
+        signal: enum { none, complete, blocked } = .none,
+    },
+    self_paced: LoopWake,
+
+    fn exhausted(self: ManagedTurn, s: *Session) bool {
+        return self == .goal and s.totalTokens() >= self.goal.token_ceiling;
+    }
+
+    fn observeAnswer(self: *ManagedTurn, answer: []const u8) void {
+        const text = std.mem.trimEnd(u8, answer, " \r\n\t");
+        const last = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |nl| text[nl + 1 ..] else text;
+        switch (self.*) {
+            .goal => |*g| {
+                g.signal = if (std.mem.eql(u8, last, "[GOAL_COMPLETE]")) .complete else if (std.mem.eql(u8, last, "[GOAL_BLOCKED]")) .blocked else .none;
+            },
+            .self_paced => self.self_paced = LoopWake.parse(last),
+        }
+    }
+};
+
+/// A scheduled prompt always goes through the model, including prompts starting with '!'.
+pub fn runManagedPrompt(s: *Session, prompt: []const u8, managed: ?*ManagedTurn) TurnOutcome {
+    s.emitMessage("user.message", "text", prompt, true);
+    return recordAndRun(s, prompt, null, managed);
+}
+
+fn recordAndRun(s: *Session, prompt: []const u8, image_item: ?[]const u8, managed: ?*ManagedTurn) TurnOutcome {
     const user_item = image_item orelse (messageItem(s.allocator, "user", prompt) catch return .failed);
     defer if (image_item == null) s.allocator.free(user_item);
     s.appendHistory(user_item) catch |err| {
@@ -326,7 +373,7 @@ fn runPrompt(s: *Session, prompt: []const u8, image_item: ?[]const u8) TurnOutco
         return .failed;
     };
 
-    return runModelLoop(s);
+    return runModelLoopBounded(s, managed);
 }
 
 fn freeVisibilityRules(a: Allocator, rules: []skills_mod.VisibilityRule) void {
@@ -425,18 +472,28 @@ fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []cons
 }
 
 fn runModelLoop(s: *Session) TurnOutcome {
+    return runModelLoopBounded(s, null);
+}
+
+fn runModelLoopBounded(s: *Session, managed: ?*ManagedTurn) TurnOutcome {
     while (true) {
         // Between steps every function call has its output, so queued
         // notices (e.g. a kernel revive) can be added.
         s.flushNotices();
-        if (s.isCancelled()) return interrupted(s);
+        if (s.isCancelled()) return if (managed != null) .interrupted else interrupted(s);
+        if (managed) |turn| {
+            if (turn.exhausted(s)) return .interrupted;
+        }
         if (s.historyBytes() > AUTO_COMPACT_BYTES) {
             compactHistory(s) catch |err| s.emitError("Automatic compaction failed: {s}", .{@errorName(err)});
+            if (managed) |turn| {
+                if (turn.exhausted(s)) return .interrupted;
+            }
         }
-        switch (modelStep(s)) {
+        switch (modelStep(s, managed)) {
             .done => return .completed,
             .more => {},
-            .interrupted => return interrupted(s),
+            .interrupted => return if (managed != null) .interrupted else interrupted(s),
             .failed => return .failed,
         }
     }
@@ -450,7 +507,7 @@ fn interrupted(s: *Session) TurnOutcome {
 
 const StepResult = enum { done, more, interrupted, failed };
 
-fn modelStep(s: *Session) StepResult {
+fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     const a = s.allocator;
     var settings = s.rt.llmSnapshot() catch return .failed;
     defer settings.deinit(a);
@@ -512,7 +569,11 @@ fn modelStep(s: *Session) StepResult {
         s.setLastText(r.text);
         s.emitMessage("llm.text_done", "text", r.text, true);
     }
-    if (r.calls.items.len == 0) return .done;
+    if (r.calls.items.len == 0) {
+        if (managed) |turn| turn.observeAnswer(r.text);
+        return .done;
+    }
+    const tokens_spent = if (managed) |turn| turn.exhausted(s) else false;
 
     // Record every call first so each one is paired with an output below,
     // even when the turn is interrupted halfway (the API rejects orphans).
@@ -526,8 +587,11 @@ fn modelStep(s: *Session) StepResult {
         const output = if (was_interrupted or s.isCancelled()) blk: {
             was_interrupted = true;
             break :blk a.dupe(u8, "Not executed: the user interrupted the turn.") catch return .failed;
-        } else executeCall(s, call) catch |err|
-            std.fmt.allocPrint(a, "Tool execution failed: {s}", .{@errorName(err)}) catch return .failed;
+        } else if (tokens_spent)
+            a.dupe(u8, "Not executed: goal token budget exhausted.") catch return .failed
+        else
+            executeCall(s, call) catch |err|
+                std.fmt.allocPrint(a, "Tool execution failed: {s}", .{@errorName(err)}) catch return .failed;
         defer a.free(output);
         const item = functionOutputItem(a, call.call_id, output) catch return .failed;
         defer a.free(item);
