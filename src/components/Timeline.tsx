@@ -1,7 +1,8 @@
 /** @jsxImportSource @opentui/react */
 import type { SyntaxStyle } from "@opentui/core"
-import { memo } from "react"
+import { memo, useState } from "react"
 import type { TimelineEntry } from "../client/protocol"
+import { onLeftClick } from "./mouse"
 import { useSpinnerChar } from "./spinner"
 import { TUI_COLORS } from "./theme"
 
@@ -20,7 +21,14 @@ export interface TimelineProps {
 
 type RenderBlock =
   | { kind: "single"; entry: TimelineEntry }
-  | { kind: "ptc_group"; id: string; entries: PtcTimelineEntry[]; hasThinking: boolean }
+  | { kind: "ptc_group"; id: string; entries: PtcTimelineEntry[]; thinking: Extract<TimelineEntry, { kind: "thinking" }> | null }
+
+// A global shortcut resets local disclosures for the affected entry types.
+function entryViewKey(entry: TimelineEntry, mode: PtcViewMode, thinkingExpanded: boolean): string {
+  if (entry.kind === "thinking") return `${entry.id}:${thinkingExpanded}`
+  if (entry.kind === "shell" || entry.kind === "mcp") return `${entry.id}:${mode}`
+  return entry.id
+}
 
 function truncateText(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text
@@ -111,7 +119,7 @@ function groupTimelineEntries(entries: TimelineEntry[], foldThinkingIntoPtc: boo
       kind: "ptc_group",
       id: `ptc-grp-${currentGroup[0]!.id}`,
       entries: currentGroup,
-      hasThinking: pendingThinking !== null,
+      thinking: pendingThinking,
     })
     currentGroup = []
     pendingThinking = null
@@ -134,9 +142,29 @@ function groupTimelineEntries(entries: TimelineEntry[], foldThinkingIntoPtc: boo
   return blocks
 }
 
-function tailStdoutLines(stdout: string, maxLines = 4): string {
+function tailStdoutLines(stdout: string, maxLines: number): string {
   const lines = stdout.trimEnd().split("\n")
   return lines.slice(-maxLines).join("\n")
+}
+
+const PTC_PREVIEW_ROWS = 4
+
+function RunningStdoutPreview({ stdout, onExpand }: { stdout: string; onExpand: () => void }) {
+  return (
+    <box
+      backgroundColor={TUI_COLORS.surface}
+      marginLeft={2}
+      paddingX={1}
+      maxHeight={PTC_PREVIEW_ROWS}
+      overflow="hidden"
+      justifyContent="flex-end"
+      onMouseUp={onLeftClick(onExpand)}
+    >
+      <text fg={TUI_COLORS.dim} wrapMode="word" flexShrink={0}>
+        {tailStdoutLines(stdout, PTC_PREVIEW_ROWS)}
+      </text>
+    </box>
+  )
 }
 
 function previewStdoutLines(stdout: string, maxLines = 3): string {
@@ -190,15 +218,15 @@ export function Timeline({
       {blocks.map((block) =>
         block.kind === "ptc_group" ? (
           <PtcGroupBlock
-            key={block.id}
+            key={`${block.id}:${viewMode}`}
             entries={block.entries}
-            hasThinking={block.hasThinking}
+            thinking={block.thinking}
             viewMode={viewMode}
             syntaxStyle={syntaxStyle}
           />
         ) : (
           <EntryBlock
-            key={block.entry.id}
+            key={entryViewKey(block.entry, viewMode, thinkingExpanded)}
             entry={block.entry}
             viewMode={viewMode}
             thinkingExpanded={thinkingExpanded}
@@ -213,7 +241,7 @@ export function Timeline({
 
 interface PtcGroupBlockProps {
   entries: PtcTimelineEntry[]
-  hasThinking: boolean
+  thinking: Extract<TimelineEntry, { kind: "thinking" }> | null
   viewMode: PtcViewMode
   syntaxStyle: SyntaxStyle
 }
@@ -221,7 +249,7 @@ interface PtcGroupBlockProps {
 // Grouping builds a fresh array each render; the entries inside keep their identity until they change.
 function samePtcGroup(a: PtcGroupBlockProps, b: PtcGroupBlockProps): boolean {
   return (
-    a.hasThinking === b.hasThinking &&
+    a.thinking === b.thinking &&
     a.viewMode === b.viewMode &&
     a.syntaxStyle === b.syntaxStyle &&
     a.entries.length === b.entries.length &&
@@ -229,23 +257,31 @@ function samePtcGroup(a: PtcGroupBlockProps, b: PtcGroupBlockProps): boolean {
   )
 }
 
-const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking, viewMode, syntaxStyle }: PtcGroupBlockProps) {
+const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, thinking, viewMode, syntaxStyle }: PtcGroupBlockProps) {
+  // null expands the whole group, including steps that arrive while it is open.
+  const [openSteps, setOpenSteps] = useState<string[] | null>(viewMode === "code" ? null : [])
+  const allOpen = openSteps === null || group.every(step => openSteps.includes(step.id))
+  const toggleGroup = onLeftClick(() => setOpenSteps(allOpen ? [] : null))
+  function toggleStep(id: string) {
+    const open = openSteps ?? group.map(step => step.id)
+    setOpenSteps(open.includes(id) ? open.filter(stepId => stepId !== id) : [...open, id])
+  }
   const totalMs = group.reduce((sum, item) => sum + item.durationMs, 0)
   const doneCount = group.filter((item) => item.ok !== null).length
   const hasRunning = group.some((item) => item.ok === null)
   const hasError = group.some((item) => item.ok === false || item.error.length > 0)
   const spinnerChar = useSpinnerChar(hasRunning)
 
-  if (viewMode === "summary") {
+  if (viewMode === "summary" && openSteps?.length === 0) {
     const attentionItems = group.filter(
       (item) => item.ok === null || item.ok === false || item.error.length > 0,
     )
-    const summaryText = summarizePtcGroup(group, hasThinking)
+    const summaryText = summarizePtcGroup(group, thinking !== null)
     const msPart = totalMs > 0 ? ` · ${totalMs}ms` : ""
 
     return (
       <box paddingLeft={2} paddingRight={1} marginBottom={1} flexDirection="column" flexShrink={0}>
-        <text fg={hasRunning ? TUI_COLORS.cyan : TUI_COLORS.dim} wrapMode="word">
+        <text fg={hasRunning ? TUI_COLORS.cyan : TUI_COLORS.dim} wrapMode="word" onMouseUp={toggleGroup}>
           {`${hasRunning ? `${spinnerChar} ` : ""}Python · ${summaryText}${msPart} (ctrl+o to expand)`}
         </text>
 
@@ -256,7 +292,7 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
           const stepColor = isRunning ? TUI_COLORS.cyan : TUI_COLORS.red
           return (
             <box key={`${step.id}-attn-${idx}`} flexDirection="column" marginTop={1}>
-              <box flexDirection="row" justifyContent="space-between" gap={2}>
+              <box flexDirection="row" justifyContent="space-between" gap={2} onMouseUp={onLeftClick(() => toggleStep(step.id))}>
                 <text fg={stepColor}>{`${stepGlyph} ${summarizePtcCode(step.code)}`}</text>
                 <text fg={TUI_COLORS.dim}>{isRunning ? "..." : `${step.durationMs}ms`}</text>
               </box>
@@ -266,9 +302,7 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
                 </box>
               ) : null}
               {isRunning && step.stdout.length > 0 ? (
-                <box backgroundColor={TUI_COLORS.surface} marginLeft={2} paddingLeft={1} paddingRight={1}>
-                  <text fg={TUI_COLORS.dim} wrapMode="word">{tailStdoutLines(step.stdout)}</text>
-                </box>
+                <RunningStdoutPreview stdout={step.stdout} onExpand={() => toggleStep(step.id)} />
               ) : null}
             </box>
           )
@@ -282,17 +316,18 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
   const headerText = hasRunning
     ? `Python · running (${doneCount}/${group.length})`
     : `Python (${group.length} ${group.length === 1 ? "step" : "steps"} · ${totalMs}ms)`
-  const rightHint = viewMode === "steps" ? "(ctrl+o to expand code)" : "(ctrl+o to fold)"
+  const rightHint = viewMode === "code" ? "(ctrl+o to fold)" : "(ctrl+o to expand)"
 
   return (
     <box paddingRight={1} marginBottom={1} flexDirection="column" flexShrink={0}>
-      <box flexDirection="row" flexShrink={0}>
+      {thinking && <EntryBlock entry={thinking} viewMode={viewMode} thinkingExpanded={false} live={false} syntaxStyle={syntaxStyle} />}
+      <box flexDirection="row" flexShrink={0} onMouseUp={toggleGroup}>
         <text fg={bulletColor} width={2} flexShrink={0}>
           {hasRunning ? `${spinnerChar} ` : "● "}
         </text>
         <box flexDirection="row" justifyContent="space-between" gap={2} flexGrow={1} minWidth={0}>
           <text fg={TUI_COLORS.fgBright}>{headerText}</text>
-          <text fg={TUI_COLORS.dim} flexShrink={0}>{rightHint}</text>
+          <text fg={TUI_COLORS.dim} flexShrink={0}>{`${allOpen ? "▾" : "▸"} ${rightHint}`}</text>
         </box>
       </box>
 
@@ -302,12 +337,14 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
         const glyph = isRunning ? spinnerChar : isErr ? "✕" : "✓"
         const glyphColor = isRunning ? TUI_COLORS.cyan : isErr ? TUI_COLORS.red : TUI_COLORS.green
         const summary = summaries[idx] ?? "python_repl"
+        const expanded = openSteps === null || openSteps.includes(step.id)
+        const toggle = onLeftClick(() => toggleStep(step.id))
         const showSingleStdout =
-          viewMode === "steps" && group.length === 1 && !isRunning && step.stdout.trim().length > 0
+          !expanded && group.length === 1 && !isRunning && step.stdout.trim().length > 0
 
         return (
           <box key={step.id} flexDirection="column" paddingLeft={2} flexShrink={0}>
-            <box flexDirection="row" justifyContent="space-between" gap={2}>
+            <box flexDirection="row" justifyContent="space-between" gap={2} onMouseUp={toggle}>
               <box flexDirection="row" gap={1} minWidth={0} flexShrink={1}>
                 <text fg={glyphColor} flexShrink={0}>{glyph}</text>
                 <text fg={isErr ? TUI_COLORS.red : TUI_COLORS.fg} wrapMode="word">
@@ -319,7 +356,7 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
               </text>
             </box>
 
-            {viewMode === "code" ? (
+            {expanded ? (
               <box
                 backgroundColor={TUI_COLORS.surface}
                 marginLeft={2}
@@ -347,8 +384,8 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
             ) : (
               <>
                 {showSingleStdout ? (
-                  <box paddingLeft={2}>
-                    <text fg={TUI_COLORS.dim} wrapMode="word">
+                  <box paddingLeft={2} maxHeight={PTC_PREVIEW_ROWS} overflow="hidden" onMouseUp={toggle}>
+                    <text fg={TUI_COLORS.dim} wrapMode="word" flexShrink={0}>
                       {`⎿ ${previewStdoutLines(step.stdout)}`}
                     </text>
                   </box>
@@ -364,14 +401,7 @@ const PtcGroupBlock = memo(function PtcGroupBlock({ entries: group, hasThinking,
                   </box>
                 ) : null}
                 {isRunning && step.stdout.length > 0 ? (
-                  <box
-                    backgroundColor={TUI_COLORS.surface}
-                    marginLeft={2}
-                    paddingLeft={1}
-                    paddingRight={1}
-                  >
-                    <text fg={TUI_COLORS.dim} wrapMode="word">{tailStdoutLines(step.stdout)}</text>
-                  </box>
+                  <RunningStdoutPreview stdout={step.stdout} onExpand={() => toggleStep(step.id)} />
                 ) : null}
               </>
             )}
@@ -392,6 +422,8 @@ interface EntryBlockProps {
 }
 
 const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded, live, syntaxStyle }: EntryBlockProps) {
+  const [expanded, setExpanded] = useState(entry.kind === "thinking" ? thinkingExpanded : viewMode === "code")
+  const toggle = onLeftClick(() => setExpanded(value => !value))
   const spinnerChar = useSpinnerChar(
     (entry.kind === "shell" && entry.exitCode === null) || (entry.kind === "mcp" && entry.ok === null),
   )
@@ -416,7 +448,6 @@ const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded,
 
   if (entry.kind === "shell") {
     const isRunning = entry.exitCode === null
-    const expandFull = viewMode === "code"
     const combinedLive = `${entry.stdout}${entry.stderr}`
     const hasStdout = entry.stdout.trim().length > 0
     const hasStderr = entry.stderr.trim().length > 0
@@ -440,6 +471,7 @@ const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded,
     return (
       <box marginBottom={1} flexDirection="column" flexShrink={0}>
         <box
+          onMouseUp={toggle}
           backgroundColor={TUI_COLORS.shellBg}
           paddingRight={1}
           flexDirection="row"
@@ -456,11 +488,11 @@ const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded,
           <text fg={statusColor} flexShrink={0}>{statusText}</text>
         </box>
 
-        <box paddingLeft={2} paddingRight={1} flexDirection="column" flexShrink={0}>
+        <box paddingLeft={2} paddingRight={1} flexDirection="column" flexShrink={0} onMouseUp={expanded ? undefined : toggle}>
           {isRunning ? (
             combinedLive.length > 0 ? (
               <box backgroundColor={TUI_COLORS.surface} paddingLeft={1} paddingRight={1}>
-                <text fg={TUI_COLORS.dim} wrapMode="word">{tailStdoutLines(combinedLive, 6)}</text>
+                <text fg={TUI_COLORS.dim} wrapMode="word">{expanded ? combinedLive.trimEnd() : tailStdoutLines(combinedLive, 6)}</text>
               </box>
             ) : null
           ) : (
@@ -470,13 +502,13 @@ const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded,
               ) : null}
               {hasStdout ? (
                 <text fg={TUI_COLORS.fg} wrapMode="word">
-                  {`⎿ ${previewShellLines(entry.stdout, expandFull)}`}
+                  {`⎿ ${previewShellLines(entry.stdout, expanded)}`}
                 </text>
               ) : null}
               {hasStderr ? (
                 <box backgroundColor={TUI_COLORS.redBg} paddingLeft={1} paddingRight={1}>
                   <text fg={TUI_COLORS.red} wrapMode="word">
-                    {previewShellLines(entry.stderr, expandFull)}
+                    {previewShellLines(entry.stderr, expanded)}
                   </text>
                 </box>
               ) : null}
@@ -492,14 +524,13 @@ const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded,
 
   if (entry.kind === "thinking") {
     const preview = entry.text.split("\n")[0] ?? entry.text
+    const title = expanded ? "▾ Thought" : `▸ Thought · ${truncateText(preview, 64)}`
     return (
       <box paddingLeft={2} paddingRight={1} marginBottom={1} flexDirection="column" flexShrink={0}>
-        <text fg={TUI_COLORS.dim}>
-          {thinkingExpanded
-            ? "▾ Thought (ctrl+t to fold)"
-            : `Thought · ${truncateText(preview, 64)} (ctrl+t to expand)`}
+        <text fg={TUI_COLORS.dim} onMouseUp={toggle}>
+          {`${title} (ctrl+t to ${thinkingExpanded ? "fold" : "expand"})`}
         </text>
-        {thinkingExpanded ? (
+        {expanded ? (
           <box paddingLeft={1}>
             <markdown
               content={entry.text}
@@ -531,12 +562,14 @@ const EntryBlock = memo(function EntryBlock({ entry, viewMode, thinkingExpanded,
     const roTag = entry.readOnly ? "ro" : "rw"
     return (
       <box paddingLeft={2} paddingRight={1} marginBottom={1} flexDirection="column" flexShrink={0}>
-        <box flexDirection="row" gap={1} flexShrink={0}>
+        <box flexDirection="row" gap={1} flexShrink={0} onMouseUp={entry.argsSummary ? toggle : undefined}>
           <text fg={color} flexShrink={0}>{`${icon} mcp.${entry.server}.${entry.tool}`}</text>
           <text fg={TUI_COLORS.dim} flexShrink={0}>{`[${roTag}]${durText}`}</text>
         </box>
         {entry.argsSummary ? (
-          <text fg={TUI_COLORS.muted} wrapMode="none">{`  args: ${truncateText(entry.argsSummary, 100)}`}</text>
+          <text fg={TUI_COLORS.muted} wrapMode={expanded ? "word" : "none"} onMouseUp={toggle}>
+            {`  args: ${expanded ? entry.argsSummary : truncateText(entry.argsSummary, 100)}`}
+          </text>
         ) : null}
         {entry.error ? (
           <text fg={TUI_COLORS.red} wrapMode="word">{`  error: ${entry.error}`}</text>

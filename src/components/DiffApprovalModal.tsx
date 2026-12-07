@@ -3,6 +3,7 @@ import { useTerminalDimensions } from "@opentui/react"
 import { type ReactNode, useMemo } from "react"
 import type { SyntaxStyle } from "@opentui/core"
 import type { McpTrustRequest, PendingApproval } from "../client/protocol"
+import { onLeftClick } from "./mouse"
 import { TUI_COLORS } from "./theme"
 
 export interface DiffApprovalModalProps {
@@ -10,6 +11,7 @@ export interface DiffApprovalModalProps {
   diffView: "unified" | "split"
   selectedChoice?: 0 | 1 | 2
   cellExpanded?: boolean
+  onTogglePreview?: () => void
   rejectMode: boolean
   rejectReason: string
   syntaxStyle: SyntaxStyle
@@ -53,6 +55,7 @@ export function getApprovalOptionCount(item: PendingApproval): number {
 }
 
 const PREVIEW_CONTENT_OPTIONS = { paddingX: 1 }
+const MCP_PREVIEW_LINES = 14
 
 function ApprovalPreview({ text, children }: { text: string; children: ReactNode }) {
   const { width, height } = useTerminalDimensions()
@@ -72,6 +75,7 @@ export function DiffApprovalModal({
   diffView,
   selectedChoice = 0,
   cellExpanded = false,
+  onTogglePreview,
   rejectMode,
   rejectReason,
   syntaxStyle,
@@ -165,13 +169,14 @@ export function DiffApprovalModal({
         : TUI_COLORS.amber
   const cellLines = isCell ? current.command.split("\n") : []
   const hasMoreCellLines = isCell && cellLines.length > 12
-  const mcpLarge = isMcp && (Buffer.byteLength(current.command, "utf8") > 16 * 1024 || current.command.split("\n").length > 14)
+  const mcpLarge = isMcp && (Buffer.byteLength(current.command, "utf8") > 16 * 1024 || current.command.split("\n").length > MCP_PREVIEW_LINES)
   const expandable = hasMoreCellLines || mcpLarge
+  const onPreviewMouseUp = onLeftClick(expandable ? onTogglePreview : undefined)
   const cellPreview = hasMoreCellLines
     ? [...cellLines.slice(0, 12), `… (${cellLines.length - 12} more lines · 按 e 展开全文)`]
     : cellLines
   const mcpPreviewText = mcpLarge
-    ? `${current.command.slice(0, 1200)}\n… (参数较长 · 按 e 展开全文)`
+    ? `${current.command.slice(0, 1200).split("\n", MCP_PREVIEW_LINES).join("\n")}\n… (参数较长 · 按 e 展开全文)`
     : current.command
   const description = current.mcp_description ? `工具描述 (由 MCP 服务器提供，不构成用户授权): ${current.mcp_description}` : ""
   const reason = current.justification ? `理由: ${current.justification}` : ""
@@ -181,12 +186,12 @@ export function DiffApprovalModal({
     const command = cellExpanded ? current.command : mcpPreviewText
     previewText = [description, command].filter(Boolean).join("\n")
     preview = <>
-      {description && <text fg={TUI_COLORS.dim} wrapMode="word">{description}</text>}
-      <text fg={cellExpanded ? TUI_COLORS.fg : TUI_COLORS.cyan} wrapMode="word">{command}</text>
+      {description && <text fg={TUI_COLORS.dim} wrapMode="word" onMouseUp={onPreviewMouseUp}>{description}</text>}
+      <text fg={cellExpanded ? TUI_COLORS.fg : TUI_COLORS.cyan} wrapMode="word" onMouseUp={onPreviewMouseUp}>{command}</text>
     </>
   } else if (isCell) {
     previewText = cellExpanded ? current.command : cellPreview.join("\n")
-    preview = <text fg={TUI_COLORS.fg} wrapMode="word">{previewText}</text>
+    preview = <text fg={TUI_COLORS.fg} wrapMode="word" onMouseUp={onPreviewMouseUp}>{previewText}</text>
   } else if (isShell) {
     const command = `$ ${current.command}`
     previewText = [command, reason].filter(Boolean).join("\n")
@@ -224,10 +229,10 @@ export function DiffApprovalModal({
       flexShrink={0}
     >
       {/* Header row */}
-      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
+      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0} onMouseUp={onPreviewMouseUp}>
         <box flexDirection="row" gap={1} minWidth={0} flexShrink={1}>
           <text fg={titleColor} flexShrink={0}>
-            {title}
+            {expandable ? `${cellExpanded ? "▾" : "▸"} ${title}` : title}
           </text>
           {isMcp ? (
             <text fg={TUI_COLORS.fgBright} wrapMode="none">

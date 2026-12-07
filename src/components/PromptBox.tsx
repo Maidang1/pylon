@@ -35,7 +35,7 @@ function SlashPalette({ options, index, onSelect }: {
   onSelect: (cmd: string) => void
 }) {
   const { width, height } = useTerminalDimensions()
-  const visibleRows = Math.max(1, Math.min(28, height - 10))
+  const visibleRows = Math.max(1, Math.min(8, height - 10))
   const start = Math.max(0, index - visibleRows + 1)
   const remaining = Math.max(0, options.length - start - visibleRows)
   const commandWidth = Math.max(8, Math.min(38, Math.floor(width / 4)))
@@ -55,7 +55,7 @@ function SlashPalette({ options, index, onSelect }: {
         )
       })}
       {(start > 0 || remaining > 0) && (
-        <text fg={TUI_COLORS.dim} marginLeft={2}>
+        <text fg={TUI_COLORS.dim} marginLeft={2} height={1} wrapMode="none" truncate>
           {[start > 0 && `↑ ${start} more`, remaining > 0 && `↓ ${remaining} more`].filter(Boolean).join("  ")}
         </text>
       )}

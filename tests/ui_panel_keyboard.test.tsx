@@ -24,6 +24,14 @@ async function renderApp() {
     emit(type: string, payload: Record<string, unknown>) {
       act(() => client["dispatchEvent"]({ type, payload, seq: 1, session_id: null }))
     },
+    async clickText(text: string, button: 0 | 2 = 0) {
+      const rows = setup.captureCharFrame().split("\n")
+      const y = rows.findIndex(row => row.includes(text))
+      expect(y).toBeGreaterThanOrEqual(0)
+      const row = rows[y]!
+      const x = Bun.stringWidth(row.slice(0, row.indexOf(text)))
+      await input(() => setup.mockMouse.click(x, y, button))
+    },
     async open(command: string) {
       await input(() => keys.typeText(command))
       await input(() => keys.pressEnter())
@@ -65,6 +73,96 @@ test("/tasks only kills the highlighted active task on k", async () => {
     await app.escape()
     await input(() => keys.typeText("draft"))
     expect(app.frame()).toContain("❯ draft")
+  } finally {
+    app.close()
+  }
+})
+
+test("/skills clicks open the chosen row and share detail selection with the keyboard", async () => {
+  const app = await renderApp()
+  try {
+    const skills = ["first", "second"].map(name => ({
+      name, description: `${name} description`, source: "project", valid: true,
+      visibility: "auto", path: `/${name}/SKILL.md`, body: `${name} body`, ignored_fields: [],
+    }))
+    app.emit("skills.state", { skills })
+    await app.open("/skills")
+    const callsBeforeClicks = app.send.mock.calls.length
+    await app.clickText("second description", 2)
+    expect(app.frame()).not.toContain("second body")
+    await app.clickText("second description")
+    expect(app.frame()).toContain("second body")
+    await app.clickText("first description")
+    expect(app.frame()).toContain("first body")
+    expect(app.frame()).not.toContain("second body")
+    await app.clickText("first description")
+    expect(app.frame()).not.toContain("first body")
+    await app.clickText("Skills (/skills")
+    expect(app.frame()).toContain("first body")
+    expect(app.send.mock.calls.length).toBe(callsBeforeClicks)
+    await app.input(() => app.keys.pressKey("d"))
+    expect(app.frame()).not.toContain("first body")
+    await app.input(() => app.keys.pressEnter())
+    expect(app.send.mock.calls.at(-1)).toEqual(["skills.set_visibility", {
+      name: "first", visibility: "manual", scope: "session",
+    }])
+  } finally {
+    app.close()
+  }
+})
+
+test("/mcp clicks disclose the chosen server's tools and fold them from the header", async () => {
+  const app = await renderApp()
+  try {
+    const servers = ["alpha", "beta"].map(name => ({
+      name, source: "project", transport: "stdio", command: `serve-${name}`, status: "ready",
+      tools_count: 1, tools: [{ name: `${name}_query`, read_only: true }],
+    }))
+    app.emit("mcp.state", { servers })
+    await app.open("/mcp")
+    const callsBeforeClicks = app.send.mock.calls.length
+    await app.clickText("MCP Servers")
+    expect(app.frame()).toContain("alpha_query")
+    await app.clickText("serve-beta")
+    expect(app.frame()).toContain("beta_query")
+    expect(app.frame()).not.toContain("alpha_query")
+    await app.clickText("Tools on beta")
+    expect(app.frame()).not.toContain("beta_query")
+    await app.input(() => app.keys.pressEnter())
+    expect(app.frame()).toContain("beta_query")
+    await app.clickText("serve-beta")
+    expect(app.frame()).not.toContain("beta_query")
+    expect(app.send.mock.calls.length).toBe(callsBeforeClicks)
+  } finally {
+    app.close()
+  }
+})
+
+test.each([
+  ["ptc.exec", "Python cell", 26],
+  ["mcp.call", "MCP call", 16],
+] as const)("%s preview and header clicks toggle full text and preserve the approval choice", async (kind, title, lineCount) => {
+  const app = await renderApp()
+  try {
+    const command = Array.from({ length: lineCount }, (_, i) => `value_${i + 1} = ${i + 1}`).join("\n")
+    app.emit("approval.request", { call_id: "long", kind, command })
+    await app.input(() => app.keys.pressArrow("down"))
+    expect(app.frame()).not.toContain("value_15 = 15")
+    await app.clickText("value_1 = 1", 2)
+    expect(app.frame()).not.toContain("value_15 = 15")
+    await app.clickText("value_1 = 1")
+    expect(app.frame()).toContain("value_15 = 15")
+    await app.clickText("value_15 = 15")
+    expect(app.frame()).not.toContain("value_15 = 15")
+    await app.clickText(title)
+    expect(app.frame()).toContain("value_15 = 15")
+    await app.input(() => app.keys.pressKey("e"))
+    expect(app.frame()).not.toContain("value_15 = 15")
+    expect(app.frame()).toContain("❯ 2.")
+    const decisions = () => app.send.mock.calls.filter(([type]) => type === "approval.resolve")
+    expect(decisions()).toEqual([])
+    await app.input(() => app.keys.pressEnter())
+    expect(decisions()).toEqual([["approval.resolve", { call_id: "long", decision: "always", feedback: undefined }]])
   } finally {
     app.close()
   }

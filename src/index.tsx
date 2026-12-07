@@ -1720,6 +1720,10 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         selectedIndex={skillsIdx}
         scope={skillsScope}
         expanded={skillsExpanded}
+        onDetailsChange={(index, expanded) => {
+          setSkillsIdx(index)
+          setSkillsExpanded(expanded)
+        }}
       />
 
       <McpPanel
@@ -1727,6 +1731,10 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         mcpState={mcpState}
         selectedIndex={mcpIdx}
         expandedTools={mcpToolsExpanded}
+        onToolsChange={(index, expanded) => {
+          setMcpIdx(index)
+          setMcpToolsExpanded(expanded)
+        }}
       />
 
       {configCommand === "/models" && <ModelPicker
@@ -1751,6 +1759,7 @@ export function App({ initialSessionId, terminalStatus }: { initialSessionId?: s
         diffView={diffView}
         selectedChoice={approvalChoice}
         cellExpanded={cellExpanded}
+        onTogglePreview={() => setCellExpanded((expanded) => !expanded)}
         rejectMode={rejectMode}
         rejectReason={rejectReason}
         syntaxStyle={syntaxStyle}

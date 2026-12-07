@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/react */
 import type { McpServerStatus, McpState } from "../client/protocol"
+import { onLeftClick } from "./mouse"
 import { TUI_COLORS } from "./theme"
 
 export interface McpPanelProps {
@@ -7,6 +8,7 @@ export interface McpPanelProps {
   mcpState: McpState | null
   selectedIndex?: number
   expandedTools?: boolean
+  onToolsChange?: (index: number, expanded: boolean) => void
 }
 
 const STATUS_COLORS: Record<McpServerStatus, string> = {
@@ -22,12 +24,18 @@ export function McpPanel({
   mcpState,
   selectedIndex = 0,
   expandedTools = false,
+  onToolsChange,
 }: McpPanelProps) {
   if (!visible) return null
 
   const servers = mcpState?.servers ?? []
   const clampedIdx = servers.length > 0 ? Math.min(Math.max(0, selectedIndex), servers.length - 1) : 0
   const selectedServer = servers[clampedIdx]
+
+  function toggleRow(index: number) {
+    onToolsChange?.(index, index !== clampedIdx || !expandedTools)
+  }
+  const onHeaderMouseUp = onLeftClick(selectedServer ? () => toggleRow(clampedIdx) : undefined)
 
   return (
     <box
@@ -40,7 +48,7 @@ export function McpPanel({
       flexDirection="column"
       flexShrink={0}
     >
-      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
+      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0} onMouseUp={onHeaderMouseUp}>
         <text fg={TUI_COLORS.cyan}>
           {`MCP Servers (/mcp · ${mcpState?.ready ?? 0}/${mcpState?.enabled ?? 0} ready${(mcpState?.failed ?? 0) > 0 ? ` · ${mcpState?.failed} failed` : ""})`}
         </text>
@@ -67,6 +75,7 @@ export function McpPanel({
               return (
                 <box
                   key={`${srv.source}-${srv.name}`}
+                  onMouseUp={onLeftClick(() => toggleRow(idx))}
                   backgroundColor={isSel ? TUI_COLORS.hl : undefined}
                   paddingLeft={0}
                   paddingRight={1}
@@ -78,7 +87,7 @@ export function McpPanel({
                       {isSel ? "❯" : " "}
                     </text>
                     <text fg={TUI_COLORS.fgBright} flexShrink={0}>
-                      {srv.name}
+                      {`${isSel && expandedTools ? "▾" : "▸"} ${srv.name}`}
                     </text>
                     <text fg={statusColor} flexShrink={0}>
                       {`[${srv.status}${srv.trust_pending ? " · needs approval" : ""}]`}
@@ -119,7 +128,9 @@ export function McpPanel({
           flexDirection="column"
           flexShrink={0}
         >
-          <text fg={TUI_COLORS.cyan}>{`Tools on ${selectedServer.name} (${selectedServer.tools.length}):`}</text>
+          <text fg={TUI_COLORS.cyan} onMouseUp={onHeaderMouseUp}>
+            {`Tools on ${selectedServer.name} (${selectedServer.tools.length}):`}
+          </text>
           {selectedServer.tools.length === 0 ? (
             <text fg={TUI_COLORS.dim}>No tools advertised.</text>
           ) : (

@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/react */
 import type { SkillVisibility, SkillVisibilityScope, SkillsState } from "../client/protocol"
+import { onLeftClick } from "./mouse"
 import { TUI_COLORS } from "./theme"
 
 export const SKILL_VISIBILITY_ORDER: SkillVisibility[] = ["auto", "manual", "model", "off"]
@@ -19,6 +20,7 @@ export interface SkillsPanelProps {
   selectedIndex?: number
   scope?: SkillVisibilityScope
   expanded?: boolean
+  onDetailsChange?: (index: number, expanded: boolean) => void
 }
 
 const VIS_COLORS: Record<SkillVisibility, string> = {
@@ -34,12 +36,18 @@ export function SkillsPanel({
   selectedIndex = 0,
   scope = "session",
   expanded = false,
+  onDetailsChange,
 }: SkillsPanelProps) {
   if (!visible) return null
 
   const skills = skillsState?.skills ?? []
   const clampedIdx = skills.length > 0 ? Math.min(Math.max(0, selectedIndex), skills.length - 1) : 0
   const selectedSkill = skills[clampedIdx]
+
+  function toggleRow(index: number) {
+    onDetailsChange?.(index, index !== clampedIdx || !expanded)
+  }
+  const onHeaderMouseUp = onLeftClick(selectedSkill ? () => toggleRow(clampedIdx) : undefined)
 
   return (
     <box
@@ -52,7 +60,7 @@ export function SkillsPanel({
       flexDirection="column"
       flexShrink={0}
     >
-      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0}>
+      <box flexDirection="row" justifyContent="space-between" gap={2} flexShrink={0} onMouseUp={onHeaderMouseUp}>
         <text fg={TUI_COLORS.purple}>
           {`Skills (/skills · ${skillsState?.model_visible ?? 0}/${skillsState?.total ?? 0} model · save: ${scope})`}
         </text>
@@ -89,6 +97,7 @@ export function SkillsPanel({
               return (
                 <box
                   key={`${sk.source}-${sk.name}-${idx}`}
+                  onMouseUp={onLeftClick(() => toggleRow(idx))}
                   backgroundColor={isSel ? TUI_COLORS.hl : undefined}
                   paddingLeft={0}
                   paddingRight={1}
@@ -100,7 +109,7 @@ export function SkillsPanel({
                       {isSel ? "❯" : " "}
                     </text>
                     <text fg={sk.valid ? TUI_COLORS.fgBright : TUI_COLORS.red} flexShrink={0}>
-                      {sk.name}
+                      {`${isSel && expanded ? "▾" : "▸"} ${sk.name}`}
                     </text>
                     <text fg={visColor} flexShrink={0}>
                       {`[${sk.visibility}${originNote}]`}
@@ -125,6 +134,7 @@ export function SkillsPanel({
 
       {expanded && selectedSkill ? (
         <box
+          onMouseUp={onHeaderMouseUp}
           paddingLeft={1}
           paddingRight={1}
           marginTop={0}

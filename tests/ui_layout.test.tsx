@@ -384,9 +384,13 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
     }
   })
 
-  test("slash commands stay below the prompt and scroll in aligned rows on a narrow terminal", async () => {
+  test.each([
+    { width: 120, height: 40, visible: 8 },
+    { width: 46, height: 18, visible: 8 },
+    { width: 46, height: 16, visible: 6 },
+  ])("slash commands stay below the prompt and scroll in aligned rows at $width x $height", async ({ width, height, visible }) => {
     const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async () => {})
-    const setup = await testRender(<App />, { width: 46, height: 18 })
+    const setup = await testRender(<App />, { width, height })
     try {
       await setup.renderOnce()
       await act(async () => { await setup.mockInput.typeText("/") })
@@ -398,16 +402,16 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(first).toBeGreaterThan(prompt)
       expect(rows[first]).toContain("Configure")
       expect(rows[first]?.indexOf("Configure")).toBe(rows[first + 1]?.indexOf("Browse"))
-      expect(rows.join("\n")).toContain(`↓ ${SLASH_COMMANDS.length - 8} more`)
+      expect(rows[first + visible]).toContain(`↓ ${SLASH_COMMANDS.length - visible} more`)
       act(() => setup.mockInput.pressArrow("up"))
       await setup.renderOnce()
       expect(setup.captureCharFrame()).toContain("❯ /detach")
       await act(async () => { await setup.mockInput.typeText("mod") })
       await setup.renderOnce()
       expect(setup.captureCharFrame()).toContain("❯ /models")
-      expect(setup.captureCharFrame()).not.toContain(`↓ ${SLASH_COMMANDS.length - 8} more`)
+      expect(setup.captureCharFrame()).not.toContain(" more")
     } finally {
-      setup.renderer.destroy()
+      await act(async () => setup.renderer.destroy())
       connect.mockRestore()
     }
   })
@@ -761,6 +765,134 @@ describe("TUI layout, ConfigModal, and multiline PromptBox", () => {
       expect(singleFrame).toContain("⎿ 42")
     } finally {
       setupSingle.renderer.destroy()
+    }
+  })
+
+  test("Python stdout previews clip wrapped rows and Ctrl+O reveals the full output", async () => {
+    let client!: DaemonClient
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      client = this
+    })
+    const setup = await testRender(<App />, { width: 64, height: 32 })
+    let seq = 0
+    const emit = (type: string, payload: Record<string, unknown>) => {
+      act(() => client["dispatchEvent"]({ type, payload, seq: ++seq, session_id: null }))
+    }
+    const toggleView = () => act(() => setup.mockInput.pressKey("o", { ctrl: true }))
+    const outputRows = () => setup.captureCharFrame().split("\n").filter(row => /结果|END/.test(row))
+    try {
+      emit("ptc.exec_start", { id: "wrap", code: "print(results)" })
+      emit("ptc.stdout_delta", { id: "wrap", chunk: `START ${"结果 ".repeat(120)}END` })
+      await setup.renderOnce()
+      expect(outputRows()).toHaveLength(4)
+      expect(setup.captureCharFrame()).toContain("END")
+
+      toggleView()
+      await setup.renderOnce()
+      expect(outputRows().length).toBeGreaterThan(4)
+      expect(setup.captureCharFrame()).toContain("START")
+      expect(setup.captureCharFrame()).toContain("END")
+
+      toggleView()
+      await setup.renderOnce()
+      expect(outputRows()).toHaveLength(4)
+      expect(setup.captureCharFrame()).toContain("END")
+
+      emit("ptc.exec_end", { id: "wrap", ok: true })
+      toggleView()
+      await setup.renderOnce()
+      expect(outputRows()).toHaveLength(4)
+      expect(setup.captureCharFrame()).toContain("⎿ START")
+      expect(setup.captureCharFrame()).not.toContain("END")
+
+      act(() => setup.resize(100, 24))
+      await setup.renderOnce()
+      expect(outputRows()).toHaveLength(4)
+      toggleView()
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("END")
+    } finally {
+      await act(async () => setup.renderer.destroy())
+      connect.mockRestore()
+    }
+  })
+
+  test("clicking a timeline disclosure expands just that block and the prompt keeps its draft", async () => {
+    let client!: DaemonClient
+    const connect = spyOn(DaemonClient.prototype, "connect").mockImplementation(async function (this: DaemonClient) {
+      client = this
+    })
+    const setup = await testRender(<App />, { width: 110, height: 55 })
+    let seq = 0
+    const emit = (type: string, payload: Record<string, unknown>) => {
+      client["dispatchEvent"]({ type, payload, seq: ++seq, session_id: null })
+    }
+    const position = (label: string) => {
+      const rows = setup.captureCharFrame().split("\n")
+      const y = rows.findIndex(row => row.includes(label))
+      expect(y).toBeGreaterThanOrEqual(0)
+      return [rows[y]!.indexOf(label), y] as const
+    }
+    const click = async (label: string) => {
+      await act(async () => { await setup.mockMouse.click(...position(label)) })
+      await setup.renderOnce()
+    }
+    try {
+      act(() => {
+        emit("llm.reasoning_delta", { delta: "Inspect the files\nDetailed reasoning" })
+        for (const id of ["first", "second"]) {
+          emit("ptc.exec_end", { id, ok: true, code: `print('${id}')`, stdout: `${id} output\n2\n3\n${id} tail` })
+          if (id === "second") emit("ptc.exec_end", { id: "third", ok: true, code: "print('third')", stdout: "third tail" })
+          emit("user.message", { text: `After ${id}` })
+        }
+        emit("shell.exec_end", { id: "shell", command: "seq 11", stdout: "row\n".repeat(10) + "shell tail" })
+        emit("mcp.call_end", { id: "lookup", server: "docs", tool: "lookup", ok: true, args_summary: "argument ".repeat(18) + "MCP tail" })
+      })
+      await act(async () => { await setup.mockInput.typeText("draft") })
+      await setup.renderOnce()
+      const [x, y] = position("first output")
+      await act(async () => { await setup.mockMouse.drag(x, y, x + 5, y) })
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).not.toContain("first tail")
+      await click("first output")
+      expect(setup.captureCharFrame()).toContain("first tail")
+      expect(setup.captureCharFrame()).not.toContain("second tail")
+      await click("print('first')")
+      expect(setup.captureCharFrame()).not.toContain("first tail")
+
+      await click("Thought · Inspect")
+      expect(setup.captureCharFrame()).toContain("Detailed reasoning")
+      await click("▾ Thought")
+      expect(setup.captureCharFrame()).not.toContain("Detailed reasoning")
+      await click("+1 lines, ctrl+o")
+      expect(setup.captureCharFrame()).toContain("shell tail")
+      await click("! seq 11")
+      expect(setup.captureCharFrame()).not.toContain("shell tail")
+
+      await click("mcp.docs.lookup")
+      expect(setup.captureCharFrame()).toContain("MCP tail")
+      await click("args: argument")
+      expect(setup.captureCharFrame()).not.toContain("MCP tail")
+
+      await click("print('second')")
+      expect(setup.captureCharFrame()).toContain("second tail")
+      expect(setup.captureCharFrame()).not.toContain("third tail")
+      act(() => setup.mockInput.pressKey("o", { ctrl: true }))
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain("first tail")
+      expect(setup.captureCharFrame()).toContain("second tail")
+      act(() => setup.mockInput.pressKey("o", { ctrl: true }))
+      await setup.renderOnce()
+      await click("Python · Thought")
+      expect(setup.captureCharFrame()).toContain("first tail")
+      expect(setup.captureCharFrame()).not.toContain("second tail")
+      await click("print('first')")
+      expect(setup.captureCharFrame()).toContain("Python · Thought")
+      await act(async () => { await setup.mockInput.typeText("!") })
+      expect(setup.renderer.currentFocusedRenderable).toHaveProperty("plainText", "draft!")
+    } finally {
+      await act(async () => setup.renderer.destroy())
+      connect.mockRestore()
     }
   })
 
