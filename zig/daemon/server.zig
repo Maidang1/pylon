@@ -432,7 +432,7 @@ pub const DaemonServer = struct {
             var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
             dir.close(rt.io);
             conn.workspace = try rt.workspace(path);
-            return self.reply(conn, null, "workspace.selected", "{}");
+            return self.reply(conn, null, "workspace.selected", "{\"session_trace\":true}");
         }
         if (eql(u8, cmd, "session.create")) {
             const title = frames.getStringField(p, "title") orelse "New PTC Session";
@@ -449,6 +449,20 @@ pub const DaemonServer = struct {
             const s = if (eql(u8, req, "latest")) try rt.sessions.latest(conn.workspace) else rt.sessions.get(req) orelse
                 return self.replyError(conn, null, "Unknown session: {s}", .{req});
             return self.attach(conn, s);
+        }
+        if (eql(u8, cmd, "session.trace")) {
+            const id = frames.getStringField(p, "session_id") orelse return error.MissingSessionId;
+            const too_large = "Session trace exceeds the 64 MiB reply limit.";
+            const json = rt.sessions.traceJson(conn.workspace, id, MAX_QUEUE_BYTES) catch |err| switch (err) {
+                error.TraceTooLarge => return self.replyError(conn, id, too_large, .{}),
+                error.UnknownSession => return self.replyError(conn, null, "Unknown session: {s}", .{id}),
+                else => return err,
+            };
+            defer self.allocator.free(json);
+            const frame = try frames.formatEnvelope(self.allocator, "session.trace_result", id, 0, json);
+            defer self.allocator.free(frame);
+            if (frame.len > MAX_QUEUE_BYTES) return self.replyError(conn, id, too_large, .{});
+            return conn.enqueue(frame);
         }
         if (eql(u8, cmd, "session.list")) {
             const scope: SessionManager.ListScope = if (eql(u8, frames.getStringField(p, "scope") orelse "", "all")) .all else .workspace;

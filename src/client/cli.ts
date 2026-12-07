@@ -32,6 +32,8 @@ Usage:
   pylon-agent session list [--all] [--json]      List workspace sessions
   pylon-agent list|agents [--all] [--json]      Aliases for session list
   pylon-agent session status [ID] [--json]       Inspect a session (default: latest)
+  pylon-agent trace [--no-open]                 Browse historical execution traces locally
+  pylon-agent trace scan [--json]               List possible agent problems in workspace sessions
   pylon-agent resume|attach [ID]                 Open the session in the TUI
   pylon-agent -r ID | -c                        Resume by ID or continue the latest session
   pylon-agent send ID [--steer|--follow-up] MESSAGE   Submit user input (default: steer)
@@ -237,6 +239,15 @@ export async function handleCliArgs(argv: string[] = process.argv.slice(2)): Pro
   if (arg === "acp" || (arg === "--mode" && argv[1] === "acp")) {
     const { runAcp } = await import("./acp")
     await runAcp()
+    return true
+  }
+  if (arg === "trace") {
+    const { runTraceScan, runTraceViewer } = await import("../trace/server")
+    if (argv[1] === "scan") {
+      await runTraceScan(argv.slice(2))
+      process.exit(0)
+    }
+    runTraceViewer(argv.slice(1))
     return true
   }
   if (arg === "doctor") {

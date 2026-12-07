@@ -36,6 +36,8 @@ For Anthropic, `/effort default` leaves thinking up to the model and `/effort no
 | Task | Entry point |
 | --- | --- |
 | Run one turn from a script | `pylon-agent exec --jsonl "summarize the staged changes"` |
+| Inspect execution history in a local browser | `pylon-agent trace` (use `--no-open` to print the URL only) |
+| List likely agent mistakes across sessions | `pylon-agent trace scan` (add `--json` for scripts) |
 | Reopen a conversation | `pylon-agent session list`, then `pylon-agent resume ID` |
 | Continue in an isolated checkout | `pylon-agent --worktree review` |
 | Review the current diff | `/review` in the TUI, or `pylon-agent review` |
@@ -44,6 +46,12 @@ For Anthropic, `/effort default` leaves thinking up to the model and `/effort no
 | Poll a build immediately and then every 5 minutes | `/loop 5m Check the build` or `/loop Check the build every 5 minutes` |
 | Run a prompt on weekdays at 09:30 UTC | `/schedule cron 30 9 * * MON-FRI Summarize pending changes` |
 | Connect an ACP editor | Configure the local agent command as `pylon-agent acp` |
+
+In the trace viewer, select a session and branch, then select a step to see the original instruction, recorded output, and the agent’s next action. Use the timeline buttons to jump to a failure, timeout, or later user message. The viewer reads persisted root sessions in the current workspace.
+
+The Possible problems list flags steps worth checking first: failed turns, errors, calls that never ran (rejected, malformed or unknown), cells that finished OK although an SDK call inside failed, the same failure three times in a turn, identical code retried after it failed, an answer given right after a failure, truncated output that was never read, kernel crashes, and user rewinds, interruptions or mid-turn corrections. A Python step lists the SDK calls it made (`sh.run`, `edit`, `fs`, `rlm` and others) with their exit codes; output is not recorded. Sessions recorded before these events existed show fewer problems.
+
+Select a compaction to compare the size and makeup of the model history with the summary that replaced it. Follow the links to earlier user messages or the first agent action under that summary. New records include the trigger, any requested focus, and token usage when the provider reports it. For older sessions the viewer reconstructs history sizes from journal entries. Branch token totals count recorded model usage along the selected branch. History size is measured in bytes and excludes inline image data.
 
 With `/loop Check the build`, the model checks now and chooses a delay of 1–60 minutes or stops when the work is done. Fixed intervals accept seconds, minutes, hours, and days (`s`, `m`, `h`, `d`) and start counting again after each run finishes. A busy session runs the check when it next becomes idle.
 

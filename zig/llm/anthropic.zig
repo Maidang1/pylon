@@ -126,10 +126,10 @@ const Block = struct {
 };
 
 const Usage = struct {
-    input_tokens: u64 = 0,
-    cache_creation_input_tokens: u64 = 0,
-    cache_read_input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
+    input_tokens: ?u64 = null,
+    cache_creation_input_tokens: ?u64 = null,
+    cache_read_input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
 
     fn merge(self: *Usage, usage: ?Map) void {
         const fields = usage orelse return;
@@ -245,7 +245,30 @@ pub fn readStream(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks
     if (signed) result.native_history = try std.json.Stringify.valueAlloc(allocator, .{ .type = native_type, .content = content.items }, .{});
     result.text = try allocator.dupe(u8, text.items);
     result.reasoning = try allocator.dupe(u8, reasoning.items);
-    result.input_tokens = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
+    if (usage.input_tokens != null or usage.cache_read_input_tokens != null or usage.cache_creation_input_tokens != null) {
+        result.input_tokens = (usage.input_tokens orelse 0) + (usage.cache_read_input_tokens orelse 0) + (usage.cache_creation_input_tokens orelse 0);
+    }
     result.output_tokens = usage.output_tokens;
     return .{ .ok = result };
+}
+
+test "Messages usage retains missing sides and reported zero" {
+    const a = std.testing.allocator;
+    const stop = "data: {\"type\":\"message_stop\"}\n\n";
+    const cases = [_]struct { usage: []const u8, input: ?u64, output: ?u64 }{
+        .{ .usage = "{}", .input = null, .output = null },
+        .{ .usage = "{\"usage\":{\"output_tokens\":0}}", .input = null, .output = 0 },
+        .{ .usage = "{\"usage\":{\"input_tokens\":0}}", .input = 0, .output = null },
+        .{ .usage = "{\"usage\":{\"cache_read_input_tokens\":7}}", .input = 7, .output = null },
+    };
+    for (cases) |case| {
+        const stream = try std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{s}}}\n\n{s}", .{ case.usage, stop });
+        defer a.free(stream);
+        var reader: std.Io.Reader = .fixed(stream);
+        var cancel = llm.Cancel.init(std.testing.io);
+        var result = try readStream(a, &reader, .{}, &cancel);
+        defer result.deinit(a);
+        try std.testing.expectEqual(case.input, result.ok.input_tokens);
+        try std.testing.expectEqual(case.output, result.ok.output_tokens);
+    }
 }

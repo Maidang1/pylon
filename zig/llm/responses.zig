@@ -66,8 +66,8 @@ pub const TurnResult = struct {
     text: []u8,
     reasoning: []u8,
     calls: std.ArrayList(FunctionCall),
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
 
     pub fn deinit(self: *TurnResult, allocator: Allocator) void {
         if (self.native_history) |item| allocator.free(item);
@@ -279,8 +279,8 @@ const Collector = struct {
     text: std.Io.Writer.Allocating,
     reasoning: std.Io.Writer.Allocating,
     calls: std.ArrayList(PendingCall) = .empty,
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
     /// Set by response.completed / response.incomplete (or a `[DONE]` sentinel).
     /// A stream that ends without it was cut off and must not count as an answer.
     finished: bool = false,

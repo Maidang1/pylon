@@ -41,9 +41,9 @@ function sse(events: unknown[], delayMs = 0): Response {
 
 const completed = { type: "response.completed", response: { usage: { input_tokens: 11, output_tokens: 7 } } }
 
-function textEvents(text: string): unknown[] {
+function textEvents(text: string, usage: Partial<typeof completed.response.usage> = completed.response.usage): unknown[] {
   const parts = text.match(/.{1,16}/gs) ?? [""]
-  return [...parts.map((delta) => ({ type: "response.output_text.delta", delta })), completed]
+  return [...parts.map((delta) => ({ type: "response.output_text.delta", delta })), { type: "response.completed", response: { usage } }]
 }
 
 function callEvents(codes: string[]): unknown[] {
@@ -83,7 +83,7 @@ function respond(body: any): Response {
       const decision = action.includes("BLOCKME") ? { decision: "block", reason: "e2e says no" } : { decision: "allow", reason: "fine" }
       return sse(textEvents(JSON.stringify(decision)))
     }
-    if (String(body.instructions).includes("compress")) return sse(textEvents(`SUMMARY of ${input.length - 1} items`))
+    if (String(body.instructions).includes("compress")) return sse(textEvents(`SUMMARY of ${input.length - 1} items`, { input_tokens: 23 }))
     return sse(
       textEvents(
         JSON.stringify({
@@ -109,6 +109,11 @@ function respond(body: any): Response {
     return sse(textEvents(`DONE: ${outputs.map((o) => String(o.output).replace(/\n/g, " | ")).join(" || ")}`))
   }
   const content = String(last.content ?? "")
+  if (content === "zero output usage") return sse(textEvents("zero output", { output_tokens: 0 }))
+  if (content === "unreported usage") return sse([
+    { type: "response.output_text.delta", delta: "unreported" },
+    { type: "response.completed", response: {} },
+  ])
   if (content.startsWith("FACTORY_PORT_TEST ")) return sse(callEvents([
     'v = (await rlm.factory.inputs())["n"]',
     'await rlm.factory.emit(total=v); await rlm.factory.emit(label="calculated"); await rlm.factory.emit(total=v+1)',
@@ -1070,7 +1075,7 @@ print([p["relationship"] for p in peers])`
   test("/compact restarts history from a model summary", async () => {
     const c = await freshSession("sess-compact")
     const first = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
-    c.submitPrompt("hello")
+    c.submitPrompt("zero output usage")
     await first
     await waitIdle(c)
     const summary = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
@@ -1078,10 +1083,19 @@ print([p["relationship"] for p in peers])`
     expect(String((await summary).payload.summary)).toContain("SUMMARY of 2 items")
     await waitIdle(c)
     const next = c.waitForEvent((e) => e.type === "llm.text_done", 20_000)
-    c.submitPrompt("after")
-    expect(String((await next).payload.text)).toContain("history=2")
-    const file = readFileSync(join(homeDir, "sessions", "sess-compact.jsonl"), "utf8")
-    expect(file).toContain('"type":"compaction"')
+    const idle = waitIdle(c)
+    c.submitPrompt("unreported usage")
+    expect(String((await next).payload.text)).toBe("unreported")
+    await idle
+    expect(requests.at(-1)!.input).toHaveLength(2)
+    const trace = c.waitForEvent(e => e.type === "session.trace_result")
+    c.send("session.trace", { session_id: "sess-compact" })
+    const rows: Item[] = (await trace).payload.entries
+    const usage = rows.filter(row => row.type === "usage").map(({ type, id, parent_id, ts_ms, ...tokens }) => tokens)
+    expect(usage).toEqual([{ output_tokens: 0 }, { input_tokens: 23 }, {}])
+    const snapshot = c.waitForEvent(e => e.type === "session.snapshot")
+    c.send("session.inspect")
+    expect((await snapshot).payload.total_tokens).toBe(23)
     c.close()
   }, T)
 
@@ -1124,7 +1138,7 @@ print([p["relationship"] for p in peers])`
     c.close()
   }, T)
 
-  test("pasted images reach the model with their caption before compaction", async () => {
+  test("pasted images reach the model with their caption and automatic compaction uses the daemon history budget", async () => {
     const client = await freshSession("sess-image")
     try {
       const image = `data:image/png;base64,${"AAAA".repeat(110_000)}`
@@ -1135,6 +1149,31 @@ print([p["relationship"] for p in peers])`
         { type: "input_text", text: "Describe the screenshot" },
         { type: "input_image", image_url: image },
       ])
+
+      const snapshot = client.waitForEvent(e => e.type === "session.snapshot")
+      client.send("session.inspect")
+      const { history_bytes, compact_threshold } = (await snapshot).payload
+      expect(history_bytes).toBeLessThan(compact_threshold)
+      const text = "x".repeat(compact_threshold)
+      const compacted = waitIdle(client)
+      client.submitPrompt(text)
+      await compacted
+
+      const trace = client.waitForEvent(e => e.type === "session.trace_result")
+      client.send("session.trace", { session_id: "sess-image" })
+      const entries: Item[] = (await trace).payload.entries
+      const rows = entries.filter(row => row.type === "compaction")
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        trigger: "automatic",
+        before_items: 3,
+        before_bytes: history_bytes + Buffer.byteLength(JSON.stringify({ role: "user", content: text })),
+        threshold_bytes: compact_threshold,
+        after_bytes: Buffer.byteLength(JSON.stringify(requests.at(-1)!.input[0])),
+        summary_input_tokens: 23,
+      })
+      expect(rows[0]).not.toHaveProperty("focus")
+      expect(rows[0]).not.toHaveProperty("summary_output_tokens")
     } finally {
       client.close()
     }
@@ -2288,6 +2327,10 @@ esac
         client.runCompact()
         await cmpP
         await cmpIdle
+        const trace = client.waitForEvent(e => e.type === "session.trace_result")
+        client.send("session.trace", { session_id: "sess-skills" })
+        const entries: Item[] = (await trace).payload.entries
+        const compaction = entries.find(row => row.type === "compaction")
         const beforeAfterCmp = requests.length
         const afterCmpAns = client.waitForEvent((e) => e.type === "llm.text_done", 20_000)
         const afterCmpIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
@@ -2299,6 +2342,9 @@ esac
             (it) => typeof it.content === "string" && it.content.includes('<skill name="alpha"'),
           ),
         ).toBe(true)
+
+        expect(compaction?.after_bytes).toBe(Buffer.byteLength(JSON.stringify(requests[beforeAfterCmp]!.input[0])))
+        expect(compaction).not.toHaveProperty("focus")
 
         // 5. Undo before the alpha invoke turn -> alpha is no longer loaded
         const turnsP = client.waitForEvent((e) => e.type === "turn.list_result")

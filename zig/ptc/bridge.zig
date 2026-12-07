@@ -4,10 +4,13 @@ const Session = @import("../session/session.zig").Session;
 const tools = @import("tools.zig");
 const shell = @import("shell.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
+const journal = @import("../session/journal.zig");
 
 const Allocator = std.mem.Allocator;
 
 const MAX_HOST_CALLS = 16;
+const HOST_CALL_SUMMARY_BYTES = 240;
+const HOST_CALL_ERROR_BYTES = 1024;
 const STDERR_TAIL_BYTES = 8 * 1024;
 /// Output of child processes (they inherit fd 2) kept per exec, streamed to
 /// the cell and returned to the model as `subprocess_output`.
@@ -991,8 +994,11 @@ pub const PtcBridge = struct {
         const tool = frames.getStringField(obj, "tool") orelse return self.sendHostError(call.id, "Missing tool", null);
         const args = frames.getObjectField(obj, "args") orelse return self.sendHostError(call.id, "Missing args", null);
 
+        const started_ms = self.session.rt.nowMs();
         var outcome = tools.dispatch(self.session, &call.token, tool, args);
         defer outcome.deinit(self.allocator);
+        // mcp.call records its own start/end events.
+        if (!std.mem.eql(u8, tool, "mcp.call")) self.recordHostCall(tool, args, outcome, self.session.rt.nowMs() - started_ms);
         switch (outcome) {
             .ok => |json| {
                 var o = frames.JsonObject.init(self.allocator) catch return;
@@ -1008,6 +1014,52 @@ pub const PtcBridge = struct {
             .err => |msg| self.sendHostError(call.id, msg, null),
             .mcp_err => |msg| self.sendHostError(call.id, msg, "McpToolError"),
         }
+    }
+
+    /// Persists one SDK call made from a cell as a `host.call` event, so a trace
+    /// shows what the cell did (commands, edits, spawned tasks) and which calls
+    /// failed even when the cell itself finished ok. Output is not recorded.
+    fn recordHostCall(self: *PtcBridge, tool: []const u8, args: std.json.ObjectMap, outcome: tools.Outcome, duration_ms: i64) void {
+        const a = self.allocator;
+        var exec_id: ?[]u8 = null;
+        defer if (exec_id) |e| a.free(e);
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            if (self.current_exec) |c| exec_id = a.dupe(u8, c) catch null;
+        }
+        var o = frames.JsonObject.init(a) catch return;
+        defer o.deinit();
+        if (exec_id) |e| o.str("exec_id", e) catch return;
+        o.str("tool", tool) catch return;
+        inline for (.{ "cmd", "path", "pattern", "query", "name", "target", "id", "directory" }) |key| {
+            if (frames.getStringField(args, key)) |v| {
+                o.str("summary", journal.utf8Prefix(v, HOST_CALL_SUMMARY_BYTES)) catch return;
+                break;
+            }
+        }
+        o.int("duration_ms", duration_ms) catch return;
+        switch (outcome) {
+            .ok => |json| {
+                o.boolean("ok", true) catch return;
+                // sh.run reports a failing command as a successful call.
+                if (std.json.parseFromSlice(std.json.Value, a, json, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        const result = parsed.value.object;
+                        if (frames.getIntField(result, "exit_code")) |code| o.int("exit_code", code) catch return;
+                        if (frames.getBoolField(result, "timed_out") orelse false) o.boolean("timed_out", true) catch return;
+                    }
+                } else |_| {}
+            },
+            .err, .mcp_err => |msg| {
+                o.boolean("ok", false) catch return;
+                o.str("error", journal.utf8Prefix(msg, HOST_CALL_ERROR_BYTES)) catch return;
+            },
+        }
+        const json = o.finish() catch return;
+        defer a.free(json);
+        self.session.emit("host.call", json, true);
     }
 
     fn sendHostError(self: *PtcBridge, id: []const u8, msg: []const u8, err_type: ?[]const u8) void {

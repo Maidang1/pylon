@@ -288,15 +288,7 @@ pub const Journal = struct {
         var torn = false;
         var missing_newline = false;
         while (true) {
-            line_buf.clearRetainingCapacity();
-            const eof = blk: {
-                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
-                    error.EndOfStream => break :blk true,
-                    else => return err,
-                };
-                fr.interface.toss(1);
-                break :blk false;
-            };
+            const eof = !try readLine(&fr.interface, &line_buf);
             const raw = line_buf.written();
             const line_len: u64 = raw.len + @as(u64, if (eof) 0 else 1);
             defer offset += line_len;
@@ -431,15 +423,7 @@ pub const Journal = struct {
         var line_buf: std.Io.Writer.Allocating = .init(a);
         defer line_buf.deinit();
         while (true) {
-            line_buf.clearRetainingCapacity();
-            const eof = blk: {
-                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
-                    error.EndOfStream => break :blk true,
-                    else => return err,
-                };
-                fr.interface.toss(1);
-                break :blk false;
-            };
+            const eof = !try readLine(&fr.interface, &line_buf);
             const line = std.mem.trim(u8, line_buf.written(), " \r\t");
             if (line.len > 0) {
                 if (quickId(line)) |id| {
@@ -528,18 +512,141 @@ pub fn readHeader(a: Allocator, io: std.Io, path: []const u8) !Header {
     defer file.close(io);
     var read_buf: [4096]u8 = undefined;
     var fr = file.reader(io, &read_buf);
-    var line_buf: std.Io.Writer.Allocating = .init(a);
-    defer line_buf.deinit();
-    _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch |err| switch (err) {
-        error.EndOfStream => 0,
+    return readHeaderFrom(a, &fr.interface);
+}
+
+/// Fills `line` and consumes its delimiter. At EOF, `line` holds any final unterminated bytes.
+fn readLine(reader: *std.Io.Reader, line: *std.Io.Writer.Allocating) !bool {
+    line.clearRetainingCapacity();
+    _ = reader.streamDelimiter(&line.writer, '\n') catch |err| switch (err) {
+        error.EndOfStream => return false,
         else => return err,
     };
+    reader.toss(1);
+    return true;
+}
+
+fn readHeaderFrom(a: Allocator, reader: *std.Io.Reader) !Header {
+    var line_buf: std.Io.Writer.Allocating = .init(a);
+    defer line_buf.deinit();
+    _ = try readLine(reader, &line_buf);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, line_buf.written(), .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidHeader;
     const obj = parsed.value.object;
     if (!std.mem.eql(u8, frames.getStringField(obj, "type") orelse "", "session")) return error.InvalidHeader;
     return parseHeader(a, obj);
+}
+
+/// Reads a root journal in append order, including entries off the active branch.
+pub fn traceJson(a: Allocator, reader: *std.Io.Reader, id: []const u8, workspace: []const u8, max_bytes: usize) ![]u8 {
+    var header = try readHeaderFrom(a, reader);
+    defer header.deinit(a);
+    if (header.parent_id != null or !std.mem.eql(u8, header.id, id) or !std.mem.eql(u8, header.workspace, workspace))
+        return error.UnknownSession;
+
+    var buffer: std.Io.Writer.Allocating = .init(a);
+    errdefer buffer.deinit();
+    var out: std.json.Stringify = .{ .writer = &buffer.writer };
+    try out.beginObject();
+    try out.objectField("entries");
+    try out.beginArray();
+    var line: std.Io.Writer.Allocating = .init(a);
+    defer line.deinit();
+    var more = true;
+    while (more) {
+        if (buffer.written().len > max_bytes) return error.TraceTooLarge;
+        more = try readLine(reader, &line);
+        const bytes = line.written();
+        if (bytes.len == 0) continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, a, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue, // Ignore invalid rows, including a torn crash tail.
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const type_name = frames.getStringField(obj, "type") orelse continue;
+        const entry_id = optId(obj, "id") orelse continue;
+        if (std.mem.eql(u8, type_name, "event") and std.mem.eql(u8, frames.getStringField(obj, "event") orelse "", "ptc.exec_end")) {
+            if (obj.getPtr("payload")) |payload| {
+                if (payload.* == .object and payload.object.orderedRemove("vars")) {
+                    try out.write(parsed.value);
+                    continue;
+                }
+            }
+        }
+        const kind = Kind.parse(type_name);
+        if (kind) |k| switch (k) {
+            .compaction, .undo, .redo => {
+                // Reconstruct the replacement summary or developer notice exactly as on attach.
+                const text_item = switch (k) {
+                    .compaction => if (frames.getIntField(obj, "after_bytes") == null) try summaryItem(a, frames.getStringField(obj, "summary") orelse "") else null,
+                    else => if (frames.getStringField(obj, "notice")) |text| try messageItem(a, "developer", text) else null,
+                };
+                if (text_item) |item| {
+                    defer a.free(item);
+                    try parsed.value.object.put(parsed.arena.allocator(), "context_bytes", .{ .integer = @intCast(contextBytes(item)) });
+                }
+                try out.write(parsed.value);
+                continue;
+            },
+            .turn, .event => {
+                try out.print("{s}", .{bytes});
+                continue;
+            },
+            else => {},
+        };
+        try out.beginObject();
+        try out.objectField("id");
+        try out.write(entry_id);
+        try out.objectField("parent_id");
+        try out.write(optId(obj, "parent_id"));
+        try out.objectField("type");
+        try out.write(type_name);
+        try out.objectField("ts_ms");
+        try out.write(frames.getIntField(obj, "ts_ms"));
+        if (kind == .item) {
+            if (obj.get("item")) |item| {
+                const serialized = try frames.stringifyValue(a, item);
+                defer a.free(serialized);
+                try out.objectField("context_bytes");
+                try out.write(contextBytes(serialized));
+                try out.objectField("context_kind");
+                const item_kind = if (item == .object) frames.getStringField(item.object, "type") orelse frames.getStringField(item.object, "role") else null;
+                try out.write(item_kind orelse "other");
+            }
+        } else if (kind == .usage) {
+            inline for (.{ "input_tokens", "output_tokens" }) |key| {
+                if (frames.getIntField(obj, key)) |tokens| {
+                    try out.objectField(key);
+                    try out.write(tokens);
+                }
+            }
+        }
+        try out.endObject();
+    }
+    try out.endArray();
+    try out.endObject();
+    if (buffer.written().len > max_bytes) return error.TraceTooLarge;
+    return buffer.toOwnedSlice();
+}
+
+test "trace size limit counts the projected payload including its closing delimiters" {
+    const journal =
+        \\{"type":"session","id":"test","workspace":"/ws"}
+        \\{"type":"item","id":1,"parent_id":null,"ts_ms":12,"item":{"content":"private model history is excluded from the size"}}
+    ;
+    const expected =
+        \\{"entries":[{"id":1,"parent_id":null,"type":"item","ts_ms":12,"context_bytes":61,"context_kind":"other"}]}
+    ;
+    const a = std.testing.allocator;
+    var reader: std.Io.Reader = .fixed(journal);
+    const result = try traceJson(a, &reader, "test", "/ws", expected.len);
+    defer a.free(result);
+    try std.testing.expectEqualStrings(expected, result);
+    reader = .fixed(journal);
+    try std.testing.expectError(error.TraceTooLarge, traceJson(a, &reader, "test", "/ws", expected.len - 1));
 }
 
 /// `{"role":…,"content":…}` — a Responses API message input item.
@@ -549,6 +656,26 @@ pub fn messageItem(a: Allocator, role: []const u8, text: []const u8) ![]u8 {
     try o.str("role", role);
     try o.str("content", text);
     return o.finish();
+}
+
+// Base64 is transport encoding. Count image metadata toward the text compaction budget.
+pub fn contextBytes(item: []const u8) usize {
+    const prefix = "\"image_url\":\"data:image/";
+    var rest = item;
+    var size = item.len;
+    while (std.mem.indexOf(u8, rest, prefix)) |start| {
+        rest = rest[start + prefix.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+        size -= end;
+        rest = rest[end + 1 ..];
+    }
+    return size;
+}
+
+pub fn summaryItem(a: Allocator, summary: []const u8) ![]u8 {
+    const body = try std.fmt.allocPrint(a, "[Summary of the earlier conversation]\n{s}", .{summary});
+    defer a.free(body);
+    return messageItem(a, "user", body);
 }
 
 /// Prefix of `s` at most `max` bytes long that does not split a UTF-8 sequence.

@@ -199,6 +199,38 @@ pub const SessionManager = struct {
         return false;
     }
 
+    pub fn traceJson(self: *SessionManager, workspace: *Workspace, id: []const u8, max_bytes: usize) ![]u8 {
+        const a = self.rt.allocator;
+        const io = self.rt.io;
+        const path = try self.rt.store.rootFile(id);
+        defer a.free(path);
+
+        // Capture a complete prefix. The manager lock covers a concurrent first open
+        // (which may repair a torn tail), and the file lock covers live appends.
+        const snapshot = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const loaded = self.findLocked(id);
+            if (loaded) |s| s.file_mutex.lockUncancelable(io);
+            defer if (loaded) |s| s.file_mutex.unlock(io);
+            if (loaded) |s| {
+                if (s.parent != null or s.workspace != workspace) return error.UnknownSession;
+                if (!s.journal.exists) return a.dupe(u8, "{\"entries\":[]}");
+            }
+            const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return error.UnknownSession,
+                else => return err,
+            };
+            errdefer file.close(io);
+            break :blk .{ .file = file, .length = try file.length(io) };
+        };
+        defer snapshot.file.close(io);
+        var fr = snapshot.file.reader(io, &.{});
+        var buf: [16 * 1024]u8 = undefined;
+        var prefix = fr.interface.limited(.limited64(snapshot.length), &buf);
+        return journal_mod.traceJson(a, &prefix.interface, id, workspace.path, max_bytes);
+    }
+
     pub const ListScope = enum { workspace, all };
 
     /// `{"sessions":[…]}` from the index, newest first. `query` matches title,

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Trace viewer · Pylon</title>
+  <link rel="icon" href="../../site/public/favicon.svg">
+  <link rel="stylesheet" href="./viewer.css">
+  <script type="module" src="./viewer.js"></script>
+</head>
+<body data-pane="sessions">
+  <a class="skip" href="#timeline-heading">Skip to timeline</a>
+  <header class="masthead">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+        <rect width="32" height="32" rx="8" fill="currentColor"/>
+        <path d="M16 4.5 14 15.5 10.2 27.5 M16 4.5 18 15.5 21.8 27.5 M6.5 9.5h19 M8.5 15.5h15 M14 15.5 20 21.6M18 15.5 12 21.6 M12 21.6h8 M6.5 9.5v2.8M25.5 9.5v2.8M8.5 15.5v2.8M23.5 15.5v2.8"/>
+      </svg>
+      <span>Pylon</span>
+    </div>
+    <h1>Trace viewer</h1>
+    <div id="workspace" class="workspace" hidden><span>Workspace</span> <bdi id="workspace-path"></bdi></div>
+  </header>
+  <nav class="pane-nav" aria-label="Viewer panes">
+    <button type="button" aria-controls="sessions" aria-pressed="true">Sessions</button>
+    <button type="button" aria-controls="timeline" aria-pressed="false">Timeline</button>
+    <button type="button" aria-controls="details" aria-pressed="false">Details</button>
+  </nav>
+  <main class="viewer">
+    <section id="sessions" class="pane" aria-labelledby="sessions-heading">
+      <header class="pane-head">
+        <div class="heading-line"><h2 id="sessions-heading" tabindex="-1">Recent sessions</h2><span class="count" id="session-count"></span></div>
+        <label class="search-box">
+          <span class="sr-only">Search sessions by title or first prompt</span>
+          <span class="search-icon" aria-hidden="true"></span>
+          <input id="search" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">
+        </label>
+      </header>
+      <div class="scroll session-scroll" id="session-list"><p class="message">Loading sessions…</p></div>
+    </section>
+    <section id="timeline" class="pane" aria-labelledby="timeline-heading">
+      <header class="pane-head timeline-head">
+        <h2 id="timeline-heading" tabindex="-1">Timeline</h2>
+        <p class="session-title" id="session-title" hidden></p>
+        <p class="session-id" id="session-id" hidden></p>
+        <div class="branch-line">
+          <label for="branch">Branch</label>
+          <select id="branch" disabled><option>—</option></select>
+        </div>
+        <section class="branch-context" id="branch-context" aria-labelledby="context-heading" hidden>
+          <div class="heading-line"><h3 id="context-heading">Branch context</h3><span id="compaction-count"></span></div>
+          <p id="branch-history" hidden></p>
+          <p id="usage-label">Cumulative recorded model usage</p>
+          <dl class="branch-usage" aria-labelledby="usage-label">
+            <div><dt>Input tokens</dt><dd id="usage-input"></dd></div>
+            <div><dt>Output tokens</dt><dd id="usage-output"></dd></div>
+          </dl>
+        </section>
+        <details class="problems" id="problems" hidden>
+          <summary><span id="problems-heading">Possible problems</span> <span class="count" id="problem-count"></span></summary>
+          <ol id="problem-list" aria-labelledby="problems-heading"></ol>
+        </details>
+        <div class="jumps" role="group" aria-label="Timeline shortcuts">
+          <button type="button" id="next-problem" disabled>Next problem</button>
+          <button type="button" id="first-compaction" disabled>First compaction</button>
+          <button type="button" id="next-compaction" disabled>Next compaction</button>
+          <button type="button" id="next-failure" disabled>Next failure</button>
+          <button type="button" id="next-timeout" disabled>Next timeout</button>
+          <button type="button" id="next-user" disabled>Next user message</button>
+        </div>
+      </header>
+      <div id="steps" class="scroll trace-scroll"><p class="message">Select a session to view its timeline.</p></div>
+    </section>
+    <section id="details" class="pane" aria-labelledby="details-heading">
+      <header class="pane-head">
+        <div class="heading-line"><h2 id="details-heading" tabindex="-1">Step details</h2><span class="step-ref" id="step-ref"></span></div>
+        <nav class="detail-nav" id="compaction-nav" aria-label="Compaction sections" hidden>
+          <a href="#compaction-overview">Overview</a>
+          <a href="#compaction-summary">Summary</a>
+          <a href="#compaction-related">Related steps</a>
+        </nav>
+      </header>
+      <div id="detail-content" class="scroll detail-scroll"><p class="message">Select a step to view its details.</p></div>
+    </section>
+  </main>
+  <div class="sr-only" id="announcement" role="status"></div>
+  <noscript>Enable JavaScript to load the local session trace.</noscript>
+</body>
+</html>

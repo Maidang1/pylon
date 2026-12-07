@@ -11,6 +11,11 @@ const RefineProposal = @import("../harness/harness.zig").RefineProposal;
 const skills_mod = @import("../harness/skills.zig");
 const reviewer = @import("../agent/reviewer.zig");
 
+pub const CompactionTrigger = union(enum) {
+    automatic: usize, // byte threshold
+    manual: []const u8, // requested focus
+};
+
 pub const PendingSkill = struct {
     name: []u8,
     source: []u8,
@@ -618,7 +623,7 @@ pub const Session = struct {
                     .compaction => {
                         for (c.list.items) |h| c.a.free(h);
                         c.list.clearRetainingCapacity();
-                        c.push(summaryItem(c.a, frames.getStringField(obj, "summary") orelse "") catch {
+                        c.push(journal_mod.summaryItem(c.a, frames.getStringField(obj, "summary") orelse "") catch {
                             c.failed = true;
                             return;
                         });
@@ -650,7 +655,7 @@ pub const Session = struct {
         }
         if (ctx.failed) return error.OutOfMemory;
         var bytes: usize = 0;
-        for (ctx.list.items) |h| bytes += contextBytes(h);
+        for (ctx.list.items) |h| bytes += journal_mod.contextBytes(h);
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         for (self.history.items) |h| a.free(h);
@@ -897,26 +902,35 @@ pub const Session = struct {
         try self.history.ensureUnusedCapacity(a, 1);
         if (umsg != null) try self.user_messages.ensureUnusedCapacity(a, 1);
         self.history.appendAssumeCapacity(dup);
-        self.history_bytes += contextBytes(dup);
+        self.history_bytes += journal_mod.contextBytes(dup);
         if (umsg) |m| self.user_messages.appendAssumeCapacity(m);
     }
 
     /// Records a compaction: a `compaction` entry (the file is never
     /// rewritten) and a history that starts over from the summary.
     /// Caller holds the turn.
-    pub fn appendCompaction(self: *Session, summary: []const u8) !void {
+    pub fn appendCompaction(self: *Session, summary: []const u8, trigger: CompactionTrigger, input_tokens: ?u64, output_tokens: ?u64) !void {
         const a = self.allocator;
-        const item = try summaryItem(a, summary);
+        const item = try journal_mod.summaryItem(a, summary);
         errdefer a.free(item);
+        const entry = try std.json.Stringify.valueAlloc(a, .{
+            .summary = summary,
+            .trigger = @tagName(trigger),
+            .focus = if (trigger == .manual and trigger.manual.len > 0) trigger.manual else null,
+            .before_bytes = self.historyBytes(),
+            .before_items = self.historyItems().len,
+            .after_bytes = item.len,
+            .threshold_bytes = if (trigger == .automatic) trigger.automatic else null,
+            .summary_input_tokens = input_tokens,
+            .summary_output_tokens = output_tokens,
+        }, .{ .emit_null_optional_fields = false });
+        defer a.free(entry);
+        const payload = try std.json.Stringify.valueAlloc(a, .{ .summary = summary }, .{});
+        defer a.free(payload);
         {
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
-            var o = try frames.JsonObject.init(a);
-            defer o.deinit();
-            try o.str("summary", summary);
-            const payload = try o.finish();
-            defer a.free(payload);
-            const id = try self.appendEntryLocked(.{ .kind = .compaction }, payload, .leaf);
+            const id = try self.appendEntryLocked(.{ .kind = .compaction }, entry, .leaf);
             const frame = try frames.formatEnvelope(a, "compact.summary", self.id, id, payload);
             defer a.free(frame);
             self.rt.publish(self.id, frame);
@@ -1008,20 +1022,18 @@ pub const Session = struct {
         return self.allocator.dupe(u8, self.last_text);
     }
 
-    /// Adds model usage to the totals and records a `usage` entry.
-    pub fn addUsage(self: *Session, input: u64, output: u64) void {
+    /// Counts reported tokens and journals which counts the provider supplied for this request.
+    pub fn addUsage(self: *Session, input: ?u64, output: ?u64) void {
         {
             self.mutex.lockUncancelable(self.rt.io);
             defer self.mutex.unlock(self.rt.io);
-            self.input_tokens += input;
-            self.output_tokens += output;
+            self.input_tokens += input orelse 0;
+            self.output_tokens += output orelse 0;
         }
-        if (input == 0 and output == 0) return;
-        var o = frames.JsonObject.init(self.allocator) catch return;
-        defer o.deinit();
-        o.int("input_tokens", @intCast(input)) catch return;
-        o.int("output_tokens", @intCast(output)) catch return;
-        const extra = o.finish() catch return;
+        const extra = std.json.Stringify.valueAlloc(self.allocator, .{
+            .input_tokens = input,
+            .output_tokens = output,
+        }, .{ .emit_null_optional_fields = false }) catch return;
         defer self.allocator.free(extra);
         _ = self.appendEntry(.{ .kind = .usage }, extra, .leaf) catch |err|
             std.log.warn("usage append failed for {s}: {s}", .{ self.id, @errorName(err) });
@@ -1579,20 +1591,6 @@ fn unescapeAttrAlloc(a: Allocator, s: []const u8) ![]u8 {
     return aw.toOwnedSlice();
 }
 
-// Base64 is transport encoding. Count image metadata toward the text compaction budget.
-fn contextBytes(item: []const u8) usize {
-    const prefix = "\"image_url\":\"data:image/";
-    var rest = item;
-    var size = item.len;
-    while (std.mem.indexOf(u8, rest, prefix)) |start| {
-        rest = rest[start + prefix.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
-        size -= end;
-        rest = rest[end + 1 ..];
-    }
-    return size;
-}
-
 /// Extracts the text of a real user message item, skipping daemon notices,
 /// compaction summaries, direct `!` shell transcripts, and model-loaded skills.
 /// User-invoked `/skill args` messages yield only the command line the user typed.
@@ -1625,10 +1623,4 @@ pub fn extractRealUserMessage(a: Allocator, item_json: []const u8) !?[]u8 {
     }
     if (std.mem.startsWith(u8, t, "<skill ")) return null;
     return try a.dupe(u8, t);
-}
-
-fn summaryItem(a: Allocator, summary: []const u8) ![]u8 {
-    const body = try std.fmt.allocPrint(a, "[Summary of the earlier conversation]\n{s}", .{summary});
-    defer a.free(body);
-    return journal_mod.messageItem(a, "user", body);
 }

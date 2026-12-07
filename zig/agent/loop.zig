@@ -9,6 +9,7 @@ const skills_mod = @import("../harness/skills.zig");
 const session_mod = @import("../session/session.zig");
 const Session = session_mod.Session;
 const rewind = @import("../session/rewind.zig");
+const journal = @import("../session/journal.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -18,6 +19,8 @@ pub const AUTO_COMPACT_BYTES = 400 * 1024;
 const MAX_TOOL_OUTPUT = 24 * 1024;
 const MAX_SKILL_REINJECT_EACH = 20 * 1024;
 const MAX_SKILL_REINJECT_TOTAL = 60 * 1024;
+/// Bytes of a skipped call's reason or unparsable arguments kept in its trace event.
+const MAX_SKIPPED_DETAIL = 1024;
 
 pub const SkillInvokePayload = struct {
     name: []u8,
@@ -483,7 +486,32 @@ fn runModelLoop(s: *Session) TurnOutcome {
     return runModelLoopBounded(s, null);
 }
 
+/// Runs the model loop and persists how it ended as a `turn.outcome` event, so a
+/// trace can tell a completed run from one that failed, was interrupted or ran
+/// out of its goal budget.
 fn runModelLoopBounded(s: *Session, managed: ?*ManagedTurn) TurnOutcome {
+    const started_ms = s.rt.nowMs();
+    var steps: u32 = 0;
+    const outcome = modelLoop(s, managed, &steps);
+    var o = frames.JsonObject.init(s.allocator) catch return outcome;
+    defer o.deinit();
+    o.str("outcome", @tagName(outcome)) catch return outcome;
+    o.int("model_steps", steps) catch return outcome;
+    o.int("duration_ms", s.rt.nowMs() - started_ms) catch return outcome;
+    if (managed) |turn| switch (turn.*) {
+        .goal => |g| {
+            o.str("goal_signal", @tagName(g.signal)) catch return outcome;
+            o.boolean("budget_exhausted", turn.exhausted(s)) catch return outcome;
+        },
+        .self_paced => {},
+    };
+    const json = o.finish() catch return outcome;
+    defer s.allocator.free(json);
+    s.emit("turn.outcome", json, true);
+    return outcome;
+}
+
+fn modelLoop(s: *Session, managed: ?*ManagedTurn, steps: *u32) TurnOutcome {
     steering.open(s);
     while (true) {
         // Between steps every function call has its output, so queued
@@ -496,12 +524,13 @@ fn runModelLoopBounded(s: *Session, managed: ?*ManagedTurn) TurnOutcome {
             if (turn.exhausted(s)) return .interrupted;
         }
         if (s.historyBytes() > AUTO_COMPACT_BYTES) {
-            compactHistory(s, "") catch |err| s.emitError("Automatic compaction failed: {s}", .{@errorName(err)});
+            compactHistory(s, .{ .automatic = AUTO_COMPACT_BYTES }) catch |err| s.emitError("Automatic compaction failed: {s}", .{@errorName(err)});
             if (managed) |turn| {
                 if (turn.exhausted(s)) return .interrupted;
             }
         }
         _ = steering.inject(s, false) orelse return .failed;
+        steps.* += 1;
         switch (modelStep(s, managed)) {
             .done => if (!(steering.inject(s, true) orelse return .failed)) return .completed,
             .more => {},
@@ -578,7 +607,7 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     };
 
     s.addUsage(r.input_tokens, r.output_tokens);
-    emitUsage(s, r.input_tokens, r.output_tokens, s.rt.nowMs() - started_ms);
+    emitUsage(s, r.input_tokens orelse 0, r.output_tokens orelse 0, s.rt.nowMs() - started_ms);
     if (r.reasoning.len > 0) s.emitMessage("llm.reasoning_done", "text", r.reasoning, true);
     if (r.native_history) |item| s.appendHistory(item) catch return .failed;
     if (r.text.len > 0) {
@@ -605,12 +634,15 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     for (r.calls.items) |call| {
         const output = if (was_interrupted or s.isCancelled()) blk: {
             was_interrupted = true;
-            break :blk a.dupe(u8, "Not executed: the user interrupted the turn.") catch return .failed;
+            break :blk skipCall(s, call, "interrupted", "Not executed: the user interrupted the turn.") catch return .failed;
         } else if (tokens_spent)
-            a.dupe(u8, "Not executed: goal token budget exhausted.") catch return .failed
+            skipCall(s, call, "budget_exhausted", "Not executed: goal token budget exhausted.") catch return .failed
         else
-            executeCall(s, call) catch |err|
-                std.fmt.allocPrint(a, "Tool execution failed: {s}", .{@errorName(err)}) catch return .failed;
+            executeCall(s, call) catch |err| blk: {
+                const msg = std.fmt.allocPrint(a, "Tool execution failed: {s}", .{@errorName(err)}) catch return .failed;
+                recordSkipped(s, call, "error", msg);
+                break :blk msg;
+            };
         defer a.free(output);
         const item = functionOutputItem(a, call.call_id, output) catch return .failed;
         defer a.free(item);
@@ -645,28 +677,60 @@ fn emitUsage(s: *Session, input: u64, output: u64, elapsed_ms: i64) void {
 }
 
 /// Executes one model function call and renders its result as text.
+/// Persists a model tool call that never reached the kernel as a `tool.skipped`
+/// event. Such calls emit no `ptc.exec_*` events, so without this a trace would
+/// not show rejected, malformed or interrupted calls at all.
+fn recordSkipped(s: *Session, call: llm.FunctionCall, reason: []const u8, detail: []const u8) void {
+    const a = s.allocator;
+    var o = frames.JsonObject.init(a) catch return;
+    defer o.deinit();
+    o.str("call_id", call.call_id) catch return;
+    o.str("tool", call.name) catch return;
+    o.str("reason", reason) catch return;
+    o.str("detail", journal.utf8Prefix(detail, MAX_SKIPPED_DETAIL)) catch return;
+    if (std.json.parseFromSlice(std.json.Value, a, call.arguments, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (frames.getStringField(parsed.value.object, "code")) |code| o.str("code", code) catch return;
+        }
+    } else |_| {
+        o.str("arguments", journal.utf8Prefix(call.arguments, MAX_SKIPPED_DETAIL)) catch return;
+    }
+    const json = o.finish() catch return;
+    defer a.free(json);
+    s.emit("tool.skipped", json, true);
+}
+
+fn skipCall(s: *Session, call: llm.FunctionCall, reason: []const u8, output: []const u8) ![]u8 {
+    recordSkipped(s, call, reason, output);
+    return s.allocator.dupe(u8, output);
+}
+
 fn executeCall(s: *Session, call: llm.FunctionCall) ![]u8 {
     const a = s.allocator;
     if (!std.mem.eql(u8, call.name, "python_repl")) {
-        return std.fmt.allocPrint(a, "Unknown tool `{s}`. The only tool is python_repl.", .{call.name});
+        const msg = try std.fmt.allocPrint(a, "Unknown tool `{s}`. The only tool is python_repl.", .{call.name});
+        recordSkipped(s, call, "unknown_tool", msg);
+        return msg;
     }
     var parsed = std.json.parseFromSlice(std.json.Value, a, call.arguments, .{}) catch
-        return a.dupe(u8, "Invalid arguments: expected JSON object {\"code\": \"...\"}.");
+        return skipCall(s, call, "invalid_arguments", "Invalid arguments: expected JSON object {\"code\": \"...\"}.");
     defer parsed.deinit();
     const code = if (parsed.value == .object) frames.getStringField(parsed.value.object, "code") else null;
-    const code_str = code orelse return a.dupe(u8, "Invalid arguments: missing string field `code`.");
+    const code_str = code orelse return skipCall(s, call, "invalid_arguments", "Invalid arguments: missing string field `code`.");
 
     // Outside the sandbox a cell can do anything, so it is approved first
     // (by the auto-mode reviewer or the user).
     const sandboxed = s.rt.sandboxProfile(s.policy().getMode()) != .none;
     const gate = s.requestApproval(.{ .effect = .cell, .inside = true, .kind = "ptc.exec", .command = code_str, .sandboxed = sandboxed }) catch |err| switch (err) {
-        error.Interrupted => return a.dupe(u8, "Not executed: the user interrupted the turn."),
+        error.Interrupted => return skipCall(s, call, "interrupted", "Not executed: the user interrupted the turn."),
         else => return err,
     };
     switch (gate) {
         .allowed => {},
         .rejected => |msg| {
             defer a.free(msg);
+            recordSkipped(s, call, "rejected", msg);
             return std.fmt.allocPrint(a, "[error] Not executed.\nerror:\n{s}\n", .{msg});
         },
     }
@@ -744,25 +808,25 @@ const COMPACT_INSTRUCTIONS =
     \\that hold useful state, open problems, and the next steps. Do not call tools. Output only the summary.
 ;
 
-/// One-shot model call without tools; returns the owned response text.
-fn complete(s: *Session, system_text: []const u8, items: []const []const u8) ![]u8 {
+/// One-shot model call without tools. The caller owns the result.
+fn complete(s: *Session, system_text: []const u8, items: []const []const u8) !llm.TurnResult {
     const a = s.allocator;
     var settings = try s.rt.llmSnapshot();
     defer settings.deinit(a);
-    var outcome = try llm.stream(a, s.rt.io, settings.config(), .{
+    const outcome = try llm.stream(a, s.rt.io, settings.config(), .{
         .instructions = system_text,
         .items = items,
         .with_tools = false,
     }, .{}, &s.cancel);
-    defer outcome.deinit(a);
     switch (outcome) {
         .failed => |msg| {
+            defer a.free(msg);
             s.emitMessage("error", "message", msg, true);
             return error.ModelFailed;
         },
         .ok => |r| {
             s.addUsage(r.input_tokens, r.output_tokens);
-            return a.dupe(u8, r.text);
+            return r;
         },
     }
 }
@@ -770,7 +834,7 @@ fn complete(s: *Session, system_text: []const u8, items: []const []const u8) ![]
 /// Appends a model-written summary as a `compaction` entry; the history then
 /// starts over from it, re-injecting recently invoked still-visible skills.
 /// Caller holds the turn.
-pub fn compactHistory(s: *Session, focus: []const u8) !void {
+fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger) !void {
     const a = s.allocator;
     const history = s.historyItems();
     if (history.len == 0) return;
@@ -835,13 +899,18 @@ pub fn compactHistory(s: *Session, focus: []const u8) !void {
         }
     }
 
+    const focus = switch (trigger) {
+        .automatic => "",
+        .manual => |text| text,
+    };
     const request = try messageItem(a, "user", if (focus.len == 0) "Summarize the conversation above for your own continuation." else focus);
     defer a.free(request);
     const items = try std.mem.concat(a, []const u8, &.{ history, &.{request} });
     defer a.free(items);
 
-    const summary = try complete(s, COMPACT_INSTRUCTIONS, items);
-    defer a.free(summary);
+    var result = try complete(s, COMPACT_INSTRUCTIONS, items);
+    defer result.deinit(a);
+    const summary = result.text;
     if (std.mem.trim(u8, summary, " \r\n\t").len == 0) return error.EmptySummary;
 
     var final_summary_w: std.Io.Writer.Allocating = .init(a);
@@ -857,7 +926,7 @@ pub fn compactHistory(s: *Session, focus: []const u8) !void {
         try final_summary_w.writer.writeAll("，需要时重新 invoke");
     }
 
-    try s.appendCompaction(final_summary_w.written());
+    try s.appendCompaction(final_summary_w.written(), trigger, result.input_tokens, result.output_tokens);
 
     var r_idx = reinject.items.len;
     while (r_idx > 0) : (r_idx -= 1) {
@@ -875,7 +944,7 @@ pub fn compactThread(s: *Session, focus: []u8) void {
         s.emitMessage("system.notice", "text", "Nothing to compact yet.", false);
         return;
     }
-    compactHistory(s, focus) catch |err| switch (err) {
+    compactHistory(s, .{ .manual = focus }) catch |err| switch (err) {
         error.Cancelled => s.emitMessage("system.notice", "text", "Compaction interrupted.", false),
         error.ModelFailed => {},
         else => s.emitError("Compaction failed: {s}", .{@errorName(err)}),
@@ -892,12 +961,12 @@ pub fn reviewThread(s: *Session, input: []u8) void {
         return;
     };
     defer a.free(request);
-    const answer = complete(s, "Review the supplied Git changes. Report actionable regressions with file and line evidence, highest impact first. Mark omitted or unreviewable files. If there are no findings, say so.", &.{request}) catch |err| {
+    var answer = complete(s, "Review the supplied Git changes. Report actionable regressions with file and line evidence, highest impact first. Mark omitted or unreviewable files. If there are no findings, say so.", &.{request}) catch |err| {
         if (err != error.ModelFailed) s.emitError("Review failed: {s}", .{@errorName(err)});
         return;
     };
-    defer a.free(answer);
-    s.emitMessage("consult.answer", "text", answer, false);
+    defer answer.deinit(a);
+    s.emitMessage("consult.answer", "text", answer.text, false);
 }
 
 // ------------------------------------------------------------ refine
@@ -961,15 +1030,15 @@ fn refine(s: *Session) !void {
 
     const request = try messageItem(a, "user", transcript.written());
     defer a.free(request);
-    const answer = try complete(s, REFINE_INSTRUCTIONS, &.{request});
-    defer a.free(answer);
+    var answer = try complete(s, REFINE_INSTRUCTIONS, &.{request});
+    defer answer.deinit(a);
 
     var dropped: std.ArrayList([]u8) = .empty;
     defer {
         for (dropped.items) |d| a.free(d);
         dropped.deinit(a);
     }
-    var props = try parseProposals(s, answer, &dropped);
+    var props = try parseProposals(s, answer.text, &dropped);
     errdefer {
         for (props.items) |*p| p.deinit(a);
         props.deinit(a);

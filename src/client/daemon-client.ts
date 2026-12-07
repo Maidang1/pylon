@@ -13,6 +13,7 @@ export interface DaemonClientOptions {
   daemonBin?: string
   pythonScript?: string
   autoSpawn?: boolean
+  restartStale?: boolean
   onEvent?: (ev: DaemonEnvelope) => void
   onStateChange?: (state: ConnectionState) => void
 }
@@ -25,6 +26,8 @@ export class DaemonClient {
   readonly pythonScript: string
   private readonly useEmbeddedRuntime: boolean
   private readonly selectWorkspace: boolean
+  private readonly restartStale: boolean
+  supportsSessionTrace = false
   private readonly autoSpawn: boolean
 
   private socket: Bun.Socket<undefined> | null = null
@@ -49,6 +52,7 @@ export class DaemonClient {
       opts.daemonBin ?? embedded?.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
     this.pythonScript =
       opts.pythonScript ?? embedded?.pythonScript ?? resolve(import.meta.dir, "../../python/ptc_worker/runtime.py")
+    this.restartStale = opts.restartStale ?? true
     this.autoSpawn = opts.autoSpawn ?? true
     this.selectWorkspace = this.autoSpawn || opts.workspace !== undefined
     this.onEvent = opts.onEvent
@@ -127,7 +131,7 @@ export class DaemonClient {
     if (this.useEmbeddedRuntime) {
       await ensureEmbeddedRuntime(this.homeDir)
     }
-    await this.restartStaleDaemonIfNeeded()
+    if (this.restartStale) await this.restartStaleDaemonIfNeeded()
 
     for (let attempt = 0; attempt < 25; attempt++) {
       if (this.disposed) return
@@ -151,6 +155,7 @@ export class DaemonClient {
           this.send("workspace.select", { path: this.workspace })
           const ev = await ack
           if (ev.type === "error") throw new Error(String(ev.payload.message))
+          this.supportsSessionTrace = ev.payload.session_trace === true
         } catch (err) {
           this.close()
           throw err

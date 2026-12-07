@@ -249,6 +249,39 @@ describe("CLI entry", () => {
     expect(JSON.parse(all.out)).toContainEqual(expect.objectContaining({ id: sid }))
   }, limit)
 
+  test("trace serves the local browser application and a recorded tool round trip", async () => {
+    const seed = await cli(["exec", "--jsonl", "use-tool"])
+    expect(seed.code).toBe(0)
+    const id = JSON.parse(seed.out.split("\n")[0]!).session_id
+    const viewer = spawn(entry[0]!, [...entry.slice(1), "trace", "--no-open"], { cwd: workspace, env, stdio: "pipe", timeout: 15_000 })
+    const output = createInterface({ input: viewer.stdout })
+    try {
+      const first = await output[Symbol.asyncIterator]().next()
+      const address = String(first.value).match(/http:\/\/127\.0\.0\.1:\d+\//)?.[0]
+      expect(address).toBeDefined()
+      const base = new URL(address!)
+      const html = await (await fetch(base)).text()
+      expect(html).toContain("Trace viewer")
+      const assets = Array.from(html.matchAll(/(?:src|href)="([^"#]+\.(?:js|css))"/g), m => m[1]!)
+      expect(assets.length).toBeGreaterThanOrEqual(2)
+      for (const asset of assets) expect((await fetch(new URL(asset, base))).status).toBe(200)
+      const sessions = await (await fetch(new URL("api/sessions", base))).json()
+      expect(sessions).toContainEqual(expect.objectContaining({ id }))
+      const traceUrl = new URL(`api/sessions/${id}`, base)
+      const trace = await (await fetch(traceUrl)).json()
+      expect(trace.context).toMatchObject({ compactions: 0, usage: { inputTokens: 6, outputTokens: 4 } })
+      expect(trace.context.historyBytes).toBeGreaterThan(0)
+      expect(trace.steps).toContainEqual(expect.objectContaining({ kind: "python", status: "ok" }))
+      expect(trace.steps.at(-1)).toMatchObject({ kind: "assistant", title: "final answer" })
+      expect((await fetch(traceUrl, { headers: { Host: "example.test" } })).status).toBe(403)
+      expect((await fetch(traceUrl, { method: "POST" })).status).toBe(405)
+      expect((await fetch(new URL("?leaf=invalid", traceUrl))).status).toBe(400)
+    } finally {
+      output.close()
+      viewer.kill()
+    }
+  }, limit)
+
   test("exports, imports, forks and renames from the CLI without opening a TUI", async () => {
     const seed = await cli(["--mode", "json", "archive-cli"])
     const id = JSON.parse(seed.out.split("\n")[0]!).session_id
