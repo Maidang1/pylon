@@ -1,0 +1,60 @@
+//! Resolve bundled or checkout-local assets and start the daemon independently
+//! of the terminal process. All path storage belongs to the startup arena.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+pub const Paths = struct {
+    home: []const u8,
+    socket: []const u8,
+    workspace: []const u8,
+    binary: []const u8,
+    python: []const u8,
+
+    pub fn init(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Paths {
+        const bin_dir = try std.process.executableDirPathAlloc(io, arena);
+        const workspace = try std.process.currentPathAlloc(io, arena);
+        const home = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_HOME") orelse try std.fs.path.join(arena, &.{ env.get("HOME") orelse return error.HomeNotSet, ".pylon" }) });
+        return .{
+            .home = home,
+            .socket = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_SOCK") orelse try std.fs.path.join(arena, &.{ home, "pylond.sock" }) }),
+            .workspace = workspace,
+            .binary = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_DAEMON_BIN") orelse try std.fs.path.join(arena, &.{ bin_dir, "pylond" }) }),
+            .python = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_PYTHON_SCRIPT") orelse try std.fs.path.resolve(arena, &.{ bin_dir, "../../../python/ptc_worker/runtime.py" }) }),
+        };
+    }
+
+    pub fn spawn(paths: Paths, io: Io) !void {
+        _ = try std.process.spawn(io, .{
+            .argv = &.{ paths.binary, "--socket", paths.socket, "--home", paths.home, "--python-script", paths.python, "--workspace", paths.workspace },
+            .cwd = .{ .path = paths.workspace },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .pgid = 0,
+        });
+    }
+
+    /// Request shutdown only for a live pylond identified by its own PID file.
+    /// The daemon removes the socket and PID file on orderly shutdown.
+    pub fn stopStale(paths: Paths, arena: Allocator, io: Io) !void {
+        const cwd = Io.Dir.cwd();
+        const binary = cwd.statFile(io, paths.binary, .{}) catch return;
+        const pidfile = try std.fmt.allocPrint(arena, "{s}.pid", .{paths.socket});
+        const marker = cwd.statFile(io, pidfile, .{}) catch return;
+        if (!binary.mtime.compare(.gt, marker.mtime)) return;
+        const bytes = cwd.readFileAlloc(io, pidfile, arena, .limited(64)) catch return;
+        const digits = std.mem.trim(u8, bytes, " \r\n");
+        const pid = std.fmt.parseInt(std.posix.pid_t, digits, 10) catch return;
+        if (pid <= 1) return;
+        const process = std.process.run(arena, io, .{ .argv = &.{ "ps", "-p", digits, "-o", "comm=" } }) catch return;
+        if (!process.term.success() or !std.mem.eql(u8, std.fs.path.basename(std.mem.trim(u8, process.stdout, " \r\n")), "pylond")) return;
+        try std.posix.kill(pid, .TERM);
+        for (0..100) |_| {
+            const current = cwd.readFileAlloc(io, pidfile, arena, .limited(64)) catch return;
+            if (!std.mem.eql(u8, bytes, current)) return;
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        return error.StaleDaemonShutdownTimedOut;
+    }
+};

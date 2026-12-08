@@ -1,10 +1,9 @@
+import { cliBinary } from "./helpers/cli"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, symlinkSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
-import { DaemonClient } from "../src/client/daemon-client"
-import type { McpServerInfo, SkillSummary } from "../src/client/protocol"
-import { manageMcp } from "../src/client/manage-mcp"
-import { managePackage } from "../src/client/manage-package"
+import { DaemonClient } from "./helpers/daemon-client"
+import type { McpServerInfo, SkillSummary } from "./helpers/protocol"
 
 const repo = resolve(import.meta.dir, "..")
 let root: string
@@ -29,7 +28,7 @@ function cli(...args: string[]) {
 }
 
 function cliAt(cwd: string, ...args: string[]) {
-  const result = Bun.spawnSync([process.execPath, join(repo, "src/index.ts"), ...args], {
+  const result = Bun.spawnSync([cliBinary, ...args], {
     cwd,
     env: { ...process.env, PYLON_HOME: home },
     stdout: "pipe",
@@ -80,17 +79,17 @@ test("invalid add options and broken user config leave existing bytes intact", (
     ["add", "BadName", "--", "node"], ["add", "missing", "--"], ["add", "bad", "--env", "CHILD=not valid", "--", "node"],
     ["add", "bad", "--url", "file:///tmp/a"], ["add", "bad", "--url", "https://test", "--", "node"],
     ["add", "bad", "--bearer-token-env-var", "X", "--header", "Authorization: literal", "--url", "https://test"],
-  ]) expect(() => manageMcp(home, args)).toThrow()
+  ]) expect(cli("mcp", ...args).code).toBe(1)
   expect(readFileSync(path, "utf8")).toBe('{"keep":true}')
   for (const raw of ["{", "null", '{"mcpServers":42}']) {
     writeFileSync(path, raw)
-    expect(() => manageMcp(home, ["add", "new", "--", "node"])).toThrow()
+    expect(cli("mcp", "add", "new", "--", "node").code).toBe(1)
     expect(readFileSync(path, "utf8")).toBe(raw)
   }
   writeFileSync(path, "{}")
-  manageMcp(home, ["add", "__proto__", "--", "node"])
+  expect(cli("mcp", "add", "__proto__", "--", "node").code).toBe(0)
   expect(Object.hasOwn(config().mcpServers, "__proto__")).toBe(true)
-  manageMcp(home, ["remove", "__proto__"])
+  expect(cli("mcp", "remove", "__proto__").code).toBe(0)
   expect(config()).toEqual({ mcpServers: {} })
 })
 
@@ -106,7 +105,7 @@ test("local package snapshots support updates, collisions, user replacements and
   writeFileSync(join(source, "prompts/next.md"), "# Next")
   const next = join(home, "prompts/next.md")
   writeFileSync(next, "my own prompt")
-  expect(() => managePackage(home, ["update", source])).toThrow("already exists")
+  expect(cli("package", "update", source).err).toContain("already exists")
   expect(readFileSync(asset, "utf8")).toBe("check changes")
   expect(existsSync(prompt)).toBe(true)
   unlinkSync(next)
@@ -196,7 +195,7 @@ test("daemon connects to stdio and authenticated HTTP servers and discovers pack
   const ws = join(root, "ws")
   mkdirSync(ws)
   fixture()
-  manageMcp(home, ["add", "fixture", "--", process.execPath, join(repo, "tests/fixtures/mock_mcp_server.ts")])
+  expect(cli("mcp", "add", "fixture", "--", process.execPath, join(repo, "tests/fixtures/mock_mcp_server.ts")).code).toBe(0)
   const testToken = "local-test"
   const http = Bun.serve({
     hostname: "127.0.0.1",
@@ -213,7 +212,7 @@ test("daemon connects to stdio and authenticated HTTP servers and discovers pack
       return Response.json({ jsonrpc: "2.0", id: message.id, result })
     },
   })
-  manageMcp(home, ["add", "remote", "--url", http.url.href, "--bearer-token-env-var", "TEST_MCP_TOKEN", "--header", "X-Team: dev"])
+  expect(cli("mcp", "add", "remote", "--url", http.url.href, "--bearer-token-env-var", "TEST_MCP_TOKEN", "--header", "X-Team: dev").code).toBe(0)
   const socket = join(root, "p.sock")
   const daemon = Bun.spawn([join(repo, "zig/zig-out/bin/pylond"), "--home", home, "--workspace", ws, "--socket", socket,
     "--python-script", join(repo, "python/ptc_worker/runtime.py")], { env: { ...process.env, HOME: root, TEST_MCP_TOKEN: testToken }, stderr: "inherit" })
@@ -235,12 +234,12 @@ test("daemon connects to stdio and authenticated HTTP servers and discovers pack
     })
     client.mcpList()
     await ready
-    managePackage(home, ["install", source])
+    expect(cli("package", "install", source).code).toBe(0)
     expect(await skills()).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: "review", kind: "skill", source: "user", valid: true }),
       expect.objectContaining({ name: "summarize", kind: "prompt", visibility: "manual", body: "Summarize $ARGUMENTS" }),
     ]))
-    managePackage(home, ["remove", source])
+    expect(cli("package", "remove", source).code).toBe(0)
     expect((await skills()).map(item => item.name)).not.toContain("summarize")
     writeFileSync(join(source, "skills/review/run.py"), "print('project program')")
     expect(cliAt(ws, "package", "install", source, "--local").code).toBe(0)

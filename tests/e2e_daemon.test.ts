@@ -1,10 +1,11 @@
+import { cliBinary } from "./helpers/cli"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Terminal } from "@xterm/headless"
-import { DaemonClient } from "../src/client/daemon-client"
-import type { DaemonEnvelope } from "../src/client/protocol"
+import { DaemonClient } from "./helpers/daemon-client"
+import type { DaemonEnvelope } from "./helpers/protocol"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const PYLOND_BIN = resolve(REPO_ROOT, "zig/zig-out/bin/pylond")
@@ -1261,9 +1262,9 @@ print([p["relationship"] for p in peers])`
     mkdirSync(bin)
     const sock = join(root, "custom.sock")
     const pidPath = `${sock}.pid`
-    const entry = join(REPO_ROOT, "src/index.ts")
+    const entry = cliBinary
     const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, PYLON_HOME: root, PYLON_SOCK: sock, TEST_ENTRY: entry }
-    const run = (args: string[], fail = false) => Bun.spawnSync([process.execPath, entry, ...args], {
+    const run = (args: string[], fail = false) => Bun.spawnSync([entry, ...args], {
       env: { ...env, FAIL_INSTALL: fail ? "1" : "0" }, stdout: "pipe", stderr: "pipe",
     })
     writeFileSync(join(bin, "npm"), `#!/bin/sh
@@ -1273,7 +1274,7 @@ case "$*" in
   *) exit 2 ;;
 esac
 `, { mode: 0o755 })
-    writeFileSync(join(bin, "pylon-agent"), '#!/bin/sh\nexec bun "$TEST_ENTRY" "$@"\n', { mode: 0o755 })
+    writeFileSync(join(bin, "pylon-agent"), '#!/bin/sh\nexec "$TEST_ENTRY" "$@"\n', { mode: 0o755 })
     try {
       expect(run(["daemon", "restart"]).exitCode).toBe(0)
       const oldPid = readFileSync(pidPath, "utf8")

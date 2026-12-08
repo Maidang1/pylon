@@ -1,0 +1,1488 @@
+[
+  {
+    "name": "a failure, a successful retry, and a later user correction retain their own evidence",
+    "entries": [
+      {
+        "type": "turn",
+        "id": 1,
+        "parent_id": null,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 2,
+        "parent_id": 1,
+        "ts_ms": 20,
+        "event": "user.message",
+        "payload": {
+          "text": "Run the tests\nUse the project environment"
+        }
+      },
+      {
+        "type": "event",
+        "id": 3,
+        "parent_id": 2,
+        "ts_ms": 30,
+        "event": "ptc.exec_start",
+        "payload": {
+          "id": "cell-1",
+          "code": "run_tests()"
+        }
+      },
+      {
+        "type": "event",
+        "id": 4,
+        "parent_id": 3,
+        "ts_ms": 40,
+        "event": "mcp.call_start",
+        "payload": {
+          "id": "call-1",
+          "server": "ci",
+          "tool": "test",
+          "args_summary": "{}"
+        }
+      },
+      {
+        "type": "event",
+        "id": 5,
+        "parent_id": 4,
+        "ts_ms": 50,
+        "event": "mcp.call_end",
+        "payload": {
+          "id": "call-1",
+          "ok": false,
+          "error": "Unknown suite",
+          "duration_ms": 0
+        }
+      },
+      {
+        "type": "event",
+        "id": 6,
+        "parent_id": 5,
+        "ts_ms": 60,
+        "event": "ptc.exec_end",
+        "payload": {
+          "id": "cell-1",
+          "ok": false,
+          "error": "HostCallError",
+          "duration_ms": 50
+        }
+      },
+      {
+        "type": "event",
+        "id": 7,
+        "parent_id": 6,
+        "ts_ms": 70,
+        "event": "ptc.exec_start",
+        "payload": {
+          "id": "cell-2",
+          "code": "print(test_package())"
+        }
+      },
+      {
+        "type": "event",
+        "id": 8,
+        "parent_id": 7,
+        "ts_ms": 80,
+        "event": "ptc.exec_end",
+        "payload": {
+          "id": "cell-2",
+          "ok": true,
+          "stdout": "6 passed",
+          "duration_ms": 12
+        }
+      },
+      {
+        "type": "event",
+        "id": 9,
+        "parent_id": 8,
+        "ts_ms": 90,
+        "event": "llm.text_done",
+        "payload": {
+          "text": "All six passed."
+        }
+      },
+      {
+        "type": "turn",
+        "id": 10,
+        "parent_id": 9,
+        "label": "The full repository"
+      },
+      {
+        "type": "event",
+        "id": 11,
+        "parent_id": 10,
+        "ts_ms": 110,
+        "event": "user.message",
+        "payload": {
+          "text": "I meant the full repository"
+        }
+      },
+      {
+        "type": "event",
+        "id": 12,
+        "parent_id": 11,
+        "ts_ms": 120,
+        "event": "llm.text_done",
+        "payload": {
+          "text": "I will run all suites."
+        }
+      }
+    ],
+    "expected": {
+      "currentLeaf": 12,
+      "selectedLeaf": 12,
+      "branches": [
+        {
+          "leaf": 12,
+          "current": true
+        }
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "turn": 1,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "turn": 1,
+          "time": 20,
+          "kind": "user",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "Run the tests\nUse the project environment"
+            }
+          ],
+          "nextActionId": 3
+        },
+        {
+          "id": 3,
+          "turn": 1,
+          "time": 30,
+          "kind": "python",
+          "title": "run_tests()",
+          "fields": [
+            {
+              "label": "Code",
+              "text": "run_tests()"
+            },
+            {
+              "label": "Error",
+              "text": "HostCallError"
+            }
+          ],
+          "status": "failed",
+          "endId": 6,
+          "durationMs": 50,
+          "nextActionId": 7
+        },
+        {
+          "id": 4,
+          "turn": 1,
+          "time": 40,
+          "kind": "mcp",
+          "title": "ci / test",
+          "fields": [
+            {
+              "label": "Server",
+              "text": "ci"
+            },
+            {
+              "label": "Tool",
+              "text": "test"
+            },
+            {
+              "label": "Argument summary",
+              "text": "{}"
+            },
+            {
+              "label": "Error",
+              "text": "Unknown suite"
+            }
+          ],
+          "status": "failed",
+          "endId": 5,
+          "durationMs": 0,
+          "nextActionId": 7
+        },
+        {
+          "id": 7,
+          "turn": 1,
+          "time": 70,
+          "kind": "python",
+          "title": "print(test_package())",
+          "fields": [
+            {
+              "label": "Code",
+              "text": "print(test_package())"
+            },
+            {
+              "label": "Stdout",
+              "text": "6 passed"
+            }
+          ],
+          "status": "ok",
+          "endId": 8,
+          "durationMs": 12,
+          "nextActionId": 9
+        },
+        {
+          "id": 9,
+          "turn": 1,
+          "time": 90,
+          "kind": "assistant",
+          "title": "All six passed.",
+          "fields": [
+            {
+              "label": "Response",
+              "text": "All six passed."
+            }
+          ]
+        },
+        {
+          "id": 10,
+          "turn": 10,
+          "time": null,
+          "kind": "turn",
+          "title": "The full repository",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "The full repository"
+            }
+          ]
+        },
+        {
+          "id": 11,
+          "turn": 10,
+          "time": 110,
+          "kind": "user",
+          "title": "I meant the full repository",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "I meant the full repository"
+            }
+          ],
+          "nextActionId": 12
+        },
+        {
+          "id": 12,
+          "turn": 10,
+          "time": 120,
+          "kind": "assistant",
+          "title": "I will run all suites.",
+          "fields": [
+            {
+              "label": "Response",
+              "text": "I will run all suites."
+            }
+          ]
+        }
+      ],
+      "context": {
+        "compactions": 0,
+        "historyItems": 0,
+        "historyBytes": 0,
+        "usage": {
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      },
+      "problems": []
+    }
+  },
+  {
+    "name": "walks ancestry in append order through hidden entries and isolates results across a rewind",
+    "entries": [
+      {
+        "type": "turn",
+        "id": 1,
+        "parent_id": null,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 2,
+        "parent_id": 1,
+        "ts_ms": 20,
+        "event": "shell.exec_start",
+        "payload": {
+          "id": "same",
+          "command": "bun test",
+          "cwd": "/repo"
+        }
+      },
+      {
+        "type": "event",
+        "id": 3,
+        "parent_id": 2,
+        "ts_ms": 30,
+        "event": "shell.exec_end",
+        "payload": {
+          "id": "same",
+          "timed_out": true,
+          "exit_code": -1,
+          "stderr": "time limit"
+        }
+      },
+      {
+        "type": "usage",
+        "id": 7,
+        "parent_id": 3
+      },
+      {
+        "type": "undo",
+        "id": 4,
+        "parent_id": null,
+        "notice": "Returned to before turn 1"
+      },
+      {
+        "type": "turn",
+        "id": 5,
+        "parent_id": 4,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 6,
+        "parent_id": 5,
+        "ts_ms": 60,
+        "event": "shell.exec_start",
+        "payload": {
+          "id": "same",
+          "command": "bun test tests"
+        }
+      }
+    ],
+    "expected": {
+      "currentLeaf": 6,
+      "selectedLeaf": 6,
+      "branches": [
+        {
+          "leaf": 6,
+          "current": true
+        },
+        {
+          "leaf": 7,
+          "current": false
+        }
+      ],
+      "steps": [
+        {
+          "id": 4,
+          "turn": null,
+          "time": null,
+          "kind": "undo",
+          "title": "Conversation rewound",
+          "fields": [
+            {
+              "label": "Notice",
+              "text": "Returned to before turn 1"
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "turn": 5,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ]
+        },
+        {
+          "id": 6,
+          "turn": 5,
+          "time": 60,
+          "kind": "shell",
+          "title": "bun test tests",
+          "fields": [
+            {
+              "label": "Command",
+              "text": "bun test tests"
+            }
+          ],
+          "status": "incomplete"
+        }
+      ],
+      "context": {
+        "compactions": 0,
+        "historyItems": 1,
+        "historyBytes": null,
+        "usage": {
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      },
+      "problems": [
+        {
+          "rule": "rewound",
+          "severity": "medium",
+          "stepId": 4,
+          "title": "User rewound the conversation",
+          "detail": "The rewound turns are on the reverted branch."
+        }
+      ]
+    }
+  },
+  {
+    "name": "walks ancestry in append order through hidden entries and isolates results across a rewind",
+    "entries": [
+      {
+        "type": "turn",
+        "id": 1,
+        "parent_id": null,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 2,
+        "parent_id": 1,
+        "ts_ms": 20,
+        "event": "shell.exec_start",
+        "payload": {
+          "id": "same",
+          "command": "bun test",
+          "cwd": "/repo"
+        }
+      },
+      {
+        "type": "event",
+        "id": 3,
+        "parent_id": 2,
+        "ts_ms": 30,
+        "event": "shell.exec_end",
+        "payload": {
+          "id": "same",
+          "timed_out": true,
+          "exit_code": -1,
+          "stderr": "time limit"
+        }
+      },
+      {
+        "type": "usage",
+        "id": 7,
+        "parent_id": 3
+      },
+      {
+        "type": "undo",
+        "id": 4,
+        "parent_id": null,
+        "notice": "Returned to before turn 1"
+      },
+      {
+        "type": "turn",
+        "id": 5,
+        "parent_id": 4,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 6,
+        "parent_id": 5,
+        "ts_ms": 60,
+        "event": "shell.exec_start",
+        "payload": {
+          "id": "same",
+          "command": "bun test tests"
+        }
+      }
+    ],
+    "leaf": 7,
+    "expected": {
+      "currentLeaf": 6,
+      "selectedLeaf": 7,
+      "branches": [
+        {
+          "leaf": 6,
+          "current": true
+        },
+        {
+          "leaf": 7,
+          "current": false
+        }
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "turn": 1,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "turn": 1,
+          "time": 20,
+          "kind": "shell",
+          "title": "bun test",
+          "fields": [
+            {
+              "label": "Command",
+              "text": "bun test"
+            },
+            {
+              "label": "Directory",
+              "text": "/repo"
+            },
+            {
+              "label": "Exit code",
+              "text": "-1"
+            },
+            {
+              "label": "Stderr",
+              "text": "time limit"
+            }
+          ],
+          "status": "timeout",
+          "endId": 3
+        }
+      ],
+      "context": {
+        "compactions": 0,
+        "historyItems": 0,
+        "historyBytes": 0,
+        "usage": {
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      },
+      "problems": []
+    }
+  },
+  {
+    "name": "walks ancestry in append order through hidden entries and isolates results across a rewind",
+    "entries": [],
+    "expected": {
+      "currentLeaf": null,
+      "selectedLeaf": null,
+      "branches": [],
+      "steps": [],
+      "context": {
+        "compactions": 0,
+        "historyItems": 0,
+        "historyBytes": 0,
+        "usage": {
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      },
+      "problems": []
+    }
+  },
+  {
+    "name": "replays compactions on the selected branch, including the previous summary and later context",
+    "entries": [
+      {
+        "type": "turn",
+        "id": 1,
+        "parent_id": null,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 2,
+        "parent_id": 1,
+        "ts_ms": 20,
+        "event": "user.message",
+        "payload": {
+          "text": "Keep the staging path"
+        }
+      },
+      {
+        "type": "item",
+        "id": 3,
+        "parent_id": 2,
+        "context_bytes": 36,
+        "context_kind": "user"
+      },
+      {
+        "type": "item",
+        "id": 4,
+        "parent_id": 3,
+        "context_bytes": 400,
+        "context_kind": "function_call_output"
+      },
+      {
+        "type": "usage",
+        "id": 5,
+        "parent_id": 4,
+        "input_tokens": 60,
+        "output_tokens": 9
+      },
+      {
+        "type": "compaction",
+        "id": 6,
+        "parent_id": 5,
+        "summary": "The staging path is /stage",
+        "context_bytes": 80
+      },
+      {
+        "type": "turn",
+        "id": 7,
+        "parent_id": 6,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 8,
+        "parent_id": 7,
+        "ts_ms": 80,
+        "event": "user.message",
+        "payload": {
+          "text": "Deploy there"
+        }
+      },
+      {
+        "type": "item",
+        "id": 9,
+        "parent_id": 8,
+        "context_bytes": 32,
+        "context_kind": "user"
+      },
+      {
+        "type": "event",
+        "id": 10,
+        "parent_id": 9,
+        "ts_ms": 100,
+        "event": "ptc.exec_start",
+        "payload": {
+          "id": "deploy",
+          "code": "deploy('/stage')"
+        }
+      },
+      {
+        "type": "event",
+        "id": 11,
+        "parent_id": 10,
+        "ts_ms": 110,
+        "event": "ptc.exec_end",
+        "payload": {
+          "id": "deploy",
+          "ok": true
+        }
+      },
+      {
+        "type": "usage",
+        "id": 12,
+        "parent_id": 11,
+        "input_tokens": 14,
+        "output_tokens": 0
+      },
+      {
+        "type": "compaction",
+        "id": 13,
+        "parent_id": 12,
+        "trigger": "manual",
+        "focus": "retain deployment details",
+        "summary": "Deploy /stage",
+        "before_items": 2,
+        "before_bytes": 112,
+        "after_bytes": 150,
+        "summary_input_tokens": 14,
+        "summary_output_tokens": 0
+      },
+      {
+        "type": "undo",
+        "id": 14,
+        "parent_id": 6,
+        "notice": "rewound",
+        "context_bytes": 38
+      },
+      {
+        "type": "usage",
+        "id": 15,
+        "parent_id": 14,
+        "input_tokens": 3
+      }
+    ],
+    "leaf": 13,
+    "expected": {
+      "currentLeaf": 15,
+      "selectedLeaf": 13,
+      "branches": [
+        {
+          "leaf": 15,
+          "current": true
+        },
+        {
+          "leaf": 13,
+          "current": false
+        }
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "turn": 1,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "turn": 1,
+          "time": 20,
+          "kind": "user",
+          "title": "Keep the staging path",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "Keep the staging path"
+            }
+          ]
+        },
+        {
+          "id": 6,
+          "turn": 1,
+          "time": null,
+          "kind": "compaction",
+          "title": "Context compacted",
+          "fields": [
+            {
+              "label": "Summary",
+              "text": "The staging path is /stage"
+            }
+          ],
+          "compaction": {
+            "beforeItems": 2,
+            "contributors": [
+              {
+                "label": "Tool outputs",
+                "items": 1,
+                "bytes": 400
+              },
+              {
+                "label": "User-role messages",
+                "items": 1,
+                "bytes": 36
+              }
+            ],
+            "beforeBytes": 436,
+            "afterBytes": 80,
+            "sizeSource": "reconstructed",
+            "sourceUserIds": [
+              2
+            ],
+            "followingActionId": 10
+          }
+        },
+        {
+          "id": 7,
+          "turn": 7,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ],
+          "contextCompactionId": 6
+        },
+        {
+          "id": 8,
+          "turn": 7,
+          "time": 80,
+          "kind": "user",
+          "title": "Deploy there",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "Deploy there"
+            }
+          ],
+          "nextActionId": 10,
+          "contextCompactionId": 6
+        },
+        {
+          "id": 10,
+          "turn": 7,
+          "time": 100,
+          "kind": "python",
+          "title": "deploy('/stage')",
+          "fields": [
+            {
+              "label": "Code",
+              "text": "deploy('/stage')"
+            }
+          ],
+          "status": "ok",
+          "endId": 11,
+          "contextCompactionId": 6
+        },
+        {
+          "id": 13,
+          "turn": 7,
+          "time": null,
+          "kind": "compaction",
+          "title": "Context compacted",
+          "fields": [
+            {
+              "label": "Summary",
+              "text": "Deploy /stage"
+            }
+          ],
+          "compaction": {
+            "trigger": "manual",
+            "focus": "retain deployment details",
+            "beforeItems": 2,
+            "contributors": [
+              {
+                "label": "Previous summary",
+                "items": 1,
+                "bytes": 80
+              },
+              {
+                "label": "User-role messages",
+                "items": 1,
+                "bytes": 32
+              }
+            ],
+            "beforeBytes": 112,
+            "afterBytes": 150,
+            "sizeSource": "recorded",
+            "inputTokens": 14,
+            "outputTokens": 0,
+            "previousId": 6,
+            "sourceUserIds": [
+              8
+            ]
+          }
+        }
+      ],
+      "context": {
+        "compactions": 2,
+        "historyItems": 1,
+        "historyBytes": 150,
+        "usage": {
+          "inputTokens": 74,
+          "outputTokens": 9
+        }
+      },
+      "problems": []
+    }
+  },
+  {
+    "name": "replays compactions on the selected branch, including the previous summary and later context",
+    "entries": [
+      {
+        "type": "turn",
+        "id": 1,
+        "parent_id": null,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 2,
+        "parent_id": 1,
+        "ts_ms": 20,
+        "event": "user.message",
+        "payload": {
+          "text": "Keep the staging path"
+        }
+      },
+      {
+        "type": "item",
+        "id": 3,
+        "parent_id": 2,
+        "context_bytes": 36,
+        "context_kind": "user"
+      },
+      {
+        "type": "item",
+        "id": 4,
+        "parent_id": 3,
+        "context_bytes": 400,
+        "context_kind": "function_call_output"
+      },
+      {
+        "type": "usage",
+        "id": 5,
+        "parent_id": 4,
+        "input_tokens": 60,
+        "output_tokens": 9
+      },
+      {
+        "type": "compaction",
+        "id": 6,
+        "parent_id": 5,
+        "summary": "The staging path is /stage",
+        "context_bytes": 80
+      },
+      {
+        "type": "turn",
+        "id": 7,
+        "parent_id": 6,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 8,
+        "parent_id": 7,
+        "ts_ms": 80,
+        "event": "user.message",
+        "payload": {
+          "text": "Deploy there"
+        }
+      },
+      {
+        "type": "item",
+        "id": 9,
+        "parent_id": 8,
+        "context_bytes": 32,
+        "context_kind": "user"
+      },
+      {
+        "type": "event",
+        "id": 10,
+        "parent_id": 9,
+        "ts_ms": 100,
+        "event": "ptc.exec_start",
+        "payload": {
+          "id": "deploy",
+          "code": "deploy('/stage')"
+        }
+      },
+      {
+        "type": "event",
+        "id": 11,
+        "parent_id": 10,
+        "ts_ms": 110,
+        "event": "ptc.exec_end",
+        "payload": {
+          "id": "deploy",
+          "ok": true
+        }
+      },
+      {
+        "type": "usage",
+        "id": 12,
+        "parent_id": 11,
+        "input_tokens": 14,
+        "output_tokens": 0
+      },
+      {
+        "type": "compaction",
+        "id": 13,
+        "parent_id": 12,
+        "trigger": "manual",
+        "focus": "retain deployment details",
+        "summary": "Deploy /stage",
+        "before_items": 2,
+        "before_bytes": 112,
+        "after_bytes": 150,
+        "summary_input_tokens": 14,
+        "summary_output_tokens": 0
+      },
+      {
+        "type": "undo",
+        "id": 14,
+        "parent_id": 6,
+        "notice": "rewound",
+        "context_bytes": 38
+      },
+      {
+        "type": "usage",
+        "id": 15,
+        "parent_id": 14,
+        "input_tokens": 3
+      }
+    ],
+    "expected": {
+      "currentLeaf": 15,
+      "selectedLeaf": 15,
+      "branches": [
+        {
+          "leaf": 15,
+          "current": true
+        },
+        {
+          "leaf": 13,
+          "current": false
+        }
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "turn": 1,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "turn": 1,
+          "time": 20,
+          "kind": "user",
+          "title": "Keep the staging path",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "Keep the staging path"
+            }
+          ]
+        },
+        {
+          "id": 6,
+          "turn": 1,
+          "time": null,
+          "kind": "compaction",
+          "title": "Context compacted",
+          "fields": [
+            {
+              "label": "Summary",
+              "text": "The staging path is /stage"
+            }
+          ],
+          "compaction": {
+            "beforeItems": 2,
+            "contributors": [
+              {
+                "label": "Tool outputs",
+                "items": 1,
+                "bytes": 400
+              },
+              {
+                "label": "User-role messages",
+                "items": 1,
+                "bytes": 36
+              }
+            ],
+            "beforeBytes": 436,
+            "afterBytes": 80,
+            "sizeSource": "reconstructed",
+            "sourceUserIds": [
+              2
+            ]
+          }
+        },
+        {
+          "id": 14,
+          "turn": null,
+          "time": null,
+          "kind": "undo",
+          "title": "Conversation rewound",
+          "fields": [
+            {
+              "label": "Notice",
+              "text": "rewound"
+            }
+          ],
+          "contextCompactionId": 6
+        }
+      ],
+      "context": {
+        "compactions": 1,
+        "historyItems": 2,
+        "historyBytes": 118,
+        "usage": {
+          "inputTokens": 63,
+          "outputTokens": null
+        }
+      },
+      "problems": [
+        {
+          "rule": "rewound",
+          "severity": "medium",
+          "stepId": 14,
+          "title": "User rewound the conversation",
+          "detail": "The rewound turns are on the reverted branch."
+        }
+      ]
+    }
+  },
+  {
+    "name": "missing legacy metrics stay unknown and an automatic compaction starts a measured history",
+    "entries": [
+      {
+        "type": "item",
+        "id": 1,
+        "parent_id": null
+      },
+      {
+        "type": "compaction",
+        "id": 2,
+        "parent_id": 1,
+        "summary": "Older summary"
+      },
+      {
+        "type": "compaction",
+        "id": 3,
+        "parent_id": 2,
+        "summary": "New summary",
+        "trigger": "automatic",
+        "before_bytes": 1200,
+        "after_bytes": 100,
+        "before_items": 1,
+        "threshold_bytes": 1000
+      },
+      {
+        "type": "item",
+        "id": 4,
+        "parent_id": 3,
+        "context_kind": "user",
+        "context_bytes": 254
+      }
+    ],
+    "expected": {
+      "currentLeaf": 4,
+      "selectedLeaf": 4,
+      "branches": [
+        {
+          "leaf": 4,
+          "current": true
+        }
+      ],
+      "steps": [
+        {
+          "id": 2,
+          "turn": null,
+          "time": null,
+          "kind": "compaction",
+          "title": "Context compacted",
+          "fields": [
+            {
+              "label": "Summary",
+              "text": "Older summary"
+            }
+          ],
+          "compaction": {
+            "beforeItems": 1,
+            "contributors": [
+              {
+                "label": "Other items",
+                "items": 1,
+                "bytes": null
+              }
+            ],
+            "sizeSource": "unavailable",
+            "sourceUserIds": []
+          }
+        },
+        {
+          "id": 3,
+          "turn": null,
+          "time": null,
+          "kind": "compaction",
+          "title": "Context compacted",
+          "fields": [
+            {
+              "label": "Summary",
+              "text": "New summary"
+            }
+          ],
+          "compaction": {
+            "trigger": "automatic",
+            "beforeItems": 1,
+            "contributors": [
+              {
+                "label": "Previous summary",
+                "items": 1,
+                "bytes": null
+              }
+            ],
+            "beforeBytes": 1200,
+            "afterBytes": 100,
+            "sizeSource": "recorded",
+            "thresholdBytes": 1000,
+            "previousId": 2,
+            "sourceUserIds": []
+          }
+        }
+      ],
+      "context": {
+        "compactions": 2,
+        "historyItems": 2,
+        "historyBytes": 354,
+        "usage": {
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      },
+      "problems": []
+    }
+  },
+  {
+    "name": "the first agent action after compaction skips direct Python but includes literal prompts starting with !",
+    "entries": [
+      {
+        "type": "compaction",
+        "id": 1,
+        "parent_id": null,
+        "summary": "Continue from here"
+      },
+      {
+        "type": "turn",
+        "id": 2,
+        "parent_id": 1,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 3,
+        "parent_id": 2,
+        "ts_ms": 30,
+        "event": "user.message",
+        "payload": {
+          "text": "!print(42)"
+        }
+      },
+      {
+        "type": "event",
+        "id": 4,
+        "parent_id": 3,
+        "ts_ms": 40,
+        "event": "ptc.exec_start",
+        "payload": {
+          "code": "print(42)",
+          "id": "direct"
+        }
+      },
+      {
+        "type": "event",
+        "id": 5,
+        "parent_id": 4,
+        "ts_ms": 50,
+        "event": "mcp.call_start",
+        "payload": {
+          "id": "nested"
+        }
+      },
+      {
+        "type": "event",
+        "id": 6,
+        "parent_id": 5,
+        "ts_ms": 60,
+        "event": "mcp.call_end",
+        "payload": {
+          "id": "nested",
+          "ok": true
+        }
+      },
+      {
+        "type": "event",
+        "id": 7,
+        "parent_id": 6,
+        "ts_ms": 70,
+        "event": "ptc.exec_end",
+        "payload": {
+          "id": "direct",
+          "ok": true
+        }
+      },
+      {
+        "type": "turn",
+        "id": 8,
+        "parent_id": 7,
+        "label": "Run the tests"
+      },
+      {
+        "type": "event",
+        "id": 9,
+        "parent_id": 8,
+        "ts_ms": 90,
+        "event": "user.message",
+        "payload": {
+          "text": "!print(42)"
+        }
+      },
+      {
+        "type": "item",
+        "id": 10,
+        "parent_id": 9,
+        "context_kind": "user",
+        "context_bytes": 39
+      },
+      {
+        "type": "event",
+        "id": 11,
+        "parent_id": 10,
+        "ts_ms": 110,
+        "event": "ptc.exec_start",
+        "payload": {
+          "code": "print(42)",
+          "id": "model"
+        }
+      }
+    ],
+    "expected": {
+      "currentLeaf": 11,
+      "selectedLeaf": 11,
+      "branches": [
+        {
+          "leaf": 11,
+          "current": true
+        }
+      ],
+      "steps": [
+        {
+          "id": 1,
+          "turn": null,
+          "time": null,
+          "kind": "compaction",
+          "title": "Context compacted",
+          "fields": [
+            {
+              "label": "Summary",
+              "text": "Continue from here"
+            }
+          ],
+          "compaction": {
+            "beforeItems": 0,
+            "contributors": [],
+            "beforeBytes": 0,
+            "sizeSource": "reconstructed",
+            "sourceUserIds": [],
+            "followingActionId": 11
+          }
+        },
+        {
+          "id": 2,
+          "turn": 2,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ],
+          "contextCompactionId": 1
+        },
+        {
+          "id": 3,
+          "turn": 2,
+          "time": 30,
+          "kind": "user",
+          "title": "!print(42)",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "!print(42)"
+            }
+          ],
+          "contextCompactionId": 1
+        },
+        {
+          "id": 4,
+          "turn": 2,
+          "time": 40,
+          "kind": "python",
+          "title": "print(42)",
+          "fields": [
+            {
+              "label": "Code",
+              "text": "print(42)"
+            }
+          ],
+          "userInitiated": true,
+          "status": "ok",
+          "endId": 7,
+          "contextCompactionId": 1
+        },
+        {
+          "id": 5,
+          "turn": 2,
+          "time": 50,
+          "kind": "mcp",
+          "title": "MCP call",
+          "fields": [],
+          "userInitiated": true,
+          "status": "ok",
+          "endId": 6,
+          "contextCompactionId": 1
+        },
+        {
+          "id": 8,
+          "turn": 8,
+          "time": null,
+          "kind": "turn",
+          "title": "Run the tests",
+          "fields": [
+            {
+              "label": "Label",
+              "text": "Run the tests"
+            }
+          ],
+          "contextCompactionId": 1
+        },
+        {
+          "id": 9,
+          "turn": 8,
+          "time": 90,
+          "kind": "user",
+          "title": "!print(42)",
+          "fields": [
+            {
+              "label": "Message",
+              "text": "!print(42)"
+            }
+          ],
+          "nextActionId": 11,
+          "contextCompactionId": 1
+        },
+        {
+          "id": 11,
+          "turn": 8,
+          "time": 110,
+          "kind": "python",
+          "title": "print(42)",
+          "fields": [
+            {
+              "label": "Code",
+              "text": "print(42)"
+            }
+          ],
+          "status": "incomplete",
+          "contextCompactionId": 1
+        }
+      ],
+      "context": {
+        "compactions": 1,
+        "historyItems": 2,
+        "historyBytes": null,
+        "usage": {
+          "inputTokens": null,
+          "outputTokens": null
+        }
+      },
+      "problems": []
+    }
+  }
+]

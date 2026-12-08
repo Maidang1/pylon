@@ -2,8 +2,8 @@ import { expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { DaemonClient } from "../src/client/daemon-client"
-import { longTasks, type LongTasksState } from "../src/client/long-tasks"
+import { DaemonClient } from "./helpers/daemon-client"
+import { longTasks, type LongTasksState } from "./helpers/long-tasks"
 
 const root = resolve(import.meta.dir, "..")
 const session = "long-tasks-test"

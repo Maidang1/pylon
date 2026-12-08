@@ -26,14 +26,14 @@ function run() {
   // directly to the npm command and report the child's exit to its caller.
   const child = spawn(binary, args, { stdio: "inherit" })
   const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]
-  const forward = signal => child.kill(signal)
-  for (const signal of signals) process.on(signal, forward)
+  const handlers = new Map(signals.map(signal => [signal, () => child.kill(signal)]))
+  for (const [signal, handler] of handlers) process.on(signal, handler)
   child.on("error", error => {
     console.error(`Unable to start pylon-agent: ${error.message}`)
     process.exitCode = 1
   })
   child.on("close", (status, signal) => {
-    for (const name of signals) process.off(name, forward)
+    for (const [name, handler] of handlers) process.off(name, handler)
     if (signal) process.kill(process.pid, signal)
     else process.exitCode = status ?? 1
   })

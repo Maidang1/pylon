@@ -1,3 +1,4 @@
+import { cliBinary } from "./helpers/cli"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { spawn } from "node:child_process"
@@ -5,11 +6,11 @@ import { createInterface } from "node:readline"
 import { createServer } from "node:net"
 import { Readable, Writable } from "node:stream"
 import { client as acpClient, ndJsonStream } from "@agentclientprotocol/sdk"
-import { join, resolve } from "node:path"
-import type { DaemonEnvelope } from "../src/client/protocol"
+import { join } from "node:path"
+import type { DaemonEnvelope } from "./helpers/protocol"
 
 // Set PYLON_CLI_BINARY to run the same subprocess contracts against a compiled release.
-const entry = process.env.PYLON_CLI_BINARY ? [process.env.PYLON_CLI_BINARY] : [process.execPath, resolve(import.meta.dir, "../src/index.ts")]
+const entry = [cliBinary]
 const limit = 30_000
 
 describe("CLI entry", () => {
@@ -37,6 +38,9 @@ describe("CLI entry", () => {
     mock = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       async fetch(request) {
+        if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/responses") {
+          throw new Error(`Unexpected model request: ${request.method} ${request.url} ${request.headers.get("user-agent")}`)
+        }
         const { input } = await request.json() as { input: ModelItem[] }
         const prompt = input.at(-1)?.content
         requests.push(input)
@@ -276,10 +280,31 @@ describe("CLI entry", () => {
       expect((await fetch(traceUrl, { headers: { Host: "example.test" } })).status).toBe(403)
       expect((await fetch(traceUrl, { method: "POST" })).status).toBe(405)
       expect((await fetch(new URL("?leaf=invalid", traceUrl))).status).toBe(400)
+      expect((await fetch(new URL("?leaf=9007199254740992", traceUrl))).status).toBe(400)
+      expect((await fetch(new URL("?leaf=9007199254740991", traceUrl))).status).toBe(400)
+      expect((await fetch(new URL(`?leaf=${trace.selectedLeaf}`, traceUrl))).status).toBe(200)
+      expect((await fetch(base, { headers: { Host: "example.test" } })).status).toBe(403)
+      expect((await fetch(new URL("favicon.svg", base))).status).toBe(200)
+      expect((await fetch(new URL("api/sessions/does-not-exist", base))).status).toBe(404)
     } finally {
       output.close()
       viewer.kill()
     }
+  }, limit)
+
+  test("trace scan reports recorded failures as JSON without attaching or creating sessions", async () => {
+    const failed = await cli(["exec", "--jsonl", "fail"])
+    expect(failed.code).toBe(1)
+    const id = JSON.parse(failed.out.split("\n")[0]!).session_id
+    const sessions = JSON.parse((await cli(["session", "list", "--json"])).out)
+    const result = await cli(["trace", "scan", "--json"])
+    expect(result.code).toBe(0)
+    expect(result.err).toBe("")
+    expect(JSON.parse(result.out)).toContainEqual(expect.objectContaining({
+      id,
+      problems: expect.arrayContaining([expect.objectContaining({ rule: "error", severity: "high" })]),
+    }))
+    expect(JSON.parse((await cli(["session", "list", "--json"])).out)).toEqual(sessions)
   }, limit)
 
   test("exports, imports, forks and renames from the CLI without opening a TUI", async () => {

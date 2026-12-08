@@ -1,9 +1,9 @@
+import { cliBinary } from "./helpers/cli"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { join } from "node:path"
 
-const command = process.env.PYLON_CLI_BINARY ? [process.env.PYLON_CLI_BINARY]
-  : [process.execPath, resolve(import.meta.dir, "../src/index.ts")]
+const command = [cliBinary]
 const root = mkdtempSync("/tmp/pylon-factory-cli-")
 const workspace = join(root, "project")
 const home = join(root, "home")

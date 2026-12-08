@@ -48,7 +48,9 @@ zig/
     └── skills.zig           # 多来源 Skill 发现、frontmatter 解析、可见性合并、渲染与 8KB 索引
 python/ptc_worker/           # 常驻 Python 内核（runtime.py、rpc.py、sdk/{fs,edit,search,sh,rlm,harness,skills,mcp}.py）
 zig/tui/                     # pylon-tui，负责终端生命周期、输入编辑、时间线与交互面板
-src/                         # Bun 启动器、非交互 CLI、ACP、RPC 和 trace viewer
+zig/cli/                     # 原生非交互 CLI、ACP、RPC、管理命令与 trace viewer
+zig/cli_main.zig             # pylon-agent 入口，交互模式直接替换进程为 pylon-tui
+zig/client{,_paths}.zig      # CLI NDJSON 连接和 CLI/TUI 共享 daemon 生命周期
 ```
 
 ---

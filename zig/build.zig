@@ -30,13 +30,31 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&run_daemon_tests.step);
 
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("cli_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const assets_path = b.option([]const u8, "embedded-assets", "Generated release runtime manifest");
+    cli_mod.addImport("embedded_assets", b.createModule(.{
+        .root_source_file = if (assets_path) |path| .{ .cwd_relative = path } else b.path("cli/embedded_assets.zig"),
+    }));
+    const cli_exe = b.addExecutable(.{ .name = "pylon-agent", .root_module = cli_mod });
+    const install_cli = b.addInstallArtifact(cli_exe, .{});
+    b.getInstallStep().dependOn(&install_cli.step);
+    b.step("cli", "Build and install native CLI only").dependOn(&install_cli.step);
+    const cli_tests = b.addRunArtifact(b.addTest(.{ .root_module = cli_mod }));
+    test_step.dependOn(&cli_tests.step);
+    b.step("test-cli", "Run native CLI tests").dependOn(&cli_tests.step);
+
     const opentui = b.dependency("opentui", .{
         .target = target,
         .optimize = optimize,
         .video = false,
     });
     const tui_mod = b.createModule(.{
-        .root_source_file = b.path("tui/main.zig"),
+        .root_source_file = b.path("tui_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { DaemonClient } from "../src/client/daemon-client"
+import { DaemonClient } from "./helpers/daemon-client"
 import { withSessionDaemon } from "./fixtures/session-daemon"
 
 test("trace reads every branch of an unindexed journal in append order without attaching or repairing it", async () => {

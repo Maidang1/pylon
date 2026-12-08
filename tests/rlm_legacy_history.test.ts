@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import type { RlmNode } from "../src/client/protocol"
+import type { RlmNode } from "./helpers/protocol"
 import { withSessionDaemon } from "./fixtures/session-daemon"
 
 test("attaching to legacy child journals restores nested history with completed, interrupted and unknown outcomes", async () => {

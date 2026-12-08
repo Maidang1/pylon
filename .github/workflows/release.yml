@@ -86,9 +86,6 @@ jobs:
       - name: Run Zig unit tests
         run: bun run test:zig
 
-      - name: Test launcher handoff and extraction
-        run: bun test tests/native-launcher.test.ts
-
       - name: Run Python kernel tests
         run: bun run test:py
 
@@ -98,6 +95,15 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: bun run build -- --version "$VERSION" --outfile "dist/pylon-agent-$TARGET"
 
+      - name: Test native launcher handoff and packaging
+        run: bun test tests/native-launcher.test.ts
+
+      - name: Test native embedded extraction
+        run: >-
+          zig test --dep embedded_assets
+          -Mroot=zig/cli/embedded.zig
+          -Membedded_assets=node_modules/.cache/pylon-build/embedded-assets.generated.zig
+
       - name: Test native TUI with a PTY and Unix socket peer
         run: bun test tests/native-tui.test.ts
 
@@ -106,8 +112,15 @@ jobs:
         run: |
           cp "dist/pylon-agent-${{ matrix.target }}" /tmp/pylon-smoke
           chmod +x /tmp/pylon-smoke
-          (cd /tmp && PYLON_HOME=/tmp/pylon-smoke-home /tmp/pylon-smoke --version && PYLON_HOME=/tmp/pylon-smoke-home /tmp/pylon-smoke doctor)
-          rm -rf /tmp/pylon-smoke /tmp/pylon-smoke-home
+          # Bun is a build tool, never an installed runtime dependency. Keep
+          # Python available even on runners where it shares Bun's bin folder.
+          smoke_tools=$(mktemp -d)
+          ln -s "$(command -v python3)" "$smoke_tools/python3"
+          trap 'rm -rf /tmp/pylon-smoke /tmp/pylon-smoke-home "$smoke_tools"' EXIT
+          (cd /tmp && PATH="" PYLON_HOME=/tmp/pylon-smoke-home /tmp/pylon-smoke --version)
+          test ! -e /tmp/pylon-smoke-home
+          (cd /tmp && export PATH="$smoke_tools:/usr/bin:/bin" && ! command -v bun &&
+            PYLON_HOME=/tmp/pylon-smoke-home /tmp/pylon-smoke doctor)
 
       - name: Smoke-test packaged TUI in a terminal
         env:
@@ -135,6 +148,9 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - name: Test npm wrapper and package layout
+        run: node --test scripts/npm/cli.test.mjs
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -155,6 +171,11 @@ jobs:
           npm install --global --prefix "$install_dir" --offline --ignore-scripts --no-audit --no-fund \
             "$PWD/dist/npm/tarballs/madinah-pylon-agent-$VERSION.tgz" \
             "$PWD/dist/npm/tarballs/madinah-pylon-agent-linux-x64-$VERSION.tgz"
+          mkdir "$install_dir/runtime-path"
+          ln -s "$(command -v node)" "$install_dir/runtime-path/node"
+          ln -s "$(command -v python3)" "$install_dir/runtime-path/python3"
+          export PATH="$install_dir/runtime-path:/usr/bin:/bin"
+          if command -v bun; then echo "Bun unexpectedly available in runtime smoke test" >&2; exit 1; fi
           cd "$install_dir"
           bin/pylon-agent --version | grep -Fx "pylon $VERSION"
           PYLON_HOME="$install_dir/pylon-home" bin/pylon-agent doctor

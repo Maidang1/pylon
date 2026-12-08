@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { DaemonClient } from "../../src/client/daemon-client"
-import type { DaemonEnvelope } from "../../src/client/protocol"
+import { DaemonClient } from "../helpers/daemon-client"
+import type { DaemonEnvelope } from "../helpers/protocol"
 
 function sessionDaemon() {
   const root = mkdtempSync(join(tmpdir(), "pylon-fork-"))

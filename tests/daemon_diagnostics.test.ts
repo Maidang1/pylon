@@ -1,11 +1,11 @@
+import { cliBinary } from "./helpers/cli"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
-import { dirname, join, resolve } from "node:path"
-import { describeRelease } from "../src/client/release-check"
+import { dirname, join } from "node:path"
 import { withSessionDaemon } from "./fixtures/session-daemon"
 
-const entry = resolve(import.meta.dir, "../src/index.ts")
+const entry = cliBinary
 let dir: string
 let home: string
 let socket: string
@@ -22,7 +22,7 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
 async function cli(...args: string[]) {
-  const child = Bun.spawn([process.execPath, entry, ...args], { cwd: dir, env, stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn([entry, ...args], { cwd: dir, env, stdout: "pipe", stderr: "pipe" })
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   return { status, stdout, stderr }
 }
@@ -65,12 +65,7 @@ test("unknown or extra flags are rejected before npm, restart or any other daemo
   expect(existsSync(home)).toBe(false)
 })
 
-test("release comparisons use semver and distinguish local builds", () => {
-  expect(describeRelease("v1.9.0", "1.10.0")).toBe("Update available")
-  expect(describeRelease("1.10.0+build.1", "1.10.0")).toBe("Up to date")
-  expect(describeRelease("2.0.0", "1.10.0")).toContain("ahead")
-  for (const value of ["dev", "c8899bf", "v1.10.0-7-gabc123-dirty"]) expect(describeRelease(value, "1.10.0")).toContain("development")
-})
+// Release comparison edge cases are covered natively in zig/cli/host.zig.
 
 test("status diagnoses stopped, invalid and recycled PID states without touching files", async () => {
   const stopped = await cli("daemon", "status", "--json")

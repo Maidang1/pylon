@@ -1,12 +1,12 @@
 # zig
 
 ## Overview
-Zig 0.17.1 builds the interactive `pylon-tui` client and the `pylond` daemon. The client uses the official OpenTUI module and speaks NDJSON over the daemon socket. [Terminal client](tui/main.zig)
+Zig 0.17.1 builds the `pylon-agent` CLI, interactive `pylon-tui` client and `pylond` daemon. [CLI modules](cli/README.md) cover headless turns, sessions/tasks, ACP/RPC, management, diagnostics and the trace viewer. The client uses the official OpenTUI module and speaks NDJSON over the daemon socket. [Terminal client](tui/main.zig)
 
 The daemon includes the executable (`zig-out/bin/pylond`), process-wide `Runtime` coordinator, CLI/signal/flock startup lifecycle, and 12 subsystem packages covering the RPC server, agent loop, LLM clients, PTC kernel bridge, RLM scheduler, MCP client/registry, harness/skills, policy, sandbox, session storage/rewind, protocol frames, and thread utilities.
 
 ## Interface
-- `[build.zig:build]`: Defines the `pylond` executable (`zig-out/bin/pylond`) rooted at `main.zig` with `link_libc = true` and the `pylon-tui` executable rooted at `tui/main.zig`. The `test` step runs both suites and `test-tui` runs the client suite.
+- `[build.zig:build]`: Defines the `pylond` executable (`zig-out/bin/pylond`) rooted at `main.zig` with `link_libc = true`, the `pylon-agent` executable rooted at `cli_main.zig`, and the `pylon-tui` executable rooted at `tui_main.zig`. The `test` step runs all three suites; `test-cli` and `test-tui` run individual client suites. The `cli` step installs only the CLI; `-Dembedded-assets=<manifest.zig>` supplies standalone release payloads.
 - `[main.zig:main]` & `[main.zig:comptime]`: Daemon entrypoint accepting `--socket <path>`, `--home <dir>`, `--workspace <dir>`, and `--python-script <path>` (reading `HOME`, `PYLON_HOME`, `PYLON_PROVIDER`, `PYLON_SANDBOX`); force-imports child modules so `zig build test` includes their unit tests.
 - `[runtime.zig:Paths]`, `[runtime.zig:PublishFn]`, `[runtime.zig:PublishWorkspaceFn]`, `[runtime.zig:LlmSettings]`, & `[runtime.zig:Workspace]`: Runtime path config, non-blocking publish callbacks, owned LLM config snapshot, and per-workspace bundle (`HarnessManager`, `ShadowGit`, `*McpRegistry`).
 - `[runtime.zig:Runtime]` & `[runtime.zig:patchConfigJson]`: Process-wide coordinator (`init`, `deinit`, `workspace`, `getEnv`, `sandboxProfile`, `isStopping`, `publish`, `publishWorkspace`, `nowMs`, `llmSnapshot`, `configSnapshotJson`, `parseReasoningEffort`, `parseTier`, `parseProvider`, `updateLlmConfig`, `updateProviderConfig`, `setSkillVisibilityConfig`, `saveMcpTrust`, `setMcpServerEnabledConfig`) and atomic JSON config patcher.

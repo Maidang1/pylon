@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { RlmNode } from "../src/client/protocol"
+import type { RlmNode } from "./helpers/protocol"
 import { withSessionDaemon } from "./fixtures/session-daemon"
 
 test("subagent details survive reattach and daemon restart alongside new tasks", async () => {

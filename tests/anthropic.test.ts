@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
-import { DaemonClient } from "../src/client/daemon-client"
-import type { DaemonEnvelope } from "../src/client/protocol"
+import { DaemonClient } from "./helpers/daemon-client"
+import type { DaemonEnvelope } from "./helpers/protocol"
 
 const repo = resolve(import.meta.dir, "..")
 type Data = Record<string, any>

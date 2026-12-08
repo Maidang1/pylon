@@ -1,7 +1,7 @@
 # scripts/npm
 
 ## Overview
-Packaging, CLI dispatch, and npm publishing scripts for distributing `@madinah/pylon-agent` across supported native platforms (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`). `cli.cjs` acts as the published wrapper entrypoint that resolves and executes the matching platform binary package, `pack.mjs` assembles and packs the wrapper and platform `.tgz` tarballs, and `publish.sh` idempotently publishes those tarballs to npm.
+Packaging, CLI dispatch, and npm publishing scripts for distributing `@madinah/pylon-agent` across supported native platforms (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`). The platform packages contain a standalone Zig launcher with embedded daemon, TUI, and Python worker source. Bun is needed only while building releases, never when running an installed package. Python 3.12 remains a host prerequisite. `cli.cjs` acts as the published Node wrapper entrypoint that resolves and executes the matching platform binary package, `pack.mjs` assembles and packs the wrapper and platform `.tgz` tarballs, and `publish.sh` idempotently publishes those tarballs to npm.
 
 ## Interface
 - `[cli.cjs:run]`: Entrypoint function (executed at module top level to set `[cli.cjs:process.exitCode]`) that forwards CLI arguments `process.argv.slice(2)` to the resolved platform binary `${name}-${process.platform}-${process.arch}/bin/pylon-agent` and returns its exit status (or `1` on error/missing status).
@@ -21,7 +21,7 @@ Packaging, CLI dispatch, and npm publishing scripts for distributing `@madinah/p
 - `[publish.sh:published_integrity]`: Idempotency check against `https://registry.npmjs.org`: if `package@version` exists, its `dist.integrity` must equal the local `sha512-<base64>` digest (otherwise exits `1`); only `E404` or `ETARGET` (or empty stderr) from `npm view` is treated as unpublished.
 
 ## Side Effects
-- `[cli.cjs:run]`: Spawns the resolved native binary synchronously with `{ stdio: "inherit" }`, writes error messages to `stderr` via `console.error`, may send `result.signal` to `process.pid`, and sets `process.exitCode`.
+- `[cli.cjs:run]`: Replaces the Node process with the native binary via `process.execve` when available; older Node versions spawn with `{ stdio: "inherit" }` and forward terminal signals. Reports errors to stderr, propagates exit status, and re-signals itself if the child was terminated by a signal.
 - `[pack.mjs:mkdirSync]`: Creates `${outputDir}/tarballs`, `${outputDir}/packages/${target}/bin`, and `${outputDir}/packages/cli` recursively on disk.
 - `[pack.mjs:copyFileSync]`: Copies `${binariesDir}/pylon-agent-${target}` into each target `bin/pylon-agent`, `./cli.cjs` into `cli/cli.cjs`, and `../../README.md` into `cli/README.md`.
 - `[pack.mjs:chmodSync]`: Sets mode `0o755` on every copied `bin/pylon-agent` and `cli/cli.cjs`.
@@ -30,5 +30,13 @@ Packaging, CLI dispatch, and npm publishing scripts for distributing `@madinah/p
 - `[publish.sh:--run]`: Executes `gh run download` to fetch `npm-tarballs` into `$scratch/tarballs`.
 - `[publish.sh:npm]`: Queries `https://registry.npmjs.org` via `npm view` and publishes missing packages via `npm publish ... --access public --tag "$dist_tag"`.
 
+## Release assembly
+- `bun run build -- --version <version> --outfile dist/pylon-agent-<target>` builds native payloads and generates a Zig `@embedFile` manifest, then compiles the standalone launcher with `zig build cli -Dembedded-assets=<manifest>`.
+- `--skip-zig` reuses existing daemon/TUI payloads but still compiles the launcher with the new manifest.
+- At runtime the launcher atomically extracts payloads to `<PYLON_HOME>/runtime/<buildId>` and reuses them on subsequent launches. `--version` and `--help` do not extract anything.
+- Platform packages retain their existing names, `os`/`cpu`/glibc restrictions, and exact-version optional dependencies. No install scripts or runtime downloads are needed.
+
 ## Verification
-- Run: `bun test`
+- Run: `bun test tests/native-launcher.test.ts`
+- Run: `node --test scripts/npm/cli.test.mjs`
+- The release workflow smoke-tests standalone and npm-installed commands without Bun on PATH.

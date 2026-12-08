@@ -4,10 +4,8 @@
   "workspaces": {
     "": {
       "name": "pylon",
-      "dependencies": {
-        "@agentclientprotocol/sdk": "^2.12.1",
-      },
       "devDependencies": {
+        "@agentclientprotocol/sdk": "^2.12.1",
         "@types/bun": "1.4.4",
         "@xterm/headless": "5.5.0",
         "typescript": "^5.9.3",

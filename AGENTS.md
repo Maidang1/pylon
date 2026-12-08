@@ -3,7 +3,8 @@
 ## Project Context
 `pylon` is a local single-user PTC-first coding agent prototype:
 - TUI client: Zig 0.17.1 with the native OpenTUI module (`zig/tui/`)
-- CLI launcher, headless commands, ACP, RPC and trace viewer: Bun/TypeScript (`src/`, entrypoint `src/index.ts`); no React/OpenTUI JS TUI remains
+- CLI launcher, headless commands, ACP, RPC and trace viewer: Zig (`zig/cli/`, entrypoint `zig/cli_main.zig`); installed commands do not require Bun
+- TypeScript remains only in development tests/build tooling and the separate documentation site
 - Daemon: Zig 0.17.1 (`zig/`)
 - Execution kernel: Python 3.12 async REPL (`python/ptc_worker/`)
 
@@ -15,7 +16,7 @@
 
 ## Build & Test Commands
 ```bash
-bun run build:zig   # Rebuild zig/zig-out/bin/pylond before running bun test
+bun run build:zig   # Rebuild native CLI, TUI and daemon before running bun test
 bun run test:zig    # Zig unit tests
 bun run test:py     # Python kernel & snapshot tests
 bun test            # End-to-end daemon + UI tests

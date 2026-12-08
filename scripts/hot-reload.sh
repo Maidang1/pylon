@@ -7,9 +7,10 @@ PYLON_HOME="${PYLON_HOME:-$HOME/.pylon}"
 SOCKET_PATH="${PYLON_SOCK:-$PYLON_HOME/pylond.sock}"
 PID_PATH="${SOCKET_PATH}.pid"
 DAEMON_BIN="$ZIG_DIR/zig-out/bin/pylond"
+CLI_BIN="$ZIG_DIR/zig-out/bin/pylon-agent"
 LOG_FILE="${PYLON_DAEMON_LOG:-$PYLON_HOME/pylond.log}"
 STATE_DIR="${TMPDIR:-/tmp}/pylon-hot-reload"
-BUN_PID_FILE="$STATE_DIR/bun.pid"
+CLI_PID_FILE="$STATE_DIR/cli.pid"
 RELOAD_FLAG="$STATE_DIR/reload.flag"
 WATCHER_PID=""
 POLL_INTERVAL="${ZIG_WATCH_INTERVAL:-0.8}"
@@ -34,7 +35,7 @@ EOF
 }
 
 build_zig() {
-  log "Building Zig (pylond + pylon-tui)..."
+  log "Building Zig (pylon-agent + pylond + pylon-tui)..."
   if (cd "$ZIG_DIR" && bash ../scripts/prepare-opentui.sh && zig build); then
     log "Zig build succeeded."
     return 0
@@ -119,13 +120,13 @@ restart_daemon() {
 }
 
 refresh_tui() {
-  if [[ -f "$BUN_PID_FILE" ]]; then
-    local bun_pid
-    bun_pid="$(tr -d '[:space:]' < "$BUN_PID_FILE" 2>/dev/null || true)"
-    if [[ "$bun_pid" =~ ^[0-9]+$ ]] && kill -0 "$bun_pid" 2>/dev/null; then
-      log "Refreshing native TUI (PID: $bun_pid)..."
+  if [[ -f "$CLI_PID_FILE" ]]; then
+    local cli_pid
+    cli_pid="$(tr -d '[:space:]' < "$CLI_PID_FILE" 2>/dev/null || true)"
+    if [[ "$cli_pid" =~ ^[0-9]+$ ]] && kill -0 "$cli_pid" 2>/dev/null; then
+      log "Refreshing native TUI (PID: $cli_pid)..."
       touch "$RELOAD_FLAG"
-      kill -TERM "$bun_pid" 2>/dev/null || true
+      kill -TERM "$cli_pid" 2>/dev/null || true
       return 0
     fi
   fi
@@ -137,7 +138,7 @@ zig_fingerprint() {
     \( -path "$ZIG_DIR/zig-out" -o -path "$ZIG_DIR/.zig-cache" -o -path "$ZIG_DIR/.cache" \) -prune -o \
     \( -name '*.zig' -o -name 'build.zig.zon' \) -type f -print0 \
     | sort -z \
-    | xargs -0 stat -f '%m:%N' 2>/dev/null \
+    | if [[ "$(uname -s)" == "Darwin" ]]; then xargs -0 stat -f '%m:%N'; else xargs -0 stat -c '%Y:%n'; fi \
     | shasum -a 256 \
     | awk '{print $1}'
 }
@@ -165,13 +166,13 @@ cleanup() {
   if [[ -n "$WATCHER_PID" ]] && kill -0 "$WATCHER_PID" 2>/dev/null; then
     kill "$WATCHER_PID" 2>/dev/null || true
   fi
-  if [[ -f "$BUN_PID_FILE" ]]; then
-    local bun_pid
-    bun_pid="$(tr -d '[:space:]' < "$BUN_PID_FILE" 2>/dev/null || true)"
-    if [[ "$bun_pid" =~ ^[0-9]+$ ]] && kill -0 "$bun_pid" 2>/dev/null; then
-      kill -TERM "$bun_pid" 2>/dev/null || true
+  if [[ -f "$CLI_PID_FILE" ]]; then
+    local cli_pid
+    cli_pid="$(tr -d '[:space:]' < "$CLI_PID_FILE" 2>/dev/null || true)"
+    if [[ "$cli_pid" =~ ^[0-9]+$ ]] && kill -0 "$cli_pid" 2>/dev/null; then
+      kill -TERM "$cli_pid" 2>/dev/null || true
     fi
-    rm -f "$BUN_PID_FILE"
+    rm -f "$CLI_PID_FILE"
   fi
   rm -f "$RELOAD_FLAG"
 }
@@ -188,16 +189,16 @@ run_watch_mode() {
   cd "$ROOT_DIR"
   while true; do
     rm -f "$RELOAD_FLAG"
-    bun src/index.ts <&0 &
-    local bun_pid=$!
-    echo "$bun_pid" > "$BUN_PID_FILE"
+    "$CLI_BIN" <&0 &
+    local cli_pid=$!
+    echo "$cli_pid" > "$CLI_PID_FILE"
 
     set +e
-    wait "$bun_pid"
+    wait "$cli_pid"
     local exit_code=$?
     set -e
 
-    rm -f "$BUN_PID_FILE"
+    rm -f "$CLI_PID_FILE"
     if [[ -f "$RELOAD_FLAG" ]]; then
       rm -f "$RELOAD_FLAG"
       log "Restarting native TUI..."
