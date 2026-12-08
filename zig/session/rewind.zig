@@ -161,8 +161,11 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
     defer target.deinit(a);
     // 1. Save the current state so the undo can be redone.
     s.kernel.waitSnapshot();
-    if (s.kernel.isDirty()) s.kernel.snapshotNow() catch |err|
+    var kernel_saved = true;
+    if (s.kernel.isDirty()) s.kernel.snapshotNow() catch |err| {
         std.log.warn("kernel snapshot before undo failed for {s}: {s}", .{ s.id, @errorName(err) });
+        kernel_saved = false;
+    };
     const u = s.reserveId();
     const files_from = s.workspace.shadow.snapshot(s.id, u, &s.git_last) catch |err| blk: {
         std.log.warn("file snapshot before undo failed for {s}: {s}", .{ s.id, @errorName(err) });
@@ -193,15 +196,19 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
             }
         }
     }
-    _ = linkKernelState(s, u);
+    if (kernel_saved) _ = linkKernelState(s, u);
 
     // 2. Intent, then the entry that commits the undo.
-    try writePending(s, u, "undo");
+    try writePending(s.allocator, s.rt.io, s.artifact_dir, u, "undo", .{});
     const target_has_kernel = target.has_kernel and hasKernelSnapshot(s, target.id);
     const kernel_note = if (target_has_kernel)
         "The Python kernel restarts on the next run with the variables it had when that turn started."
     else
         "No Python kernel snapshot was available for that turn, so the Python kernel starts empty on the next run.";
+    const redo_kernel_note = if (kernel_saved)
+        ""
+    else
+        " The current Python kernel state could not be saved for redo.";
     var mcp_effects: std.ArrayList(McpSideEffect) = .empty;
     defer {
         for (mcp_effects.items) |*se| se.deinit(a);
@@ -210,7 +217,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
     try collectUndoneMcpSideEffects(s, from_leaf, target.parent, &mcp_effects);
     const mcp_note = try formatMcpSideEffectsNote(a, mcp_effects.items);
     defer a.free(mcp_note);
-    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s} External side effects (network requests, writes outside the workspace) were not undone.{s}", .{ target.id, target.label, if (!restore_files) "were left as they are" else if (files_to != null) "were reverted for the selected turns, preserving later edits" else "could not be restored", kernel_note, mcp_note });
+    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s}{s} External side effects (network requests, writes outside the workspace) were not undone.{s}", .{ target.id, target.label, if (!restore_files) "were left as they are" else if (files_to != null) "were reverted for the selected turns, preserving later edits" else "could not be restored", kernel_note, redo_kernel_note, mcp_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -270,22 +277,30 @@ fn redo(s: *Session) !void {
     const back_to = from_leaf orelse return error.CorruptSessionFile;
 
     const r = s.reserveId();
+    // The mirror image of undo: `turn_files` is the state the undo left behind,
+    // `undo_files` is where the redo has to go, and the live tree carries edits
+    // made after the undo. Only the merged tree keeps those edits, so it (not
+    // `undo_files`) is what gets restored.
+    var files_to: ?[]u8 = null;
+    defer if (files_to) |f| a.free(f);
+    var files_from: ?[]u8 = null;
+    defer if (files_from) |f| a.free(f);
     if (restore_files and turn_files != null and undo_files != null) {
-        const current = (try s.workspace.shadow.captureTree(s.id)) orelse return error.SnapshotsDisabled;
-        defer a.free(current);
-        const tree = s.workspace.shadow.mergeTransition(s.id, turn_files.?, current, undo_files.?) catch |err| switch (err) {
-            error.WorkspaceEditConflict => return s.emitError("Redo stopped: a file changed after the undo. Resolve the change before retrying.", .{}),
-            else => return err,
-        };
-        a.free(tree);
+        if (try s.workspace.shadow.captureTree(s.id)) |current| {
+            files_from = current;
+            files_to = s.workspace.shadow.mergeTransition(s.id, turn_files.?, current, undo_files.?) catch |err| switch (err) {
+                error.WorkspaceEditConflict => return s.emitError("Redo stopped: a file changed after the undo. Resolve the change before retrying.", .{}),
+                else => return err,
+            };
+        }
     }
-    try writePending(s, r, "redo");
+    try writePending(s.allocator, s.rt.io, s.artifact_dir, r, "redo", .{ .from = files_from, .to = files_to });
     const undo_has_kernel = hasKernelSnapshot(s, undo_id);
     const kernel_note = if (undo_has_kernel)
         "The Python kernel restarts on the next run with the variables it had at the undo."
     else
         "No Python kernel snapshot was available at the undo, so the Python kernel starts empty on the next run.";
-    const notice = try std.fmt.allocPrint(a, "[pylon] The user redid the undone turn #{d}: the conversation is back where it was before the undo. Workspace files {s}. {s}", .{ turn_id, if (!restore_files) "were left as they are" else if (undo_files != null and turn_files != null) "were restored too" else "could not be restored", kernel_note });
+    const notice = try std.fmt.allocPrint(a, "[pylon] The user redid the undone turn #{d}: the conversation is back where it was before the undo. Workspace files {s}. {s}", .{ turn_id, if (!restore_files) "were left as they are" else if (files_to != null) "were restored for the redone turn, preserving edits made after the undo" else "could not be restored", kernel_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -297,7 +312,7 @@ fn redo(s: *Session) !void {
         _ = try s.appendEntry(.{ .id = r, .kind = .redo, .target = undo_id }, extra, .{ .at = back_to });
     }
 
-    var res = apply(s, undo_files, turn_files, restore_files, if (undo_has_kernel) undo_id else null);
+    var res = apply(s, files_to, files_from, restore_files, if (undo_has_kernel) undo_id else null);
     defer res.deinit(a);
     deletePending(s);
     finish(s, "redo", r, turn_id, &res);
@@ -470,20 +485,45 @@ fn restoreResultJson(s: *Session, op: []const u8, entry_id: u64, turn_id: u64, r
 
 // ----------------------------------------------------------- crash safety
 
-fn pendingPath(s: *Session) ![]u8 {
-    return std.fmt.allocPrint(s.allocator, "{s}/pending.json", .{s.artifact_dir});
+fn pendingPath(a: Allocator, artifact_dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}/pending.json", .{artifact_dir});
 }
 
-fn writePending(s: *Session, entry: u64, op: []const u8) !void {
-    const path = try pendingPath(s);
-    defer s.allocator.free(path);
-    const json = try std.fmt.allocPrint(s.allocator, "{{\"entry\":{d},\"op\":\"{s}\"}}", .{ entry, op });
-    defer s.allocator.free(json);
-    try store_mod.atomicWriteFile(s.allocator, s.rt.io, path, json, .fromMode(0o600));
+/// Git trees an interrupted redo moves between. The journal entry only records
+/// the pre-merge transition, and that transition would drop edits made after
+/// the undo; persisting the merge here lets `recoverPending` finish with it.
+const PendingFiles = struct { from: ?[]const u8 = null, to: ?[]const u8 = null };
+
+fn writePending(a: Allocator, io: std.Io, artifact_dir: []const u8, entry: u64, op: []const u8, files: PendingFiles) !void {
+    const path = try pendingPath(a, artifact_dir);
+    defer a.free(path);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.print("{{\"entry\":{d},\"op\":\"{s}\"", .{ entry, op });
+    if (files.from) |from| {
+        try w.writeAll(",\"files_from\":");
+        try frames.writeJsonString(w, from);
+    }
+    if (files.to) |to| {
+        try w.writeAll(",\"files_to\":");
+        try frames.writeJsonString(w, to);
+    }
+    try w.writeByte('}');
+    const json = try aw.toOwnedSlice();
+    defer a.free(json);
+    try store_mod.atomicWriteFile(a, io, path, json, .fromMode(0o600));
+}
+
+fn pendingFiles(obj: std.json.ObjectMap) PendingFiles {
+    return .{
+        .from = frames.getStringField(obj, "files_from"),
+        .to = frames.getStringField(obj, "files_to"),
+    };
 }
 
 fn deletePending(s: *Session) void {
-    const path = pendingPath(s) catch return;
+    const path = pendingPath(s.allocator, s.artifact_dir) catch return;
     defer s.allocator.free(path);
     std.Io.Dir.cwd().deleteFile(s.rt.io, path) catch {};
 }
@@ -492,7 +532,7 @@ fn deletePending(s: *Session) void {
 /// fully applied when the daemon died; otherwise just drops the intent (§7.4).
 pub fn recoverPending(s: *Session) void {
     const a = s.allocator;
-    const path = pendingPath(s) catch return;
+    const path = pendingPath(s.allocator, s.artifact_dir) catch return;
     defer a.free(path);
     const raw = std.Io.Dir.cwd().readFileAlloc(s.rt.io, path, a, .limited(4096)) catch return;
     defer a.free(raw);
@@ -504,6 +544,7 @@ pub fn recoverPending(s: *Session) void {
     const leaf = s.journal.leaf() orelse return;
     if (entry < 0 or leaf != @as(u64, @intCast(entry))) return; // never committed
     const n = s.journal.get(leaf) orelse return;
+    const pending = pendingFiles(parsed.value.object);
     std.log.info("finishing interrupted {s} of {s}", .{ @tagName(n.kind), s.id });
     var res: Applied = switch (n.kind) {
         .undo => blk: {
@@ -513,6 +554,12 @@ pub fn recoverPending(s: *Session) void {
         .redo => blk: {
             const u = s.journal.get(n.target) orelse return;
             const t = s.journal.get(u.target) orelse return;
+            // The entry only knows the pre-merge transition, which would drop
+            // edits made after the undo; finish with the merge that was written
+            // next to the intent instead.
+            if (pending.to != null and pending.from != null) {
+                break :blk apply(s, pending.to, pending.from, u.flag, u.id);
+            }
             break :blk apply(s, u.sha, u.files_to orelse t.sha, u.flag, u.id);
         },
         else => return,
@@ -638,4 +685,31 @@ fn pruneKernelSnapshots(s: *Session, keep: *const journal_mod.IdSet) void {
         doomed.append(a, full) catch a.free(full);
     }
     for (doomed.items) |p| std.Io.Dir.cwd().deleteFile(s.rt.io, p) catch {};
+}
+
+test "pending intent persists the redo merge for crash recovery" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try pendingPath(a, dir);
+
+    const from = "1111111111111111111111111111111111111111";
+    const to = "2222222222222222222222222222222222222222";
+    try writePending(a, io, dir, 7, "redo", .{ .from = from, .to = to });
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+    const files = pendingFiles(parsed.value.object);
+    try std.testing.expectEqualStrings(from, files.from.?);
+    try std.testing.expectEqualStrings(to, files.to.?);
+
+    // An undo intent keeps the exact shape recovery already reads.
+    try writePending(a, io, dir, 8, "undo", .{});
+    const undo_raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+    try std.testing.expectEqualStrings("{\"entry\":8,\"op\":\"undo\"}", undo_raw);
 }

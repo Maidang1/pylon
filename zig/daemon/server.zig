@@ -14,9 +14,31 @@ const models = @import("../llm/models.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// A client that falls this far behind is disconnected instead of stalling
-/// the daemon (it can reattach and replay).
+/// A client that falls this far behind on *live* frames is disconnected instead
+/// of stalling the daemon (it can reattach and replay). History replay is not
+/// queued at all: it streams from the session file in `REPLAY_BATCH_BYTES`
+/// chunks (see `ClientConn.streamReplay`), so this bound never caps how much
+/// history a client can receive.
 const MAX_QUEUE_BYTES = 64 * 1024 * 1024;
+
+/// Bytes of session history the writer reads per batch. This bounds both the
+/// memory held during the read and how long the session file lock is held.
+const REPLAY_BATCH_BYTES = 256 * 1024;
+
+/// One ordered history delivery, owned by the connection writer once it starts.
+/// `attached` is pre-rendered so the client resets its timeline before the
+/// replay frames arrive.
+const ReplayJob = struct {
+    session: *Session,
+    cursor: Session.Replay,
+    attached: []u8,
+
+    fn deinit(self: *ReplayJob, a: Allocator) void {
+        self.cursor.deinit(a);
+        a.free(self.attached);
+        a.destroy(self);
+    }
+};
 
 const ClientConn = struct {
     server: *DaemonServer,
@@ -29,6 +51,10 @@ const ClientConn = struct {
     queued_bytes: usize = 0,
     closed: bool = false,
     writer_running: bool = false,
+    /// Pending history replay, guarded by `mutex`. A newer attach replaces a
+    /// pending one, so at most one job per connection ever waits here; the
+    /// writer owns the job it is streaming.
+    replay: ?*ReplayJob = null,
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
@@ -59,6 +85,74 @@ const ClientConn = struct {
         self.cond.signal(self.io());
     }
 
+    /// Installs (or replaces) the pending history replay. Called while the
+    /// session's file lock is held, so no live frame for that session can be
+    /// queued before the job is visible: the writer always emits the replay
+    /// first, then everything queued behind it, in order.
+    fn installReplay(self: *ClientConn, job: *ReplayJob) void {
+        const a = self.server.allocator;
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        if (self.closed) {
+            job.deinit(a);
+            return;
+        }
+        if (self.replay) |old| old.deinit(a);
+        self.replay = job;
+        self.cond.signal(self.io());
+    }
+
+    fn isClosed(self: *ClientConn) bool {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        return self.closed;
+    }
+
+    /// Streams one history replay to the socket, batch by batch. The session
+    /// file lock is held only while a batch is read, never while writing.
+    /// Returns false when the connection must be closed.
+    fn streamReplay(self: *ClientConn, job: *ReplayJob, w: *std.Io.Writer) bool {
+        const a = self.server.allocator;
+        if (!writeFrame(w, job.attached)) return false;
+        w.flush() catch return false;
+        var frames_out: std.ArrayList([]u8) = .empty;
+        defer frames_out.deinit(a);
+        while (true) {
+            const more = job.session.replayBatch(&job.cursor, &frames_out, REPLAY_BATCH_BYTES) catch |err| {
+                for (frames_out.items) |frame| a.free(frame);
+                frames_out.clearRetainingCapacity();
+                if (self.isClosed()) return true;
+                return self.writeReplayError(w, job.session.id, @errorName(err));
+            };
+            var ok = true;
+            for (frames_out.items) |frame| {
+                if (ok) ok = writeFrame(w, frame);
+                a.free(frame);
+            }
+            frames_out.clearRetainingCapacity();
+            if (!ok) return false;
+            w.flush() catch return false;
+            if (!more) return true;
+            if (self.isClosed()) return true;
+        }
+    }
+
+    /// Reports a replay failure in stream, where the client can show it, instead
+    /// of silently dropping the rest of the history.
+    fn writeReplayError(self: *ClientConn, w: *std.Io.Writer, session_id: []const u8, name: []const u8) bool {
+        const a = self.server.allocator;
+        const message = std.fmt.allocPrint(a, "Replay failed: {s}", .{name}) catch return false;
+        defer a.free(message);
+        var o = frames.JsonObject.init(a) catch return false;
+        defer o.deinit();
+        o.str("message", message) catch return false;
+        const json = o.finish() catch return false;
+        defer a.free(json);
+        const frame = frames.formatEnvelope(a, "error", session_id, 0, json) catch return false;
+        defer a.free(frame);
+        return writeFrame(w, frame);
+    }
+
     fn closeLocked(self: *ClientConn) void {
         if (self.closed) return;
         self.closed = true;
@@ -81,10 +175,22 @@ const ClientConn = struct {
         defer batch.deinit(a);
         while (true) {
             self.mutex.lockUncancelable(self.io());
-            while (self.queue.items.len == 0 and !self.closed) self.cond.waitUncancelable(self.io(), &self.mutex);
+            while (self.replay == null and self.queue.items.len == 0 and !self.closed) self.cond.waitUncancelable(self.io(), &self.mutex);
             if (self.closed) {
                 self.mutex.unlock(self.io());
                 break;
+            }
+            if (self.replay) |job| {
+                // History first: it is the head of this connection's stream.
+                self.replay = null;
+                self.mutex.unlock(self.io());
+                const ok = self.streamReplay(job, &sw.interface);
+                job.deinit(a);
+                if (!ok) {
+                    self.close();
+                    break;
+                }
+                continue;
             }
             std.mem.swap(std.ArrayList([]u8), &batch, &self.queue);
             self.queued_bytes = 0;
@@ -92,14 +198,7 @@ const ClientConn = struct {
 
             var failed = false;
             for (batch.items) |line| {
-                if (!failed) {
-                    sw.interface.writeAll(line) catch {
-                        failed = true;
-                    };
-                    if (!failed and (line.len == 0 or line[line.len - 1] != '\n')) sw.interface.writeByte('\n') catch {
-                        failed = true;
-                    };
-                }
+                if (!failed and !writeFrame(&sw.interface, line)) failed = true;
                 a.free(line);
             }
             batch.clearRetainingCapacity();
@@ -120,6 +219,9 @@ const ClientConn = struct {
     fn deinit(self: *ClientConn) void {
         const a = self.server.allocator;
         self.consult.deinit(self.io(), a);
+        // The writer has stopped (clientLoop waits for `writer_running`), so a
+        // job here never ran and owns only its captured path set.
+        if (self.replay) |job| job.deinit(a);
         for (self.queue.items) |l| a.free(l);
         self.queue.deinit(a);
         self.stream.close(self.io());
@@ -431,7 +533,11 @@ pub const DaemonServer = struct {
             if (!std.fs.path.isAbsolute(path)) return error.InvalidWorkspace;
             var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
             dir.close(rt.io);
-            conn.workspace = try rt.workspace(path);
+            const ws = try rt.workspace(path);
+            // publishWorkspaceHook reads `workspace` from other threads.
+            self.clients_mutex.lockUncancelable(rt.io);
+            conn.workspace = ws;
+            self.clients_mutex.unlock(rt.io);
             return self.reply(conn, null, "workspace.selected", "{\"session_trace\":true}");
         }
         if (eql(u8, cmd, "session.create")) {
@@ -809,6 +915,7 @@ pub const DaemonServer = struct {
                 var d = details.*;
                 defer d.deinit(self.allocator);
                 try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.url);
+                s.workspace.mcp.connectTrusted(server);
             }
             self.emitSnapshot(s);
             return;
@@ -827,6 +934,38 @@ pub const DaemonServer = struct {
         server.reply(conn, sid, kind, json);
     }
 
+    /// Hands the session history to the connection writer as one ordered job.
+    /// Must be called with `s.file_mutex` held: every event published after
+    /// this point is queued behind the job, so replay and live frames never
+    /// interleave, and no frame is lost or delivered twice.
+    fn enqueueReplay(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+        const a = self.allocator;
+        const attached = blk: {
+            var o = frames.JsonObject.init(a) catch return;
+            defer o.deinit();
+            o.str("session_id", s.id) catch return;
+            const json = o.finish() catch return;
+            defer a.free(json);
+            break :blk frames.formatEnvelope(a, "session.attached", s.id, 0, json) catch return;
+        };
+        const cursor = s.beginReplayLocked() catch |err| {
+            conn.enqueue(attached);
+            a.free(attached);
+            self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(err)});
+            return;
+        };
+        const job = a.create(ReplayJob) catch {
+            var lost = cursor;
+            lost.deinit(a);
+            conn.enqueue(attached);
+            a.free(attached);
+            self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(error.OutOfMemory)});
+            return;
+        };
+        job.* = .{ .session = s, .cursor = cursor, .attached = attached };
+        conn.installReplay(job);
+    }
+
     fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
         if (self.attachedSession(conn) != s) conn.consult.clear(self.rt.io, self.allocator);
         const io = self.rt.io;
@@ -838,14 +977,7 @@ pub const DaemonServer = struct {
             conn.workspace = s.workspace;
             self.clients_mutex.unlock(io);
 
-            var o = frames.JsonObject.init(self.allocator) catch return;
-            defer o.deinit();
-            o.str("session_id", s.id) catch return;
-            const json = o.finish() catch return;
-            defer self.allocator.free(json);
-            self.reply(conn, s.id, "session.attached", json);
-            s.replayLocked(conn, replayLine) catch |err|
-                self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(err)});
+            self.enqueueReplay(conn, s);
         }
         self.sendSnapshot(conn, s);
         self.sendLongTasks(conn, s);
@@ -853,18 +985,27 @@ pub const DaemonServer = struct {
         if (self.buildSkillsStateJson(s, null)) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "skills.state", j);
-        } else |_| {}
+        } else |err| {
+            std.log.warn("cannot read skills state for {s}: {s}", .{ s.id, @errorName(err) });
+            self.replyError(conn, s.id, "Cannot read skills: {s}", .{@errorName(err)});
+        }
         if (s.workspace.mcp.stateJson(self.allocator)) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "mcp.state", j);
-        } else |_| {}
+        } else |err| {
+            std.log.warn("cannot read MCP state for {s}: {s}", .{ s.id, @errorName(err) });
+            self.replyError(conn, s.id, "Cannot read MCP state: {s}", .{@errorName(err)});
+        }
         s.workspace.mcp.forEachPendingTrust(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.mcpTrust);
         self.rt.scheduler.sendTree(s.root(), ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.tree) catch |err|
             self.replyError(conn, s.id, "Cannot read subagent history: {s}", .{@errorName(err)});
         if (self.rt.scheduler.tasksJson(s.root())) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "bg.task_update", j);
-        } else |_| {}
+        } else |err| {
+            std.log.warn("cannot read background tasks for {s}: {s}", .{ s.id, @errorName(err) });
+            self.replyError(conn, s.id, "Cannot read background tasks: {s}", .{@errorName(err)});
+        }
     }
 
     fn sendLongTasks(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
@@ -874,10 +1015,6 @@ pub const DaemonServer = struct {
             return self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
         defer self.allocator.free(json);
         self.reply(conn, s.id, "long_tasks.state", json);
-    }
-
-    fn replayLine(conn: *ClientConn, frame: []const u8) void {
-        conn.enqueue(frame);
     }
 
     const ReplyCtx = struct {
@@ -896,13 +1033,20 @@ pub const DaemonServer = struct {
     };
 
     fn sendSnapshot(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
-        const json = s.snapshotJson() catch return;
+        const json = s.snapshotJson() catch |err| {
+            std.log.warn("cannot build session snapshot for {s}: {s}", .{ s.id, @errorName(err) });
+            self.replyError(conn, s.id, "Cannot build session snapshot: {s}", .{@errorName(err)});
+            return;
+        };
         defer self.allocator.free(json);
         self.reply(conn, s.id, "session.snapshot", json);
     }
 
     fn emitSnapshot(self: *DaemonServer, s: *Session) void {
-        const json = s.snapshotJson() catch return;
+        const json = s.snapshotJson() catch |err| {
+            std.log.warn("cannot emit session snapshot for {s}: {s}", .{ s.id, @errorName(err) });
+            return;
+        };
         defer self.allocator.free(json);
         s.emit("session.snapshot", json, false);
     }
@@ -922,6 +1066,13 @@ pub const DaemonServer = struct {
         return skills_mod.stateJson(a, &disc, idx.truncated, applied);
     }
 };
+
+/// Writes one NDJSON frame, terminating it when the envelope did not.
+fn writeFrame(w: *std.Io.Writer, line: []const u8) bool {
+    w.writeAll(line) catch return false;
+    if (line.len == 0 or line[line.len - 1] != '\n') w.writeByte('\n') catch return false;
+    return true;
+}
 
 fn chmodPath(allocator: Allocator, path: []const u8, mode: std.posix.mode_t) void {
     const z = allocator.dupeSentinel(u8, path, 0) catch return;

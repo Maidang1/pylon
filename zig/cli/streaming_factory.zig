@@ -190,7 +190,10 @@ pub const Approvals = struct {
             try conn.send("approval.resolve", .{ .call_id = core.text(payload, "call_id"), .decision = "reject", .feedback = "No interactive approval in headless mode" });
             return;
         }
-        try self.queue.append(self.ctx.allocator, payload);
+        const encoded = try core.stringify(self.ctx.allocator, payload);
+        defer self.ctx.allocator.free(encoded);
+        const owned = try std.json.parseFromSliceLeaky(Value, self.ctx.allocator, encoded, .{ .allocate = .alloc_always });
+        try self.queue.append(self.ctx.allocator, owned);
         try self.start();
     }
     fn start(self: *Approvals) !void {

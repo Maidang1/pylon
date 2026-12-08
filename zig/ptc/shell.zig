@@ -58,6 +58,11 @@ pub const RunOptions = struct {
 /// left the group (setsid, daemonizing tools) can hold the pipes open forever.
 const KILL_GRACE_MS = 2_000;
 
+/// After the direct child exits, how long to keep draining. Descendants that
+/// inherited the pipes may still flush output, but they must never extend the
+/// command: `sh -c "server &"` returns while the server keeps running.
+const POST_EXIT_DRAIN_MS = 150;
+
 pub const RunResult = struct {
     exit_code: i64,
     stdout: []u8,
@@ -86,7 +91,13 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
         .pgid = 0,
     });
     const pid = child.id.?;
-    errdefer killGroup(pid);
+    var group_active = true;
+    errdefer if (group_active) killGroup(pid);
+    var reaped: ?std.process.Child.Term = null;
+    // `Child.wait` closes the child's pipe handles; the early-reap path below
+    // does not call it, so drop them here. Defers run in reverse order, so this
+    // must be registered before `defer mr.deinit()` to release the readers first.
+    defer if (reaped != null) releaseChild(&child, io);
     if (opts.token) |t| t.attach(pid);
     defer if (opts.token) |t| t.pgid.store(0, .release);
 
@@ -103,6 +114,7 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     const start = std.Io.Clock.awake.now(io);
     var result: RunResult = .{ .exit_code = -1, .stdout = &.{}, .stderr = &.{} };
     var killed_at: ?u64 = null;
+    var exited_at: ?u64 = null;
     while (true) {
         const fill_res = mr.fill(64, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } });
         try drain(allocator, &mr, 0, .stdout, &out, opts, &result.truncated);
@@ -117,6 +129,20 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
             if (elapsed -| t > KILL_GRACE_MS) break;
             continue;
         }
+        if (reaped == null) {
+            // `cmd &` exits immediately while the background process keeps the
+            // pipes open: the direct child's exit ends the command, not EOF.
+            if (tryReapExited(&child)) |term| {
+                reaped = term;
+                exited_at = elapsed;
+                continue;
+            }
+        }
+        if (exited_at) |t| {
+            // Drain what the descendants flushed, then stop waiting for them.
+            if (elapsed -| t >= POST_EXIT_DRAIN_MS) break;
+            continue;
+        }
         if (opts.token != null and opts.token.?.isCancelled()) {
             result.cancelled = true;
         } else if (elapsed > opts.timeout_ms) {
@@ -128,7 +154,12 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
         }
     }
 
-    const term = try child.wait(io);
+    if (reaped != null) {
+        // Already reaped: never signal a possibly recycled process group again.
+        group_active = false;
+        if (opts.token) |t| t.pgid.store(0, .release);
+    }
+    const term = reaped orelse try child.wait(io);
     result.exit_code = switch (term) {
         .exited => |c| c,
         .signal => |sig| -@as(i64, @intCast(@backingInt(sig))),
@@ -138,6 +169,40 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     errdefer allocator.free(result.stdout);
     result.stderr = try err_out.toOwnedSlice(allocator);
     return result;
+}
+
+/// Non-blocking reap of the direct child. Returns its term once it has exited,
+/// even while descendants still hold the stdout/stderr pipes. Reaping here
+/// means the caller must not call `Child.wait` afterwards.
+fn tryReapExited(child: *std.process.Child) ?std.process.Child.Term {
+    const pid = child.id orelse return null;
+    var status: c_int = 0;
+    if (std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG) != pid) return null;
+    return statusToTerm(@bitCast(status));
+}
+
+fn statusToTerm(status: u32) std.process.Child.Term {
+    if (std.posix.W.IFEXITED(status)) return .{ .exited = std.posix.W.EXITSTATUS(status) };
+    if (std.posix.W.IFSIGNALED(status)) return .{ .signal = std.posix.W.TERMSIG(status) };
+    if (std.posix.W.IFSTOPPED(status)) return .{ .stopped = std.posix.W.STOPSIG(status) };
+    return .{ .unknown = status };
+}
+
+/// The cleanup `std` runs after `Child.wait`, without waiting a second time.
+fn releaseChild(child: *std.process.Child, io: std.Io) void {
+    if (child.stdin) |f| {
+        f.close(io);
+        child.stdin = null;
+    }
+    if (child.stdout) |f| {
+        f.close(io);
+        child.stdout = null;
+    }
+    if (child.stderr) |f| {
+        f.close(io);
+        child.stderr = null;
+    }
+    child.id = null;
 }
 
 /// Moves newly read bytes of one stream into `dest` (up to `max_output`),
@@ -202,6 +267,37 @@ test "run returns after a timeout even if an escaped process holds the pipe" {
     });
     defer r.deinit(alloc);
     try std.testing.expect(r.timed_out);
+}
+
+test "run ends with the direct child while a background descendant holds the pipes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const start = std.Io.Clock.awake.now(io);
+    var r = try run(alloc, io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo started; sleep 2 &" },
+        .cwd = "/tmp",
+        .timeout_ms = 1_000,
+    });
+    defer r.deinit(alloc);
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    // The background child keeps the pipes open past sh's exit; waiting for EOF
+    // used to report a timeout and kill the group of a finished command.
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expectEqual(@as(i64, 0), r.exit_code);
+    try std.testing.expectEqualStrings("started\n", r.stdout);
+    try std.testing.expect(elapsed < 4_000);
+}
+
+test "run maps a signalled child to a negative exit code when a descendant holds the pipe" {
+    const alloc = std.testing.allocator;
+    var r = try run(alloc, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 2 & kill -TERM $$" },
+        .cwd = "/tmp",
+        .timeout_ms = 20_000,
+    });
+    defer r.deinit(alloc);
+    try std.testing.expect(!r.timed_out);
+    try std.testing.expectEqual(@as(i64, -15), r.exit_code);
 }
 
 test "run streams stdout and stderr via OutputCallback and CancelToken.reset clears state" {

@@ -42,11 +42,28 @@ pub const Context = struct {
     }
     pub fn connectOptions(self: *Context, options: struct { restart_stale: bool = true }) !Connection {
         if (options.restart_stale) try self.paths.stopStale(self.allocator, self.io);
+        var spawned_pid: ?std.posix.pid_t = null;
         for (0..50) |attempt| {
             var conn = Connection.open(self) catch |connect_err| {
-                if (attempt == 0) self.paths.spawn(self.io) catch |spawn_err| {
-                    return self.fail(try std.fmt.allocPrint(self.allocator, "Could not start pylond at {s}: {s}", .{ self.paths.binary, @errorName(spawn_err) }));
-                };
+                if (attempt == 0) {
+                    const child = self.paths.spawnChild(self.io) catch |spawn_err| {
+                        return self.fail(try std.fmt.allocPrint(self.allocator, "Could not start pylond at {s}: {s}", .{ self.paths.binary, @errorName(spawn_err) }));
+                    };
+                    spawned_pid = child.id;
+                } else if (spawned_pid) |pid| {
+                    var status: c_int = 0;
+                    const waited = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                    if (waited == pid) {
+                        const wstatus: u32 = @bitCast(status);
+                        if (std.c.W.IFEXITED(wstatus)) {
+                            return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (exit {d}). Run 'pylon-agent doctor' to diagnose.", .{std.c.W.EXITSTATUS(wstatus)}));
+                        }
+                        if (std.c.W.IFSIGNALED(wstatus)) {
+                            return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (signal {d}). Run 'pylon-agent doctor' to diagnose.", .{std.c.W.TERMSIG(wstatus)}));
+                        }
+                        return self.fail("pylond exited during startup. Run 'pylon-agent doctor' to diagnose.");
+                    }
+                }
                 if (attempt == 49) return self.fail(try std.fmt.allocPrint(self.allocator, "Failed to connect to pylond at {s}: {s}", .{ self.paths.socket, @errorName(connect_err) }));
                 try self.io.sleep(.fromMilliseconds(100), .awake);
                 continue;
@@ -152,6 +169,10 @@ pub const Connection = struct {
     /// Long-lived adapters supply a per-message arena; framing remains owned by
     /// the connection while parsed event values live only as long as that arena.
     pub fn nextAlloc(self: *Connection, allocator: std.mem.Allocator, timeout_ms: i32) !?Value {
+        const deadline_ms: ?i64 = if (timeout_ms > 0)
+            std.Io.Timestamp.now(self.ctx.io, .awake).toMilliseconds() + timeout_ms
+        else
+            null;
         while (true) {
             if (std.mem.indexOfScalar(u8, self.buffer.items, '\n')) |end| {
                 const parsed = std.json.parseFromSliceLeaky(Value, allocator, self.buffer.items[0..end], .{ .allocate = .alloc_always }) catch |err| switch (err) {
@@ -164,11 +185,19 @@ pub const Connection = struct {
                 self.consume(end + 1);
                 return parsed;
             }
+            const wait_ms: i32 = if (deadline_ms) |dl| blk: {
+                const rem = dl - std.Io.Timestamp.now(self.ctx.io, .awake).toMilliseconds();
+                if (rem <= 0) return null;
+                break :blk @intCast(rem);
+            } else timeout_ms;
             var fd = [_]std.c.pollfd{.{ .fd = self.stream.socket.handle, .events = std.c.POLL.IN, .revents = 0 }};
-            const ready = std.c.poll(&fd, 1, timeout_ms);
+            const ready = std.c.poll(&fd, 1, wait_ms);
             if (ready == 0) return null;
             if (ready < 0) {
-                if (std.c.errno(ready) == .INTR) return null;
+                if (std.c.errno(ready) == .INTR) {
+                    if (timeout_ms == 0) return null;
+                    continue;
+                }
                 return error.SocketReadFailed;
             }
             var buf: [32768]u8 = undefined;

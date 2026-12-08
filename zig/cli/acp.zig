@@ -37,7 +37,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
             try stdin.start();
         }
         for (bridge.sessions.items) |session| {
-            if (session.phase == .closed) continue;
+            if (session.phase == .closed or session.phase == .disconnected) continue;
             progressed = (try bridge.poll(session)) or progressed;
         }
         bridge.sweepClosed();
@@ -45,7 +45,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
     }
 }
 
-const Phase = enum { connecting, selecting, latest, snapshot, listing, ready, closed };
+const Phase = enum { connecting, selecting, latest, snapshot, listing, ready, disconnected, closed };
 const Operation = enum { new, load, list };
 const Session = struct {
     ctx: Ctx,
@@ -208,7 +208,8 @@ const Bridge = struct {
         if (eq(method, "session/close")) {
             if (self.get(sid)) |s| {
                 if (s.prompt_id != null) if (s.connection) |*conn| conn.send("stream.interrupt", struct {}{}) catch {};
-                try self.lost(s, "Daemon disconnected while waiting for a reply");
+                try self.lost(s, "Session closed by client");
+                s.phase = .closed;
                 s.id = null;
             }
             return self.result(id, struct {}{});
@@ -220,7 +221,7 @@ const Bridge = struct {
             error.UnsupportedPrompt => return self.invalid(id, -32602, "Unsupported prompt content"),
             else => return err,
         };
-        if (s.connection == null) return self.internal(id, "Daemon disconnected while waiting for a reply");
+        if (s.connection == null) return self.internal(id, "Daemon disconnected; reload this session with session/load.");
         s.prompt_id = try wire.value(s.active.allocator(), id);
         s.generation += 1;
         s.outcome = null;
@@ -236,9 +237,14 @@ const Bridge = struct {
             const dirs = field(p, "additionalDirectories");
             if (dirs == .array and dirs.array.items.len > 0) return self.invalid(id, -32602, "Only the session workspace is supported.");
             if (requested_id) |sid| {
-                if (self.get(sid) != null) return self.invalid(id, -32600, "Session is already open.");
+                if (self.get(sid)) |existing| {
+                    if (existing.phase == .disconnected) {
+                        existing.disconnect();
+                        existing.id = null;
+                    } else return self.invalid(id, -32600, "Session is already open.");
+                }
                 for (self.sessions.items) |pending| {
-                    if (pending.phase == .closed or pending.phase == .ready) continue;
+                    if (pending.phase == .closed or pending.phase == .ready or pending.phase == .disconnected) continue;
                     if (pending.requested_id) |other| if (eq(sid, other)) return self.invalid(id, -32600, "Session is already open.");
                 }
             }
@@ -267,6 +273,7 @@ const Bridge = struct {
     }
     pub fn poll(self: *Bridge, s: *Session) !bool {
         defer _ = self.scratch.reset(.free_all);
+        if (s.phase == .closed or s.phase == .disconnected) return false;
         if (s.phase == .connecting) {
             if (self.now() < s.next_attempt) return false;
             s.connection = core.Connection.open(&s.ctx) catch |err| {
@@ -340,9 +347,15 @@ const Bridge = struct {
             if (s.phase == .latest and direct and eq(kind, "session.list_result")) {
                 const sessions = field(p, "sessions");
                 if (sessions != .array or sessions.array.items.len == 0) return self.lost(s, "No sessions in this workspace");
+                const resolved = text(sessions.array.items[0], "id");
+                if (resolved.len == 0) return self.lost(s, "No sessions in this workspace");
+                // "latest" is only an input alias: the snapshot check and the
+                // replay buffer both match on requested_id, so they must see
+                // the daemon's real id from here on.
+                s.requested_id = try s.storage.allocator().dupe(u8, resolved);
                 s.phase = .snapshot;
                 s.deadline = self.now() + 5000;
-                return s.connection.?.send("session.attach", .{ .session_id = text(sessions.array.items[0], "id") });
+                return s.connection.?.send("session.attach", .{ .session_id = resolved });
             }
             if (s.phase == .listing and eq(kind, "session.list_result")) {
                 var sessions: std.ArrayList(V) = .empty;
@@ -403,8 +416,10 @@ const Bridge = struct {
         }
     }
     fn lost(self: *Bridge, s: *Session, reason: []const u8) !void {
-        const opening = s.phase != .ready and s.phase != .closed;
+        const was_ready = s.phase == .ready;
+        const opening = !was_ready and s.phase != .closed and s.phase != .disconnected;
         s.disconnect();
+        if (was_ready) s.phase = .disconnected;
         defer s.clearActive();
         self.clearPermissions(s);
         if (s.prompt_id) |id| {
@@ -446,6 +461,14 @@ test "ACP multiplexes prompts, permission responses, cancellation and close on r
 
 test "ACP loads replay only after workspace validation and isolates failed opens" {
     try @import("acp_tests.zig").opening(Bridge, Session);
+}
+
+test "ACP resolves session/load \"latest\" to the real id before validating the snapshot" {
+    try @import("acp_tests.zig").latest(Bridge, Session);
+}
+
+test "ACP distinguishes client close from daemon disconnect and preserves session identity on disconnect" {
+    try @import("acp_tests.zig").disconnect_and_close(Bridge, Session);
 }
 
 test "ACP releases streamed frames, completed turns and closed sessions" {

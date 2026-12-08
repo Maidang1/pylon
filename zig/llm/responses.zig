@@ -281,8 +281,9 @@ const Collector = struct {
     calls: std.ArrayList(PendingCall) = .empty,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
-    /// Set by response.completed / response.incomplete (or a `[DONE]` sentinel).
-    /// A stream that ends without it was cut off and must not count as an answer.
+    /// Set by response.completed (or a `[DONE]` sentinel). A stream that ends
+    /// without it was cut off and must not count as an answer. response.incomplete
+    /// is a provider-reported truncation, so it fails the turn instead.
     finished: bool = false,
 
     const PendingCall = struct {
@@ -390,7 +391,7 @@ const Collector = struct {
                 pc.args.clearRetainingCapacity();
                 try pc.args.writer.writeAll(args);
             }
-        } else if (std.mem.eql(u8, ev_type, "response.completed") or std.mem.eql(u8, ev_type, "response.incomplete")) {
+        } else if (std.mem.eql(u8, ev_type, "response.completed")) {
             self.finished = true;
             if (frames.getObjectField(obj, "response")) |r| {
                 if (frames.getObjectField(r, "usage")) |u| {
@@ -398,6 +399,19 @@ const Collector = struct {
                     if (frames.getIntField(u, "output_tokens")) |n| self.output_tokens = @intCast(@max(n, 0));
                 }
             }
+        } else if (std.mem.eql(u8, ev_type, "response.incomplete")) {
+            // The provider stopped early (usually max_output_tokens), so the text
+            // and any tool arguments are cut off: that is a failure, not an answer.
+            const reason = blk: {
+                const r = frames.getObjectField(obj, "response") orelse break :blk "";
+                const details = frames.getObjectField(r, "incomplete_details") orelse break :blk "";
+                break :blk frames.getStringField(details, "reason") orelse "";
+            };
+            return try std.fmt.allocPrint(
+                self.allocator,
+                "LLM response was truncated by the provider ({s}) before it finished; partial output was discarded. Raise the output limit, ask for a shorter answer, or continue in a new turn.",
+                .{if (reason.len > 0) reason else "response.incomplete"},
+            );
         } else if (std.mem.eql(u8, ev_type, "response.failed")) {
             const msg = blk: {
                 const r = frames.getObjectField(obj, "response") orelse break :blk "response.failed";
@@ -500,6 +514,27 @@ test "Collector surfaces response.failed" {
     , .{})).?;
     defer alloc.free(msg);
     try std.testing.expectEqualStrings("quota", msg);
+}
+
+test "Collector rejects response.incomplete instead of accepting a truncated answer" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { event: []const u8, reason: []const u8 }{
+        .{
+            .event = "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}",
+            .reason = "max_output_tokens",
+        },
+        .{ .event = "{\"type\":\"response.incomplete\",\"response\":{}}", .reason = "response.incomplete" },
+    }) |case| {
+        var c = Collector.init(alloc);
+        defer c.deinit();
+        const msg = (try c.handle(case.event, .{})).?;
+        defer alloc.free(msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "truncated") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, case.reason) != null);
+        // An incomplete response is not a completion, so a stream that also ends
+        // without response.completed must still be treated as cut off.
+        try std.testing.expect(!c.finished);
+    }
 }
 
 test "Responses resumes a Messages session using its portable history and configured tier" {

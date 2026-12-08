@@ -108,6 +108,9 @@ pub const Gate = union(enum) {
     rejected: []u8,
 };
 
+/// Bytes of history `republish` reads per batch while holding the file lock.
+const REPUBLISH_BATCH_BYTES = 256 * 1024;
+
 /// One conversation: model history, Python kernel, permission state and the
 /// ordered event stream clients subscribe to. Subagents are child sessions
 /// that share their root's policy and approval queue.
@@ -185,6 +188,10 @@ pub const Session = struct {
     file_mutex: std.Io.Mutex = .init,
     seq: u64 = 0,
     journal: Journal,
+    journal_degraded: std.atomic.Value(bool) = .init(false),
+
+    /// Incremental replay state handed to a client writer (see `beginReplayLocked`).
+    pub const Replay = journal_mod.Replay;
 
     pub const Init = struct {
         workspace: *@import("../runtime.zig").Workspace,
@@ -667,23 +674,43 @@ pub const Session = struct {
         self.history_bytes = bytes;
     }
 
-    /// Calls `cb` with the frame of every replayable entry on the current
-    /// path, in order. Caller holds file_mutex (so no event interleaves).
-    pub fn replayLocked(self: *Session, ctx: anytype, comptime cb: fn (@TypeOf(ctx), []const u8) void) !void {
-        var set = try self.journal.pathSet(self.allocator);
-        defer set.deinit(self.allocator);
-        const Inner = @TypeOf(ctx);
-        const Replay = struct {
+    /// Captures the replay boundary: the entries on the current path at this
+    /// moment. Events appended afterwards publish to the live stream, so replay
+    /// and live frames never overlap and leave no gap. Caller holds `file_mutex`.
+    pub fn beginReplayLocked(self: *Session) !Replay {
+        return Replay.init(try self.journal.pathSet(self.allocator));
+    }
+
+    /// Appends up to `budget` bytes of replay frames (oldest first) to `out` and
+    /// returns true while entries remain. The file lock is held only for the
+    /// bounded read; the caller writes the frames outside every session lock.
+    /// Frames belong to the session allocator.
+    pub fn replayBatch(self: *Session, replay: *Replay, out: *std.ArrayList([]u8), budget: usize) !bool {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return self.replayBatchLocked(replay, out, budget);
+    }
+
+    pub fn replayBatchLocked(self: *Session, replay: *Replay, out: *std.ArrayList([]u8), budget: usize) !bool {
+        const Ctx = struct {
             s: *Session,
-            inner: Inner,
-            fn each(r: *@This(), id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
-                const frame = (r.s.replayFrame(id, kind, obj) catch return) orelse return;
-                defer r.s.allocator.free(frame);
-                cb(r.inner, frame);
+            out: *std.ArrayList([]u8),
+            failed: bool = false,
+            fn each(c: *@This(), id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
+                const frame = (c.s.replayFrame(id, kind, obj) catch {
+                    c.failed = true;
+                    return;
+                }) orelse return;
+                c.out.append(c.s.allocator, frame) catch {
+                    c.s.allocator.free(frame);
+                    c.failed = true;
+                };
             }
         };
-        var r = Replay{ .s = self, .inner = ctx };
-        try self.journal.forEachIn(&set, &r, Replay.each);
+        var ctx = Ctx{ .s = self, .out = out };
+        const more = try replay.readBatch(&self.journal, &ctx, Ctx.each, budget);
+        if (ctx.failed) return error.OutOfMemory;
+        return more;
     }
 
     fn replayFrame(self: *Session, id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) !?[]u8 {
@@ -757,12 +784,15 @@ pub const Session = struct {
         try o.int("compact_threshold", @import("../agent/loop.zig").AUTO_COMPACT_BYTES);
         try o.int("turn_count", @intCast(self.root().turnCount()));
         try o.boolean("redo_available", self.root().redoAvailable());
+        if (self.journal_degraded.load(.acquire)) try o.boolean("journal_degraded", true);
         return o.finish();
     }
 
     /// Re-sends the whole path to every subscribed client, as on attach
     /// (`session.attached` first, so clients start from a clean slate),
-    /// followed by `session.snapshot`.
+    /// followed by `session.snapshot`. History is read in bounded batches and
+    /// published between locks, so a long session never queues its whole
+    /// history behind the session file lock or overflows a client's queue.
     pub fn republish(self: *Session) void {
         {
             self.file_mutex.lockUncancelable(self.rt.io);
@@ -775,8 +805,22 @@ pub const Session = struct {
             const frame = frames.formatEnvelope(self.allocator, "session.attached", self.id, 0, json) catch return;
             defer self.allocator.free(frame);
             self.rt.publish(self.id, frame);
-            self.replayLocked(self, publishFrame) catch |err|
-                std.log.warn("republish failed for {s}: {s}", .{ self.id, @errorName(err) });
+            var replay = self.beginReplayLocked() catch |err| return self.logReplayFailure(err);
+            defer replay.deinit(self.allocator);
+            var frames_out: std.ArrayList([]u8) = .empty;
+            defer frames_out.deinit(self.allocator);
+            while (true) {
+                frames_out.clearRetainingCapacity();
+                const more = self.replayBatchLocked(&replay, &frames_out, REPUBLISH_BATCH_BYTES) catch |err| {
+                    for (frames_out.items) |f| self.allocator.free(f);
+                    return self.logReplayFailure(err);
+                };
+                for (frames_out.items) |f| {
+                    defer self.allocator.free(f);
+                    self.rt.publish(self.id, f);
+                }
+                if (!more) break;
+            }
         }
         const snap = self.snapshotJson() catch return;
         defer self.allocator.free(snap);
@@ -785,8 +829,8 @@ pub const Session = struct {
         self.rt.publish(self.id, snap_frame);
     }
 
-    fn publishFrame(self: *Session, frame: []const u8) void {
-        self.rt.publish(self.id, frame);
+    fn logReplayFailure(self: *Session, err: anyerror) void {
+        std.log.warn("republish failed for {s}: {s}", .{ self.id, @errorName(err) });
     }
 
     // ---------------------------------------------------------------- events
@@ -800,9 +844,11 @@ pub const Session = struct {
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
             var seq: u64 = undefined;
+            var write_err: ?anyerror = null;
             if (persist) {
                 seq = self.appendEventLocked(event_type, payload_json) catch |err| blk: {
                     std.log.warn("event append failed for {s}: {s}", .{ self.id, @errorName(err) });
+                    write_err = err;
                     self.seq += 1;
                     break :blk self.seq;
                 };
@@ -813,8 +859,27 @@ pub const Session = struct {
             const frame = frames.formatEnvelope(self.allocator, event_type, self.id, seq, payload_json) catch return;
             defer self.allocator.free(frame);
             self.rt.publish(self.id, frame);
+            if (write_err) |err| {
+                if (!self.journal_degraded.swap(true, .acq_rel)) {
+                    self.publishDegradedNoticeLocked(err);
+                }
+            }
         }
         if (self.parent) |p| self.forwardToParent(p, event_type, payload_json);
+    }
+
+    fn publishDegradedNoticeLocked(self: *Session, err: anyerror) void {
+        const msg = std.fmt.allocPrint(self.allocator, "Could not write the session file ({s}); session changes are not being saved.", .{@errorName(err)}) catch return;
+        defer self.allocator.free(msg);
+        var o = frames.JsonObject.init(self.allocator) catch return;
+        defer o.deinit();
+        o.str("message", msg) catch return;
+        const payload = o.finish() catch return;
+        defer self.allocator.free(payload);
+        self.seq += 1;
+        const err_frame = frames.formatEnvelope(self.allocator, "error", self.id, self.seq, payload) catch return;
+        defer self.allocator.free(err_frame);
+        self.rt.publish(self.id, err_frame);
     }
 
     fn appendEventLocked(self: *Session, event_type: []const u8, payload_json: []const u8) !u64 {
@@ -886,6 +951,7 @@ pub const Session = struct {
         errdefer a.free(dup);
         const umsg = try extractRealUserMessage(a, item_json);
         errdefer if (umsg) |m| a.free(m);
+        var append_err: ?anyerror = null;
         {
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
@@ -894,8 +960,19 @@ pub const Session = struct {
             try o.raw("item", item_json);
             const extra = try o.finish();
             defer a.free(extra);
-            _ = self.appendEntryLocked(.{ .kind = .item }, extra, .leaf) catch |err|
+            _ = self.appendEntryLocked(.{ .kind = .item }, extra, .leaf) catch |err| {
                 std.log.warn("history append failed for {s}: {s}", .{ self.id, @errorName(err) });
+                self.journal_degraded.store(true, .release);
+                append_err = err;
+            };
+        }
+        if (append_err) |err| {
+            const msg = std.fmt.allocPrint(a, "Could not write the session file ({s}); this turn is not being saved.", .{@errorName(err)}) catch null;
+            if (msg) |m| {
+                defer a.free(m);
+                self.emitMessage("error", "message", m, false);
+            }
+            return err;
         }
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);

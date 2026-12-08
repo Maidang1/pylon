@@ -33,6 +33,7 @@ pub const StdioTransport = struct {
     pgid: std.posix.pid_t = 0,
     readers_running: u8 = 0,
     closing: bool = false,
+    force_stop: std.atomic.Value(bool) = .init(false),
     stderr_tail: std.ArrayList(u8) = .empty,
 
     pub fn spawn(
@@ -147,8 +148,16 @@ pub const StdioTransport = struct {
 
         self.closeStdin();
 
-        if (!self.waitReadersFor(2000) and self.signalChildGroup(.TERM)) {
-            if (!self.waitReadersFor(2000)) _ = self.signalChildGroup(.KILL);
+        if (!self.waitReadersFor(2000)) {
+            if (self.signalChildGroup(.TERM)) {
+                if (!self.waitReadersFor(2000)) {
+                    _ = self.signalChildGroup(.KILL);
+                    _ = self.waitReadersFor(2000);
+                }
+            }
+            // Detached descendants may still hold the pipe write end; let the
+            // polling readers exit cleanly instead of hanging daemon shutdown.
+            self.force_stop.store(true, .release);
         }
 
         self.state_mutex.lockUncancelable(self.io);
@@ -183,44 +192,68 @@ pub const StdioTransport = struct {
         return done;
     }
 
+    fn readChunk(self: *StdioTransport, file: std.Io.File, buf: []u8) ?usize {
+        while (true) {
+            if (self.force_stop.load(.acquire)) return null;
+            var pfd = [_]std.c.pollfd{.{ .fd = file.handle, .events = std.c.POLL.IN, .revents = 0 }};
+            const ready = std.c.poll(&pfd, 1, 100);
+            if (ready == 0) continue;
+            if (ready < 0) {
+                if (std.c.errno(ready) == .INTR) continue;
+                return null;
+            }
+            const n = file.readStreaming(self.io, &.{buf}) catch |err| switch (err) {
+                error.EndOfStream => return null,
+                else => return null,
+            };
+            return if (n == 0) null else n;
+        }
+    }
+
     fn stdoutLoop(self: *StdioTransport, file: std.Io.File) void {
         defer self.readerExited();
         var read_buf: [16 * 1024]u8 = undefined;
-        var fr = file.reader(self.io, &read_buf);
         var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer line_buf.deinit();
         while (true) {
-            line_buf.clearRetainingCapacity();
-            const eof = blk: {
-                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch break :blk true;
-                fr.interface.toss(1);
-                break :blk false;
+            const n = self.readChunk(file, &read_buf) orelse {
+                const trimmed = std.mem.trim(u8, line_buf.written(), " \r\n\t");
+                if (trimmed.len > 0 and trimmed.len <= MAX_LINE_BYTES) {
+                    self.callbacks.on_line(self.callbacks.ctx, trimmed);
+                }
+                break;
             };
-            const trimmed = std.mem.trim(u8, line_buf.written(), " \r\t");
-            if (trimmed.len > 0 and trimmed.len <= MAX_LINE_BYTES) {
-                self.callbacks.on_line(self.callbacks.ctx, trimmed);
+            line_buf.writer.writeAll(read_buf[0..n]) catch break;
+            while (std.mem.indexOfScalar(u8, line_buf.written(), '\n')) |nl| {
+                const raw_line = line_buf.written()[0..nl];
+                const trimmed = std.mem.trim(u8, raw_line, " \r\t");
+                if (trimmed.len > 0 and trimmed.len <= MAX_LINE_BYTES) {
+                    self.callbacks.on_line(self.callbacks.ctx, trimmed);
+                }
+                const rest_len = line_buf.written().len - (nl + 1);
+                std.mem.copyForwards(u8, line_buf.written()[0..rest_len], line_buf.written()[nl + 1 ..]);
+                line_buf.shrinkRetainingCapacity(rest_len);
             }
-            if (eof) break;
         }
     }
 
     fn stderrLoop(self: *StdioTransport, file: std.Io.File) void {
         defer self.readerExited();
         var read_buf: [4096]u8 = undefined;
-        var fr = file.reader(self.io, &read_buf);
         var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer line_buf.deinit();
         while (true) {
-            line_buf.clearRetainingCapacity();
-            const eof = blk: {
-                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch break :blk true;
-                fr.interface.toss(1);
-                break :blk false;
+            const n = self.readChunk(file, &read_buf) orelse {
+                if (line_buf.written().len > 0) self.appendStderr(line_buf.written());
+                break;
             };
-            line_buf.writer.writeByte('\n') catch {};
-            const line = line_buf.written();
-            if (line.len > 1) self.appendStderr(line);
-            if (eof) break;
+            line_buf.writer.writeAll(read_buf[0..n]) catch break;
+            while (std.mem.indexOfScalar(u8, line_buf.written(), '\n')) |nl| {
+                self.appendStderr(line_buf.written()[0 .. nl + 1]);
+                const rest_len = line_buf.written().len - (nl + 1);
+                std.mem.copyForwards(u8, line_buf.written()[0..rest_len], line_buf.written()[nl + 1 ..]);
+                line_buf.shrinkRetainingCapacity(rest_len);
+            }
         }
     }
 

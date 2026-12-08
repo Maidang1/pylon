@@ -90,7 +90,10 @@ pub fn main(init: std.process.Init) !void {
     var args_it = init.minimal.args.iterate();
     _ = args_it.next();
     while (args_it.next()) |arg| {
-        const value = args_it.next() orelse break;
+        const value = args_it.next() orelse {
+            std.log.err("{s} requires a value", .{arg});
+            return error.InvalidArguments;
+        };
         const dup = try alloc.dupe(u8, value);
         if (std.mem.eql(u8, arg, "--socket")) {
             if (socket_path) |p| alloc.free(p);

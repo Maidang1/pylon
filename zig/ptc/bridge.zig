@@ -20,6 +20,7 @@ const SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
 const SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024;
 const SNAPSHOT_TIMEOUT_MS = 300_000;
 const SHUTDOWN_SNAPSHOT_TIMEOUT_MS = 10_000;
+const STARTUP_TIMEOUT_MS = 30_000;
 /// A snapshot that keeps crashing the kernel on restore is abandoned.
 const MAX_REVIVE_FAILURES = 2;
 
@@ -177,11 +178,45 @@ pub const PtcBridge = struct {
             self.readerExited(false);
         };
 
+        const start_ts = std.Io.Clock.awake.now(self.io);
+        var wait_err: ?anyerror = null;
         self.state_mutex.lockUncancelable(self.io);
-        while (self.alive and !self.ready) self.state_cond.waitUncancelable(self.io, &self.state_mutex);
-        const ok = self.alive;
+        while (self.alive and !self.ready) {
+            if (self.session.isCancelled()) {
+                wait_err = error.Cancelled;
+                break;
+            }
+            if (self.session.rt.isStopping()) {
+                wait_err = error.ShuttingDown;
+                break;
+            }
+            const elapsed: u64 = @intCast(@max(start_ts.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds(), 0));
+            if (elapsed >= STARTUP_TIMEOUT_MS) {
+                wait_err = error.KernelStartTimeout;
+                break;
+            }
+            self.state_cond.waitTimeout(self.io, &self.state_mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    wait_err = error.Cancelled;
+                    break;
+                },
+            };
+        }
+        const ok = self.alive and self.ready and wait_err == null;
         const starts = self.starts;
+        if (wait_err) |err| {
+            if (err == error.KernelStartTimeout) {
+                const tr = std.mem.trim(u8, self.stderr_tail.items, " \r\n\t");
+                if (tr.len > 0) std.log.warn("PTC kernel startup timed out ({s})", .{tr});
+            }
+        }
         self.state_mutex.unlock(self.io);
+        if (wait_err) |err| {
+            shell.killGroup(pid);
+            self.reapLocked();
+            return err;
+        }
         if (!ok) return error.KernelStartFailed;
 
         // Revive: put the latest snapshot back before any user code runs.
@@ -416,6 +451,7 @@ pub const PtcBridge = struct {
         self.state_mutex.lockUncancelable(self.io);
         const pid = self.pid;
         for (self.inflight.items) |c| c.token.cancel();
+        self.state_cond.broadcast(self.io);
         self.state_mutex.unlock(self.io);
         shell.killGroup(pid);
         self.reapLocked();
@@ -435,6 +471,7 @@ pub const PtcBridge = struct {
         const running = self.alive and self.current_exec != null;
         if (running) exec_id = self.allocator.dupe(u8, self.current_exec.?) catch null;
         for (self.inflight.items) |c| c.token.cancel();
+        self.state_cond.broadcast(self.io);
         self.state_mutex.unlock(self.io);
         if (running and pid > 0) std.posix.kill(pid, .INT) catch {};
         const id = exec_id orelse return;

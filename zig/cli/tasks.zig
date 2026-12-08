@@ -89,8 +89,12 @@ pub fn run(ctx: *core.Context, argv: []const []const u8) !u8 {
         var conn = try ctx.connect();
         defer conn.deinit();
         const snapshot = try conn.snapshot(null, false);
-        try conn.send("goal.set", goal);
-        _ = try wait(ctx, &conn, false, goal.objective);
+        // The daemon trims the objective before storing it, so match the state
+        // event against the trimmed text (a trailing newline from `$(cat file)`
+        // would otherwise never match and report a false timeout).
+        const objective = trim(goal.objective);
+        try conn.send("goal.set", .{ .objective = objective, .max_tokens = goal.max_tokens });
+        _ = try wait(ctx, &conn, false, objective);
         ctx.session_id = text(field(snapshot, "payload"), "session_id");
         ctx.open_tui = true;
         return 0;

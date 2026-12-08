@@ -12,7 +12,7 @@
     "start": "./zig/zig-out/bin/pylon-agent",
     "dev": "bun run build:zig && ./zig/zig-out/bin/pylon-agent",
     "typecheck": "tsc --noEmit",
-    "test:cli": "cd zig && zig build test-cli"
+    "test:cli": "cd zig && bash ../scripts/prepare-opentui.sh && zig build test-cli"
   },
   "devDependencies": {
     "@types/bun": "1.4.4",

@@ -155,6 +155,81 @@ pub fn opening(comptime Bridge: type, comptime Session: type) !void {
     try std.testing.expect(session.prompt_id == null and session.connection == null);
     try std.testing.expectEqual(@as(i64, -32603), core.integer(core.field(output.getLast(), "error"), "code"));
 }
+/// `session/load "latest"` is an input alias: the bridge must attach to the
+/// listed id and keep matching replay and the snapshot check against it.
+pub fn latest(comptime Bridge: type, comptime Session: type) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var ctx = core.Context{ .allocator = a, .io = std.testing.io, .env = &env, .mute_errors = true, .paths = .{ .workspace = "/tmp", .home = "/tmp", .socket = "/tmp/not-used", .binary = "not-used", .python = "not-used" } };
+    var output: std.ArrayList(std.json.Value) = .empty;
+    var bridge = Bridge{ .ctx = &ctx, .test_output = &output, .initialized = true };
+    defer bridge.deinit();
+    var session = Session{ .ctx = ctx, .operation = .load, .request_id = .{ .integer = 5 }, .requested_id = "latest", .phase = .selecting };
+    var sockets = try pair(&session.ctx);
+    defer sockets[1].deinit();
+    session.connection = sockets[0];
+    try bridge.sessions.append(bridge.allocator, &session);
+    try sockets[1].send("workspace.selected", .{ .session_trace = true });
+    try std.testing.expect(try bridge.poll(&session));
+    const listed = (try sockets[1].next(0)).?;
+    try std.testing.expectEqualStrings("session.list", core.text(listed, "type"));
+    try sockets[1].send("session.list_result", .{ .sessions = &.{.{ .id = "real-id", .workspace = "/tmp", .title = "t", .updated_at_ms = 0 }} });
+    try std.testing.expect(try bridge.poll(&session));
+    const attached = (try sockets[1].next(0)).?;
+    try std.testing.expectEqualStrings("session.attach", core.text(attached, "type"));
+    try std.testing.expectEqualStrings("real-id", core.text(core.field(attached, "payload"), "session_id"));
+    // Replay is buffered for the resolved id, not for the literal "latest".
+    try bridge.event(&session, try wire.value(bridge.scratch.allocator(), .{ .type = "user.message", .session_id = "real-id", .seq = 1, .payload = .{ .text = "history" } }));
+    try std.testing.expectEqual(@as(usize, 1), session.replay.items.len);
+    try bridge.event(&session, try wire.value(bridge.scratch.allocator(), .{ .type = "session.snapshot", .seq = 0, .payload = .{ .session_id = "real-id", .workspace = "/tmp", .busy = false } }));
+    try std.testing.expectEqualStrings("real-id", session.id.?);
+    try std.testing.expectEqual(@as(usize, 2), output.items.len);
+    try std.testing.expectEqualStrings("user_message_chunk", core.text(core.field(core.field(output.items[0], "params"), "update"), "sessionUpdate"));
+    try std.testing.expect(core.field(output.items[1], "result") == .object);
+}
+
+pub fn disconnect_and_close(comptime Bridge: type, comptime Session: type) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var ctx = core.Context{ .allocator = a, .io = std.testing.io, .env = &env, .mute_errors = true, .paths = .{ .workspace = "/tmp", .home = "/tmp", .socket = "/tmp/not-used", .binary = "not-used", .python = "not-used" } };
+    var output: std.ArrayList(std.json.Value) = .empty;
+    var bridge = Bridge{ .ctx = &ctx, .test_output = &output, .initialized = true, .startup_checked = true };
+    defer bridge.deinit();
+
+    // 1. Client-initiated session/close reports close reason, not "Daemon disconnected".
+    var closing = Session{ .ctx = ctx, .operation = .new, .request_id = .{ .integer = 1 }, .id = "closing-id", .phase = .ready };
+    var close_pair = try pair(&closing.ctx);
+    defer close_pair[1].deinit();
+    closing.connection = close_pair[0];
+    closing.prompt_id = .{ .string = "p-close" };
+    try bridge.sessions.append(bridge.allocator, &closing);
+    try bridge.receive("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/close\",\"params\":{\"sessionId\":\"closing-id\"}}");
+    try std.testing.expectEqual(@as(usize, 2), output.items.len);
+    try std.testing.expectEqualStrings("p-close", core.text(output.items[0], "id"));
+    try std.testing.expectEqualStrings("Session closed by client", core.text(core.field(core.field(output.items[0], "error"), "data"), "details"));
+    try std.testing.expect(core.field(output.items[1], "result") == .object);
+    bridge.sweepClosed();
+    try std.testing.expectEqual(@as(usize, 0), bridge.sessions.items.len);
+
+    // 2. Unexpected daemon disconnect keeps session identity so subsequent prompt reports disconnect.
+    var lost_sess = Session{ .ctx = ctx, .operation = .new, .request_id = .{ .integer = 2 }, .id = "lost-id", .phase = .ready };
+    var lost_pair = try pair(&lost_sess.ctx);
+    lost_sess.connection = lost_pair[0];
+    try bridge.sessions.append(bridge.allocator, &lost_sess);
+    lost_pair[1].deinit();
+    try std.testing.expect(try bridge.poll(&lost_sess));
+    bridge.sweepClosed();
+    try std.testing.expectEqual(@as(usize, 1), bridge.sessions.items.len);
+    try bridge.receive("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"lost-id\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}");
+    const err_obj = core.field(output.getLast(), "error");
+    try std.testing.expectEqual(@as(i64, -32603), core.integer(err_obj, "code"));
+    try std.testing.expect(std.mem.indexOf(u8, core.text(core.field(err_obj, "data"), "details"), "Daemon disconnected") != null);
+}
+
 fn pair(ctx: *core.Context) ![2]core.Connection {
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;

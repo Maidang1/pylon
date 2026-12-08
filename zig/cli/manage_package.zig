@@ -79,8 +79,16 @@ const Manager = struct {
             var messages: Strings = .empty;
             var errors: Strings = .empty;
             for (try self.list(home)) |item| {
-                const result = self.change(home, item.source, .update, project) catch |err| {
-                    const message = self.message orelse @errorName(err);
+                ctx.last_error = null;
+                const outcome = blk: {
+                    const was_muted = ctx.mute_errors;
+                    ctx.mute_errors = true;
+                    defer ctx.mute_errors = was_muted;
+                    break :blk self.change(home, item.source, .update, project);
+                };
+                const result = outcome catch |err| {
+                    const store_message = if (err == error.CommandFailed) ctx.last_error else null;
+                    const message = self.message orelse store_message orelse @errorName(err);
                     try errors.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ item.source, message }));
                     self.message = null;
                     continue;
@@ -164,7 +172,8 @@ const Manager = struct {
                     if (try store.stat(ctx, root, true) == null) continue;
                     for (try store.names(ctx, root)) |name| {
                         const path = try store.join(ctx, &.{ root, name });
-                        const file = try cwd.statFile(ctx.io, path, .{});
+                        const file = cwd.statFile(ctx.io, path, .{}) catch |err|
+                            return store.fail(ctx, "Could not inspect package entry {s}: {s}", .{ path, @errorName(err) });
                         if (core.eq(kind, "prompts") and file.kind == .file and std.mem.endsWith(u8, name, ".md")) try self.add(&resources, kind, path);
                         if (core.eq(kind, "skills") and file.kind == .directory and try self.isFile(try store.join(ctx, &.{ path, "SKILL.md" }))) try self.add(&resources, kind, path);
                     }

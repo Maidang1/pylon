@@ -19,6 +19,8 @@ pub const MessageCallback = struct {
     on_message: *const fn (ctx: ?*anyopaque, json_text: []const u8) void,
 };
 
+pub const PostOutcome = enum { responded, accepted_empty };
+
 pub const HttpTransport = struct {
     allocator: Allocator,
     io: std.Io,
@@ -28,6 +30,7 @@ pub const HttpTransport = struct {
     mutex: std.Io.Mutex = .init,
     session_id: ?[]u8 = null,
     protocol_version: []u8,
+    last_error: ?[]u8 = null,
 
     pub fn init(
         allocator: Allocator,
@@ -74,6 +77,7 @@ pub const HttpTransport = struct {
     pub fn deinit(self: *HttpTransport) void {
         self.allocator.free(self.url);
         if (self.session_id) |sid| self.allocator.free(sid);
+        if (self.last_error) |msg| self.allocator.free(msg);
         self.allocator.free(self.protocol_version);
         for (self.headers) |h| {
             self.allocator.free(h.name);
@@ -113,6 +117,21 @@ pub const HttpTransport = struct {
             self.allocator.free(old);
             self.session_id = null;
         }
+    }
+
+    pub fn lastErrorDup(self: *HttpTransport) ?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.last_error) |msg| return self.allocator.dupe(u8, msg) catch null;
+        return null;
+    }
+
+    fn setLastError(self: *HttpTransport, msg: ?[]const u8) void {
+        const dup = if (msg) |m| (self.allocator.dupe(u8, m) catch null) else null;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.last_error) |old| self.allocator.free(old);
+        self.last_error = dup;
     }
 
     fn getVersionDup(self: *HttpTransport) []u8 {
@@ -164,7 +183,8 @@ pub const HttpTransport = struct {
         timeout_ms: u64,
         cancel_token: ?*shell.CancelToken,
         cb: MessageCallback,
-    ) !void {
+    ) !PostOutcome {
+        self.setLastError(null);
         const a = self.allocator;
         var http_client: std.http.Client = .{ .allocator = a, .io = self.io };
         defer http_client.deinit();
@@ -246,14 +266,22 @@ pub const HttpTransport = struct {
         }
 
         var transfer_buf: [16 * 1024]u8 = undefined;
-        const body_reader = resp.reader(&transfer_buf);
+        // `std.http.Client` advertises `accept-encoding: gzip, deflate` by
+        // default, so the body may arrive compressed: decode it by the declared
+        // content-encoding instead of handing raw deflate bytes to the JSON/SSE
+        // parsers. Identity needs no buffer.
+        const encoding = resp.head.content_encoding;
+        const decompress_buf = try a.alloc(u8, encoding.minBufferCapacity());
+        defer a.free(decompress_buf);
+        var decompress: std.http.Decompress = undefined;
+        const body_reader = resp.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
         const status = @backingInt(resp.head.status);
         if (status == 404 and sid != null) {
             self.clearSessionId();
             return error.InvalidSession;
         }
-        if (status == 202 or status == 204) return;
+        if (status == 202 or status == 204) return .accepted_empty;
         if (status < 200 or status >= 300) {
             const err_body = body_reader.allocRemaining(a, .limited(64 * 1024)) catch try a.dupe(u8, "");
             defer a.free(err_body);
@@ -261,7 +289,16 @@ pub const HttpTransport = struct {
                 if (w.aborted_by_cancel.load(.acquire)) return error.Cancelled;
                 if (w.aborted_by_timeout.load(.acquire)) return error.TimedOut;
             }
-            std.log.warn("MCP HTTP {d}: {s}", .{ status, err_body[0..@min(err_body.len, 240)] });
+            const snippet = std.mem.trim(u8, err_body[0..@min(err_body.len, 240)], " \r\n\t");
+            std.log.warn("MCP HTTP {d}: {s}", .{ status, snippet });
+            const msg = if (snippet.len > 0)
+                std.fmt.allocPrint(a, "HTTP {d}: {s}", .{ status, snippet }) catch null
+            else
+                std.fmt.allocPrint(a, "HTTP {d}", .{status}) catch null;
+            if (msg) |m| {
+                defer a.free(m);
+                self.setLastError(m);
+            }
             return error.HttpError;
         }
 
@@ -284,6 +321,7 @@ pub const HttpTransport = struct {
             if (w.aborted_by_cancel.load(.acquire)) return error.Cancelled;
             if (w.aborted_by_timeout.load(.acquire)) return error.TimedOut;
         }
+        return .responded;
     }
 
     fn mapAbort(watch: ?*WatchCtx, err: anyerror) anyerror {

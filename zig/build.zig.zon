@@ -4,7 +4,10 @@
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x2065f1b7f1d4e9c7,
     .dependencies = .{
-        .opentui = .{ .path = ".cache/opentui-c93d6f5a57c6d206399d2506aa7e05153b88ffd5/packages/native" },
+        .opentui = .{
+            .path = ".cache/opentui-c93d6f5a57c6d206399d2506aa7e05153b88ffd5/packages/native",
+            .lazy = true,
+        },
     },
     .paths = .{""},
 }

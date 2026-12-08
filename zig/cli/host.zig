@@ -108,7 +108,8 @@ pub fn inherit(ctx: *Context, argv: []const []const u8) !u8 {
     return if (term == .exited) term.exited else 1;
 }
 pub fn restart(ctx: *Context) !void {
-    try cwd().access(ctx.io, ctx.paths.binary, .{});
+    cwd().access(ctx.io, ctx.paths.binary, .{}) catch
+        return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Missing daemon binary at {s}. Build it with bun run build:zig.", .{ctx.paths.binary}));
     const info = try inspectPid(ctx);
     if (eq(info.state, "other")) return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "PID {d} is not pylond", .{info.pid.?}));
     if (eq(info.state, "invalid") or eq(info.state, "unavailable")) return ctx.fail("Invalid or unavailable daemon PID");
@@ -160,7 +161,10 @@ fn update(ctx: *Context) !u8 {
 fn doctor(ctx: *Context) !u8 {
     try ctx.print("pylon {s}\ndaemon: {s}\npython_script: {s}\n", .{ ctx.version, ctx.paths.binary, ctx.paths.python });
     for ([_][]const u8{ ctx.paths.binary, ctx.paths.python }) |p| cwd().access(ctx.io, p, .{}) catch return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "doctor failed: missing {s}", .{p}));
-    const pyroot = std.fs.path.dirname(std.fs.path.dirname(ctx.paths.python).?).?;
+    const py_pkg_dir = std.fs.path.dirname(ctx.paths.python) orelse
+        return ctx.fail("doctor failed: PYLON_PYTHON_SCRIPT needs a python/ptc_worker/runtime.py layout");
+    const pyroot = std.fs.path.dirname(py_pkg_dir) orelse
+        return ctx.fail("doctor failed: PYLON_PYTHON_SCRIPT needs a python/ptc_worker/runtime.py layout");
     const py = try core.run(ctx, &.{ "python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import ptc_worker.runtime; print(sys.version.split()[0])", pyroot });
     if (!py.term.success()) return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "doctor failed: python3 check failed: {s}", .{py.stderr}));
     try ctx.print("python3: {s}\n", .{std.mem.trim(u8, py.stdout, "\r\n")});
@@ -189,8 +193,9 @@ fn doctor(ctx: *Context) !u8 {
 }
 
 pub fn worktree(ctx: *Context, name: []const u8) ![]const u8 {
-    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return ctx.fail("Worktree name must use letters, digits, '-' or '_'.");
-    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return ctx.fail("Worktree name must use letters, digits, '-' or '_'.");
+    const rule_msg = "Worktree name must start with a letter or digit and use only letters, digits, '-' or '_'.";
+    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return ctx.fail(rule_msg);
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return ctx.fail(rule_msg);
     const common = try git(ctx, &.{ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" });
     const canonical = try cwd().realPathFileAlloc(ctx.io, std.mem.trimEnd(u8, common, "\r\n"), ctx.allocator);
     var hash: [32]u8 = undefined;

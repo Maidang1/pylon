@@ -216,6 +216,7 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
         try enqueue(&p.trust_requests, p.a, v);
     } else if (eq(u8, event, "config.snapshot")) {
         const previous = p.config();
+        const had_config = previous == .object;
         const endpoint_changed = !eq(u8, j.text(previous, "provider"), j.text(v, "provider")) or
             !eq(u8, j.text(previous, "base_url"), j.text(v, "base_url"));
         try p.set(.config, v);
@@ -234,7 +235,7 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
                 if (!has_key) "NOT SET" else if (key.len > 0) key else "set",
             });
         }
-        if (s.panel == .models and endpoint_changed) try refreshModels(s);
+        if (s.panel == .models and endpoint_changed and (had_config or !p.model_loading)) try refreshModels(s);
     } else if (eq(u8, event, "config.models.result")) {
         const id = std.fmt.parseInt(u64, j.text(v, "request_id"), 10) catch return false;
         if (!p.model_loading or p.model_query != id) return false;
@@ -467,6 +468,21 @@ test "model lookup ignores late replies and can be retried after a disconnect" {
     try s.submit("/models");
     _ = try s.applyLine("{\"type\":\"config.models.result\",\"payload\":{\"request_id\":\"6\",\"models\":[\"reopened\"]}}");
     try std.testing.expectEqualStrings("reopened", s.panels.rows(.models)[0].string);
+}
+
+test "opening /models does not duplicate config.models.list when initial config.snapshot arrives" {
+    const State = @import("state.zig").State;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    try s.submit("/models");
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"config.get\",\"payload\":{}}\n{\"type\":\"config.models.list\",\"payload\":{\"request_id\":\"1\"}}\n",
+        s.outbound.items,
+    );
+    s.outbound.clearRetainingCapacity();
+    _ = try s.applyLine("{\"type\":\"config.snapshot\",\"payload\":{\"provider\":\"anthropic\",\"base_url\":\"https://api.anthropic.com/v1\"}}");
+    try std.testing.expectEqual(@as(usize, 0), s.outbound.items.len);
 }
 
 test "approval and MCP trust decisions wait for their own acknowledgements" {

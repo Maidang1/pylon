@@ -187,7 +187,10 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Sele
         };
         defer loaded.header.deinit(root.allocator);
         defer loaded.meta.deinit(root.allocator);
-        if (!eq(u8, loaded.header.id, id) or !eq(u8, loaded.header.parent_id orelse "", parent)) return error.InvalidChildJournal;
+        if (!eq(u8, loaded.header.id, id) or !eq(u8, loaded.header.parent_id orelse "", parent)) {
+            std.log.warn("skipping child journal with mismatched header: {s}", .{file});
+            continue;
+        }
         var set = try j.pathSet(root.allocator);
         defer set.deinit(root.allocator);
         var scan = Scan{ .a = root.allocator };

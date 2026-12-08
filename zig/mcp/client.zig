@@ -107,6 +107,7 @@ pub const McpClient = struct {
     pending: jsonrpc.PendingTable,
     stdio: ?*stdio_mod.StdioTransport = null,
     http: ?*http_mod.HttpTransport = null,
+    last_rpc_error: ?[]u8 = null,
     closed: std.atomic.Value(bool) = .init(false),
 
     pub fn connect(
@@ -203,7 +204,11 @@ pub const McpClient = struct {
         };
 
         var tools_list = self.listTools() catch |err| {
-            const msg = self.formatTransportError("tools/list", err) catch try allocator.dupe(u8, @errorName(err));
+            const msg = if (err == error.RpcError and self.last_rpc_error != null)
+                self.last_rpc_error.?
+            else
+                self.formatTransportError("tools/list", err) catch try allocator.dupe(u8, @errorName(err));
+            self.last_rpc_error = null;
             return .{ .err = msg };
         };
         errdefer {
@@ -222,6 +227,12 @@ pub const McpClient = struct {
             const tr = std.mem.trim(u8, tail, " \r\n\t");
             if (tr.len > 0) {
                 return std.fmt.allocPrint(self.allocator, "{s} failed ({s}): {s}", .{ stage, @errorName(err), tr });
+            }
+        }
+        if (self.http) |h| {
+            if (h.lastErrorDup()) |detail| {
+                defer self.allocator.free(detail);
+                return std.fmt.allocPrint(self.allocator, "{s} failed ({s})", .{ stage, detail });
             }
         }
         return std.fmt.allocPrint(self.allocator, "{s} failed: {s}", .{ stage, @errorName(err) });
@@ -243,6 +254,7 @@ pub const McpClient = struct {
     pub fn closeAndDestroy(self: *McpClient) void {
         self.closed.store(true, .release);
         self.destroyTransport();
+        if (self.last_rpc_error) |msg| self.allocator.free(msg);
         self.pending.deinit();
         self.allocator.free(self.workspace_uri);
         self.allocator.destroy(self);
@@ -279,9 +291,15 @@ pub const McpClient = struct {
                 .result => |s| s,
                 .rpc_err => |e| {
                     std.log.warn("MCP tools/list RPC error {d}: {s}", .{ e.code, e.message });
+                    if (self.last_rpc_error) |old| a.free(old);
+                    self.last_rpc_error = std.fmt.allocPrint(a, "tools/list failed ({d}): {s}", .{ e.code, e.message }) catch null;
                     return error.RpcError;
                 },
-                .transport_err => return error.TransportFailed,
+                .transport_err => |m| {
+                    if (self.last_rpc_error) |old| a.free(old);
+                    self.last_rpc_error = std.fmt.allocPrint(a, "tools/list failed: {s}", .{m}) catch null;
+                    return error.TransportFailed;
+                },
             };
 
             var parsed = try std.json.parseFromSlice(std.json.Value, a, res_json, .{});
@@ -360,7 +378,12 @@ pub const McpClient = struct {
                 return .{ .err = try std.fmt.allocPrint(a, "timed out after {d}s", .{secs}) };
             },
             error.InvalidSession => return error.InvalidSession,
-            else => return .{ .err = try std.fmt.allocPrint(a, "MCP call failed: {s}", .{@errorName(err)}) },
+            else => {
+                if (self.http) |h| {
+                    if (h.lastErrorDup()) |detail| return .{ .err = detail };
+                }
+                return .{ .err = try std.fmt.allocPrint(a, "MCP call failed: {s}", .{@errorName(err)}) };
+            },
         };
         defer res.deinit(a);
 
@@ -405,13 +428,22 @@ pub const McpClient = struct {
         }
 
         if (self.http) |http| {
-            http.post(req, timeout_ms, cancel_token, .{ .ctx = self, .on_message = onHttpMessage }) catch |err| {
+            const started = std.Io.Clock.awake.now(self.io);
+            const outcome = http.post(req, timeout_ms, cancel_token, .{ .ctx = self, .on_message = onHttpMessage }) catch |err| {
                 if (err == error.Cancelled or err == error.TimedOut) {
                     self.sendCancelledNotification(id, if (err == error.Cancelled) "user interrupted" else "timed out");
                 }
                 return err;
             };
-            return self.pending.wait(id, 50, cancel_token);
+            if (outcome == .accepted_empty) {
+                return self.pending.wait(id, 50, cancel_token) catch |err| switch (err) {
+                    error.TimedOut => .{ .transport_err = try a.dupe(u8, "MCP HTTP server returned 202/204 without an inline response (GET SSE channel is not supported)") },
+                    else => err,
+                };
+            }
+            const elapsed: u64 = @intCast(@max(started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds(), 0));
+            const rem: u64 = @max(timeout_ms -| elapsed, 50);
+            return self.pending.wait(id, rem, cancel_token);
         }
 
         return error.NotConnected;
@@ -421,7 +453,9 @@ pub const McpClient = struct {
         const msg = try jsonrpc.buildNotification(self.allocator, method, params_json);
         defer self.allocator.free(msg);
         if (self.stdio) |st| return st.sendLine(msg);
-        if (self.http) |http| return http.post(msg, HANDSHAKE_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage });
+        if (self.http) |http| {
+            _ = try http.post(msg, HANDSHAKE_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage });
+        }
     }
 
     fn sendCancelledNotification(self: *McpClient, id: u64, reason: []const u8) void {
@@ -436,7 +470,7 @@ pub const McpClient = struct {
         if (self.stdio) |st| {
             st.sendLine(msg) catch {};
         } else if (self.http) |http| {
-            http.post(msg, CANCEL_NOTIFY_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }) catch {};
+            _ = http.post(msg, CANCEL_NOTIFY_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }) catch {};
         }
     }
 
@@ -515,7 +549,7 @@ pub const McpClient = struct {
         if (self.stdio) |st| {
             st.sendLine(line) catch {};
         } else if (self.http) |http| {
-            http.post(line, CANCEL_NOTIFY_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }) catch {};
+            _ = http.post(line, CANCEL_NOTIFY_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }) catch {};
         }
     }
 };

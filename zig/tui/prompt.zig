@@ -230,10 +230,10 @@ pub const Prompt = struct {
                     self.shell = false;
                     return .none;
                 }
-                if (self.chips.getLastOrNull()) |last| if (last.image_url != null) {
+                if (self.chips.getLastOrNull() != null) {
                     self.chips.pop().?.deinit(self.a);
                     return .none;
-                };
+                }
             }
         }
         switch (try self.editor.key(k)) {
@@ -259,12 +259,14 @@ pub const Prompt = struct {
     pub fn paste(self: *Prompt, io: Io, bytes: []const u8) !void {
         if (!self.shell) {
             if (try media.imageFromPaste(self.a, io, bytes)) |img| return self.image(img);
-            const lines = std.mem.count(u8, bytes, "\n") + 1;
-            if (lines > 4) return self.addChip(.{ .id = 0, .serial = 0, .lines = lines, .bytes = bytes.len, .text = try paste_text.decode(self.a, bytes) });
         }
         var temp = std.heap.ArenaAllocator.init(self.a);
         defer temp.deinit();
         const value = try paste_text.clean(temp.allocator(), bytes);
+        if (!self.shell) {
+            const lines = std.mem.count(u8, value, "\n") + 1;
+            if (lines > 4) return self.addChip(.{ .id = 0, .serial = 0, .lines = lines, .bytes = value.len, .text = try self.a.dupe(u8, value) });
+        }
         if (value.len != 0) {
             try self.editor.insert(value);
             self.changed();
@@ -478,4 +480,21 @@ test "shrinking a selection to its anchor leaves Backspace available for editing
     _ = try prompt.key(.{ .name = "right", .shift = true }, .{});
     _ = try prompt.key(.{ .name = "backspace" }, .{});
     try std.testing.expectEqualStrings("ab", prompt.text());
+}
+
+test "pasted multi-line text chips strip ANSI escapes and can be deleted with Backspace" {
+    const native = try ot.Context.init(std.testing.allocator, std.testing.io, .{});
+    defer native.deinit() catch unreachable;
+    var prompt = try Prompt.init(std.testing.allocator, native);
+    defer prompt.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try prompt.paste(std.testing.io, "\x1b[31mone\x1b[0m\ntwo\nthree\nfour\nfive");
+    try std.testing.expectEqual(@as(usize, 1), prompt.chips.items.len);
+    const sub = try prompt.submission(arena.allocator());
+    try std.testing.expectEqualStrings("one\ntwo\nthree\nfour\nfive", sub.text);
+
+    _ = try prompt.key(.{ .name = "backspace" }, .{});
+    try std.testing.expectEqual(@as(usize, 0), prompt.chips.items.len);
 }

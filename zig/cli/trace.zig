@@ -55,17 +55,20 @@ const QueryResult = union(enum) {
 
 /// Every query uses a separate, unattached daemon connection. It cannot consume
 /// a simultaneous HTTP request's reply or change an active session's selection.
-fn query(ctx: *core.Context, command: []const u8, payload: anytype, reply: []const u8) !QueryResult {
+fn query(base: *core.Context, command: []const u8, payload: anytype, reply: []const u8) !QueryResult {
+    var ctx = base.*;
+    ctx.last_error = null;
+    ctx.mute_errors = true;
     var conn = ctx.connectOptions(.{ .restart_stale = false }) catch |err| {
-        return .{ .failure = .{ .message = @errorName(err) } };
+        return queryFailure(&ctx, err);
     };
     defer conn.deinit();
     if (!conn.supports_session_trace) return .{ .failure = .{
         .message = "This daemon predates trace viewing. After active work finishes, run pylon-agent daemon restart.",
         .status = .service_unavailable,
     } };
-    conn.send(command, payload) catch |err| return .{ .failure = .{ .message = @errorName(err) } };
-    while (conn.next(30_000) catch |err| return .{ .failure = .{ .message = @errorName(err) } }) |event| {
+    conn.send(command, payload) catch |err| return queryFailure(&ctx, err);
+    while (conn.next(30_000) catch |err| return queryFailure(&ctx, err)) |event| {
         if (core.integer(event, "seq") != 0) continue;
         if (core.eq(core.text(event, "type"), "error")) {
             const message = core.text(core.field(event, "payload"), "message");
@@ -77,6 +80,11 @@ fn query(ctx: *core.Context, command: []const u8, payload: anytype, reply: []con
         if (core.eq(core.text(event, "type"), reply)) return .{ .data = core.field(event, "payload") };
     }
     return .{ .failure = .{ .message = try std.fmt.allocPrint(ctx.allocator, "Timed out waiting for daemon event {s}", .{reply}) } };
+}
+
+fn queryFailure(ctx: *const core.Context, err: anyerror) QueryResult {
+    const message = if (err == error.CommandFailed) ctx.last_error orelse @errorName(err) else @errorName(err);
+    return .{ .failure = .{ .message = message } };
 }
 
 fn build(ctx: *core.Context, payload: Value, leaf: ?i64) !Value {
@@ -163,7 +171,11 @@ fn response(ctx: *core.Context, selected: http.Route) !http.Response {
             const result = try query(ctx, "session.list", .{ .scope = "workspace" }, "session.list_result");
             return switch (result) {
                 .failure => |failure| http.failure(a, failure.message, failure.status),
-                .data => |payload| http.json(a, core.field(payload, "sessions"), .ok),
+                .data => |payload| blk: {
+                    const sessions = core.field(payload, "sessions");
+                    if (sessions != .array) break :blk http.failure(a, "Invalid session.list reply from daemon", .bad_gateway);
+                    break :blk http.json(a, sessions, .ok);
+                },
             };
         },
         .session => |session| {
@@ -185,20 +197,42 @@ fn handleConnection(base: *core.Context, host: []const u8, stream: std.Io.net.St
     defer arena.deinit();
     var ctx = base.*;
     ctx.allocator = arena.allocator();
-    var read_buffer: [16 * 1024]u8 = undefined;
+    var read_buffer: [64 * 1024]u8 = undefined;
     var write_buffer: [16 * 1024]u8 = undefined;
     var reader = stream.reader(ctx.io, &read_buffer);
     var writer = stream.writer(ctx.io, &write_buffer);
     var server = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = server.receiveHead() catch return;
+    var request = server.receiveHead() catch |err| {
+        std.log.warn("trace viewer request error: {s}", .{@errorName(err)});
+        if (err == error.HttpHeadersOversize) {
+            writer.interface.writeAll("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n{\"error\":\"Request headers too large\"}") catch {};
+            writer.interface.flush() catch {};
+        }
+        return;
+    };
     var host_header: []const u8 = "";
     var headers = request.iterateHeaders();
     while (headers.next()) |header| if (std.ascii.eqlIgnoreCase(header.name, "host")) {
         host_header = header.value;
         break;
     };
-    const selected = http.route(ctx.allocator, request.head.method, host_header, host, request.head.target) catch return;
-    const result = response(&ctx, selected) catch |err| http.failure(ctx.allocator, @errorName(err), .bad_gateway) catch return;
+    const selected = http.route(ctx.allocator, request.head.method, host_header, host, request.head.target) catch |err| {
+        std.log.warn("trace viewer route error: {s}", .{@errorName(err)});
+        const bad = http.failure(ctx.allocator, "Invalid request", .bad_request) catch return;
+        request.respond(bad.body, .{
+            .status = bad.status,
+            .keep_alive = false,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = bad.content_type },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            },
+        }) catch {};
+        return;
+    };
+    const result = response(&ctx, selected) catch |err| blk: {
+        const msg = if (err == error.CommandFailed) (ctx.last_error orelse @errorName(err)) else @errorName(err);
+        break :blk http.failure(ctx.allocator, msg, .bad_gateway) catch return;
+    };
     request.respond(result.body, .{
         .status = result.status,
         .keep_alive = false,

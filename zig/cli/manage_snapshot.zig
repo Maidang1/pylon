@@ -51,17 +51,22 @@ fn visit(ctx: *Ctx, hash: *Sha256, root: []const u8, file: []const u8) anyerror!
 /// Dereference source links just as cpSync(..., {recursive:true,dereference:true}) did.
 /// The self-install exclusion is applied only at the workspace root.
 pub fn copy(ctx: *Ctx, source: []const u8, destination: []const u8, project: ?[]const u8) anyerror!void {
-    const info = try cwd.statFile(ctx.io, source, .{});
+    const info = cwd.statFile(ctx.io, source, .{}) catch |err|
+        return store.fail(ctx, "Could not inspect package source {s}: {s}", .{ source, @errorName(err) });
     if (info.kind == .directory) {
-        try cwd.createDirPath(ctx.io, destination);
-        for (try store.names(ctx, source)) |name| {
+        cwd.createDirPath(ctx.io, destination) catch |err|
+            return store.fail(ctx, "Could not create package snapshot directory {s}: {s}", .{ destination, @errorName(err) });
+        const names = store.names(ctx, source) catch |err|
+            return store.fail(ctx, "Could not list package source {s}: {s}", .{ source, @errorName(err) });
+        for (names) |name| {
             if (project) |root| {
                 if (core.eq(root, source) and (core.eq(name, ".pylon") or core.eq(name, ".git"))) continue;
             }
             try copy(ctx, try store.join(ctx, &.{ source, name }), try store.join(ctx, &.{ destination, name }), project);
         }
     } else if (info.kind == .file) {
-        try cwd.copyFile(source, cwd, destination, ctx.io, .{});
+        cwd.copyFile(source, cwd, destination, ctx.io, .{}) catch |err|
+            return store.fail(ctx, "Could not copy package source {s} to {s}: {s}", .{ source, destination, @errorName(err) });
     } else return store.fail(ctx, "Unsupported file in package: {s}", .{source});
 }
 

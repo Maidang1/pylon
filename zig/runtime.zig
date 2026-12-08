@@ -67,6 +67,7 @@ pub const LlmSettings = struct {
 /// Project resources shared by sessions in the same workspace.
 pub const Workspace = struct {
     path: []u8,
+    canonical_path: []u8,
     harness: HarnessManager,
     shadow: ShadowGit,
     mcp: *McpRegistry,
@@ -139,6 +140,7 @@ pub const Runtime = struct {
             ws.mcp.deinit();
             ws.harness.deinit();
             ws.shadow.deinit();
+            self.allocator.free(ws.canonical_path);
             self.allocator.free(ws.path);
             self.allocator.destroy(ws);
         }
@@ -159,17 +161,23 @@ pub const Runtime = struct {
     }
 
     pub fn workspace(self: *Runtime, path: []const u8) !*Workspace {
+        const canonical = try @import("session/journal.zig").canonicalWorkspace(self.allocator, self.io, path);
+        errdefer self.allocator.free(canonical);
         self.workspace_mutex.lockUncancelable(self.io);
         defer self.workspace_mutex.unlock(self.io);
         for (self.workspaces.items) |ws| {
-            if (std.mem.eql(u8, path, ws.path)) return ws;
+            if (std.mem.eql(u8, canonical, ws.canonical_path)) {
+                self.allocator.free(canonical);
+                return ws;
+            }
         }
         const a = self.allocator;
         const ws = try a.create(Workspace);
         errdefer a.destroy(ws);
+        ws.canonical_path = canonical;
         ws.path = try a.dupe(u8, path);
         errdefer a.free(ws.path);
-        ws.harness = try HarnessManager.init(a, self.io, path, self.paths.home_dir, self.claude_home);
+        ws.harness = try HarnessManager.init(a, self.io, ws.path, self.paths.home_dir, self.claude_home);
         errdefer ws.harness.deinit();
         ws.shadow = try ShadowGit.init(a, self.io, self.paths.home_dir, ws.path);
         errdefer ws.shadow.deinit();
@@ -244,15 +252,26 @@ pub const Runtime = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return;
         const obj = parsed.value.object;
-        const effort = parseReasoningEffort(obj) catch null;
+        const effort = parseReasoningEffort(obj) catch |err| blk: {
+            std.log.warn("ignoring invalid reasoning_effort in {s}: {s}", .{ path, @errorName(err) });
+            break :blk null;
+        };
+        const tier = parseTier(obj) catch |err| blk: {
+            std.log.warn("ignoring invalid service_tier in {s}: {s}", .{ path, @errorName(err) });
+            break :blk null;
+        };
+        const parsed_provider = parseProvider(obj) catch |err| blk: {
+            std.log.warn("ignoring invalid provider in {s}: {s}", .{ path, @errorName(err) });
+            break :blk null;
+        };
         // Settings saved before the provider field existed belong to Responses.
-        const provider = (try parseProvider(obj)) orelse if (obj.contains("base_url") or obj.contains("api_key") or obj.contains("model")) llm.Provider.responses else self.llm_settings.provider;
+        const provider = parsed_provider orelse if (obj.contains("base_url") or obj.contains("api_key") or obj.contains("model")) llm.Provider.responses else self.llm_settings.provider;
         const restored = try self.updatedSettings(
             frames.getStringField(obj, "base_url"),
             frames.getStringField(obj, "api_key"),
             frames.getStringField(obj, "model"),
             effort,
-            parseTier(obj) catch null,
+            tier,
             provider,
         );
         self.llm_settings.deinit(self.allocator);
@@ -567,4 +586,48 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     const trust_key = try std.fmt.allocPrint(a, "{s}::proj", .{ws});
     defer a.free(trust_key);
     try std.testing.expect(frames.getObjectField(trust, trust_key) != null);
+}
+
+test "Runtime.workspace canonicalizes equivalent workspace paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const home = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_rt_ws_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, home) catch {};
+    const ws_dir = try std.fmt.allocPrint(a, "{s}/ws", .{home});
+    defer a.free(ws_dir);
+    try std.Io.Dir.cwd().createDirPath(io, ws_dir);
+
+    var rt: Runtime = undefined;
+    try rt.init(a, io, .{ .home_dir = home, .workspace = ws_dir, .python_script = "runtime.py" }, .{ .base_url = "", .api_key = "", .model = "" });
+    defer rt.deinit();
+
+    const ws_dot = try std.fmt.allocPrint(a, "{s}/.", .{ws_dir});
+    defer a.free(ws_dot);
+    const w1 = try rt.workspace(ws_dir);
+    const w2 = try rt.workspace(ws_dot);
+    try std.testing.expectEqual(w1, w2);
+}
+
+test "loadPersistedConfig warns and falls back on invalid provider in config.json" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [128]u8 = undefined;
+    const home = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_rt_badprov_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, home) catch {};
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{home});
+    defer a.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{home});
+    defer a.free(cfg_path);
+    try atomicWriteFile(a, io, cfg_path, "{\"provider\":\"bogus\",\"model\":\"gpt-5\"}", .fromMode(0o600));
+
+    var rt: Runtime = undefined;
+    try rt.init(a, io, .{ .home_dir = home, .workspace = ws, .python_script = "runtime.py" }, .{ .base_url = "", .api_key = "", .model = "" });
+    defer rt.deinit();
+    var snap = try rt.llmSnapshot();
+    defer snap.deinit(a);
+    try std.testing.expectEqual(llm.Provider.responses, snap.provider);
+    try std.testing.expectEqualStrings("gpt-5", snap.model);
 }

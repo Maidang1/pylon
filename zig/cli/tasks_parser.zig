@@ -148,6 +148,23 @@ fn spelledUnit(text: []const u8) ?u8 {
 }
 fn loopCommand(s: anytype, args: []const u8) !void {
     const lead = words(args);
+    if (std.ascii.eqlIgnoreCase(lead.first, "every") and lead.rest.len > 0) {
+        const second = words(lead.rest);
+        if (second.first.len >= 2) {
+            const last = second.first.len - 1;
+            if (digits(second.first[0..last]) and std.mem.findScalar(u8, "smhd", second.first[last]) != null) {
+                const interval = seconds(second.first) catch |err| return durationNotice(s, err);
+                return taskRequest(s, "loop.add", .{ .every_seconds = interval, .prompt = second.rest });
+            }
+        }
+        if (digits(second.first) and second.rest.len > 0) {
+            const third = words(second.rest);
+            if (spelledUnit(third.first)) |unit| {
+                const interval = scaledSeconds(second.first, unit) catch |err| return durationNotice(s, err);
+                return taskRequest(s, "loop.add", .{ .every_seconds = interval, .prompt = third.rest });
+            }
+        }
+    }
     if (lead.first.len >= 2) {
         const last = lead.first.len - 1;
         if (digits(lead.first[0..last]) and std.mem.findScalar(u8, "smhd", lead.first[last]) != null) {
@@ -170,6 +187,11 @@ fn loopCommand(s: anytype, args: []const u8) !void {
         tail = w.rest;
     }
     return taskRequest(s, "loop.add", .{ .prompt = args });
+}
+
+fn isTimeToken(tok: []const u8) bool {
+    if (tok.len < 5) return false;
+    return digits(tok[0..2]) and tok[2] == ':' and digits(tok[3..5]);
 }
 
 fn taskCommand(s: anytype, cmd: Command, args: []const u8) !void {
@@ -205,13 +227,28 @@ fn taskCommand(s: anytype, cmd: Command, args: []const u8) !void {
     const io = s.io orelse return s.notice("Scheduling requires the host clock.");
     const now = std.Io.Clock.real.now(io).toMilliseconds();
     const future = "Scheduled time must be in the future.";
-    const at = if (eq(op.first, "at")) isoMillis(arg.first) orelse return s.notice(future) else at: {
+    var prompt_text = arg.rest;
+    const at = if (eq(op.first, "at")) blk: {
+        var time_str = arg.first;
+        var combined_buf: [64]u8 = undefined;
+        if (arg.first.len == 10 and std.mem.indexOfAny(u8, arg.first, "TtZz+") == null and std.mem.indexOfScalar(u8, arg.first, ':') == null) {
+            const next_tok = words(arg.rest);
+            if (isTimeToken(next_tok.first)) {
+                if (next_tok.rest.len == 0) {
+                    return s.notice("Use /schedule in 5m <prompt>, every 1h <prompt>, at <ISO time> <prompt>, or remove <id>.");
+                }
+                time_str = std.fmt.bufPrint(&combined_buf, "{s}T{s}", .{ arg.first, next_tok.first }) catch "";
+                prompt_text = next_tok.rest;
+            }
+        }
+        break :blk isoMillis(time_str) orelse return s.notice("Invalid scheduled time. Use an ISO timestamp such as 2099-01-01T09:00:00.");
+    } else at: {
         const interval = seconds(arg.first) catch |err| return durationNotice(s, err);
         if (interval > @divTrunc(max_safe_integer - now, 1000)) return s.notice(future);
         break :at now + interval * 1000;
     };
     if (at <= now) return s.notice(future);
-    return taskRequest(s, "schedule.add", .{ .at_ms = at, .prompt = arg.rest });
+    return taskRequest(s, "schedule.add", .{ .at_ms = at, .prompt = prompt_text });
 }
 
 // libc resolves local wall-clock times using the host's timezone and DST rules.
@@ -258,7 +295,9 @@ fn isoMillis(input: []const u8) ?i64 {
     const year = fixedInt(&text, 4) orelse return null;
     const month = if (consume(&text, '-')) fixedInt(&text, 2) orelse return null else 1;
     const day = if (consume(&text, '-')) fixedInt(&text, 2) orelse return null else 1;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    if (month < 1 or month > 12 or day < 1) return null;
+    const epoch = std.time.epoch;
+    if (day > epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(month)))) return null;
     var date: Calendar = .{ .year = year - 1900, .mon = month - 1, .mday = day };
     var fraction: i64 = 0;
     const has_time = consume(&text, 'T') or consume(&text, 't');
@@ -280,7 +319,7 @@ fn isoMillis(input: []const u8) ?i64 {
         }
         if (date.hour > 24 or date.min >= 60 or date.sec >= 60 or (date.hour == 24 and (date.min != 0 or date.sec != 0 or fraction != 0))) return null;
     }
-    if (text.len == 0 and has_time) return mktime(&date) * 1000 + fraction;
+    if (text.len == 0) return mktime(&date) * 1000 + fraction;
     var offset: i64 = 0;
     if (!consume(&text, 'Z') and !consume(&text, 'z') and text.len > 0) {
         const minus = consume(&text, '-');
@@ -351,6 +390,14 @@ test "schedule grammar covers controls, UTC cron, intervals and future timestamp
     try expectFrame(a, .heartbeat, "30 ping", "schedule.add", "{\"every_seconds\":30,\"prompt\":\"ping\"}");
     try expectFrame(a, .heartbeat, "every 1d ping", "schedule.add", "{\"every_seconds\":86400,\"prompt\":\"ping\"}");
     try expectFrame(a, .schedule, "at 2099-01-01T00:00:00Z check", "schedule.add", "{\"at_ms\":4070908800000,\"prompt\":\"check\"}");
+    try expectFrame(
+        a,
+        .schedule,
+        "at 2099-01-01 09:30 check",
+        "schedule.add",
+        try std.fmt.allocPrint(a, "{{\"at_ms\":{d},\"prompt\":\"check\"}}", .{isoMillis("2099-01-01T09:30").?}),
+    );
+    try expectInvalid(a, .schedule, "at 2099-01-01 09:30", "Use /schedule in 5m <prompt>, every 1h <prompt>, at <ISO time> <prompt>, or remove <id>.");
     const before = std.Io.Clock.real.now(std.testing.io).toMilliseconds();
     const relative = try parse(a, std.testing.io, .schedule, "in 5m check later");
     const after = std.Io.Clock.real.now(std.testing.io).toMilliseconds();
@@ -358,7 +405,9 @@ test "schedule grammar covers controls, UTC cron, intervals and future timestamp
     const at = core.integer(relative.frame.payload, "at_ms");
     try std.testing.expect(at >= before + 300000 and at <= after + 300000);
     try expectInvalid(a, .schedule, "cron * * * * x", "Use /schedule cron MIN HOUR DAY MONTH WEEKDAY <prompt> (UTC).");
-    for ([_][]const u8{ "at nonsense x", "at 2000-01-01T00:00:00Z x", "in 9007199254740991d x" }) |arg| {
+    try expectInvalid(a, .schedule, "at nonsense x", "Invalid scheduled time. Use an ISO timestamp such as 2099-01-01T09:00:00.");
+    try expectInvalid(a, .schedule, "at 2099-02-29T09:00:00Z x", "Invalid scheduled time. Use an ISO timestamp such as 2099-01-01T09:00:00.");
+    for ([_][]const u8{ "at 2000-01-01T00:00:00Z x", "in 9007199254740991d x" }) |arg| {
         const result = try parse(a, std.testing.io, .schedule, arg);
         try std.testing.expect(result == .invalid);
     }
@@ -376,6 +425,8 @@ test "loop grammar supports default, leading intervals and natural trailing cade
     try expectFrame(a, .loop, "1h", "loop.add", "{\"every_seconds\":3600,\"prompt\":\"\"}");
     try expectFrame(a, .loop, "check builds   EVERY 2 HOURS", "loop.add", "{\"every_seconds\":7200,\"prompt\":\"check builds\"}");
     try expectFrame(a, .loop, "every 30s", "loop.add", "{\"every_seconds\":30,\"prompt\":\"\"}");
+    try expectFrame(a, .loop, "every 30 minutes ping", "loop.add", "{\"every_seconds\":1800,\"prompt\":\"ping\"}");
+    try expectFrame(a, .loop, "every 10m ping", "loop.add", "{\"every_seconds\":600,\"prompt\":\"ping\"}");
     try expectFrame(a, .loop, "status", "loop.add", "{\"prompt\":\"status\"}");
     try expectFrame(a, .loop, "run every time", "loop.add", "{\"prompt\":\"run every time\"}");
     try expectInvalid(a, .loop, "0s x", "Duration must be positive.");
@@ -387,7 +438,7 @@ test "ISO times support UTC, fractions and explicit timezone offsets" {
     try std.testing.expectEqual(isoMillis("2099-01-01T00:00:00Z"), isoMillis("2098-12-31T19:00:00-0500"));
     try std.testing.expectEqual(@as(?i64, 4070908800123), isoMillis("2099-01-01T00:00:00.1234Z"));
     try std.testing.expectEqual(@as(?i64, 4070908800100), isoMillis("2099-01-01T00:00:00.1Z"));
-    try std.testing.expectEqual(isoMillis("2099-01-01T00:00:00Z"), isoMillis("2099-01-01"));
+    try std.testing.expectEqual(isoMillis("2099-01-01T00:00:00"), isoMillis("2099-01-01"));
     for ([_][]const u8{ "not-a-date", "2099-13-01", "2099-01-01T25:00Z", "2099-01-01T00:60Z", "2099-01-01T00:00:00Zjunk" }) |raw|
         try std.testing.expectEqual(@as(?i64, null), isoMillis(raw));
 }

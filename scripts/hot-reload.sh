@@ -139,7 +139,7 @@ zig_fingerprint() {
     \( -name '*.zig' -o -name 'build.zig.zon' \) -type f -print0 \
     | sort -z \
     | if [[ "$(uname -s)" == "Darwin" ]]; then xargs -0 stat -f '%m:%N'; else xargs -0 stat -c '%Y:%n'; fi \
-    | shasum -a 256 \
+    | if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi \
     | awk '{print $1}'
 }
 

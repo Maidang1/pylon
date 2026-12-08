@@ -443,6 +443,93 @@ pub const Journal = struct {
     }
 };
 
+/// Resumable replay of the entries on one captured path. The id set is taken
+/// under the session file lock (`pathSet`), so entries appended later belong to
+/// the live stream and are never replayed twice. Reading is chunked by a byte
+/// budget: a writer can stream an arbitrarily long history without queueing it.
+pub const Replay = struct {
+    /// Entry ids on the path when the replay started.
+    set: IdSet,
+    /// Byte offset of the next unread line in the session file.
+    offset: u64 = 0,
+    done: bool = false,
+
+    pub fn init(set: IdSet) Replay {
+        return .{ .set = set };
+    }
+
+    pub fn deinit(self: *Replay, a: Allocator) void {
+        self.set.deinit(a);
+        self.* = undefined;
+    }
+
+    /// Calls `cb` for the replayable entries from `offset` in file order,
+    /// stopping once `budget` bytes were handed out. Always returns at least one
+    /// entry when entries remain, so a single large entry still makes progress.
+    /// Returns true while entries remain.
+    pub fn readBatch(
+        self: *Replay,
+        j: *const Journal,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), u64, Kind, std.json.ObjectMap) void,
+        budget: usize,
+    ) !bool {
+        if (self.done or !j.exists) return false;
+        const a = j.allocator;
+        var file = std.Io.Dir.cwd().openFile(j.io, j.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                self.done = true;
+                return false;
+            },
+            else => return err,
+        };
+        defer file.close(j.io);
+        var read_buf: [16 * 1024]u8 = undefined;
+        var fr = file.reader(j.io, &read_buf);
+        fr.seekTo(self.offset) catch |err| switch (err) {
+            error.Unseekable => {
+                // A file that cannot resume is replayed as a whole next time.
+                self.done = true;
+                return false;
+            },
+            else => return err,
+        };
+
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var line_buf: std.Io.Writer.Allocating = .init(a);
+        defer line_buf.deinit();
+
+        var handed_out: usize = 0;
+        while (true) {
+            const more = try readLine(&fr.interface, &line_buf);
+            const raw = line_buf.written();
+            self.offset += raw.len + @as(u64, @intFromBool(more));
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len > 0) {
+                if (quickId(line)) |id| if (self.set.contains(id)) {
+                    if (std.json.parseFromSlice(std.json.Value, scratch.allocator(), line, .{ .allocate = .alloc_always })) |parsed| {
+                        if (parsed.value == .object) {
+                            if (Kind.parse(frames.getStringField(parsed.value.object, "type") orelse "")) |kind| {
+                                cb(ctx, id, kind, parsed.value.object);
+                                handed_out += raw.len;
+                            }
+                        }
+                    } else |_| {}
+                    // Keep only the largest line seen so far.
+                    _ = scratch.reset(.retain_capacity);
+                };
+            }
+            if (!more) {
+                self.done = true;
+                break;
+            }
+            if (handed_out >= budget) break;
+        }
+        return !self.done;
+    }
+};
+
 pub const Loaded = struct {
     header: Header,
     meta: Meta,
@@ -538,11 +625,32 @@ fn readHeaderFrom(a: Allocator, reader: *std.Io.Reader) !Header {
     return parseHeader(a, obj);
 }
 
+/// Canonicalizes a workspace path for deduplication and matching, falling back
+/// to lexical resolution when the directory cannot be opened.
+pub fn canonicalWorkspace(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        if (std.Io.Dir.realPathFileAbsoluteAlloc(io, path, a)) |real| {
+            defer a.free(real);
+            return a.dupe(u8, real);
+        } else |_| {}
+    }
+    return std.fs.path.resolve(a, &.{path});
+}
+
+pub fn sameWorkspace(a: Allocator, io: std.Io, a_path: []const u8, b_path: []const u8) bool {
+    if (std.mem.eql(u8, a_path, b_path)) return true;
+    const ca = canonicalWorkspace(a, io, a_path) catch return false;
+    defer a.free(ca);
+    const cb = canonicalWorkspace(a, io, b_path) catch return false;
+    defer a.free(cb);
+    return std.mem.eql(u8, ca, cb);
+}
+
 /// Reads a root journal in append order, including entries off the active branch.
-pub fn traceJson(a: Allocator, reader: *std.Io.Reader, id: []const u8, workspace: []const u8, max_bytes: usize) ![]u8 {
+pub fn traceJson(a: Allocator, io: std.Io, reader: *std.Io.Reader, id: []const u8, workspace: []const u8, max_bytes: usize) ![]u8 {
     var header = try readHeaderFrom(a, reader);
     defer header.deinit(a);
-    if (header.parent_id != null or !std.mem.eql(u8, header.id, id) or !std.mem.eql(u8, header.workspace, workspace))
+    if (header.parent_id != null or !std.mem.eql(u8, header.id, id) or !sameWorkspace(a, io, header.workspace, workspace))
         return error.UnknownSession;
 
     var buffer: std.Io.Writer.Allocating = .init(a);
@@ -642,11 +750,11 @@ test "trace size limit counts the projected payload including its closing delimi
     ;
     const a = std.testing.allocator;
     var reader: std.Io.Reader = .fixed(journal);
-    const result = try traceJson(a, &reader, "test", "/ws", expected.len);
+    const result = try traceJson(a, std.testing.io, &reader, "test", "/ws", expected.len);
     defer a.free(result);
     try std.testing.expectEqualStrings(expected, result);
     reader = .fixed(journal);
-    try std.testing.expectError(error.TraceTooLarge, traceJson(a, &reader, "test", "/ws", expected.len - 1));
+    try std.testing.expectError(error.TraceTooLarge, traceJson(a, std.testing.io, &reader, "test", "/ws", expected.len - 1));
 }
 
 /// `{"role":…,"content":…}` — a Responses API message input item.
@@ -774,4 +882,98 @@ test "Journal tree tracks undo/redo chain and clears redo on new turn" {
     try j.add(.{ .id = 8, .parent = 7, .kind = .turn });
     try std.testing.expectEqual(@as(u64, 2), j.turnCount());
     try std.testing.expect(j.redoTarget() == null);
+}
+
+test "replay streams the captured path in bounded batches without gaps or duplicates" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [160]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_replay_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/sess-replay.jsonl", .{tmp_dir});
+    defer a.free(path);
+
+    var j = try Journal.init(a, io, path);
+    defer j.deinit();
+    try j.appendLine("{\"type\":\"session\",\"id\":\"sess-replay\",\"created_at_ms\":1000,\"workspace\":\"/ws\",\"parent_id\":null,\"rlm_depth\":0}");
+    var id: u64 = 1;
+    while (id <= 60) : (id += 1) {
+        var parent_buf: [24]u8 = undefined;
+        const parent = if (id == 1) "null" else try std.fmt.bufPrint(&parent_buf, "{d}", .{id - 1});
+        const line = if (id % 3 == 0)
+            try std.fmt.allocPrint(a, "{{\"type\":\"event\",\"id\":{d},\"parent_id\":{s},\"ts_ms\":{d},\"event\":\"llm.text_delta\",\"payload\":{{\"delta\":\"chunk {d}\"}}}}", .{ id, parent, 1000 + id, id })
+        else
+            try std.fmt.allocPrint(a, "{{\"type\":\"item\",\"id\":{d},\"parent_id\":{s},\"ts_ms\":{d},\"item\":{{\"role\":\"assistant\",\"content\":\"hello {d}\"}}}}", .{ id, parent, 1000 + id, id });
+        defer a.free(line);
+        try j.appendLine(line);
+    }
+    // Branch off entry 20: 21..60 leave the active path, so replay must skip them.
+    try j.appendLine("{\"type\":\"item\",\"id\":61,\"parent_id\":20,\"ts_ms\":2000,\"item\":{\"role\":\"assistant\",\"content\":\"branch\"}}");
+
+    var loaded = try j.load();
+    defer loaded.header.deinit(a);
+    defer loaded.meta.deinit(a);
+    try std.testing.expectEqual(@as(?u64, 61), j.leaf());
+
+    var expected: std.ArrayList(u64) = .empty;
+    defer expected.deinit(a);
+    var e: u64 = 1;
+    while (e <= 20) : (e += 1) try expected.append(a, e);
+    try expected.append(a, 61);
+
+    const Collector = struct {
+        seen: *std.ArrayList(u64),
+        fn each(c: *@This(), entry_id: u64, _: Kind, _: std.json.ObjectMap) void {
+            c.seen.append(std.testing.allocator, entry_id) catch unreachable;
+        }
+    };
+
+    // A budget smaller than any entry yields one entry per batch and resumes
+    // at the exact next line: the writer can pace a long replay.
+    {
+        var replay = Replay.init(try j.pathSet(a));
+        defer replay.deinit(a);
+        var seen: std.ArrayList(u64) = .empty;
+        defer seen.deinit(a);
+        var ctx = Collector{ .seen = &seen };
+        var batches: usize = 0;
+        var largest: usize = 0;
+        while (true) {
+            const before = seen.items.len;
+            const more = try replay.readBatch(&j, &ctx, Collector.each, 1);
+            batches += 1;
+            largest = @max(largest, seen.items.len - before);
+            if (!more) break;
+        }
+        // One entry per batch. The batch that hands out the last entry cannot
+        // see EOF yet, so the writer performs at most one more (empty) read.
+        try std.testing.expect(batches == expected.items.len or batches == expected.items.len + 1);
+        try std.testing.expectEqual(@as(usize, 1), largest);
+        try std.testing.expectEqualSlices(u64, expected.items, seen.items);
+    }
+
+    // One generous batch replays everything in file order.
+    {
+        var replay = Replay.init(try j.pathSet(a));
+        defer replay.deinit(a);
+        var seen: std.ArrayList(u64) = .empty;
+        defer seen.deinit(a);
+        var ctx = Collector{ .seen = &seen };
+        try std.testing.expect(!try replay.readBatch(&j, &ctx, Collector.each, 1 << 20));
+        try std.testing.expectEqualSlices(u64, expected.items, seen.items);
+    }
+
+    // Entries appended after the boundary belong to the live stream: replaying
+    // must neither lose nor duplicate them.
+    {
+        var replay = Replay.init(try j.pathSet(a));
+        defer replay.deinit(a);
+        var seen: std.ArrayList(u64) = .empty;
+        defer seen.deinit(a);
+        var ctx = Collector{ .seen = &seen };
+        _ = try replay.readBatch(&j, &ctx, Collector.each, 1);
+        try j.appendLine("{\"type\":\"item\",\"id\":62,\"parent_id\":61,\"ts_ms\":2001,\"item\":{\"role\":\"assistant\",\"content\":\"live\"}}");
+        while (try replay.readBatch(&j, &ctx, Collector.each, 1 << 20)) {}
+        try std.testing.expectEqualSlices(u64, expected.items, seen.items);
+    }
 }

@@ -25,7 +25,11 @@ pub const Paths = struct {
     }
 
     pub fn spawn(paths: Paths, io: Io) !void {
-        _ = try std.process.spawn(io, .{
+        _ = try paths.spawnChild(io);
+    }
+
+    pub fn spawnChild(paths: Paths, io: Io) !std.process.Child {
+        return std.process.spawn(io, .{
             .argv = &.{ paths.binary, "--socket", paths.socket, "--home", paths.home, "--python-script", paths.python, "--workspace", paths.workspace },
             .cwd = .{ .path = paths.workspace },
             .stdin = .ignore,
@@ -49,12 +53,20 @@ pub const Paths = struct {
         if (pid <= 1) return;
         const process = std.process.run(arena, io, .{ .argv = &.{ "ps", "-p", digits, "-o", "comm=" } }) catch return;
         if (!process.term.success() or !std.mem.eql(u8, std.fs.path.basename(std.mem.trim(u8, process.stdout, " \r\n")), "pylond")) return;
-        try std.posix.kill(pid, .TERM);
+        // The daemon may exit between the `ps` check and the kill, or belong to
+        // another user; either way there is nothing to wait for.
+        std.posix.kill(pid, .TERM) catch |err| switch (err) {
+            error.ProcessNotFound, error.PermissionDenied => return,
+            else => return err,
+        };
         for (0..100) |_| {
             const current = cwd.readFileAlloc(io, pidfile, arena, .limited(64)) catch return;
             if (!std.mem.eql(u8, bytes, current)) return;
             try io.sleep(.fromMilliseconds(50), .awake);
         }
-        return error.StaleDaemonShutdownTimedOut;
+        // A daemon mid-turn can take longer than 5s to shut down. That must not
+        // fail the command: connecting to the still-running daemon works, it just
+        // keeps the old binary until the next restart.
+        std.log.warn("pylond {d} is still shutting down after 5s; connecting to it as is", .{pid});
     }
 };

@@ -54,7 +54,7 @@ const BASE_INSTRUCTIONS =
     \\Preloaded host SDK (all paths are relative to the workspace root):
     \\- fs.read(path, start_line=None, end_line=None) -> str; fs.list(path='.') -> list[str]; fs.exists(path) -> bool; fs.write(path, content)
     \\- edit.replace(path, old, new, replace_all=False) (old must match exactly once unless replace_all); edit.create(path, content)
-    \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}]
+    \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}] (capped at 50/file, 200 total; appends {'truncated': True, ...} if truncated)
     \\- sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None, escalate=False, justification=None) -> {'id'}; sh.bg_status(id)
     \\- skills.list() -> list[{'name','description','source','entrypoint'}]; await skills.invoke(name, args=None); skills.run(name, *args, timeout=120) runs a personal run.py through sh.run if entrypoint is present
     \\- mcp.servers(); mcp.tools(server); mcp.describe(server, tool); mcp.search(query); await mcp.call(server, tool, arguments=None) (or await mcp.<server>.<tool>(**kwargs))

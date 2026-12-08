@@ -51,7 +51,8 @@ fn start(ctx: *core.Context, process_args: std.process.Args) !u8 {
             try ctx.env.put("PYLON_SOCK", ctx.paths.socket);
         } else {
             const dir = if (eq(flag, "--cwd")) try core.path(ctx, args[1]) else try host.worktree(ctx, args[1]);
-            try std.process.setCurrentPath(ctx.io, dir);
+            std.process.setCurrentPath(ctx.io, dir) catch |err|
+                return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Could not switch workspace to {s}: {s}", .{ dir, @errorName(err) }));
             ctx.paths.workspace = try std.process.currentPathAlloc(ctx.io, ctx.allocator);
         }
         args = args[2..];

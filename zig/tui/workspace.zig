@@ -18,26 +18,61 @@ fn git(arena: Allocator, io: std.Io, cwd: []const u8, args: []const []const u8, 
     return .{ .failure = std.mem.trimEnd(u8, res.stderr, "\r\n") };
 }
 
+const MAX_UNTRACKED_DIFF_FILES: usize = 50;
+const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
+
+fn appendBounded(arena: Allocator, patch: *std.ArrayList(u8), chunk: []const u8, truncated: *bool) !void {
+    if (truncated.* or chunk.len == 0) return;
+    const rem = MAX_PATCH_BYTES -| patch.items.len;
+    if (rem == 0) {
+        truncated.* = true;
+        return;
+    }
+    if (chunk.len > rem) {
+        try patch.appendSlice(arena, chunk[0..rem]);
+        truncated.* = true;
+        return;
+    }
+    try patch.appendSlice(arena, chunk);
+}
+
 pub fn diff(arena: Allocator, io: std.Io, cwd: []const u8) !Output {
     const base = [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--relative" };
     var patch: std.ArrayList(u8) = .empty;
+    var truncated = false;
     inline for (.{ true, false }) |cached| {
         const args = if (cached) base ++ .{ "--cached", "--", "." } else base ++ .{ "--", "." };
         const result = try git(arena, io, cwd, &args, false);
         if (result == .failure) return result;
         if (result.text.len != 0) {
-            try patch.appendSlice(arena, if (cached) "Staged changes\n" else "Unstaged changes\n");
-            try patch.appendSlice(arena, result.text);
+            try appendBounded(arena, &patch, if (cached) "Staged changes\n" else "Unstaged changes\n", &truncated);
+            try appendBounded(arena, &patch, result.text, &truncated);
         }
     }
     const files = try git(arena, io, cwd, &.{ "ls-files", "--others", "--exclude-standard", "-z", "--", "." }, false);
     if (files == .failure) return files;
-    if (files.text.len > 0) try patch.appendSlice(arena, "Untracked files\n");
+    if (files.text.len > 0 and !truncated) try appendBounded(arena, &patch, "Untracked files\n", &truncated);
     var it = std.mem.tokenizeScalar(u8, files.text, 0);
+    var untracked_diffed: usize = 0;
+    var omitted: usize = 0;
     while (it.next()) |file| {
-        const result = try git(arena, io, cwd, &.{ "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", file }, true);
-        if (result == .failure) return result;
-        try patch.appendSlice(arena, result.text);
+        if (untracked_diffed < MAX_UNTRACKED_DIFF_FILES and !truncated) {
+            const result = try git(arena, io, cwd, &.{ "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", "/dev/null", file }, true);
+            if (result == .failure) return result;
+            try appendBounded(arena, &patch, result.text, &truncated);
+            untracked_diffed += 1;
+        } else {
+            omitted += 1;
+            if (omitted <= 20 and !truncated) {
+                try appendBounded(arena, &patch, try std.fmt.allocPrint(arena, "- {s}\n", .{file}), &truncated);
+            }
+        }
+    }
+    if (omitted > 0) {
+        try patch.appendSlice(arena, try std.fmt.allocPrint(arena, "… ({d} more untracked files omitted; use /review with specific paths)\n", .{omitted}));
+    }
+    if (truncated) {
+        try patch.appendSlice(arena, "\n[diff truncated at 2 MiB]\n");
     }
     return .{ .text = patch.items };
 }

@@ -175,7 +175,7 @@ function main(): void {
   // --skip-zig reuses the daemon/TUI payloads, but the launcher must always be
   // recompiled so its embedded bytes, version and build ID match this release.
   const result = Bun.spawnSync([
-    "zig", "build", "cli", "-Dcpu=baseline", `-Doptimize=${opts.optimize}`,
+    "zig", "build", "cli", "-Dcli-only=true", "-Dcpu=baseline", `-Doptimize=${opts.optimize}`,
     `-Dembedded-assets=${generatedManifestPath}`, "--prefix", join(cacheDir, "native"),
   ], { cwd: zigDir, stdio: ["inherit", "inherit", "inherit"] })
   if (result.exitCode !== 0) process.exit(result.exitCode || 1)

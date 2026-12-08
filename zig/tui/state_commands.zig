@@ -496,6 +496,23 @@ fn spelledUnit(text: []const u8) ?u8 {
 }
 fn loopCommand(s: anytype, args: []const u8) !void {
     const lead = words(args);
+    if (std.ascii.eqlIgnoreCase(lead.first, "every") and lead.rest.len > 0) {
+        const second = words(lead.rest);
+        if (second.first.len >= 2) {
+            const last = second.first.len - 1;
+            if (digits(second.first[0..last]) and std.mem.findScalar(u8, "smhd", second.first[last]) != null) {
+                const interval = seconds(second.first) catch |err| return durationNotice(s, err);
+                return taskRequest(s, "loop.add", .{ .every_seconds = interval, .prompt = second.rest });
+            }
+        }
+        if (digits(second.first) and second.rest.len > 0) {
+            const third = words(second.rest);
+            if (spelledUnit(third.first)) |unit| {
+                const interval = scaledSeconds(second.first, unit) catch |err| return durationNotice(s, err);
+                return taskRequest(s, "loop.add", .{ .every_seconds = interval, .prompt = third.rest });
+            }
+        }
+    }
     if (lead.first.len >= 2) {
         const last = lead.first.len - 1;
         if (digits(lead.first[0..last]) and std.mem.findScalar(u8, "smhd", lead.first[last]) != null) {
@@ -518,6 +535,11 @@ fn loopCommand(s: anytype, args: []const u8) !void {
         tail = w.rest;
     }
     return taskRequest(s, "loop.add", .{ .prompt = args });
+}
+
+fn isTimeToken(tok: []const u8) bool {
+    if (tok.len < 5) return false;
+    return digits(tok[0..2]) and tok[2] == ':' and digits(tok[3..5]);
 }
 
 fn taskCommand(s: anytype, cmd: Command, args: []const u8) !void {
@@ -553,13 +575,28 @@ fn taskCommand(s: anytype, cmd: Command, args: []const u8) !void {
     const io = s.io orelse return s.notice("Scheduling requires the host clock.");
     const now = std.Io.Clock.real.now(io).toMilliseconds();
     const future = "Scheduled time must be in the future.";
-    const at = if (eq(op.first, "at")) isoMillis(arg.first) orelse return s.notice(future) else at: {
+    var prompt_text = arg.rest;
+    const at = if (eq(op.first, "at")) blk: {
+        var time_str = arg.first;
+        var combined_buf: [64]u8 = undefined;
+        if (arg.first.len == 10 and std.mem.indexOfAny(u8, arg.first, "TtZz+") == null and std.mem.indexOfScalar(u8, arg.first, ':') == null) {
+            const next_tok = words(arg.rest);
+            if (isTimeToken(next_tok.first)) {
+                if (next_tok.rest.len == 0) {
+                    return s.notice("Use /schedule in 5m <prompt>, every 1h <prompt>, at <ISO time> <prompt>, or remove <id>.");
+                }
+                time_str = std.fmt.bufPrint(&combined_buf, "{s}T{s}", .{ arg.first, next_tok.first }) catch "";
+                prompt_text = next_tok.rest;
+            }
+        }
+        break :blk isoMillis(time_str) orelse return s.notice("Invalid scheduled time. Use an ISO timestamp such as 2099-01-01T09:00:00.");
+    } else at: {
         const interval = seconds(arg.first) catch |err| return durationNotice(s, err);
         if (interval > @divTrunc(max_safe_integer - now, 1000)) return s.notice(future);
         break :at now + interval * 1000;
     };
     if (at <= now) return s.notice(future);
-    return taskRequest(s, "schedule.add", .{ .at_ms = at, .prompt = arg.rest });
+    return taskRequest(s, "schedule.add", .{ .at_ms = at, .prompt = prompt_text });
 }
 
 // libc resolves local wall-clock times using the host's timezone and DST rules.
@@ -606,7 +643,9 @@ fn isoMillis(input: []const u8) ?i64 {
     const year = fixedInt(&text, 4) orelse return null;
     const month = if (consume(&text, '-')) fixedInt(&text, 2) orelse return null else 1;
     const day = if (consume(&text, '-')) fixedInt(&text, 2) orelse return null else 1;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    if (month < 1 or month > 12 or day < 1) return null;
+    const epoch = std.time.epoch;
+    if (day > epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(month)))) return null;
     var date: Calendar = .{ .year = year - 1900, .mon = month - 1, .mday = day };
     var fraction: i64 = 0;
     const has_time = consume(&text, 'T') or consume(&text, 't');
@@ -628,7 +667,7 @@ fn isoMillis(input: []const u8) ?i64 {
         }
         if (date.hour > 24 or date.min >= 60 or date.sec >= 60 or (date.hour == 24 and (date.min != 0 or date.sec != 0 or fraction != 0))) return null;
     }
-    if (text.len == 0 and has_time) return mktime(&date) * 1000 + fraction;
+    if (text.len == 0) return mktime(&date) * 1000 + fraction;
     var offset: i64 = 0;
     if (!consume(&text, 'Z') and !consume(&text, 'z') and text.len > 0) {
         const minus = consume(&text, '-');
@@ -669,6 +708,8 @@ test "command submission preserves task and session arguments in daemon frames" 
         .{ "/heartbeats cron 30 9 * * MON-FRI review changes", "schedule.add", "{\"cron\":\"30 9 * * MON-FRI\",\"prompt\":\"review changes\"}" },
         .{ "/schedule stop reminder", "schedule.remove", "{\"id\":\"reminder\"}" },
         .{ "/schedule at 2099-01-01T05:30:00.125+05:30 tea", "schedule.add", "{\"at_ms\":4070908800125,\"prompt\":\"tea\"}" },
+        .{ "/schedule at 2099-01-01 09:30 tea", "schedule.add", try s.a().print("{{\"at_ms\":{d},\"prompt\":\"tea\"}}", .{isoMillis("2099-01-01T09:30").?}) },
+        .{ "/loop every 30 minutes ping", "loop.add", "{\"every_seconds\":1800,\"prompt\":\"ping\"}" },
         .{ "/clone --turn 12 branch title", "session.fork", "{\"turn_id\":12,\"title\":\"branch title\"}" },
         .{ "/import 'notes with spaces.md'", "session.import", "{\"path\":\"notes with spaces.md\"}" },
         .{ "/name", "session.info", "{}" },
@@ -683,7 +724,7 @@ test "command submission preserves task and session arguments in daemon frames" 
         try std.testing.expectEqualStrings(expected, s.outbound.items);
     }
     s.outbound.clearRetainingCapacity();
-    for ([_][]const u8{ "/goal --tokens 0 task", "/loop 0m", "/schedule at 1960-01-01 check", "/tree 01", "/clone --turn nope", "/new extra", "/rlm-max-depth 9" }) |input| {
+    for ([_][]const u8{ "/goal --tokens 0 task", "/loop 0m", "/schedule at 1960-01-01 check", "/schedule at 2099-02-30 check", "/schedule at 2099-01-01 09:30", "/tree 01", "/clone --turn nope", "/new extra", "/rlm-max-depth 9" }) |input| {
         const before = s.entries.items.len;
         try submit(&s, input);
         try std.testing.expectEqual(before + 1, s.entries.items.len);

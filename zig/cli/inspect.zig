@@ -25,16 +25,22 @@ fn printJson(ctx: *core.Context, value: anytype) !void {
 /// model listings additionally carry a caller-generated request ID.
 fn wait(ctx: *core.Context, conn: *core.Connection, kind: []const u8, request_id: ?[]const u8, timeout_ms: i32, review: bool) !std.json.Value {
     const deadline = std.Io.Timestamp.now(ctx.io, .awake).toMilliseconds() + timeout_ms;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     while (true) {
+        _ = scratch.reset(.retain_capacity);
         const remaining = deadline - std.Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
         if (remaining <= 0) break;
-        const event = try conn.next(@intCast(remaining)) orelse break;
+        const event = try conn.nextAlloc(scratch.allocator(), @intCast(remaining)) orelse break;
         const event_type = text(event, "type");
         const payload = field(event, "payload");
-        if (eq(event_type, "error") and (review or core.integer(event, "seq") == 0)) return ctx.fail(text(payload, "message"));
+        if (eq(event_type, "error") and (review or core.integer(event, "seq") == 0)) {
+            return ctx.fail(try ctx.allocator.dupe(u8, text(payload, "message")));
+        }
         if (!eq(event_type, kind)) continue;
         if (request_id) |id| if (!eq(text(payload, "request_id"), id)) continue;
-        return payload;
+        const encoded = try core.stringify(scratch.allocator(), payload);
+        return try std.json.parseFromSliceLeaky(std.json.Value, ctx.allocator, encoded, .{ .allocate = .alloc_always });
     }
     return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Timed out waiting for daemon event {s}", .{kind}));
 }

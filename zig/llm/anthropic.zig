@@ -43,12 +43,28 @@ fn imageBlock(a: Allocator, uri: []const u8) !Value {
     return object(a, .{ .type = "image", .source = try object(a, .{ .type = "base64", .media_type = uri[5..pos], .data = uri[pos + 8 ..] }) });
 }
 
+fn hasCall(call_ids: []const []const u8, call_id: []const u8) bool {
+    for (call_ids) |known| if (eql(u8, known, call_id)) return true;
+    return false;
+}
+
+/// The portable assistant text of a native turn is the same string the native
+/// block already carries, so only an exact match is a duplicate. Anything else
+/// (a gate result, a notice) is a distinct message and must reach the model.
+fn isDuplicateText(native_text: []const u8, content: []const u8) bool {
+    return content.len > 0 and eql(u8, native_text, content);
+}
+
 pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var messages: std.ArrayList(Message) = .empty;
     var native_assistant = false;
+    // The portable items of the native turn that follows a native block repeat it;
+    // remember what it already carried so only those duplicates are dropped.
+    var native_text: std.ArrayList(u8) = .empty;
+    var native_calls: std.ArrayList([]const u8) = .empty;
     var has_tool_history = false;
     for (req.items) |item| {
         const parsed = try json(a, item);
@@ -60,12 +76,32 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
         if (eql(u8, kind, native_type)) {
             const content = obj.get("content") orelse return error.InvalidHistoryItem;
             if (content != .array) return error.InvalidHistoryItem;
-            for (content.array.items) |block| try appendBlock(a, &messages, "assistant", block);
+            native_text.clearRetainingCapacity();
+            native_calls.clearRetainingCapacity();
+            for (content.array.items) |block| {
+                try appendBlock(a, &messages, "assistant", block);
+                if (block != .object) continue;
+                const block_type = frames.getStringField(block.object, "type") orelse "";
+                if (eql(u8, block_type, "text")) {
+                    if (frames.getStringField(block.object, "text")) |text| try native_text.appendSlice(a, text);
+                } else if (eql(u8, block_type, "tool_use")) {
+                    if (frames.getStringField(block.object, "id")) |id| try native_calls.append(a, id);
+                }
+            }
             native_assistant = true;
             continue;
         }
-        // Each native item precedes the portable text/calls of the same assistant turn.
-        if (native_assistant and (eql(u8, role, "assistant") or eql(u8, kind, "function_call"))) continue;
+        // A later assistant message (for example the daemon quality-gate result)
+        // is new information for the model even though the native block already
+        // carried this turn's own text and calls.
+        if (eql(u8, kind, "function_call")) {
+            const call_id = try str(obj, "call_id");
+            if (native_assistant and hasCall(native_calls.items, call_id)) continue;
+        } else if (native_assistant and eql(u8, role, "assistant")) {
+            if (obj.get("content")) |content| {
+                if (content == .string and isDuplicateText(native_text.items, content.string)) continue;
+            }
+        }
         native_assistant = false;
         if (eql(u8, kind, "function_call")) {
             try appendBlock(a, &messages, "assistant", try object(a, .{ .type = "tool_use", .id = try str(obj, "call_id"), .name = try str(obj, "name"), .input = try json(a, try str(obj, "arguments")) }));
@@ -95,13 +131,18 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
     const schema = (try json(a, llm.PTC_TOOL_SCHEMA_JSON)).array.items[0].object;
     const tools = [_]Value{try object(a, .{ .name = try str(schema, "name"), .description = try str(schema, "description"), .input_schema = schema.get("parameters").? })};
     const effort = cfg.reasoning_effort;
-    const adaptive = !eql(u8, effort, "default") and !eql(u8, effort, "none");
-    if (adaptive and std.meta.stringToEnum(enum { low, medium, high, xhigh, max }, effort) == null) return error.UnsupportedAnthropicEffort;
+    const adaptive = std.meta.stringToEnum(enum { low, medium, high, xhigh, max }, effort) != null;
+    if (!adaptive and !eql(u8, effort, "default") and !eql(u8, effort, "none")) {
+        std.log.warn("ignoring unsupported Anthropic reasoning_effort '{s}'; using default", .{effort});
+    }
     const thinking: ?struct { type: []const u8 } = if (adaptive) .{ .type = "adaptive" } else if (eql(u8, effort, "none")) .{ .type = "disabled" } else null;
     const tier: ?[]const u8 = switch (cfg.tier) {
         .auto => null,
         .default => "standard_only",
-        else => return error.UnsupportedAnthropicServiceTier,
+        else => blk: {
+            std.log.warn("ignoring unsupported Anthropic service_tier '{s}'; using auto", .{@tagName(cfg.tier)});
+            break :blk null;
+        },
     };
     return std.json.Stringify.valueAlloc(allocator, .{
         .model = cfg.model,
@@ -145,6 +186,13 @@ fn indexOf(event: Map) !usize {
 }
 
 pub fn readStream(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks, cancel: *llm.Cancel) !llm.Outcome {
+    return readStreamInner(allocator, reader, hooks, cancel) catch |err| switch (err) {
+        error.Cancelled, error.OutOfMemory => return err,
+        else => .{ .failed = try std.fmt.allocPrint(allocator, "Anthropic stream failed ({s}); partial output was discarded. Try again.", .{@errorName(err)}) },
+    };
+}
+
+fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks, cancel: *llm.Cancel) !llm.Outcome {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -229,15 +277,30 @@ pub fn readStream(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks
         } else if (eql(u8, kind, "redacted_thinking")) {
             signed = true;
         } else if (eql(u8, kind, "tool_use")) {
-            if (block.pieces.items.len > 0) try obj.put(a, "input", try json(a, block.pieces.items));
-            const input = obj.get("input") orelse return error.InvalidToolInput;
-            if (input != .object) return error.InvalidToolInput;
+            var raw_invalid: ?[]const u8 = null;
+            if (block.pieces.items.len > 0) {
+                if (json(a, block.pieces.items) catch null) |parsed_input| {
+                    try obj.put(a, "input", parsed_input);
+                } else {
+                    raw_invalid = block.pieces.items;
+                    try obj.put(a, "input", .{ .object = .empty });
+                }
+            }
+            const input = obj.get("input") orelse Value{ .object = .empty };
+            const args = if (raw_invalid) |bad|
+                try allocator.dupe(u8, bad)
+            else if (input == .object)
+                try std.json.Stringify.valueAlloc(allocator, input, .{})
+            else blk: {
+                const s = try std.json.Stringify.valueAlloc(allocator, input, .{});
+                try obj.put(a, "input", .{ .object = .empty });
+                break :blk s;
+            };
+            errdefer allocator.free(args);
             const id = try allocator.dupe(u8, try str(obj.*, "id"));
             errdefer allocator.free(id);
             const name = try allocator.dupe(u8, try str(obj.*, "name"));
             errdefer allocator.free(name);
-            const args = try std.json.Stringify.valueAlloc(allocator, input, .{});
-            errdefer allocator.free(args);
             try result.calls.append(allocator, .{ .call_id = id, .name = name, .arguments = args });
         }
         try content.append(a, block.value);
@@ -270,5 +333,120 @@ test "Messages usage retains missing sides and reported zero" {
         defer result.deinit(a);
         try std.testing.expectEqual(case.input, result.ok.input_tokens);
         try std.testing.expectEqual(case.output, result.ok.output_tokens);
+    }
+}
+
+test "native block dedupe drops only the portable mirrors of its own turn" {
+    const a = std.testing.allocator;
+    const payload = try buildPayload(a, .{ .model = "model", .base_url = "", .api_key = "" }, .{
+        .instructions = "",
+        .items = &.{
+            // One native assistant turn: thinking, text and a tool call.
+            \\{"type":"pylon_anthropic_content","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"answer"},{"type":"tool_use","id":"toolu_1","name":"python_repl","input":{"code":"1"}}]}
+            ,
+            // Portable mirrors of that same turn: duplicates, dropped.
+            \\{"role":"assistant","content":"answer"}
+            ,
+            \\{"type":"function_call","call_id":"toolu_1","name":"python_repl","arguments":"{}"}
+            ,
+            \\{"type":"function_call_output","call_id":"toolu_1","output":"1"}
+            ,
+            // A later assistant message is new information: kept verbatim.
+            \\{"role":"assistant","content":"Daemon quality gate result: failed exit 1"}
+            ,
+            \\{"role":"user","content":"continue"}
+            ,
+        },
+    });
+    defer a.free(payload);
+
+    var parsed = try std.json.parseFromSlice(Value, a, payload, .{});
+    defer parsed.deinit();
+    const messages = parsed.value.object.get("messages").?.array.items;
+    var answers: usize = 0;
+    var tool_uses: usize = 0;
+    var tool_results: usize = 0;
+    var gate_seen = false;
+    for (messages) |message| {
+        const role = frames.getStringField(message.object, "role").?;
+        for (message.object.get("content").?.array.items) |block| {
+            const block_type = frames.getStringField(block.object, "type").?;
+            if (eql(u8, block_type, "tool_result")) {
+                tool_results += 1;
+                try std.testing.expectEqualStrings("1", frames.getStringField(block.object, "content").?);
+                continue;
+            }
+            if (!eql(u8, role, "assistant")) continue;
+            if (eql(u8, block_type, "text")) {
+                const text = frames.getStringField(block.object, "text").?;
+                if (eql(u8, text, "answer")) answers += 1;
+                if (std.mem.indexOf(u8, text, "quality gate") != null) gate_seen = true;
+            } else if (eql(u8, block_type, "tool_use")) {
+                tool_uses += 1;
+                try std.testing.expectEqualStrings("toolu_1", frames.getStringField(block.object, "id").?);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), answers); // portable copy is not duplicated
+    try std.testing.expect(gate_seen); // distinct assistant message survives the native block
+    try std.testing.expectEqual(@as(usize, 1), tool_uses); // call matched by id, not by position
+    try std.testing.expectEqual(@as(usize, 1), tool_results);
+}
+
+test "Anthropic buildPayload degrades unsupported effort and tier without failing" {
+    const a = std.testing.allocator;
+    const payload = try buildPayload(a, .{ .model = "claude", .base_url = "", .api_key = "", .reasoning_effort = "ultra", .tier = .priority }, .{
+        .instructions = "hi",
+        .items = &.{"{\"role\":\"user\",\"content\":\"hello\"}"},
+    });
+    defer a.free(payload);
+    var parsed = try std.json.parseFromSlice(Value, a, payload, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("thinking") == null);
+    try std.testing.expect(parsed.value.object.get("service_tier") == null);
+}
+
+test "Anthropic readStream turns protocol errors into failed outcome and preserves valid calls beside malformed tool JSON" {
+    const a = std.testing.allocator;
+    {
+        var reader: std.Io.Reader = .fixed("data: {\"type\":\"content_block_stop\",\"index\":9}\n\n");
+        var cancel = llm.Cancel.init(std.testing.io);
+        var out = try readStream(a, &reader, .{}, &cancel);
+        defer out.deinit(a);
+        try std.testing.expect(out == .failed);
+        try std.testing.expect(std.mem.indexOf(u8, out.failed, "InvalidBlockIndex") != null);
+    }
+    {
+        const stream =
+            \\data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+            \\
+            \\data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"kept"}}
+            \\
+            \\data: {"type":"content_block_stop","index":0}
+            \\
+            \\data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"python_repl","input":{}}}
+            \\
+            \\data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"code\":"}}
+            \\
+            \\data: {"type":"content_block_stop","index":1}
+            \\
+            \\data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t2","name":"python_repl","input":{}}}
+            \\
+            \\data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1\"}"}}
+            \\
+            \\data: {"type":"content_block_stop","index":2}
+            \\
+            \\data: {"type":"message_stop"}
+            \\
+        ;
+        var reader: std.Io.Reader = .fixed(stream);
+        var cancel = llm.Cancel.init(std.testing.io);
+        var out = try readStream(a, &reader, .{}, &cancel);
+        defer out.deinit(a);
+        try std.testing.expect(out == .ok);
+        try std.testing.expectEqualStrings("kept", out.ok.text);
+        try std.testing.expectEqual(@as(usize, 2), out.ok.calls.items.len);
+        try std.testing.expectEqualStrings("{\"code\":", out.ok.calls.items[0].arguments);
+        try std.testing.expectEqualStrings("{\"code\":\"1\"}", out.ok.calls.items[1].arguments);
     }
 }

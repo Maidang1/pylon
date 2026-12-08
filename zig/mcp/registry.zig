@@ -1,6 +1,7 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const shell = @import("../ptc/shell.zig");
+const atomicCreateFile = @import("../session/store.zig").atomicCreateFile;
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const TaskGroup = @import("../util/tasks.zig").TaskGroup;
 const client_mod = @import("client.zig");
@@ -994,12 +995,22 @@ pub const McpRegistry = struct {
             self.cond.broadcast(self.io);
         }
         self.broadcastState();
-        if (allow and entry_ptr.?.enabled and entry_ptr.?.config_error == null) {
-            self.tasks.spawn(connectEntryTask, .{ self, entry_ptr.? }) catch {
-                self.markFailed(entry_ptr.?, "daemon is shutting down");
+        return details;
+    }
+
+    pub fn connectTrusted(self: *McpRegistry, server_name: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        const e = self.findServerLocked(server_name) orelse {
+            self.mutex.unlock(self.io);
+            return;
+        };
+        const should_connect = e.trusted and e.enabled and e.config_error == null;
+        self.mutex.unlock(self.io);
+        if (should_connect) {
+            self.tasks.spawn(connectEntryTask, .{ self, e }) catch {
+                self.markFailed(e, "daemon is shutting down");
             };
         }
-        return details;
     }
 
     // -------------------------------------------------------- tool execution
@@ -1629,10 +1640,27 @@ fn saveBase64Artifact(
     try decoder.decode(raw, b64);
 
     const ext = extFromMime(mime);
-    const path = try std.fmt.allocPrint(a, "{s}/mcp/{d}.{s}", .{ artifact_dir, seq, ext });
-    errdefer a.free(path);
-    try atomicWriteFile(a, io, path, raw, .fromMode(0o600));
-    return path;
+    const first_path = try std.fmt.allocPrint(a, "{s}/mcp/{d}.{s}", .{ artifact_dir, seq, ext });
+    if (atomicCreateFile(a, io, first_path, raw, .fromMode(0o600))) |_| {
+        return first_path;
+    } else |err| if (err != error.PathAlreadyExists) {
+        a.free(first_path);
+        return err;
+    }
+    a.free(first_path);
+
+    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    var attempt: u64 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const path = try std.fmt.allocPrint(a, "{s}/mcp/{d}-{d}-{d}.{s}", .{ artifact_dir, seq, now_ms, attempt, ext });
+        if (atomicCreateFile(a, io, path, raw, .fromMode(0o600))) |_| {
+            return path;
+        } else |err| {
+            a.free(path);
+            if (err != error.PathAlreadyExists) return err;
+        }
+    }
+    return error.PathAlreadyExists;
 }
 
 /// Maps an MCP `CallToolResult` JSON string into a Python value JSON string per §4.5.
@@ -1889,6 +1917,15 @@ test "mapCallResult maps text, structuredContent, isError, binary artifacts, and
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, expected_file, a, .limited(64));
     defer a.free(bytes);
     try std.testing.expectEqualStrings("hi", bytes);
+
+    // Calling again with the same seq (e.g. after daemon restart) must not overwrite 400.png.
+    var r4b = try mapCallResult(a, io, art_dir, 4, "{\"content\":[{\"type\":\"image\",\"data\":\"Ynll\",\"mimeType\":\"image/png\"}]}");
+    defer r4b.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, r4b.ok, "400.png") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r4b.ok, ".png") != null);
+    const orig_bytes = try std.Io.Dir.cwd().readFileAlloc(io, expected_file, a, .limited(64));
+    defer a.free(orig_bytes);
+    try std.testing.expectEqualStrings("hi", orig_bytes);
 
     const huge = try a.alloc(u8, client_mod.MAX_RESULT_BYTES + 10);
     defer a.free(huge);

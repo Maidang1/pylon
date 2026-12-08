@@ -71,6 +71,12 @@ fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
 const TurnOptions = struct { session: ?[]const u8 = null, jsonl: bool = false, factory: bool = false };
 const TurnResult = struct { code: u8, session_id: []const u8, report: ?Value = null };
 
+fn cloneValue(a: std.mem.Allocator, value: Value) !Value {
+    const encoded = try core.stringify(a, value);
+    defer a.free(encoded);
+    return std.json.parseFromSliceLeaky(Value, a, encoded, .{ .allocate = .alloc_always });
+}
+
 /// Pure state transition, also used by the sequence tests below.
 const TurnState = struct {
     accepted: bool = false,
@@ -81,15 +87,30 @@ const TurnState = struct {
     report: ?Value = null,
 
     fn observe(self: *TurnState, event: Value) bool {
+        return self.observeAlloc(null, event) catch unreachable;
+    }
+
+    fn observeAlloc(self: *TurnState, owned: ?std.mem.Allocator, event: Value) !bool {
         const kind = core.text(event, "type");
         const p = core.field(event, "payload");
         if (eq(kind, "daemon.status")) self.released = eq(core.text(p, "state"), "idle") or self.outcome != null;
         if (self.outcome != null) return false;
         if (eq(kind, "llm.usage")) self.answer = "";
-        if (eq(kind, "llm.text_done")) self.answer = core.text(p, "text");
-        if (eq(kind, "turn.finished")) self.outcome = core.text(p, "outcome");
-        if (eq(kind, "error")) self.error_message = core.text(p, "message");
-        if (eq(kind, "factory.report")) self.report = p;
+        if (eq(kind, "llm.text_done")) {
+            const txt = core.text(p, "text");
+            self.answer = if (owned) |a| try a.dupe(u8, txt) else txt;
+        }
+        if (eq(kind, "turn.finished")) {
+            const out = core.text(p, "outcome");
+            self.outcome = if (owned) |a| try a.dupe(u8, out) else out;
+        }
+        if (eq(kind, "error")) {
+            const msg = core.text(p, "message");
+            self.error_message = if (owned) |a| try a.dupe(u8, msg) else msg;
+        }
+        if (eq(kind, "factory.report")) {
+            self.report = if (owned) |a| try cloneValue(a, p) else p;
+        }
         return true;
     }
 };
@@ -118,7 +139,10 @@ fn turn(ctx: *Ctx, prompt: []const u8, opts: TurnOptions) !TurnResult {
     var approvals = factory.Approvals.init(ctx, opts.factory and try std.Io.File.stdin().isTty(ctx.io) and try std.Io.File.stderr().isTty(ctx.io));
     defer approvals.deinit();
     try conn.send("prompt.submit", .{ .text = prompt });
+    var frame_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer frame_arena.deinit();
     while (!(state.accepted and state.released)) {
+        _ = frame_arena.reset(.retain_capacity);
         if (interrupted.load(.acquire)) {
             approvals.cancel();
             if (state.accepted and state.outcome == null and !sent_interrupt) {
@@ -127,9 +151,9 @@ fn turn(ctx: *Ctx, prompt: []const u8, opts: TurnOptions) !TurnResult {
             }
         }
         try approvals.poll(&conn);
-        const event = try conn.next(50) orelse continue;
+        const event = try conn.nextAlloc(frame_arena.allocator(), 50) orelse continue;
         const kind = core.text(event, "type");
-        if (eq(kind, "error") and core.integer(event, "seq") == 0) return ctx.fail(core.text(core.field(event, "payload"), "message"));
+        if (eq(kind, "error") and core.integer(event, "seq") == 0) return ctx.fail(try ctx.allocator.dupe(u8, core.text(core.field(event, "payload"), "message")));
         if (!eq(core.text(event, "session_id"), id)) continue;
         if (eq(kind, "turn.accepted")) {
             state.accepted = true;
@@ -137,7 +161,7 @@ fn turn(ctx: *Ctx, prompt: []const u8, opts: TurnOptions) !TurnResult {
             for (pending.items) |frame| try consume(ctx, &conn, &state, &approvals, frame, opts.jsonl, direct);
             pending.clearRetainingCapacity();
         } else if (core.integer(event, "seq") > 0) {
-            if (state.accepted) try consume(ctx, &conn, &state, &approvals, event, opts.jsonl, direct) else try pending.append(ctx.allocator, event);
+            if (state.accepted) try consume(ctx, &conn, &state, &approvals, event, opts.jsonl, direct) else try pending.append(ctx.allocator, try cloneValue(ctx.allocator, event));
         }
     }
     const code: u8 = blk: {
@@ -157,7 +181,7 @@ fn turn(ctx: *Ctx, prompt: []const u8, opts: TurnOptions) !TurnResult {
 }
 
 fn consume(ctx: *Ctx, conn: *core.Connection, state: *TurnState, approvals: *factory.Approvals, event: Value, jsonl: bool, direct: bool) !void {
-    if (!state.observe(event)) return;
+    if (!try state.observeAlloc(ctx.allocator, event)) return;
     if (jsonl) try jsonLine(ctx, event);
     const kind = core.text(event, "type");
     const p = core.field(event, "payload");
@@ -168,7 +192,7 @@ fn consume(ctx: *Ctx, conn: *core.Connection, state: *TurnState, approvals: *fac
             try ctx.err(core.text(p, "stderr"));
         }
         if (core.field(p, "ok") == .bool and !core.boolean(p, "ok") and core.text(p, "error").len > 0) {
-            state.error_message = core.text(p, "error");
+            state.error_message = try ctx.allocator.dupe(u8, core.text(p, "error"));
             try ctx.err(state.error_message);
             try ctx.err("\n");
         }

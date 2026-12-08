@@ -203,16 +203,14 @@ const Content = struct {
         if (e.truncated) try c.line("[output truncated]", t.colors.amber, false, i);
     }
     fn transcript(c: *Content, t: *Terminal, frame: view.Frame, width: u32) !void {
+        try c.renderRange(t, frame, width, 0, frame.state.entries.items.len, false);
+    }
+    fn renderRange(c: *Content, t: *Terminal, frame: view.Frame, width: u32, start_idx: usize, end_idx: usize, emit_trailing_sep: bool) !void {
         const entries = frame.state.entries.items;
-        while (t.replies.items.len > entries.len) {
-            var last = t.replies.pop().?;
-            if (last) |*r| r.deinit();
-        }
-        try t.replies.appendNTimes(t.a, null, entries.len - t.replies.items.len);
-        var i: usize = 0;
-        while (i < entries.len) {
+        var i: usize = start_idx;
+        while (i < end_idx) {
             const e = entries[i];
-            const fold = e.kind == .thinking and frame.steps == .summary and !frame.thoughtOpen(i) and i + 1 < entries.len and entries[i + 1].kind == .ptc;
+            const fold = e.kind == .thinking and frame.steps == .summary and !frame.thoughtOpen(i) and i + 1 < end_idx and entries[i + 1].kind == .ptc;
             if (fold or e.kind == .ptc) {
                 i = try c.pythonGroup(t, frame, width, if (fold) i + 1 else i, fold);
             } else {
@@ -255,10 +253,40 @@ const Content = struct {
                 }
                 i += 1;
             }
-            if (i < entries.len) try c.line("", t.colors.fg, false, i - 1);
+            if (i < end_idx or emit_trailing_sep) try c.line("", t.colors.fg, false, i - 1);
         }
     }
 };
+
+fn settledPrefixLen(frame: view.Frame) usize {
+    const entries = frame.state.entries.items;
+    var i: usize = 0;
+    while (i < entries.len) {
+        const e = entries[i];
+        const fold = e.kind == .thinking and frame.steps == .summary and !frame.thoughtOpen(i) and i + 1 < entries.len and entries[i + 1].kind == .ptc;
+        if (fold or e.kind == .ptc) {
+            const start = if (fold) i + 1 else i;
+            var end = start;
+            while (end < entries.len and entries[end].kind == .ptc) : (end += 1) {
+                if (entries[end].ok == null) return i;
+            }
+            if (end == entries.len) return i;
+            i = end;
+            continue;
+        }
+        switch (e.kind) {
+            .assistant, .thinking => {
+                if (!e.complete or i + 1 == entries.len) return i;
+            },
+            .shell => if (e.exit_code == null) return i,
+            .mcp => if (e.ok == null) return i,
+            .user, .compact, .skill, .system => {},
+            .ptc => unreachable,
+        }
+        i += 1;
+    }
+    return i;
+}
 
 pub const Terminal = struct {
     a: Allocator,
@@ -280,10 +308,35 @@ pub const Terminal = struct {
     markdown_scratch: std.heap.ArenaAllocator,
     replies: std.ArrayList(?Reply) = .empty,
     owners: std.ArrayList(view.Hit) = .empty,
+    prefix: PrefixCache = .{},
     last_chat: ?ChatKey = null,
     theme: ?Theme = null,
     colors: *const Appearance.Colors = Theme.dark.colors(),
     const Target = struct { hit: view.Hit, left: u32, right: u32 };
+    const PrefixKey = struct { theme: Theme, generation: usize, timeline_gen: usize, width: u32, disclosure_revision: usize, steps: view.Steps, thinking: bool };
+    const PrefixCache = struct {
+        key: ?PrefixKey = null,
+        count: usize = 0,
+        has_trailing_sep: bool = false,
+        text: std.ArrayList(u8) = .empty,
+        chunks: std.ArrayList(ot.context.StyledTextChunk) = .empty,
+        owners: std.ArrayList(view.Hit) = .empty,
+
+        fn clear(self: *PrefixCache) void {
+            self.key = null;
+            self.count = 0;
+            self.has_trailing_sep = false;
+            self.text.clearRetainingCapacity();
+            self.chunks.clearRetainingCapacity();
+            self.owners.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *PrefixCache, a: Allocator) void {
+            self.text.deinit(a);
+            self.chunks.deinit(a);
+            self.owners.deinit(a);
+        }
+    };
     const ChatKey = struct { theme: Theme, generation: usize, revision: usize, count: usize, width: u32, disclosure_revision: usize, steps: view.Steps, thinking: bool, spinner: usize };
 
     fn clearReplies(t: *Terminal) void {
@@ -329,6 +382,7 @@ pub const Terminal = struct {
         t.clearReplies();
         t.replies.deinit(t.a);
         t.markdown_scratch.deinit();
+        t.prefix.deinit(t.a);
         t.owners.deinit(t.a);
         t.hits.deinit(t.a);
         t.ctx.destroy(t.detail_document) catch {};
@@ -449,6 +503,7 @@ pub const Terminal = struct {
         if (f.state.entries.items.len == 0) {
             t.offset = 0;
             t.max_scroll = 0;
+            t.prefix.clear();
             if (t.last_chat != null) {
                 t.last_chat = null;
                 t.clearReplies();
@@ -493,10 +548,53 @@ pub const Terminal = struct {
         if (t.last_chat == null or !std.meta.eql(t.last_chat.?, key)) {
             if (t.last_chat != null and t.last_chat.?.generation != key.generation) {
                 t.clearReplies();
+                t.prefix.clear();
                 t.offset = 0;
             }
+            const entries = f.state.entries.items;
+            while (t.replies.items.len > entries.len) {
+                var last = t.replies.pop().?;
+                if (last) |*r| r.deinit();
+            }
+            try t.replies.appendNTimes(t.a, null, entries.len - t.replies.items.len);
+
+            const prefix_key: PrefixKey = .{
+                .theme = f.state.theme,
+                .generation = f.state.attachment_generation,
+                .timeline_gen = f.state.timeline_generation,
+                .width = width,
+                .disclosure_revision = if (f.disclosures) |d| d.revision else 0,
+                .steps = f.steps,
+                .thinking = f.thinking_expanded,
+            };
+            const settled = settledPrefixLen(f);
+            if (t.prefix.key == null or !std.meta.eql(t.prefix.key.?, prefix_key) or settled < t.prefix.count) {
+                t.prefix.clear();
+                t.prefix.key = prefix_key;
+            }
+            if (settled > t.prefix.count) {
+                var p_content: Content = .{ .a = a };
+                if (t.prefix.count > 0 and !t.prefix.has_trailing_sep) {
+                    try p_content.line("", t.colors.fg, false, t.prefix.count - 1);
+                }
+                try p_content.renderRange(t, f, width, t.prefix.count, settled, settled < entries.len);
+                try t.prefix.text.appendSlice(t.a, p_content.text.items);
+                try t.prefix.chunks.appendSlice(t.a, p_content.chunks.items);
+                try t.prefix.owners.appendSlice(t.a, p_content.owners.items);
+                t.prefix.count = settled;
+                t.prefix.has_trailing_sep = settled > 0 and settled < entries.len;
+            }
+
             var c: Content = .{ .a = a };
-            try c.transcript(t, f, width);
+            if (t.prefix.count > 0) {
+                try c.text.appendSlice(a, t.prefix.text.items);
+                try c.chunks.appendSlice(a, t.prefix.chunks.items);
+                try c.owners.appendSlice(a, t.prefix.owners.items);
+                if (!t.prefix.has_trailing_sep and t.prefix.count < entries.len) {
+                    try c.line("", t.colors.fg, false, t.prefix.count - 1);
+                }
+            }
+            try c.renderRange(t, f, width, t.prefix.count, entries.len, false);
             try ctx.textBufferSetStyledText(t.document, c.text.items, c.chunks.items);
             t.owners.clearRetainingCapacity();
             try t.owners.appendSlice(t.a, c.owners.items);
@@ -572,6 +670,9 @@ pub const Terminal = struct {
     fn modalBounds(t: *const Terminal, m: view.Modal, chat_top: u32) ModalBounds {
         const status_row = if (t.height > 1) t.height - 1 else t.height;
         const usable_h = status_row -| chat_top;
+        // Without a row between the chat area and the status line any box would
+        // cover the status bar or fall off the canvas, so the modal renders empty.
+        if (usable_h == 0 or t.width == 0) return .{ .x = 0, .y = chat_top, .w = 0, .h = 0 };
         const needed_details: u32 = if (m.details.len > 0) @min(16, @as(u32, @intCast(std.mem.count(u8, m.details, "\n") + 1))) else 0;
         const needed_gap: u32 = if (m.rows_first and m.details.len > 0 and m.rows.len > 0) 1 else 0;
         const needed_input: u32 = @intFromBool(m.search != null);
@@ -651,7 +752,8 @@ pub const Terminal = struct {
         }
         try t.ctx.drawTextBufferView(t.canvas, null, t.detail_view, @intCast(ix), @intCast(row));
         const end_row = row + @min(lines, vp.height);
-        if (m.toggle_details) for (t.hits.items[row..end_row]) |*hit| {
+        const visible_end = @min(end_row, t.hits.items.len);
+        if (m.toggle_details and visible_end > row) for (t.hits.items[row..visible_end]) |*hit| {
             hit.* = .{ .left = ix, .right = ix + iw, .hit = .modal_details };
         };
         return end_row;
@@ -670,7 +772,7 @@ pub const Terminal = struct {
             }
             const text_x = ix + @min(2, iw);
             try t.fittedBg(text_x, row, iw -| 2, line, if (selected) t.colors.fg_bright else t.colors.fg, if (selected) t.colors.hl_bg else t.colors.modal_bg, 0);
-            t.hits.items[row] = .{ .left = hx, .right = hx + hw, .hit = .{ .modal = i } };
+            if (row < t.hits.items.len) t.hits.items[row] = .{ .left = hx, .right = hx + hw, .hit = .{ .modal = i } };
             row += 1;
         }
         return row;
@@ -680,6 +782,7 @@ pub const Terminal = struct {
         const ctx = t.ctx;
         @memset(t.hits.items, null);
         const b = t.modalBounds(m, chat_top);
+        if (b.h == 0 or b.w == 0) return;
         const status_row = if (t.height > 1) t.height - 1 else t.height;
         if (m.placement == .centered and status_row > chat_top) {
             try ctx.fillBufferRect(t.canvas, 0, chat_top, t.width, status_row - chat_top, t.colors.scrim_bg);
@@ -721,7 +824,7 @@ pub const Terminal = struct {
                 try t.fittedBg(b.x + b.w - 2 - rh_cells, b.y, rh_cells, rh, rh_color, t.colors.modal_bg, Attr.BOLD);
             }
         }
-        if (m.toggle_details) t.hits.items[b.y] = .{ .left = b.x, .right = b.x + b.w, .hit = .modal_details };
+        if (m.toggle_details and b.y < t.hits.items.len) t.hits.items[b.y] = .{ .left = b.x, .right = b.x + b.w, .hit = .modal_details };
 
         var row = b.y + 1;
         const bottom = b.y + b.h -| 1;
@@ -751,7 +854,9 @@ pub const Terminal = struct {
         }
         const room = content_bottom -| row;
         if (m.rows_first) {
-            const rows_budget = if (m.details.len > 0) @min(m.rows.len, @max(2, room / 2)) else @min(m.rows.len, room);
+            // Two rows minimum when they fit, but never more than the rows that
+            // are actually visible inside this box.
+            const rows_budget = if (m.details.len > 0) @min(m.rows.len, @min(room, @max(2, room / 2))) else @min(m.rows.len, room);
             row = try t.renderModalRows(m, hx, hw, ix, iw, row, @intCast(rows_budget));
             if (m.rows.len > 0 and m.details.len > 0 and row < content_bottom) row += 1;
             _ = try t.renderModalDetails(m, a, ix, iw, row, content_bottom -| row);
@@ -1213,6 +1318,84 @@ test "docked modal preserves conversation above and split diff colors both sides
     try std.testing.expectEqual(t.colors.green, spans.items[2].foreground.?);
 }
 
+test "modal hit rows stay inside the visible box on small terminals" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 48, 14, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 48, .height = 14, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    try s.entries.append(a, .{ .kind = .user, .text = "conversation behind the modal" });
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    var scroll: usize = 0;
+    const base: view.Modal = .{
+        .title = "Models",
+        .rows = &.{ "alpha", "beta", "gamma" },
+        .selected = 1,
+        .details = "detail-one\ndetail-two",
+        .rows_first = true,
+        .toggle_details = true,
+        .scroll = &scroll,
+    };
+    var f: view.Frame = .{ .state = &s, .prompt = &p, .modal = base };
+
+    // A box that only fits title/detail borders must not claim (or crash on)
+    // rows that are clipped away, whatever its placement, and the whole box
+    // must stay on the canvas.
+    var height: u32 = 1;
+    while (height <= 8) : (height += 1) {
+        t.host.width = 48;
+        t.host.height = height;
+        try ctx.resizeSessionRenderer(session, 48, height);
+        for ([_]view.ModalPlacement{ .centered, .docked, .main_pane }) |placement| {
+            const m = base;
+            f.modal = m;
+            f.modal.?.placement = placement;
+            try t.paint(f);
+            try std.testing.expectEqual(@as(usize, t.height), t.hits.items.len);
+            const chat_top: u32 = if (t.height >= 6) 2 else 1;
+            const b = t.modalBounds(f.modal.?, chat_top);
+            if (b.h == 0) {
+                for (t.hits.items) |hit| try std.testing.expect(hit == null);
+                continue;
+            }
+            try std.testing.expect(b.y + b.h <= t.height);
+            for (t.hits.items, 0..) |hit, y| {
+                const target = hit orelse continue;
+                switch (target.hit) {
+                    .modal, .modal_details => {
+                        try std.testing.expect(y >= b.y and y < b.y + b.h);
+                        try std.testing.expect(target.left >= b.x);
+                        try std.testing.expect(target.right <= b.x + b.w);
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    // Room for a full box: the first visible row keeps its clickable coordinates.
+    f.modal = base;
+    t.host.width = 80;
+    t.host.height = 24;
+    try ctx.resizeSessionRenderer(session, 80, 24);
+    try t.paint(f);
+    const b = t.modalBounds(f.modal.?, 2);
+    try std.testing.expect(b.h >= 3);
+    const first_row = b.y + 1;
+    try std.testing.expectEqual(@as(usize, 0), t.click(b.x + 1, first_row).?.modal);
+    try std.testing.expect(t.click(b.x + 1, b.y).? == .modal_details);
+    try std.testing.expect(t.click(b.x + 1, b.y + b.h) == null);
+}
+
 test "busy status appears only once in the footer across layouts and becomes idle" {
     const a = std.testing.allocator;
     const ctx = try ot.Context.init(a, std.testing.io, .{});
@@ -1253,4 +1436,60 @@ test "busy status appears only once in the footer across layouts and becomes idl
             }
         }
     }
+}
+
+test "transcript prefix cache reuses settled entries across spinner ticks and streaming deltas" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 80, 24, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 80, .height = 24, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    try s.entries.append(a, .{ .kind = .user, .text = "run tools" });
+    try s.entries.append(a, .{ .kind = .thinking, .text = "reasoning", .complete = true });
+    try s.entries.append(a, .{ .kind = .ptc, .code = "print(1)", .ok = true, .stdout = "1\n" });
+    try s.entries.append(a, .{ .kind = .assistant, .text = "first part", .complete = true });
+    try s.entries.append(a, .{ .kind = .shell, .command = "sleep 1" });
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+
+    // Frame 1 populates settled prefix [user, thinking+ptc, assistant] (4 entries).
+    try t.paint(.{ .state = &s, .prompt = &p, .spinner_frame = 0 });
+    try std.testing.expectEqual(@as(usize, 4), t.prefix.count);
+    const cached_bytes_before = t.prefix.text.items.len;
+
+    // Frame 2: spinner tick only updates the trailing running shell, keeping prefix untouched.
+    try t.paint(.{ .state = &s, .prompt = &p, .spinner_frame = 1 });
+    try std.testing.expectEqual(@as(usize, 4), t.prefix.count);
+    try std.testing.expectEqual(cached_bytes_before, t.prefix.text.items.len);
+
+    // Frame 3: shell finishes and a streaming assistant reply starts.
+    s.entries.items[4].exit_code = 0;
+    s.entries.items[4].ok = true;
+    try s.entries.append(a, .{ .kind = .assistant, .text = "streaming", .complete = false });
+    s.transcript_revision += 1;
+    try t.paint(.{ .state = &s, .prompt = &p, .spinner_frame = 2 });
+    try std.testing.expectEqual(@as(usize, 5), t.prefix.count);
+
+    // Compare rendered document text and hit owners against a fresh full render.
+    var fresh = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 80, .height = 24, .original = undefined, .handlers = undefined }, "");
+    defer fresh.deinitSurface();
+    var fa = std.heap.ArenaAllocator.init(a);
+    defer fa.deinit();
+    var c_inc: Content = .{ .a = fa.allocator() };
+    try c_inc.text.appendSlice(fa.allocator(), t.prefix.text.items);
+    try c_inc.owners.appendSlice(fa.allocator(), t.prefix.owners.items);
+    try c_inc.renderRange(&t, .{ .state = &s, .prompt = &p, .spinner_frame = 2 }, 78, t.prefix.count, s.entries.items.len, false);
+    var c_full: Content = .{ .a = fa.allocator() };
+    try fresh.replies.appendNTimes(a, null, s.entries.items.len);
+    try c_full.transcript(&fresh, .{ .state = &s, .prompt = &p, .spinner_frame = 2 }, 78);
+    try std.testing.expectEqualStrings(c_full.text.items, c_inc.text.items);
+    try std.testing.expectEqualSlices(view.Hit, c_full.owners.items, c_inc.owners.items);
 }

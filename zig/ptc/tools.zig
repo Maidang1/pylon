@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 500;
 const MAX_SEARCH_MATCHES = 200;
+const MAX_SEARCH_PER_FILE = 50;
 
 pub const Outcome = union(enum) {
     /// Owned JSON value returned to Python.
@@ -429,15 +430,77 @@ pub fn globMatch(pat: []const u8, str: []const u8) bool {
     }
 }
 
+fn relativeToWorkspace(ws_path: []const u8, full: []const u8) []const u8 {
+    const ws = std.mem.trimEnd(u8, ws_path, "/");
+    if (std.mem.startsWith(u8, full, ws) and full.len > ws.len and full[ws.len] == '/') return full[ws.len + 1 ..];
+    return full;
+}
+
+fn formatSearchMatches(
+    a: Allocator,
+    stdout: []const u8,
+    stdout_truncated: bool,
+    search_root: []const u8,
+    ws_path: []const u8,
+    is_dir: bool,
+) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    try aw.writer.writeByte('[');
+    var it = std.mem.splitScalar(u8, stdout, '\n');
+    var n: usize = 0;
+    var truncated = stdout_truncated;
+    var cur_file: []const u8 = "";
+    var cur_file_count: usize = 0;
+    while (it.next()) |line| {
+        const tr = std.mem.trimEnd(u8, line, "\r");
+        if (tr.len == 0) continue;
+        const file_key: []const u8 = if (is_dir) blk: {
+            const colon = std.mem.indexOfScalar(u8, tr, ':') orelse break :blk tr;
+            break :blk tr[0..colon];
+        } else "";
+        if (!std.mem.eql(u8, cur_file, file_key)) {
+            cur_file = file_key;
+            cur_file_count = 0;
+        }
+        cur_file_count += 1;
+        if (cur_file_count > MAX_SEARCH_PER_FILE) {
+            truncated = true;
+            continue;
+        }
+        if (n >= MAX_SEARCH_MATCHES) {
+            truncated = true;
+            break;
+        }
+        if (n > 0) try aw.writer.writeByte(',');
+        n += 1;
+        try aw.writer.writeAll("{\"match\":");
+        const shown = if (std.mem.startsWith(u8, tr, search_root)) relativeToWorkspace(ws_path, tr) else tr;
+        try frames.writeJsonString(&aw.writer, shown[0..@min(shown.len, 2000)]);
+        try aw.writer.writeByte('}');
+    }
+    if (truncated) {
+        if (n > 0) try aw.writer.writeByte(',');
+        try aw.writer.print("{{\"truncated\":true,\"shown\":{d},\"max_matches\":{d},\"per_file_limit\":{d}}}", .{
+            n,
+            MAX_SEARCH_MATCHES,
+            MAX_SEARCH_PER_FILE,
+        });
+    }
+    try aw.writer.writeByte(']');
+    return aw.toOwnedSlice();
+}
+
 fn searchRg(c: Ctx) !Outcome {
     const query = try c.need("query");
     var rp = try c.resolve(c.str("path") orelse ".");
     defer rp.deinit(c.a);
     if (try gateRead(c, "search.rg", &rp)) |o| return o;
 
-    // `-e` + `--` keep queries/paths starting with '-' from being read as flags.
-    const rg_argv = [_][]const u8{ "rg", "-n", "--no-heading", "--color=never", "-m", "50", "-e", query, "--", rp.full };
-    const grep_argv = [_][]const u8{ "grep", "-rnI", "-m", "50", "-e", query, "--", rp.full };
+    const is_dir = if (std.Io.Dir.cwd().statFile(c.io, rp.full, .{})) |st| st.kind == .directory else |_| true;
+    // `-m 51` lets us distinguish "exactly 50 matches" from "capped at 50 per file".
+    const rg_argv = [_][]const u8{ "rg", "-n", "--no-heading", "--color=never", "-m", "51", "-e", query, "--", rp.full };
+    const grep_argv = [_][]const u8{ "grep", "-rnI", "-m", "51", "-e", query, "--", rp.full };
     var res = shell.run(c.a, c.io, .{ .argv = &rg_argv, .cwd = c.workspace(), .timeout_ms = 30_000, .token = c.token }) catch |err| switch (err) {
         error.FileNotFound => try shell.run(c.a, c.io, .{ .argv = &grep_argv, .cwd = c.workspace(), .timeout_ms = 30_000, .token = c.token }),
         else => return err,
@@ -447,24 +510,7 @@ fn searchRg(c: Ctx) !Outcome {
     // Exit code 1 means "no matches" for both tools.
     if (res.exit_code > 1) return fail(c, "search.rg: {s}", .{std.mem.trim(u8, res.stderr, " \r\n")});
 
-    var aw: std.Io.Writer.Allocating = .init(c.a);
-    errdefer aw.deinit();
-    try aw.writer.writeByte('[');
-    var it = std.mem.splitScalar(u8, res.stdout, '\n');
-    var n: usize = 0;
-    while (it.next()) |line| {
-        const tr = std.mem.trimEnd(u8, line, "\r");
-        if (tr.len == 0) continue;
-        if (n >= MAX_SEARCH_MATCHES) break;
-        if (n > 0) try aw.writer.writeByte(',');
-        n += 1;
-        try aw.writer.writeAll("{\"match\":");
-        const shown = if (std.mem.startsWith(u8, tr, rp.full)) c.displayPath(tr) else tr;
-        try frames.writeJsonString(&aw.writer, shown[0..@min(shown.len, 2000)]);
-        try aw.writer.writeByte('}');
-    }
-    try aw.writer.writeByte(']');
-    return .{ .ok = try aw.toOwnedSlice() };
+    return .{ .ok = try formatSearchMatches(c.a, res.stdout, res.truncated, rp.full, c.workspace(), is_dir) };
 }
 
 // ---------------------------------------------------------------- shell
@@ -863,4 +909,25 @@ test "globMatch semantics" {
     try std.testing.expect(globMatch("src/**", "src/a/b.ts"));
     try std.testing.expect(globMatch("?.txt", "a.txt"));
     try std.testing.expect(!globMatch("*.txt", "dir/a.txt"));
+}
+
+test "formatSearchMatches appends truncation sentinel when per-file or total caps are hit" {
+    const a = std.testing.allocator;
+    const exact = try formatSearchMatches(a, "/ws/a.txt:1:hi\n/ws/b.txt:2:hi\n", false, "/ws", "/ws", true);
+    defer a.free(exact);
+    try std.testing.expectEqualStrings("[{\"match\":\"a.txt:1:hi\"},{\"match\":\"b.txt:2:hi\"}]", exact);
+
+    var per_file_in: std.Io.Writer.Allocating = .init(a);
+    defer per_file_in.deinit();
+    for (1..52) |idx| {
+        try per_file_in.writer.print("/ws/many.txt:{d}:hit\n", .{idx});
+    }
+    const per_file_out = try formatSearchMatches(a, per_file_in.written(), false, "/ws", "/ws", true);
+    defer a.free(per_file_out);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, per_file_out, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 51), parsed.value.array.items.len);
+    const sentinel = parsed.value.array.items[50].object;
+    try std.testing.expectEqual(true, frames.getBoolField(sentinel, "truncated").?);
+    try std.testing.expectEqual(@as(i64, 50), frames.getIntField(sentinel, "shown").?);
 }

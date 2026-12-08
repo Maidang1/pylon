@@ -137,7 +137,7 @@ pub const SessionManager = struct {
             defer store_mod.freeIndexList(a, &list);
             var best_ts: i64 = std.math.minInt(i64);
             for (list.items) |e| {
-                if (!std.mem.eql(u8, e.workspace, workspace.path)) continue;
+                if (!journal_mod.sameWorkspace(a, self.rt.io, e.workspace, workspace.path)) continue;
                 if (e.updated_at_ms > best_ts) {
                     best_ts = e.updated_at_ms;
                     if (best_id) |b| a.free(b);
@@ -228,7 +228,7 @@ pub const SessionManager = struct {
         var fr = snapshot.file.reader(io, &.{});
         var buf: [16 * 1024]u8 = undefined;
         var prefix = fr.interface.limited(.limited64(snapshot.length), &buf);
-        return journal_mod.traceJson(a, &prefix.interface, id, workspace.path, max_bytes);
+        return journal_mod.traceJson(a, io, &prefix.interface, id, workspace.path, max_bytes);
     }
 
     pub const ListScope = enum { workspace, all };
@@ -277,7 +277,7 @@ pub const SessionManager = struct {
             }
         }
         for (list.items) |*e| {
-            if (scope == .workspace and !std.mem.eql(u8, e.workspace, workspace.path)) continue;
+            if (scope == .workspace and !journal_mod.sameWorkspace(a, self.rt.io, e.workspace, workspace.path)) continue;
             if (!matchesQuery(e, query)) continue;
             if (!first) try aw.writer.writeByte(',');
             first = false;
