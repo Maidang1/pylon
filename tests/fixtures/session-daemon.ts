@@ -26,7 +26,7 @@ function sessionDaemon() {
   })
   writeFileSync(join(home, "config.json"), JSON.stringify({ api_key: "test", model: "mock", base_url: `http://127.0.0.1:${mock.port}/v1` }))
   const bin = resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
-  const start = () => Bun.spawn([bin, "--socket", sock, "--home", home, "--workspace", ws], { stdout: "ignore", stderr: "inherit" })
+  const start = () => Bun.spawn([bin, "--socket", sock, "--home", home, "--workspace", ws], { env: { ...process.env, HOME: root }, stdout: "ignore", stderr: "inherit" })
   const replay: DaemonEnvelope[] = []
   const client = () => new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false, onEvent: e => replay.push(e) })
   let daemon = start()

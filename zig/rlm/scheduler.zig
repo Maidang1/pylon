@@ -2,6 +2,7 @@ const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const shell = @import("../ptc/shell.zig");
 const loop = @import("../agent/loop.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
 const history = @import("history.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("../session/session.zig").Session;
@@ -368,6 +369,18 @@ pub const RlmScheduler = struct {
     }
 
     pub fn spawnWithContext(self: *RlmScheduler, owner: *Session, task_desc: []const u8, name_opt: ?[]const u8, background: bool, factory_context: ?std.json.Value) ![]u8 {
+        return self.spawnWithAgent(owner, task_desc, name_opt, background, factory_context, null);
+    }
+
+    pub fn spawnWithAgent(
+        self: *RlmScheduler,
+        owner: *Session,
+        task_desc: []const u8,
+        name_opt: ?[]const u8,
+        background: bool,
+        factory_context: ?std.json.Value,
+        extra_note: ?[]const u8,
+    ) ![]u8 {
         const t = try self.newTask(owner, .subagent, "rlm", name_opt, task_desc, background);
         {
             errdefer t.deinit(self.rt.allocator);
@@ -376,6 +389,9 @@ pub const RlmScheduler = struct {
                 t.factory_context = try std.json.Stringify.valueAlloc(self.rt.allocator, ctx, .{});
             }
             t.child = try self.rt.sessions.createChild(owner, t.name);
+            if (extra_note) |note| {
+                if (note.len > 0) t.child.?.skill_dir_note = try self.rt.allocator.dupe(u8, note);
+            }
             try self.register(t);
         }
         self.rt.tasks.spawn(runSubagent, .{ self, t, null }) catch {
@@ -432,6 +448,7 @@ pub const RlmScheduler = struct {
         self.unlock();
         self.emitUpdates(t.owner);
 
+        var subagent_stop_blocks: u8 = 0;
         while (true) {
             child.setLastText("");
             const outcome: loop.TurnOutcome = if (child.isCancelled()) .interrupted else loop.runTurnBody(child, followup orelse t.cmd);
@@ -445,6 +462,26 @@ pub const RlmScheduler = struct {
                 followup = t.followups.orderedRemove(0);
                 self.unlock();
                 continue;
+            }
+            if (outcome == .completed and t.status == .running and !child.isCancelled() and !t.owner.isCancelled() and subagent_stop_blocks < 3) {
+                self.unlock();
+                const stop_reason = self.runSubagentStopHook(child, t.owner.id, t.name, subagent_stop_blocks > 0);
+                self.lock();
+                if (stop_reason) |reason| {
+                    defer a.free(reason);
+                    if (t.status == .running and !child.isCancelled() and !t.owner.isCancelled()) {
+                        subagent_stop_blocks += 1;
+                        followup = std.fmt.allocPrint(a, "Blocked by SubagentStop hook: {s}", .{reason}) catch null;
+                        if (followup != null) {
+                            self.unlock();
+                            continue;
+                        }
+                    }
+                } else if (t.status == .running and !child.isCancelled() and !t.owner.isCancelled() and t.followups.items.len != 0) {
+                    followup = t.followups.orderedRemove(0);
+                    self.unlock();
+                    continue;
+                }
             }
             child.end();
             self.running_subagents -= 1;
@@ -460,6 +497,34 @@ pub const RlmScheduler = struct {
         }
     }
 
+    fn runSubagentStopHook(self: *RlmScheduler, child: *Session, parent_id: []const u8, agent_name: []const u8, stop_hook_active: bool) ?[]u8 {
+        const a = self.rt.allocator;
+        const last_text = child.lastTextDup() catch return null;
+        defer a.free(last_text);
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.writeAll("{\"hook_event_name\":\"SubagentStop\",\"session_id\":") catch return null;
+        frames.writeJsonString(w, child.id) catch return null;
+        w.writeAll(",\"parent_session_id\":") catch return null;
+        frames.writeJsonString(w, parent_id) catch return null;
+        w.writeAll(",\"cwd\":") catch return null;
+        frames.writeJsonString(w, child.workspace.path) catch return null;
+        w.writeAll(",\"agent_name\":") catch return null;
+        frames.writeJsonString(w, agent_name) catch return null;
+        w.print(",\"stop_hook_active\":{s},\"last_assistant_message\":", .{if (stop_hook_active) "true" else "false"}) catch return null;
+        hooks_mod.writeBoundedJsonString(w, last_text, hooks_mod.MAX_FIELD_STRING_BYTES) catch return null;
+        w.writeByte('}') catch return null;
+
+        var out = hooks_mod.runEvent(a, self.rt.io, child.hookContext(&child.shell_cancel), .SubagentStop, agent_name, &.{}, aw.written()) catch return null;
+        defer out.deinit(a);
+        child.emitHookRuns(.SubagentStop, null, out.runs.items);
+        if (out.additional_context.len > 0) child.queueNotice(out.additional_context);
+        if (out.decision == .block) return a.dupe(u8, out.reason) catch null;
+        return null;
+    }
+
     /// Runs several subagents concurrently and waits for all of them.
     pub fn gather(self: *RlmScheduler, owner: *Session, items: []const std.json.Value) ![]u8 {
         const a = self.rt.allocator;
@@ -468,13 +533,27 @@ pub const RlmScheduler = struct {
             for (ids.items) |id| a.free(id);
             ids.deinit(a);
         }
+        var agents_disc: ?@import("../harness/agents.zig").DiscoveryResult = null;
+        defer if (agents_disc) |*d| d.deinit(a);
+
         for (items) |item| {
-            const desc, const name = switch (item) {
-                .string => |s| .{ s, null },
-                .object => |o| .{ frames.getStringField(o, "task") orelse return error.MissingTask, frames.getStringField(o, "name") },
+            const desc, const name, const agent_opt = switch (item) {
+                .string => |s| .{ s, @as(?[]const u8, null), @as(?[]const u8, null) },
+                .object => |o| .{
+                    frames.getStringField(o, "task") orelse return error.MissingTask,
+                    frames.getStringField(o, "name"),
+                    frames.getStringField(o, "agent"),
+                },
                 else => return error.InvalidTask,
             };
-            try ids.append(a, try self.spawnSubagent(owner, desc, name, false));
+            var extra_note: ?[]u8 = null;
+            defer if (extra_note) |n| a.free(n);
+            if (agent_opt) |ag_name| {
+                if (agents_disc == null) agents_disc = try owner.workspace.harness.discoverAgents();
+                const ag = agents_disc.?.findActive(ag_name) orelse return error.UnknownSubagent;
+                extra_note = try ag.formatChildNote(a);
+            }
+            try ids.append(a, try self.spawnWithAgent(owner, desc, name orelse agent_opt, false, null, extra_note));
         }
 
         var aw: std.Io.Writer.Allocating = .init(a);

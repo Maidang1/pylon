@@ -8,6 +8,7 @@ const atomicCreateFile = @import("../session/store.zig").atomicCreateFile;
 const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const Session = @import("../session/session.zig").Session;
 const skills_mod = @import("../harness/skills.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -107,14 +108,88 @@ const Ctx = struct {
     }
 };
 
+fn shouldRunToolHooks(tool: []const u8) bool {
+    const hooked = [_][]const u8{
+        "fs.read",      "fs.list",  "fs.exists",
+        "fs.write",     "edit.create", "edit.replace",
+        "search.glob",  "search.rg",
+        "sh.run",       "sh.bg",
+        "mcp.call",     "rlm.spawn", "rlm.gather",
+        "skills.invoke",
+    };
+    for (hooked) |h| if (std.mem.eql(u8, tool, h)) return true;
+    return false;
+}
+
 /// Executes one SDK host call on behalf of `s`'s kernel. Every side effect
 /// passes through the session's policy gate.
 pub fn dispatch(s: *Session, token: *shell.CancelToken, tool: []const u8, args: std.json.ObjectMap) Outcome {
-    const c = Ctx{ .s = s, .a = s.allocator, .io = s.rt.io, .token = token, .args = args };
-    return run(c, tool) catch |err| switch (err) {
-        error.Interrupted => .{ .err = c.a.dupe(u8, "Interrupted by user") catch &.{} },
-        else => .{ .err = std.fmt.allocPrint(c.a, "{s} failed: {s}", .{ tool, @errorName(err) }) catch &.{} },
+    const a = s.allocator;
+    const use_hooks = shouldRunToolHooks(tool);
+    var effective_args = args;
+    var updated_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (updated_parsed) |*up| up.deinit();
+
+    var alias_slots: [2][]const u8 = undefined;
+    var mcp_buf: [128]u8 = undefined;
+    var aliases: []const []const u8 = &.{};
+
+    if (use_hooks) {
+        const mcp_srv = frames.getStringField(args, "server") orelse "";
+        const mcp_tl = frames.getStringField(args, "tool") orelse "";
+        aliases = hooks_mod.toolAliases(tool, mcp_srv, mcp_tl, &alias_slots, &mcp_buf);
+        if (hooks_mod.buildToolPayloadJson(a, .PreToolUse, s.id, s.workspace.path, tool, args, null, null)) |payload| {
+            defer a.free(payload);
+            if (hooks_mod.runEvent(a, s.rt.io, s.hookContext(token), .PreToolUse, tool, aliases, payload)) |pre_val| {
+                var pre = pre_val;
+                defer pre.deinit(a);
+                s.emitHookRuns(.PreToolUse, tool, pre.runs.items);
+                if (pre.decision == .block) {
+                    return .{ .err = std.fmt.allocPrint(a, "Blocked by PreToolUse hook: {s}", .{pre.reason}) catch &.{} };
+                }
+                if (pre.additional_context.len > 0) s.queueNotice(pre.additional_context);
+                if (pre.updated_input_json) |uj| {
+                    if (std.json.parseFromSlice(std.json.Value, a, uj, .{})) |p| {
+                        if (p.value == .object) {
+                            updated_parsed = p;
+                            effective_args = p.value.object;
+                        } else {
+                            var p_mut = p;
+                            p_mut.deinit();
+                        }
+                    } else |_| {}
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const c = Ctx{ .s = s, .a = a, .io = s.rt.io, .token = token, .args = effective_args };
+    const outcome = run(c, tool) catch |err| switch (err) {
+        error.Interrupted => Outcome{ .err = c.a.dupe(u8, "Interrupted by user") catch &.{} },
+        else => Outcome{ .err = std.fmt.allocPrint(c.a, "{s} failed: {s}", .{ tool, @errorName(err) }) catch &.{} },
     };
+
+    if (use_hooks) {
+        const tool_ok = outcome == .ok;
+        const tool_out = switch (outcome) {
+            .ok, .err, .mcp_err => |v| v,
+        };
+        if (hooks_mod.buildToolPayloadJson(a, .PostToolUse, s.id, s.workspace.path, tool, effective_args, tool_ok, tool_out)) |payload| {
+            defer a.free(payload);
+            if (hooks_mod.runEvent(a, s.rt.io, s.hookContext(token), .PostToolUse, tool, aliases, payload)) |post_val| {
+                var post = post_val;
+                defer post.deinit(a);
+                s.emitHookRuns(.PostToolUse, tool, post.runs.items);
+                if (post.additional_context.len > 0) {
+                    s.queueNotice(post.additional_context);
+                } else if (post.decision == .block and post.reason.len > 0) {
+                    s.queueNotice(post.reason);
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    return outcome;
 }
 
 fn fail(c: Ctx, comptime fmt: []const u8, fmt_args: anytype) Outcome {
@@ -651,14 +726,27 @@ fn rlmGather(c: Ctx) !Outcome {
     if (rlmAllowed(c)) |o| return o;
     const tasks = c.args.get("tasks") orelse return error.MissingArgument;
     if (tasks != .array) return fail(c, "rlm.gather: `tasks` must be a list", .{});
-    return .{ .ok = try c.s.rt.scheduler.gather(c.s, tasks.array.items) };
+    const out = c.s.rt.scheduler.gather(c.s, tasks.array.items) catch |err| switch (err) {
+        error.UnknownSubagent => return fail(c, "rlm.gather: unknown subagent definition", .{}),
+        else => return err,
+    };
+    return .{ .ok = out };
 }
 
 fn rlmSpawn(c: Ctx) !Outcome {
     if (rlmAllowed(c)) |o| return o;
     const task = try c.need("task");
     const background = c.flag("background") orelse true;
-    const id = try c.s.rt.scheduler.spawnWithContext(c.s, task, c.str("name"), background, c.args.get("factory_context"));
+    const agent_opt = c.str("agent");
+    var extra_note: ?[]u8 = null;
+    defer if (extra_note) |n| c.a.free(n);
+    if (agent_opt) |agent_name| {
+        var disc = try c.s.workspace.harness.discoverAgents();
+        defer disc.deinit(c.a);
+        const ag = disc.findActive(agent_name) orelse return fail(c, "Unknown subagent definition: '{s}'", .{agent_name});
+        extra_note = try ag.formatChildNote(c.a);
+    }
+    const id = try c.s.rt.scheduler.spawnWithAgent(c.s, task, c.str("name") orelse agent_opt, background, c.args.get("factory_context"), extra_note);
     defer c.a.free(id);
     if (!background) return .{ .ok = try c.s.rt.scheduler.wait(c.s, id) };
     return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, id) };

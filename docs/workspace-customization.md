@@ -37,6 +37,8 @@ Command and prompt files live directly in their directory. Claude-style files us
 
 Pylon also ships `/skill-creator` for authoring a reusable Pylon skill and `/review-evidence` for tracing review findings to observable behavior. These inline Markdown skills are compiled into the daemon. All personal and workspace sources take precedence over them, and the usual visibility settings apply.
 
+See [hooks-and-plugins.md](hooks-and-plugins.md) for lifecycle hooks, plugin bundles, marketplaces, and static subagent definitions (`agents/*.md`).
+
 ## Executable personal skills
 
 A personal Pylon skill can include a `run.py` beside its `SKILL.md`. The following `~/.pylon/skills/count-lines/run.py` counts lines in a file.

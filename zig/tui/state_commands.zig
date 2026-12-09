@@ -15,6 +15,8 @@ const specs = .{
     .sessions = Spec{ .desc = "List pylond sessions (attach / create)" },
     .skills = Spec{ .desc = "Inspect & toggle discovered Skills (auto/manual/model/off)" },
     .mcp = Spec{ .desc = "Inspect & manage MCP servers, tools, and trust" },
+    .hooks = Spec{ .desc = "Inspect discovered lifecycle hooks" },
+    .plugins = Spec{ .desc = "Inspect or toggle installed plugins: /plugins [enable|disable <name> [user|project]]", .takes_args = true },
     .refine = Spec{ .desc = "Propose Continual Harness Skills / Memory diffs", .takes_args = true },
     .compact = Spec{ .desc = "Compact earlier conversation (preserves Python vars)", .takes_args = true },
     .undo = Spec{ .desc = "Undo the last turn: conversation, Python vars and workspace files" },
@@ -81,7 +83,7 @@ fn builtin(name: []const u8) ?Command {
 }
 fn resolve(name: []const u8, args: []const u8) ?Command {
     if (eq(name, "name")) return if (args.len == 0) .session else .rename;
-    const aliases = .{ .settings = .config, .model = .models, .thinking = .effort, .usage = .context, .side = .btw, .hotkeys = .help, .heartbeats = .schedule, .quit = .detach };
+    const aliases = .{ .settings = .config, .model = .models, .thinking = .effort, .usage = .context, .side = .btw, .hotkeys = .help, .heartbeats = .schedule, .quit = .detach, .plugin = .plugins };
     inline for (comptime std.meta.fieldNames(@TypeOf(aliases))) |alias| {
         if (eq(name, alias)) return @field(aliases, alias);
     }
@@ -128,6 +130,18 @@ fn parseSlash(s: anytype, input: Words) ParsedSlash {
         return .{ .skill = input.first["skill:".len..] };
     for (s.panels.rows(.skills)) |row| {
         if (skillVisible(row) and eq(j.text(row, "name"), input.first)) return .{ .skill = input.first };
+        const plug = j.text(row, "plugin");
+        if (plug.len > 0 and j.flag(row, "valid")) {
+            const vis = j.text(row, "visibility");
+            if (eq(vis, "auto") or eq(vis, "manual")) {
+                const colon = std.mem.indexOfScalar(u8, input.first, ':');
+                if (colon) |c| {
+                    if (eq(plug, input.first[0..c]) and eq(j.text(row, "name"), input.first[c + 1 ..])) {
+                        return .{ .skill = input.first };
+                    }
+                }
+            }
+        }
     }
     return .other;
 }
@@ -306,7 +320,26 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
         },
         .@"system-prompt" => try s.request("prompt.inspect", .{}),
         .logs => try s.request("session.paths", .{}),
+        .hooks => try s.request("hooks.list", .{}),
+        .plugins => {
+            if (args.len == 0) return s.request("plugins.list", .{});
+            const op = words(args);
+            const is_enable = eq(op.first, "enable");
+            const is_disable = eq(op.first, "disable");
+            if (!is_enable and !is_disable) return s.notice("Usage: /plugins [enable|disable <name> [user|project]]");
+            const rest = words(op.rest);
+            if (rest.first.len == 0) return s.notice("Usage: /plugins [enable|disable <name> [user|project]]");
+            if (rest.rest.len > 0 and !eq(rest.rest, "user") and !eq(rest.rest, "project")) {
+                return s.notice("Usage: /plugins [enable|disable <name> [user|project]]");
+            }
+            if (rest.rest.len > 0) {
+                try s.request("plugins.set_enabled", .{ .name = rest.first, .scope = rest.rest, .enabled = is_enable });
+            } else {
+                try s.request("plugins.set_enabled", .{ .name = rest.first, .enabled = is_enable });
+            }
+        },
         .reload => {
+            try s.request("workspace.reload", .{});
             try s.request("skills.list", .{});
             try s.request("mcp.list", .{});
             try s.request("config.get", .{});

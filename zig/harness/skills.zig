@@ -1,6 +1,7 @@
 const std = @import("std");
 const frames = @import("../protocol/frames.zig");
 const policy = @import("../policy/policy.zig");
+const plugins = @import("../plugins/plugins.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -12,10 +13,12 @@ pub const MAX_INDEX_BYTES = 8 * 1024;
 pub const Source = enum {
     user,
     claude_user,
+    plugin_user,
     project,
     claude_project,
     agents_project,
     prime_project,
+    plugin_project,
     bundled,
 
     pub fn toString(self: Source) []const u8 {
@@ -26,11 +29,13 @@ pub const Source = enum {
         return switch (self) {
             .user => "user (~/.pylon/skills)",
             .claude_user => "claude_user (~/.claude/skills)",
+            .plugin_user => "plugin (user)",
             .bundled => "bundled (pylond)",
             .agents_project => "project (.agents/skills)",
             .prime_project => "project (.prime/agent/prompts)",
             .project => "project (.pylon)",
             .claude_project => "claude_project (.claude/skills)",
+            .plugin_project => "plugin (project)",
         };
     }
 };
@@ -108,6 +113,7 @@ pub const SkillRecord = struct {
     valid: bool = true,
     error_msg: ?[]u8 = null,
     shadowed_by: ?Source = null,
+    plugin_name: ?[]u8 = null,
     ignored_fields: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *SkillRecord, a: Allocator) void {
@@ -119,6 +125,7 @@ pub const SkillRecord = struct {
         if (self.argument_hint) |h| a.free(h);
         a.free(self.body);
         if (self.error_msg) |e| a.free(e);
+        if (self.plugin_name) |p| a.free(p);
         for (self.ignored_fields.items) |f| a.free(f);
         self.ignored_fields.deinit(a);
         self.* = undefined;
@@ -147,6 +154,26 @@ pub const DiscoveryResult = struct {
     }
 
     pub fn findActive(self: *const DiscoveryResult, name: []const u8) ?*const SkillRecord {
+        if (std.mem.indexOfScalar(u8, name, ':')) |colon| {
+            const plug = name[0..colon];
+            const sk_name = name[colon + 1 ..];
+            for (self.skills.items) |*sk| {
+                if (sk.valid and sk.shadowed_by == null and sk.plugin_name != null and
+                    std.mem.eql(u8, sk.plugin_name.?, plug) and std.mem.eql(u8, sk.name, sk_name))
+                    return sk;
+            }
+            for (self.skills.items) |*sk| {
+                if (sk.valid and sk.plugin_name != null and
+                    std.mem.eql(u8, sk.plugin_name.?, plug) and std.mem.eql(u8, sk.name, sk_name))
+                    return sk;
+            }
+            for (self.skills.items) |*sk| {
+                if (!sk.valid and sk.plugin_name != null and
+                    std.mem.eql(u8, sk.plugin_name.?, plug) and std.mem.eql(u8, sk.name, sk_name))
+                    return sk;
+            }
+            return null;
+        }
         for (self.skills.items) |*sk| {
             if (sk.valid and sk.shadowed_by == null and std.mem.eql(u8, sk.name, name)) return sk;
         }
@@ -733,19 +760,13 @@ pub fn discover(
     };
     const claude_user = if (claude_compat) claude_home else null;
     const claude_project = if (claude_compat) workspace else null;
-    // Resolve names across all formats with the same personal-before-project order.
-    const roots = [_]ScanRoot{
-        .{ .source = .user, .base = home_dir, .directory = "skills" },
-        .{ .source = .user, .base = home_dir, .directory = "prompts", .kind = .prompt },
-        .{ .source = .claude_user, .base = claude_user, .directory = "skills" },
-        .{ .source = .claude_user, .base = claude_user, .directory = "commands", .kind = .command },
-        .{ .source = .project, .base = workspace, .directory = ".pylon/skills", .project = true },
-        .{ .source = .project, .base = workspace, .directory = ".pylon/prompts", .kind = .prompt, .project = true },
-        .{ .source = .agents_project, .base = workspace, .directory = ".agents/skills", .project = true },
-        .{ .source = .claude_project, .base = claude_project, .directory = ".claude/skills", .project = true },
-        .{ .source = .claude_project, .base = claude_project, .directory = ".claude/commands", .kind = .command, .project = true },
-        .{ .source = .prime_project, .base = workspace, .directory = ".prime/agent/prompts", .kind = .prompt, .project = true },
-    };
+
+    var plug_disc = try plugins.discoverInstalled(a, io, workspace, home_dir);
+    defer plug_disc.deinit(a);
+    for (plug_disc.diagnostics.items) |d| {
+        try res.diagnostics.append(a, try a.dupe(u8, d));
+    }
+
     var catalog = Catalog{
         .a = a,
         .io = io,
@@ -757,62 +778,55 @@ pub fn discover(
     };
     defer catalog.winners.deinit(a);
 
-    for (roots) |scan| {
+    // 1. Personal roots
+    const personal_roots = [_]ScanRoot{
+        .{ .source = .user, .base = home_dir, .directory = "skills" },
+        .{ .source = .user, .base = home_dir, .directory = "prompts", .kind = .prompt },
+        .{ .source = .claude_user, .base = claude_user, .directory = "skills" },
+        .{ .source = .claude_user, .base = claude_user, .directory = "commands", .kind = .command },
+    };
+    for (personal_roots) |scan| {
         const base = scan.base orelse continue;
-        var root = try policy.resolvePath(a, io, base, scan.directory);
-        defer root.deinit(a);
-        if (scan.project and !root.inside) continue;
-        var dir = std.Io.Dir.cwd().openDir(io, root.full, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => {
-                try res.diagnostics.append(a, try std.fmt.allocPrint(a, "Cannot open {s}: {s}", .{ root.full, @errorName(err) }));
-                continue;
-            },
-        };
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            const flat = scan.kind != .skill;
-            if (flat) {
-                if (entry.kind != .file and entry.kind != .sym_link) continue;
-                if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
-            } else if (entry.kind != .directory and entry.kind != .sym_link) continue;
-            const default_name = if (flat) std.fs.path.stem(entry.name) else entry.name;
-            const skill_dir = if (flat) try a.dupe(u8, root.full) else try std.fs.path.join(a, &.{ root.full, entry.name });
-            errdefer a.free(skill_dir);
-            const skill_path = try std.fs.path.join(a, &.{ skill_dir, if (flat) entry.name else "SKILL.md" });
-            errdefer a.free(skill_path);
-            if (scan.project) {
-                var resolved = try policy.resolvePath(a, io, workspace, skill_path);
-                defer resolved.deinit(a);
-                if (!resolved.inside) {
-                    a.free(skill_dir);
-                    a.free(skill_path);
-                    continue;
-                }
-            }
-
-            const content = std.Io.Dir.cwd().readFileAlloc(io, skill_path, a, .limited(MAX_SKILL_BYTES)) catch |err| {
-                if (err == error.FileNotFound or err == error.IsDir) {
-                    a.free(skill_dir);
-                    a.free(skill_path);
-                    continue;
-                }
-                const parse_error = parseErr(a, "Failed to read Markdown file (limit {d} KiB): {s}", .{ MAX_SKILL_BYTES / 1024, @errorName(err) });
-                try catalog.add(scan.source, scan.kind, skill_dir, skill_path, default_name, parse_error);
-                continue;
-            };
-            defer a.free(content);
-            try catalog.add(scan.source, scan.kind, skill_dir, skill_path, default_name, parseSkillDocument(a, default_name, content, .{}));
-        }
+        try scanDirectory(a, io, workspace, &res, &catalog, scan.source, scan.kind, base, scan.directory, scan.project, null, null);
     }
+
+    // 2. Enabled user plugins
+    for (plug_disc.plugins.items) |*p| {
+        if (!p.enabled or p.scope != .user) continue;
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_user, .skill, p.root_dir, p.manifest.skills_dir, false, p.name, p.root_dir);
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_user, .prompt, p.root_dir, p.manifest.prompts_dir, false, p.name, p.root_dir);
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_user, .command, p.root_dir, p.manifest.commands_dir, false, p.name, p.root_dir);
+    }
+
+    // 3. Project roots
+    const project_roots = [_]ScanRoot{
+        .{ .source = .project, .base = workspace, .directory = ".pylon/skills", .project = true },
+        .{ .source = .project, .base = workspace, .directory = ".pylon/prompts", .kind = .prompt, .project = true },
+        .{ .source = .agents_project, .base = workspace, .directory = ".agents/skills", .project = true },
+        .{ .source = .claude_project, .base = claude_project, .directory = ".claude/skills", .project = true },
+        .{ .source = .claude_project, .base = claude_project, .directory = ".claude/commands", .kind = .command, .project = true },
+        .{ .source = .prime_project, .base = workspace, .directory = ".prime/agent/prompts", .kind = .prompt, .project = true },
+    };
+    for (project_roots) |scan| {
+        const base = scan.base orelse continue;
+        try scanDirectory(a, io, workspace, &res, &catalog, scan.source, scan.kind, base, scan.directory, scan.project, null, null);
+    }
+
+    // 4. Enabled project plugins
+    for (plug_disc.plugins.items) |*p| {
+        if (!p.enabled or p.scope != .project) continue;
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .skill, p.root_dir, p.manifest.skills_dir, false, p.name, p.root_dir);
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .prompt, p.root_dir, p.manifest.prompts_dir, false, p.name, p.root_dir);
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .command, p.root_dir, p.manifest.commands_dir, false, p.name, p.root_dir);
+    }
+
     inline for (.{ "skill-creator", "review-evidence" }) |name| {
         const dir = try a.dupe(u8, "builtin://skills/" ++ name);
         errdefer a.free(dir);
         const path = try a.dupe(u8, "builtin://skills/" ++ name ++ "/SKILL.md");
         errdefer a.free(path);
         const content = @embedFile("bundled/" ++ name ++ "/SKILL.md");
-        try catalog.add(.bundled, .skill, dir, path, name, parseSkillDocument(a, name, content, .{ .require_frontmatter = true }));
+        try catalog.add(.bundled, .skill, dir, path, name, parseSkillDocument(a, name, content, .{ .require_frontmatter = true }), null, null);
     }
 
     std.mem.sort(SkillRecord, res.skills.items, {}, struct {
@@ -828,6 +842,68 @@ pub fn discover(
     return res;
 }
 
+fn scanDirectory(
+    a: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    res: *DiscoveryResult,
+    catalog: *Catalog,
+    source: Source,
+    kind: Kind,
+    base: []const u8,
+    directory: []const u8,
+    project: bool,
+    plugin_name: ?[]const u8,
+    plugin_root: ?[]const u8,
+) !void {
+    var root = try policy.resolvePath(a, io, base, directory);
+    defer root.deinit(a);
+    if (project and !root.inside) return;
+    var dir = std.Io.Dir.cwd().openDir(io, root.full, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            try res.diagnostics.append(a, try std.fmt.allocPrint(a, "Cannot open {s}: {s}", .{ root.full, @errorName(err) }));
+            return;
+        },
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const flat = kind != .skill;
+        if (flat) {
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        } else if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        const default_name = if (flat) std.fs.path.stem(entry.name) else entry.name;
+        const skill_dir = if (flat) try a.dupe(u8, root.full) else try std.fs.path.join(a, &.{ root.full, entry.name });
+        errdefer a.free(skill_dir);
+        const skill_path = try std.fs.path.join(a, &.{ skill_dir, if (flat) entry.name else "SKILL.md" });
+        errdefer a.free(skill_path);
+        if (project) {
+            var resolved = try policy.resolvePath(a, io, workspace, skill_path);
+            defer resolved.deinit(a);
+            if (!resolved.inside) {
+                a.free(skill_dir);
+                a.free(skill_path);
+                continue;
+            }
+        }
+
+        const content = std.Io.Dir.cwd().readFileAlloc(io, skill_path, a, .limited(MAX_SKILL_BYTES)) catch |err| {
+            if (err == error.FileNotFound or err == error.IsDir) {
+                a.free(skill_dir);
+                a.free(skill_path);
+                continue;
+            }
+            const parse_error = parseErr(a, "Failed to read Markdown file (limit {d} KiB): {s}", .{ MAX_SKILL_BYTES / 1024, @errorName(err) });
+            try catalog.add(source, kind, skill_dir, skill_path, default_name, parse_error, plugin_name, plugin_root);
+            continue;
+        };
+        defer a.free(content);
+        try catalog.add(source, kind, skill_dir, skill_path, default_name, parseSkillDocument(a, default_name, content, .{}), plugin_name, plugin_root);
+    }
+}
+
 const Catalog = struct {
     a: Allocator,
     io: std.Io,
@@ -839,9 +915,21 @@ const Catalog = struct {
     session_rules: []const VisibilityRule,
 
     /// The record takes ownership of dir and path on success, and of input in all cases.
-    fn add(self: *Catalog, source: Source, kind: Kind, dir: []u8, path: []u8, fallback: []const u8, input: ParseResult) !void {
+    fn add(
+        self: *Catalog,
+        source: Source,
+        kind: Kind,
+        dir: []u8,
+        path: []u8,
+        fallback: []const u8,
+        input: ParseResult,
+        plugin_name: ?[]const u8,
+        plugin_root: ?[]const u8,
+    ) !void {
         var parsed = input;
         errdefer parsed.deinit(self.a);
+        const p_name = if (plugin_name) |pn| try self.a.dupe(u8, pn) else null;
+        errdefer if (p_name) |pn| self.a.free(pn);
         try self.records.ensureUnusedCapacity(self.a, 1);
         switch (parsed) {
             .err => |message| {
@@ -854,6 +942,7 @@ const Catalog = struct {
                     .kind = kind,
                     .valid = false,
                     .error_msg = message,
+                    .plugin_name = p_name,
                     .description = &.{},
                     .body = &.{},
                 });
@@ -862,6 +951,12 @@ const Catalog = struct {
                 const vis = resolveVisibility(ok.name, if (kind != .skill and !ok.has_fm_visibility) .manual else ok.fm_visibility, ok.has_fm_visibility, self.user_rules, self.project_rules, self.session_rules);
                 const entry = if (source == .user and kind == .skill) try userEntrypoint(self.a, self.io, self.home, dir) else null;
                 errdefer if (entry) |ep| self.a.free(ep);
+                const body = if (plugin_root) |pr| blk: {
+                    const expanded = try plugins.expandPluginRoot(self.a, ok.body, pr);
+                    self.a.free(ok.body);
+                    break :blk expanded;
+                } else ok.body;
+                errdefer if (plugin_root != null) self.a.free(body);
                 const winner = try self.winners.getOrPut(self.a, ok.name);
                 const shadowed = if (winner.found_existing) winner.value_ptr.* else null;
                 if (!winner.found_existing) winner.value_ptr.* = source;
@@ -875,10 +970,11 @@ const Catalog = struct {
                     .description = ok.description,
                     .argument_hint = ok.argument_hint,
                     .context = ok.context,
-                    .body = ok.body,
+                    .body = body,
                     .visibility = vis.value,
                     .visibility_origin = vis.origin,
                     .shadowed_by = shadowed,
+                    .plugin_name = p_name,
                     .ignored_fields = ok.ignored_fields,
                 });
             },
@@ -908,7 +1004,8 @@ pub fn isInsideDiscoveredSkillDir(
     var disc = discover(a, io, workspace, home_dir, claude_home, &.{}) catch return false;
     defer disc.deinit(a);
     for (disc.skills.items) |sk| {
-        if (!sk.valid or sk.source == .bundled or sk.kind != .skill or sk.shadowed_by != null) continue;
+        if (!sk.valid or sk.source == .bundled or sk.kind != .skill) continue;
+        if (sk.shadowed_by != null and sk.plugin_name == null) continue;
         const real_dir = std.Io.Dir.realPathFileAbsoluteAlloc(io, sk.dir, a) catch continue;
         defer a.free(real_dir);
         if (isWithinPath(real_dir, real_path)) return true;
@@ -1262,6 +1359,7 @@ pub fn stateJson(a: Allocator, disc: *const DiscoveryResult, index_truncated: bo
         try o.boolean("valid", sk.valid);
         try o.optStr("error", sk.error_msg);
         try o.optStr("shadowed_by", if (sk.shadowed_by) |s| s.toString() else null);
+        try o.optStr("plugin", sk.plugin_name);
         try o.str("body", sk.body);
 
         var ig: std.Io.Writer.Allocating = .init(a);
@@ -1553,4 +1651,49 @@ test "bundled Markdown skills are usable without files and yield to local overri
     try std.testing.expect(review.valid and review.body.len > 0 and review.entrypoint == null);
     try std.testing.expectEqual(Visibility.manual, review.visibility);
     try std.testing.expect(!isInsideDiscoveredSkillDir(a, io, ws, home, null, review.dir));
+}
+
+test "discover loads enabled plugin skills and commands and supports plugin:skill lookup" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "ws/.pylon/skills/review",
+        "ws/.pylon/plugins/installed/kit/.claude-plugin",
+        "ws/.pylon/plugins/installed/kit/skills/review",
+        "ws/.pylon/plugins/installed/kit/commands",
+        "home",
+    }) |dir| try tmp.dir.createDirPath(io, dir);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/skills/review/SKILL.md", .data = "---\nname: review\ndescription: Project review\n---\nProj body\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/plugins/installed/kit/.claude-plugin/plugin.json", .data = "{\"name\":\"kit\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/plugins/installed/kit/skills/review/SKILL.md", .data = "---\nname: review\ndescription: Plugin review\n---\nRoot ${CLAUDE_PLUGIN_ROOT}/x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/plugins/installed/kit/commands/ping.md", .data = "Ping $0" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/plugins/registry.json", .data = "{\"plugins\":[{\"name\":\"kit\",\"version\":\"1.0.0\",\"enabled\":true}]}" });
+
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", a);
+    defer a.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    defer a.free(home);
+
+    var disc = try discover(a, io, ws, home, null, &.{});
+    defer disc.deinit(a);
+
+    const active = disc.findActive("review").?;
+    try std.testing.expectEqual(Source.project, active.source);
+    const plug_sk = disc.findActive("kit:review").?;
+    try std.testing.expectEqual(Source.plugin_project, plug_sk.source);
+    try std.testing.expect(std.mem.indexOf(u8, plug_sk.body, "/plugins/installed/kit/x") != null);
+    try std.testing.expect(isInsideDiscoveredSkillDir(a, io, ws, home, null, plug_sk.dir));
+
+    const cmd_sk = disc.findActive("kit:ping").?;
+    try std.testing.expectEqual(Kind.command, cmd_sk.kind);
+    try std.testing.expectEqualStrings("kit", cmd_sk.plugin_name.?);
+
+    _ = try plugins.setEnabled(a, io, ws, home, "kit", .project, false);
+    var disc2 = try discover(a, io, ws, home, null, &.{});
+    defer disc2.deinit(a);
+    try std.testing.expect(disc2.findActive("kit:review") == null);
+    try std.testing.expect(disc2.findActive("kit:ping") == null);
 }

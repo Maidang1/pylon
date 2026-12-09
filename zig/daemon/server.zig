@@ -3,6 +3,8 @@ const long_tasks = @import("../agent/long_tasks.zig");
 const frames = @import("../protocol/frames.zig");
 const loop = @import("../agent/loop.zig");
 const skills_mod = @import("../harness/skills.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
+const plugins_mod = @import("../plugins/plugins.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const SkillConfigScope = Runtime.SkillConfigScope;
 const McpConfigSource = Runtime.McpConfigSource;
@@ -919,6 +921,45 @@ pub const DaemonServer = struct {
             }
             self.emitSnapshot(s);
             return;
+        }
+        if (eql(u8, cmd, "hooks.list")) {
+            const json = try hooks_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir, rt.claude_home);
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "hooks.state", json);
+        }
+        if (eql(u8, cmd, "plugins.list")) {
+            const json = try plugins_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir);
+            defer self.allocator.free(json);
+            return self.reply(conn, s.id, "plugins.state", json);
+        }
+        if (eql(u8, cmd, "plugins.set_enabled")) {
+            const name = frames.getStringField(p, "name") orelse return error.MissingPluginName;
+            if (name.len == 0) return error.InvalidPluginName;
+            const enabled = frames.getBoolField(p, "enabled") orelse return error.MissingEnabled;
+            const scope_opt: ?plugins_mod.Scope = if (frames.getStringField(p, "scope")) |sc|
+                (plugins_mod.Scope.fromString(sc) orelse return error.InvalidScope)
+            else
+                null;
+            _ = plugins_mod.setEnabled(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir, name, scope_opt, enabled) catch |err| switch (err) {
+                error.PluginNotFound => return self.replyError(conn, s.id, "Plugin '{s}' is not installed.", .{name}),
+                else => return err,
+            };
+            s.workspace.mcp.reload() catch {};
+            const sk_json = try self.buildSkillsStateJson(s, null);
+            defer self.allocator.free(sk_json);
+            rt.publishWorkspace(s.workspace.path, "skills.state", sk_json);
+            self.emitSnapshot(s);
+            const plug_json = try plugins_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir);
+            defer self.allocator.free(plug_json);
+            return self.reply(conn, s.id, "plugins.state", plug_json);
+        }
+        if (eql(u8, cmd, "workspace.reload")) {
+            s.workspace.mcp.reload() catch {};
+            const sk_json = try self.buildSkillsStateJson(s, null);
+            defer self.allocator.free(sk_json);
+            rt.publishWorkspace(s.workspace.path, "skills.state", sk_json);
+            self.emitSnapshot(s);
+            return self.reply(conn, s.id, "workspace.reloaded", "{\"ok\":true}");
         }
         return self.replyError(conn, s.id, "Unknown command: {s}", .{cmd});
     }

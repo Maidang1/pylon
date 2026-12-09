@@ -6,6 +6,7 @@ const tools = @import("../ptc/tools.zig");
 const shell = @import("../ptc/shell.zig");
 const harness_mod = @import("../harness/harness.zig");
 const skills_mod = @import("../harness/skills.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
 const session_mod = @import("../session/session.zig");
 const Session = session_mod.Session;
 const rewind = @import("../session/rewind.zig");
@@ -49,6 +50,7 @@ pub fn runSkillThread(s: *Session, payload_ptr: *SkillInvokePayload) void {
 
     const checkpoint = rewind.beginTurn(s, "skill", display);
     defer rewind.endTurn(s, checkpoint);
+    ensureSessionStartHook(s);
     _ = runSkillBody(s, payload_ptr.name, trimmed_args, display);
 }
 
@@ -60,12 +62,19 @@ pub fn runTurnThread(s: *Session, prompt: []u8, image_item: ?[]u8, literal_text:
     defer s.allocator.free(prompt);
     defer s.end();
     const checkpoint = rewind.beginTurn(s, "prompt", prompt);
+    ensureSessionStartHook(s);
     const outcome = if (literal_text) blk: {
         s.emitMessage("user.message", "text", prompt, true);
+        if (runUserPromptSubmitHook(s, prompt)) |reason| {
+            defer s.allocator.free(reason);
+            s.emitError("Blocked by UserPromptSubmit hook: {s}", .{reason});
+            break :blk TurnOutcome.failed;
+        }
         break :blk recordAndRun(s, prompt, image_item, null);
     } else runPrompt(s, prompt, image_item);
     rewind.endTurn(s, checkpoint);
     s.emitMessage("turn.finished", "outcome", @tagName(outcome), false);
+    if (s.parent == null) s.fireNotificationHook("idle_prompt", @tagName(outcome));
 }
 
 /// Thread entry for a direct `!` shell execution; the caller already holds `s.tryBegin()`.
@@ -330,6 +339,12 @@ fn runPrompt(s: *Session, prompt: []const u8, image_item: ?[]const u8) TurnOutco
         return if (result.value == .object and (frames.getBoolField(result.value.object, "ok") orelse false)) .completed else .failed;
     }
 
+    if (runUserPromptSubmitHook(s, prompt)) |reason| {
+        defer s.allocator.free(reason);
+        s.emitError("Blocked by UserPromptSubmit hook: {s}", .{reason});
+        return .failed;
+    }
+
     return recordAndRun(s, prompt, image_item, null);
 }
 
@@ -372,8 +387,75 @@ pub const ManagedTurn = union(enum) {
 
 /// A scheduled prompt always goes through the model, including prompts starting with '!'.
 pub fn runManagedPrompt(s: *Session, prompt: []const u8, managed: ?*ManagedTurn) TurnOutcome {
+    ensureSessionStartHook(s);
     s.emitMessage("user.message", "text", prompt, true);
     return recordAndRun(s, prompt, null, managed);
+}
+
+fn ensureSessionStartHook(s: *Session) void {
+    if (s.parent != null or s.session_start_hook_fired) return;
+    s.session_start_hook_fired = true;
+    const a = s.allocator;
+    const source = if (s.historyItems().len == 0) "startup" else "resume";
+    var o = frames.JsonObject.init(a) catch return;
+    defer o.deinit();
+    o.str("hook_event_name", "SessionStart") catch return;
+    o.str("session_id", s.id) catch return;
+    o.str("cwd", s.workspace.path) catch return;
+    o.str("source", source) catch return;
+    const payload = o.finish() catch return;
+    defer a.free(payload);
+
+    var out = hooks_mod.runEvent(a, s.rt.io, s.hookContext(&s.shell_cancel), .SessionStart, source, &.{}, payload) catch return;
+    defer out.deinit(a);
+    s.emitHookRuns(.SessionStart, null, out.runs.items);
+    if (out.additional_context.len > 0) s.queueNotice(out.additional_context);
+}
+
+fn runUserPromptSubmitHook(s: *Session, prompt: []const u8) ?[]u8 {
+    if (s.parent != null) return null;
+    const a = s.allocator;
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":") catch return null;
+    frames.writeJsonString(w, s.id) catch return null;
+    w.writeAll(",\"cwd\":") catch return null;
+    frames.writeJsonString(w, s.workspace.path) catch return null;
+    w.writeAll(",\"prompt\":") catch return null;
+    hooks_mod.writeBoundedJsonString(w, prompt, hooks_mod.MAX_FIELD_STRING_BYTES) catch return null;
+    w.writeByte('}') catch return null;
+
+    var out = hooks_mod.runEvent(a, s.rt.io, s.hookContext(&s.shell_cancel), .UserPromptSubmit, "", &.{}, aw.written()) catch return null;
+    defer out.deinit(a);
+    s.emitHookRuns(.UserPromptSubmit, null, out.runs.items);
+    if (out.additional_context.len > 0) s.queueNotice(out.additional_context);
+    if (out.decision == .block) return a.dupe(u8, out.reason) catch null;
+    return null;
+}
+
+fn runStopHook(s: *Session, stop_hook_active: bool) ?[]u8 {
+    const a = s.allocator;
+    const last_text = s.lastTextDup() catch return null;
+    defer a.free(last_text);
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll("{\"hook_event_name\":\"Stop\",\"session_id\":") catch return null;
+    frames.writeJsonString(w, s.id) catch return null;
+    w.writeAll(",\"cwd\":") catch return null;
+    frames.writeJsonString(w, s.workspace.path) catch return null;
+    w.print(",\"stop_hook_active\":{s},\"last_assistant_message\":", .{if (stop_hook_active) "true" else "false"}) catch return null;
+    hooks_mod.writeBoundedJsonString(w, last_text, hooks_mod.MAX_FIELD_STRING_BYTES) catch return null;
+    w.writeByte('}') catch return null;
+
+    var out = hooks_mod.runEvent(a, s.rt.io, s.hookContext(&s.shell_cancel), .Stop, "", &.{}, aw.written()) catch return null;
+    defer out.deinit(a);
+    s.emitHookRuns(.Stop, null, out.runs.items);
+    if (out.additional_context.len > 0) s.queueNotice(out.additional_context);
+    if (out.decision == .block) return a.dupe(u8, out.reason) catch null;
+    return null;
 }
 
 fn recordAndRun(s: *Session, prompt: []const u8, image_item: ?[]const u8, managed: ?*ManagedTurn) TurnOutcome {
@@ -513,6 +595,7 @@ fn runModelLoopBounded(s: *Session, managed: ?*ManagedTurn) TurnOutcome {
 
 fn modelLoop(s: *Session, managed: ?*ManagedTurn, steps: *u32) TurnOutcome {
     steering.open(s);
+    var stop_hook_blocks: u8 = 0;
     while (true) {
         // Between steps every function call has its output, so queued
         // notices (e.g. a kernel revive) can be added.
@@ -532,7 +615,22 @@ fn modelLoop(s: *Session, managed: ?*ManagedTurn, steps: *u32) TurnOutcome {
         _ = steering.inject(s, false) orelse return .failed;
         steps.* += 1;
         switch (modelStep(s, managed)) {
-            .done => if (!(steering.inject(s, true) orelse return .failed)) return .completed,
+            .done => if (!(steering.inject(s, true) orelse return .failed)) {
+                if (s.parent == null and stop_hook_blocks < 5) {
+                    if (runStopHook(s, stop_hook_blocks > 0)) |reason| {
+                        defer s.allocator.free(reason);
+                        stop_hook_blocks += 1;
+                        const cont_msg = std.fmt.allocPrint(s.allocator, "Blocked by Stop hook: {s}", .{reason}) catch return .failed;
+                        defer s.allocator.free(cont_msg);
+                        const item = messageItem(s.allocator, "user", cont_msg) catch return .failed;
+                        defer s.allocator.free(item);
+                        s.appendHistory(item) catch return .failed;
+                        s.emitMessage("system.notice", "text", cont_msg, true);
+                        continue;
+                    }
+                }
+                return .completed;
+            },
             .more => {},
             .interrupted => return if (managed != null) .interrupted else interrupted(s),
             .failed => return .failed,
@@ -719,10 +817,44 @@ fn executeCall(s: *Session, call: llm.FunctionCall) ![]u8 {
     const code = if (parsed.value == .object) frames.getStringField(parsed.value.object, "code") else null;
     const code_str = code orelse return skipCall(s, call, "invalid_arguments", "Invalid arguments: missing string field `code`.");
 
+    var effective_code = code_str;
+    var updated_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (updated_parsed) |*up| up.deinit();
+    var effective_input = parsed.value.object;
+
+    if (hooks_mod.buildToolPayloadJson(a, .PreToolUse, s.id, s.workspace.path, "python_repl", parsed.value.object, null, null)) |payload| {
+        defer a.free(payload);
+        if (hooks_mod.runEvent(a, s.rt.io, s.hookContext(&s.shell_cancel), .PreToolUse, "python_repl", &.{}, payload)) |pre_val| {
+            var pre = pre_val;
+            defer pre.deinit(a);
+            s.emitHookRuns(.PreToolUse, "python_repl", pre.runs.items);
+            if (pre.decision == .block) {
+                const msg = try std.fmt.allocPrint(a, "Blocked by PreToolUse hook: {s}", .{pre.reason});
+                recordSkipped(s, call, "hook_blocked", msg);
+                return msg;
+            }
+            if (pre.additional_context.len > 0) s.queueNotice(pre.additional_context);
+            if (pre.updated_input_json) |uj| {
+                if (std.json.parseFromSlice(std.json.Value, a, uj, .{})) |p| {
+                    if (p.value == .object) {
+                        updated_parsed = p;
+                        effective_input = p.value.object;
+                        if (frames.getStringField(p.value.object, "code")) |new_code| {
+                            effective_code = new_code;
+                        }
+                    } else {
+                        var p_mut = p;
+                        p_mut.deinit();
+                    }
+                } else |_| {}
+            }
+        } else |_| {}
+    } else |_| {}
+
     // Outside the sandbox a cell can do anything, so it is approved first
     // (by the auto-mode reviewer or the user).
     const sandboxed = s.rt.sandboxProfile(s.policy().getMode()) != .none;
-    const gate = s.requestApproval(.{ .effect = .cell, .inside = true, .kind = "ptc.exec", .command = code_str, .sandboxed = sandboxed }) catch |err| switch (err) {
+    const gate = s.requestApproval(.{ .effect = .cell, .inside = true, .kind = "ptc.exec", .command = effective_code, .sandboxed = sandboxed }) catch |err| switch (err) {
         error.Interrupted => return skipCall(s, call, "interrupted", "Not executed: the user interrupted the turn."),
         else => return err,
     };
@@ -736,9 +868,31 @@ fn executeCall(s: *Session, call: llm.FunctionCall) ![]u8 {
     }
 
     s.executed_code = true;
-    const result_json = try s.kernel.exec(code_str);
+    const result_json = try s.kernel.exec(effective_code);
     defer a.free(result_json);
-    return renderExecResult(a, result_json);
+    const out_text = try renderExecResult(a, result_json);
+    errdefer a.free(out_text);
+
+    const exec_ok = blk: {
+        var rp = std.json.parseFromSlice(std.json.Value, a, result_json, .{}) catch break :blk false;
+        defer rp.deinit();
+        break :blk if (rp.value == .object) (frames.getBoolField(rp.value.object, "ok") orelse false) else false;
+    };
+    if (hooks_mod.buildToolPayloadJson(a, .PostToolUse, s.id, s.workspace.path, "python_repl", effective_input, exec_ok, out_text)) |payload| {
+        defer a.free(payload);
+        if (hooks_mod.runEvent(a, s.rt.io, s.hookContext(&s.shell_cancel), .PostToolUse, "python_repl", &.{}, payload)) |post_val| {
+            var post = post_val;
+            defer post.deinit(a);
+            s.emitHookRuns(.PostToolUse, "python_repl", post.runs.items);
+            if (post.additional_context.len > 0) {
+                s.queueNotice(post.additional_context);
+            } else if (post.decision == .block and post.reason.len > 0) {
+                s.queueNotice(post.reason);
+            }
+        } else |_| {}
+    } else |_| {}
+
+    return out_text;
 }
 
 /// Formats an `exec_result` frame as the text the model sees.
@@ -903,7 +1057,49 @@ fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger) !void {
         .automatic => "",
         .manual => |text| text,
     };
-    const request = try messageItem(a, "user", if (focus.len == 0) "Summarize the conversation above for your own continuation." else focus);
+    const trigger_str = switch (trigger) {
+        .automatic => "auto",
+        .manual => "manual",
+    };
+
+    var precompact_extra: ?[]u8 = null;
+    defer if (precompact_extra) |pe| a.free(pe);
+    {
+        var pw: std.Io.Writer.Allocating = .init(a);
+        defer pw.deinit();
+        const w = &pw.writer;
+        if (w.writeAll("{\"hook_event_name\":\"PreCompact\",\"session_id\":")) |_| {
+            if (frames.writeJsonString(w, s.id)) |_| {
+                if (w.writeAll(",\"cwd\":")) |_| {
+                    if (frames.writeJsonString(w, s.workspace.path)) |_| {
+                        if (w.print(",\"trigger\":\"{s}\",\"custom_instructions\":", .{trigger_str})) |_| {
+                            if (hooks_mod.writeBoundedJsonString(w, focus, hooks_mod.MAX_FIELD_STRING_BYTES)) |_| {
+                                if (w.writeByte('}')) |_| {
+                                    if (hooks_mod.runEvent(a, s.rt.io, s.hookContext(&s.shell_cancel), .PreCompact, trigger_str, &.{}, pw.written())) |pc_val| {
+                                        var pc = pc_val;
+                                        defer pc.deinit(a);
+                                        s.emitHookRuns(.PreCompact, null, pc.runs.items);
+                                        if (pc.additional_context.len > 0) {
+                                            precompact_extra = a.dupe(u8, pc.additional_context) catch null;
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const base_req = if (focus.len == 0) "Summarize the conversation above for your own continuation." else focus;
+    const req_text = if (precompact_extra) |pe|
+        try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ base_req, pe })
+    else
+        try a.dupe(u8, base_req);
+    defer a.free(req_text);
+
+    const request = try messageItem(a, "user", req_text);
     defer a.free(request);
     const items = try std.mem.concat(a, []const u8, &.{ history, &.{request} });
     defer a.free(items);

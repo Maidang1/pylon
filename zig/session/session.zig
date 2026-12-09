@@ -9,6 +9,7 @@ const PtcBridge = @import("../ptc/bridge.zig").PtcBridge;
 const shell = @import("../ptc/shell.zig");
 const RefineProposal = @import("../harness/harness.zig").RefineProposal;
 const skills_mod = @import("../harness/skills.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
 const reviewer = @import("../agent/reviewer.zig");
 
 pub const CompactionTrigger = union(enum) {
@@ -182,6 +183,8 @@ pub const Session = struct {
     reported_diagnostics: std.ArrayList([]u8) = .empty,
     /// Extra note injected into system prompt for `context: fork` child sessions.
     skill_dir_note: ?[]u8 = null,
+    /// Tracks whether SessionStart hook has already fired in this process for this session.
+    session_start_hook_fired: bool = false,
 
     /// Serializes seq assignment, session-file writes and publishing, so every
     /// client observes events in seq order and replay+subscribe is atomic.
@@ -1281,7 +1284,140 @@ pub const Session = struct {
             transferred = true;
             r.emit("approval.request", request_json, false);
         }
+        self.fireNotificationHook("approval_prompt", req.kind);
         return self.awaitDecision(r, id, req.token);
+    }
+
+    pub fn hookContext(self: *Session, token: ?*shell.CancelToken) hooks_mod.RunContext {
+        return .{
+            .workspace = self.workspace.path,
+            .home_dir = self.rt.paths.home_dir,
+            .claude_home = self.rt.claude_home,
+            .session_id = self.id,
+            .base_env = self.rt.environ_map,
+            .token = token,
+        };
+    }
+
+    pub fn emitHookRuns(self: *Session, event: hooks_mod.Event, tool_name: ?[]const u8, runs: []const hooks_mod.HookRun) void {
+        for (runs) |r| {
+            var o = frames.JsonObject.init(self.allocator) catch continue;
+            defer o.deinit();
+            o.str("event", event.toString()) catch continue;
+            o.optStr("tool", tool_name) catch continue;
+            o.str("command", r.command) catch continue;
+            o.str("source", r.source.toString()) catch continue;
+            o.optStr("plugin", r.plugin_name) catch continue;
+            o.int("exit_code", r.exit_code) catch continue;
+            o.boolean("timed_out", r.timed_out) catch continue;
+            o.int("duration_ms", r.duration_ms) catch continue;
+            o.str("decision", @tagName(r.decision)) catch continue;
+            o.str("reason", r.reason) catch continue;
+            const json = o.finish() catch continue;
+            defer self.allocator.free(json);
+            self.emit("hook.executed", json, true);
+        }
+    }
+
+    const NotifyJob = struct {
+        workspace: []u8,
+        home_dir: []u8,
+        claude_home: ?[]u8,
+        session_id: []u8,
+        notification_type: []u8,
+        message: []u8,
+        base_env: ?*const std.process.Environ.Map,
+
+        fn deinit(self: *NotifyJob, a: Allocator) void {
+            a.free(self.workspace);
+            a.free(self.home_dir);
+            if (self.claude_home) |ch| a.free(ch);
+            a.free(self.session_id);
+            a.free(self.notification_type);
+            a.free(self.message);
+            a.destroy(self);
+        }
+    };
+
+    fn runNotificationJob(a: Allocator, io: std.Io, job: *NotifyJob) void {
+        defer job.deinit(a);
+        var o = frames.JsonObject.init(a) catch return;
+        defer o.deinit();
+        o.str("hook_event_name", "Notification") catch return;
+        o.str("session_id", job.session_id) catch return;
+        o.str("cwd", job.workspace) catch return;
+        o.str("notification_type", job.notification_type) catch return;
+        o.str("message", job.message) catch return;
+        const payload = o.finish() catch return;
+        defer a.free(payload);
+
+        const aliases: []const []const u8 = if (std.mem.eql(u8, job.notification_type, "approval_prompt"))
+            &.{"permission_prompt"}
+        else
+            &.{};
+        var out = hooks_mod.runEvent(a, io, .{
+            .workspace = job.workspace,
+            .home_dir = job.home_dir,
+            .claude_home = job.claude_home,
+            .session_id = job.session_id,
+            .base_env = job.base_env,
+        }, .Notification, job.notification_type, aliases, payload) catch return;
+        out.deinit(a);
+    }
+
+    pub fn fireNotificationHook(self: *Session, notification_type: []const u8, message: []const u8) void {
+        const aliases: []const []const u8 = if (std.mem.eql(u8, notification_type, "approval_prompt"))
+            &.{"permission_prompt"}
+        else
+            &.{};
+        if (!hooks_mod.hasMatchingHooks(self.allocator, self.rt.io, self.hookContext(null), .Notification, notification_type, aliases)) return;
+        const a = self.allocator;
+        const job = a.create(NotifyJob) catch return;
+        job.* = .{
+            .workspace = a.dupe(u8, self.workspace.path) catch {
+                a.destroy(job);
+                return;
+            },
+            .home_dir = a.dupe(u8, self.rt.paths.home_dir) catch {
+                a.free(job.workspace);
+                a.destroy(job);
+                return;
+            },
+            .claude_home = if (self.rt.claude_home) |ch| (a.dupe(u8, ch) catch {
+                a.free(job.workspace);
+                a.free(job.home_dir);
+                a.destroy(job);
+                return;
+            }) else null,
+            .session_id = a.dupe(u8, self.id) catch {
+                if (job.claude_home) |ch| a.free(ch);
+                a.free(job.workspace);
+                a.free(job.home_dir);
+                a.destroy(job);
+                return;
+            },
+            .notification_type = a.dupe(u8, notification_type) catch {
+                a.free(job.session_id);
+                if (job.claude_home) |ch| a.free(ch);
+                a.free(job.workspace);
+                a.free(job.home_dir);
+                a.destroy(job);
+                return;
+            },
+            .message = a.dupe(u8, message) catch {
+                a.free(job.notification_type);
+                a.free(job.session_id);
+                if (job.claude_home) |ch| a.free(ch);
+                a.free(job.workspace);
+                a.free(job.home_dir);
+                a.destroy(job);
+                return;
+            },
+            .base_env = self.rt.environ_map,
+        };
+        self.rt.tasks.spawn(runNotificationJob, .{ a, self.rt.io, job }) catch {
+            job.deinit(a);
+        };
     }
 
     /// Auto mode: lets the reviewer model decide in place of the user.

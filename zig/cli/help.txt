@@ -31,6 +31,8 @@ Usage:
   pylon-agent schedule pause|resume|cancel ID JOB_ID
   pylon-agent mcp <add|list|get|remove>              Manage user MCP servers
   pylon-agent package <install|list|remove|update> [--local]   Manage user or project capability packages
+  pylon-agent plugin <validate|install|list|enable|disable|update|remove|search|marketplace>   Manage plugins and marketplaces
+  pylon-agent hooks <list|test>                      Inspect and test lifecycle hooks
   pylon-agent update       Install the latest npm release globally and restart pylond
   pylon-agent update --check  Compare the current version with npm latest
   pylon-agent daemon status [--json]   Probe the existing socket and inspect its PID file

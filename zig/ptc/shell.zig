@@ -52,6 +52,8 @@ pub const RunOptions = struct {
     max_output: usize = 256 * 1024,
     token: ?*CancelToken = null,
     output: OutputCallback = .{},
+    stdin_data: ?[]const u8 = null,
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 /// After the group is killed, how long to keep reading for EOF. A process that
@@ -85,7 +87,8 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     var child = try std.process.spawn(io, .{
         .argv = opts.argv,
         .cwd = .{ .path = opts.cwd },
-        .stdin = .ignore,
+        .environ_map = opts.environ_map,
+        .stdin = if (opts.stdin_data != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
@@ -100,6 +103,15 @@ pub fn run(allocator: Allocator, io: std.Io, opts: RunOptions) !RunResult {
     defer if (reaped != null) releaseChild(&child, io);
     if (opts.token) |t| t.attach(pid);
     defer if (opts.token) |t| t.pgid.store(0, .release);
+
+    if (opts.stdin_data) |data| {
+        if (child.stdin) |stdin_file| {
+            // Hooks may exit without reading stdin (e.g. fast exit 2); ignore BrokenPipe.
+            stdin_file.writeStreamingAll(io, data) catch {};
+            stdin_file.close(io);
+            child.stdin = null;
+        }
+    }
 
     var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
     var mr: std.Io.File.MultiReader = undefined;
@@ -335,4 +347,33 @@ test "run streams stdout and stderr via OutputCallback and CancelToken.reset cle
     defer r.deinit(alloc);
     try std.testing.expectEqualStrings("stream-out\n", cap.out.items);
     try std.testing.expectEqualStrings("stream-err\n", cap.err.items);
+}
+
+test "run pipes stdin_data to child" {
+    const alloc = std.testing.allocator;
+    const payload = "{\"hello\":\"world\"}";
+    var r = try run(alloc, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "cat" },
+        .cwd = "/tmp",
+        .stdin_data = payload,
+    });
+    defer r.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 0), r.exit_code);
+    try std.testing.expectEqualStrings(payload, r.stdout);
+}
+
+test "run passes custom environ_map to child" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("PYLON_TEST_VAR", "hook-env-ok");
+    var r = try run(alloc, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf '%s' \"$PYLON_TEST_VAR\"" },
+        .cwd = "/tmp",
+        .environ_map = &env,
+    });
+    defer r.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 0), r.exit_code);
+    try std.testing.expectEqualStrings("hook-env-ok", r.stdout);
 }

@@ -96,7 +96,7 @@ fn start(ctx: *core.Context, process_args: std.process.Args) !u8 {
         }
     }
     if (isHeadless(args[0]) or eq(args[0], "factory")) return @import("cli/streaming.zig").run(ctx, args);
-    if (eq(args[0], "mcp") or eq(args[0], "package")) return @import("cli/manage.zig").run(ctx, args);
+    if (eq(args[0], "mcp") or eq(args[0], "package") or eq(args[0], "plugin") or eq(args[0], "plugins") or eq(args[0], "hooks")) return @import("cli/manage.zig").run(ctx, args);
     if (eq(args[0], "trace")) return @import("cli/trace.zig").run(ctx, args);
     if (eq(args[0], "rpc")) return @import("cli/rpc.zig").run(ctx, args);
     if (eq(args[0], "acp")) return @import("cli/acp.zig").run(ctx, args);

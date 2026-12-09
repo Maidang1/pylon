@@ -19,6 +19,9 @@ comptime {
     _ = @import("session/shadow_git.zig");
     _ = @import("harness/harness.zig");
     _ = @import("harness/skills.zig");
+    _ = @import("harness/agents.zig");
+    _ = @import("plugins/plugins.zig");
+    _ = @import("hooks/hooks.zig");
     _ = @import("mcp/jsonrpc.zig");
     _ = @import("mcp/stdio.zig");
     _ = @import("mcp/http.zig");

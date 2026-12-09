@@ -10,6 +10,8 @@ const builtin_commands = [_]Option{
     .{ .cmd = "/sessions", .desc = "List pylond sessions (attach / create)" },
     .{ .cmd = "/skills", .desc = "Inspect & toggle discovered Skills (auto/manual/model/off)" },
     .{ .cmd = "/mcp", .desc = "Inspect & manage MCP servers, tools, and trust" },
+    .{ .cmd = "/hooks", .desc = "Inspect discovered lifecycle hooks" },
+    .{ .cmd = "/plugins", .desc = "Inspect or toggle installed plugins", .takes_args = true },
     .{ .cmd = "/refine", .desc = "Propose Continual Harness Skills / Memory diffs", .takes_args = true },
     .{ .cmd = "/compact", .desc = "Compact earlier conversation (preserves Python vars)", .takes_args = true },
     .{ .cmd = "/undo", .desc = "Undo the last turn: conversation, Python vars and workspace files" },

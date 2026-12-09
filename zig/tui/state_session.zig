@@ -17,6 +17,60 @@ pub fn apply(s: anytype, event: []const u8, p: V) !bool {
         try s.noticeFmt("Session journal: {s}\nArtifacts: {s}", .{ j.text(p, "journal"), j.text(p, "artifacts") });
     } else if (eq(u8, event, "rlm.depth_result")) {
         try s.noticeFmt("Maximum subagent depth: {d}", .{j.int(p, "depth")});
+    } else if (eq(u8, event, "hooks.state")) {
+        var out: std.Io.Writer.Allocating = .init(s.allocator);
+        defer out.deinit();
+        const rows = j.items(j.get(p, "hooks"));
+        if (rows.len == 0) {
+            try out.writer.writeAll("No hooks configured.");
+        } else {
+            try out.writer.print("Hooks ({d}):", .{rows.len});
+            for (rows) |h| {
+                const m = j.text(h, "matcher");
+                const plug = j.text(h, "plugin");
+                if (plug.len > 0) {
+                    try out.writer.print("\n- {s} [{s}] ({s}:{s}) {s}", .{ j.text(h, "event"), if (m.len == 0) "*" else m, j.text(h, "source"), plug, j.text(h, "command") });
+                } else {
+                    try out.writer.print("\n- {s} [{s}] ({s}) {s}", .{ j.text(h, "event"), if (m.len == 0) "*" else m, j.text(h, "source"), j.text(h, "command") });
+                }
+            }
+        }
+        const diags = j.items(j.get(p, "diagnostics"));
+        for (diags) |d| {
+            if (d == .string) try out.writer.print("\n[diag] {s}", .{d.string});
+        }
+        try s.notice(out.written());
+    } else if (eq(u8, event, "plugins.state")) {
+        var out: std.Io.Writer.Allocating = .init(s.allocator);
+        defer out.deinit();
+        const rows = j.items(j.get(p, "plugins"));
+        if (rows.len == 0) {
+            try out.writer.writeAll("No plugins installed.");
+        } else {
+            try out.writer.print("Plugins ({d}):", .{rows.len});
+            for (rows) |pl| {
+                const comp = j.get(pl, "components");
+                try out.writer.print("\n- {s} ({s}) [{s}] {s} · skills:{d} cmds:{d} prompts:{d} agents:{d} hooks:{d} mcp:{d}", .{
+                    j.text(pl, "name"),
+                    j.text(pl, "version"),
+                    j.text(pl, "scope"),
+                    if (j.flag(pl, "enabled")) "enabled" else "disabled",
+                    j.int(comp, "skills"),
+                    j.int(comp, "commands"),
+                    j.int(comp, "prompts"),
+                    j.int(comp, "agents"),
+                    j.int(comp, "hooks"),
+                    j.int(comp, "mcp_servers"),
+                });
+            }
+        }
+        const diags = j.items(j.get(p, "diagnostics"));
+        for (diags) |d| {
+            if (d == .string) try out.writer.print("\n[diag] {s}", .{d.string});
+        }
+        try s.notice(out.written());
+    } else if (eq(u8, event, "workspace.reloaded")) {
+        try s.notice("Reloaded skills, hooks, plugins, and MCP state.");
     } else if (eq(u8, event, "refine.revisions")) {
         var out: std.Io.Writer.Allocating = .init(s.allocator);
         defer out.deinit();

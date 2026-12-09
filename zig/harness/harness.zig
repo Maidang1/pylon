@@ -5,6 +5,7 @@ const atomicWriteFile = @import("../session/store.zig").atomicWriteFile;
 const sandbox = @import("../sandbox/sandbox.zig");
 const context = @import("context.zig");
 pub const skills = @import("skills.zig");
+pub const agents = @import("agents.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -72,7 +73,7 @@ const RLM_MESSAGING =
 const RLM_INSTRUCTIONS =
     \\- rlm.factory.validate(path) checks a local machine.toml. await rlm.factory.run(path, params={...}) runs its agent DAG and returns status and child handles. In a factory child use await rlm.factory.inputs() and await rlm.factory.emit(port=value).
     \\- await rlm.gather([task, ...]) runs subagents in parallel and returns [{'name','ok','result',...}]
-    \\- await rlm.spawn(task, name=None, background=True) -> {'id'}; await rlm.wait(id) -> result
+    \\- await rlm.spawn(task, name=None, background=True, agent=None) -> {'id'}; await rlm.wait(id) -> result
     \\- await rlm.collect(task_ids=None, timeout_ms=0) snapshots direct children; a positive timeout waits up to that many milliseconds for all selected tasks.
     \\- await rlm.messages(task_id=None, role=None, start=-10, limit=10) reads current-branch history from this session or a direct child. Match tool results to calls by call_id.
     \\
@@ -197,6 +198,10 @@ pub const HarnessManager = struct {
         return skills.discover(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home, session_rules);
     }
 
+    pub fn discoverAgents(self: *HarnessManager) !agents.DiscoveryResult {
+        return agents.discover(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home);
+    }
+
     pub fn skillsCounts(self: *HarnessManager, session_rules: []const skills.VisibilityRule) SkillCounts {
         var disc = self.discoverSkills(session_rules) catch return .{ .model_visible = 0, .total = 0 };
         defer disc.deinit(self.allocator);
@@ -271,6 +276,19 @@ pub const HarnessManager = struct {
             try w.writeByte('\n');
             try w.writeAll(idx_res.text);
         }
+
+        var agents_disc = self.discoverAgents() catch agents.DiscoveryResult{};
+        defer agents_disc.deinit(self.allocator);
+        for (agents_disc.diagnostics.items) |d| {
+            try diags.append(self.allocator, try self.allocator.dupe(u8, d));
+        }
+        const agents_idx = try agents.formatPromptIndex(self.allocator, &agents_disc);
+        defer self.allocator.free(agents_idx);
+        if (agents_idx.len > 0) {
+            try w.writeByte('\n');
+            try w.writeAll(agents_idx);
+        }
+
         if (mcp_index.len > 0) {
             try w.writeByte('\n');
             try w.writeAll(mcp_index);

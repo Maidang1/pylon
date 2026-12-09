@@ -7,6 +7,7 @@ const TaskGroup = @import("../util/tasks.zig").TaskGroup;
 const client_mod = @import("client.zig");
 const http_mod = @import("http.zig");
 const stdio_mod = @import("stdio.zig");
+const plugins = @import("../plugins/plugins.zig");
 
 const Allocator = std.mem.Allocator;
 const McpClient = client_mod.McpClient;
@@ -338,6 +339,7 @@ pub const McpRegistry = struct {
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     servers: std.ArrayList(*ServerEntry) = .empty,
+    retired_servers: std.ArrayList(*ServerEntry) = .empty,
     diagnostics: std.ArrayList([]u8) = .empty,
     dead_clients: std.ArrayList(*McpClient) = .empty,
     next_artifact_seq: std.atomic.Value(u64) = .init(1),
@@ -385,6 +387,11 @@ pub const McpRegistry = struct {
             self.allocator.destroy(e);
         }
         self.servers.deinit(self.allocator);
+        for (self.retired_servers.items) |e| {
+            e.deinit(self.allocator);
+            self.allocator.destroy(e);
+        }
+        self.retired_servers.deinit(self.allocator);
         for (self.diagnostics.items) |d| self.allocator.free(d);
         self.diagnostics.deinit(self.allocator);
         self.allocator.free(self.workspace);
@@ -418,6 +425,14 @@ pub const McpRegistry = struct {
     }
 
     fn loadConfigs(self: *McpRegistry) !void {
+        try self.collectConfiguredServers(&self.servers, &self.diagnostics);
+    }
+
+    fn collectConfiguredServers(
+        self: *McpRegistry,
+        servers_out: *std.ArrayList(*ServerEntry),
+        diags_out: *std.ArrayList([]u8),
+    ) !void {
         const a = self.allocator;
         const user_cfg = try std.fmt.allocPrint(a, "{s}/config.json", .{self.home_dir});
         defer a.free(user_cfg);
@@ -427,35 +442,67 @@ pub const McpRegistry = struct {
         var trust_map = loadTrustMap(a, self.io, user_cfg);
         defer freeTrustMap(a, &trust_map);
 
-        try self.loadConfigFile(user_cfg, .user, &trust_map);
-        try self.loadConfigFile(proj_cfg, .project, &trust_map);
+        var plug_disc = try plugins.discoverInstalled(a, self.io, self.workspace, self.home_dir);
+        defer plug_disc.deinit(a);
+        for (plug_disc.diagnostics.items) |d| {
+            try diags_out.append(a, try a.dupe(u8, d));
+        }
 
-        std.mem.sort(*ServerEntry, self.servers.items, {}, struct {
+        try self.loadConfigFileInto(user_cfg, .user, null, &trust_map, servers_out, diags_out);
+        for (plug_disc.plugins.items) |*p| {
+            if (!p.enabled or p.scope != .user) continue;
+            const mcp_file = try std.fs.path.join(a, &.{ p.root_dir, p.manifest.mcp_path });
+            defer a.free(mcp_file);
+            try self.loadConfigFileInto(mcp_file, .user, p.root_dir, &trust_map, servers_out, diags_out);
+            if (p.manifest.has_inline_mcp) {
+                try self.loadConfigFileInto(p.manifest.manifest_path, .user, p.root_dir, &trust_map, servers_out, diags_out);
+            }
+        }
+
+        try self.loadConfigFileInto(proj_cfg, .project, null, &trust_map, servers_out, diags_out);
+        for (plug_disc.plugins.items) |*p| {
+            if (!p.enabled or p.scope != .project) continue;
+            const mcp_file = try std.fs.path.join(a, &.{ p.root_dir, p.manifest.mcp_path });
+            defer a.free(mcp_file);
+            try self.loadConfigFileInto(mcp_file, .project, p.root_dir, &trust_map, servers_out, diags_out);
+            if (p.manifest.has_inline_mcp) {
+                try self.loadConfigFileInto(p.manifest.manifest_path, .project, p.root_dir, &trust_map, servers_out, diags_out);
+            }
+        }
+
+        std.mem.sort(*ServerEntry, servers_out.items, {}, struct {
             fn lt(_: void, x: *ServerEntry, y: *ServerEntry) bool {
                 return std.mem.lessThan(u8, x.name, y.name);
             }
         }.lt);
     }
 
-    fn findServerLocked(self: *McpRegistry, name: []const u8) ?*ServerEntry {
-        for (self.servers.items) |e| {
+    fn findServerInList(list: []const *ServerEntry, name: []const u8) ?*ServerEntry {
+        for (list) |e| {
             if (std.mem.eql(u8, e.name, name)) return e;
         }
         return null;
     }
 
-    fn loadConfigFile(
+    fn findServerLocked(self: *McpRegistry, name: []const u8) ?*ServerEntry {
+        return findServerInList(self.servers.items, name);
+    }
+
+    fn loadConfigFileInto(
         self: *McpRegistry,
         path: []const u8,
         source: ServerSource,
+        plugin_root: ?[]const u8,
         trust_map: *const std.StringHashMapUnmanaged(TrustEntry),
+        servers_out: *std.ArrayList(*ServerEntry),
+        diags_out: *std.ArrayList([]u8),
     ) !void {
         const a = self.allocator;
         const raw = std.Io.Dir.cwd().readFileAlloc(self.io, path, a, .limited(1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return,
             else => {
                 const msg = try std.fmt.allocPrint(a, "Failed to read {s}: {s}", .{ path, @errorName(err) });
-                try self.diagnostics.append(a, msg);
+                try diags_out.append(a, msg);
                 return;
             },
         };
@@ -463,19 +510,19 @@ pub const McpRegistry = struct {
 
         var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch {
             const msg = try std.fmt.allocPrint(a, "Invalid JSON in {s}; MCP servers from this file were ignored.", .{path});
-            try self.diagnostics.append(a, msg);
+            try diags_out.append(a, msg);
             return;
         };
         defer parsed.deinit();
         if (parsed.value != .object) {
             const msg = try std.fmt.allocPrint(a, "Invalid {s} (expected JSON object); MCP servers ignored.", .{path});
-            try self.diagnostics.append(a, msg);
+            try diags_out.append(a, msg);
             return;
         }
         const servers_val = parsed.value.object.get("mcpServers") orelse return;
         if (servers_val != .object) {
             const msg = try std.fmt.allocPrint(a, "Invalid 'mcpServers' in {s} (expected object); ignored.", .{path});
-            try self.diagnostics.append(a, msg);
+            try diags_out.append(a, msg);
             return;
         }
 
@@ -484,24 +531,41 @@ pub const McpRegistry = struct {
             const name = kv.key_ptr.*;
             if (!isValidServerName(name)) {
                 const msg = try std.fmt.allocPrint(a, "Invalid MCP server name '{s}' in {s} (must match [a-z0-9_-]{{1,32}}); skipped.", .{ name, path });
-                try self.diagnostics.append(a, msg);
+                try diags_out.append(a, msg);
                 continue;
             }
-            if (self.findServerLocked(name) != null) continue;
+            if (findServerInList(servers_out.items, name) != null) continue;
             if (kv.value_ptr.* != .object) {
                 const msg = try std.fmt.allocPrint(a, "Invalid config for MCP server '{s}' in {s}; skipped.", .{ name, path });
-                try self.diagnostics.append(a, msg);
+                try diags_out.append(a, msg);
                 continue;
             }
-            const entry = try self.parseServerEntry(name, source, kv.value_ptr.object, trust_map);
-            try self.servers.append(a, entry);
+            const entry = try self.parseServerEntry(name, source, plugin_root, kv.value_ptr.object, trust_map);
+            try servers_out.append(a, entry);
         }
+    }
+
+    fn expandWithPluginRoot(
+        a: Allocator,
+        raw: []const u8,
+        plugin_root: ?[]const u8,
+        lookup: EnvLookup,
+        missing_out: *?[]u8,
+    ) !struct { raw_expanded: []u8, env_expanded: ?[]u8 } {
+        const base = if (plugin_root) |pr|
+            try plugins.expandPluginRoot(a, raw, pr)
+        else
+            try a.dupe(u8, raw);
+        errdefer a.free(base);
+        const env_exp: ?[]u8 = expandEnvVars(a, base, lookup, missing_out) catch null;
+        return .{ .raw_expanded = base, .env_expanded = env_exp };
     }
 
     fn parseServerEntry(
         self: *McpRegistry,
         name: []const u8,
         source: ServerSource,
+        plugin_root: ?[]const u8,
         obj: std.json.ObjectMap,
         trust_map: *const std.StringHashMapUnmanaged(TrustEntry),
     ) !*ServerEntry {
@@ -551,21 +615,22 @@ pub const McpRegistry = struct {
                 e.last_error = try a.dupe(u8, e.config_error.?);
                 return e;
             };
-            e.raw_url = try a.dupe(u8, u);
-            if (expandEnvVars(a, u, self.env_lookup, &missing_var)) |exp| {
-                e.url = exp;
-            } else |_| {}
+            const u_exp = try expandWithPluginRoot(a, u, plugin_root, self.env_lookup, &missing_var);
+            e.raw_url = u_exp.raw_expanded;
+            e.url = u_exp.env_expanded;
             if (frames.getObjectField(obj, "headers")) |hobj| {
                 var hit = hobj.iterator();
                 while (hit.next()) |hkv| {
                     if (hkv.value_ptr.* != .string) continue;
-                    if (expandEnvVars(a, hkv.value_ptr.string, self.env_lookup, &missing_var)) |hv| {
+                    const hv_exp = try expandWithPluginRoot(a, hkv.value_ptr.string, plugin_root, self.env_lookup, &missing_var);
+                    a.free(hv_exp.raw_expanded);
+                    if (hv_exp.env_expanded) |hv| {
                         const hk = a.dupe(u8, hkv.key_ptr.*) catch {
                             a.free(hv);
                             return error.OutOfMemory;
                         };
                         try e.headers.append(a, .{ .key = hk, .value = hv });
-                    } else |_| {}
+                    }
                 }
             }
         } else {
@@ -575,18 +640,18 @@ pub const McpRegistry = struct {
                 e.last_error = try a.dupe(u8, e.config_error.?);
                 return e;
             };
-            e.raw_command = try a.dupe(u8, cmd);
-            if (expandEnvVars(a, cmd, self.env_lookup, &missing_var)) |exp| {
-                e.command = exp;
-            } else |_| {}
+            const c_exp = try expandWithPluginRoot(a, cmd, plugin_root, self.env_lookup, &missing_var);
+            e.raw_command = c_exp.raw_expanded;
+            e.command = c_exp.env_expanded;
             if (obj.get("args")) |av| {
                 if (av == .array) {
                     for (av.array.items) |item| {
                         if (item != .string) continue;
-                        try e.raw_args.append(a, try a.dupe(u8, item.string));
-                        if (expandEnvVars(a, item.string, self.env_lookup, &missing_var)) |exp| {
+                        const arg_exp = try expandWithPluginRoot(a, item.string, plugin_root, self.env_lookup, &missing_var);
+                        try e.raw_args.append(a, arg_exp.raw_expanded);
+                        if (arg_exp.env_expanded) |exp| {
                             try e.args.append(a, exp);
-                        } else |_| {}
+                        }
                     }
                 }
             }
@@ -594,13 +659,15 @@ pub const McpRegistry = struct {
                 var eit = eobj.iterator();
                 while (eit.next()) |ekv| {
                     if (ekv.value_ptr.* != .string) continue;
-                    if (expandEnvVars(a, ekv.value_ptr.string, self.env_lookup, &missing_var)) |ev| {
+                    const ev_exp = try expandWithPluginRoot(a, ekv.value_ptr.string, plugin_root, self.env_lookup, &missing_var);
+                    a.free(ev_exp.raw_expanded);
+                    if (ev_exp.env_expanded) |ev| {
                         const ek = a.dupe(u8, ekv.key_ptr.*) catch {
                             a.free(ev);
                             return error.OutOfMemory;
                         };
                         try e.env.append(a, .{ .key = ek, .value = ev });
-                    } else |_| {}
+                    }
                 }
             }
         }
@@ -648,6 +715,145 @@ pub const McpRegistry = struct {
         return out;
     }
 
+    fn optStrEq(x: ?[]const u8, y: ?[]const u8) bool {
+        if (x == null and y == null) return true;
+        if (x == null or y == null) return false;
+        return std.mem.eql(u8, x.?, y.?);
+    }
+
+    fn sliceStrEq(xs: []const []const u8, ys: []const []const u8) bool {
+        if (xs.len != ys.len) return false;
+        for (xs, ys) |x, y| {
+            if (!std.mem.eql(u8, x, y)) return false;
+        }
+        return true;
+    }
+
+    fn keyValEq(xs: []const KeyVal, ys: []const KeyVal) bool {
+        if (xs.len != ys.len) return false;
+        for (xs, ys) |x, y| {
+            if (!std.mem.eql(u8, x.key, y.key) or !std.mem.eql(u8, x.value, y.value)) return false;
+        }
+        return true;
+    }
+
+    fn sameServerConfig(x: *const ServerEntry, y: *const ServerEntry) bool {
+        return std.mem.eql(u8, x.name, y.name) and
+            x.source == y.source and
+            x.enabled == y.enabled and
+            x.transport == y.transport and
+            x.trusted == y.trusted and
+            x.timeout_ms == y.timeout_ms and
+            optStrEq(x.command, y.command) and
+            optStrEq(x.url, y.url) and
+            sliceStrEq(x.args.items, y.args.items) and
+            keyValEq(x.env.items, y.env.items) and
+            keyValEq(x.headers.items, y.headers.items) and
+            sliceStrEq(x.always_allow.items, y.always_allow.items) and
+            sliceStrEq(x.disabled_tools.items, y.disabled_tools.items) and
+            optStrEq(x.config_error, y.config_error);
+    }
+
+    pub fn reload(self: *McpRegistry) !void {
+        const a = self.allocator;
+        var parsed_servers: std.ArrayList(*ServerEntry) = .empty;
+        errdefer {
+            for (parsed_servers.items) |e| {
+                e.deinit(a);
+                a.destroy(e);
+            }
+            parsed_servers.deinit(a);
+        }
+        var parsed_diags: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (parsed_diags.items) |d| a.free(d);
+            parsed_diags.deinit(a);
+        }
+        try self.collectConfiguredServers(&parsed_servers, &parsed_diags);
+
+        var to_close: std.ArrayList(*McpClient) = .empty;
+        defer to_close.deinit(a);
+        var to_start: std.ArrayList(*ServerEntry) = .empty;
+        defer to_start.deinit(a);
+        var next_servers: std.ArrayList(*ServerEntry) = .empty;
+        errdefer next_servers.deinit(a);
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.shutting_down) {
+                for (parsed_servers.items) |e| {
+                    e.deinit(a);
+                    a.destroy(e);
+                }
+                parsed_servers.deinit(a);
+                for (parsed_diags.items) |d| a.free(d);
+                parsed_diags.deinit(a);
+                return;
+            }
+
+            for (self.diagnostics.items) |d| a.free(d);
+            self.diagnostics.deinit(a);
+            self.diagnostics = parsed_diags;
+            parsed_diags = .empty;
+
+            for (self.servers.items) |old| {
+                var matched_idx: ?usize = null;
+                for (parsed_servers.items, 0..) |cand, idx| {
+                    if (sameServerConfig(old, cand)) {
+                        matched_idx = idx;
+                        break;
+                    }
+                }
+                if (matched_idx) |idx| {
+                    const dup = parsed_servers.orderedRemove(idx);
+                    dup.deinit(a);
+                    a.destroy(dup);
+                    try next_servers.append(a, old);
+                } else {
+                    old.generation += 1;
+                    old.enabled = false;
+                    old.status = .disabled;
+                    if (old.client) |c| {
+                        c.pending.failAll("reloading");
+                        try to_close.append(a, c);
+                        old.client = null;
+                    }
+                    while (old.active_calls > 0) {
+                        self.cond.waitUncancelable(self.io, &self.mutex);
+                    }
+                    try self.retired_servers.append(a, old);
+                }
+            }
+
+            for (parsed_servers.items) |fresh| {
+                try next_servers.append(a, fresh);
+                if (fresh.enabled and fresh.trusted and fresh.config_error == null and fresh.status == .connecting) {
+                    try to_start.append(a, fresh);
+                }
+            }
+            parsed_servers.deinit(a);
+
+            std.mem.sort(*ServerEntry, next_servers.items, {}, struct {
+                fn lt(_: void, x: *ServerEntry, y: *ServerEntry) bool {
+                    return std.mem.lessThan(u8, x.name, y.name);
+                }
+            }.lt);
+            self.servers.deinit(a);
+            self.servers = next_servers;
+            next_servers = .empty;
+            self.cond.broadcast(self.io);
+        }
+
+        for (to_close.items) |oc| oc.closeAndDestroy();
+        self.broadcastState();
+        for (to_start.items) |e| {
+            self.tasks.spawn(connectEntryTask, .{ self, e }) catch {
+                self.markFailed(e, "daemon is shutting down");
+            };
+        }
+    }
+
     pub fn startAll(self: *McpRegistry) void {
         self.mutex.lockUncancelable(self.io);
         var to_start: std.ArrayList(*ServerEntry) = .empty;
@@ -668,7 +874,7 @@ pub const McpRegistry = struct {
 
     fn markFailed(self: *McpRegistry, e: *ServerEntry, msg: []const u8) void {
         self.mutex.lockUncancelable(self.io);
-        e.status = .failed;
+        if (e.enabled) e.status = .failed;
         if (e.last_error) |old| self.allocator.free(old);
         e.last_error = self.allocator.dupe(u8, msg) catch null;
         self.cond.broadcast(self.io);
@@ -1859,10 +2065,6 @@ test "McpRegistry merges user > project config and invalidates trust when comman
     , .default_file);
 
     var tg = TaskGroup.init(io);
-    defer {
-        tg.close();
-        tg.wait();
-    }
     const NoEnv = struct {
         fn get(_: ?*const anyopaque, _: []const u8) ?[]const u8 {
             return null;
@@ -1870,6 +2072,10 @@ test "McpRegistry merges user > project config and invalidates trust when comman
     };
     const reg = try McpRegistry.init(a, io, &tg, ws, home, null, .{ .get_fn = NoEnv.get }, null, null);
     defer reg.deinit();
+    defer {
+        tg.close();
+        tg.wait();
+    }
 
     const shared = reg.findServerLocked("shared").?;
     try std.testing.expectEqual(ServerSource.user, shared.source);
@@ -1979,4 +2185,62 @@ test "McpRegistry formatPromptIndex degrades to tool counts over 6KB" {
     defer a.free(idx_str);
     try std.testing.expect(std.mem.indexOf(u8, idx_str, "- big (65 tools)\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, idx_str, "mcp.search(query)") != null);
+}
+
+test "McpRegistry loads plugin .mcp.json with CLAUDE_PLUGIN_ROOT and reload updates enabled plugins" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{base});
+    defer a.free(home);
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{base});
+    defer a.free(ws);
+    try tmp.dir.createDirPath(io, "home/plugins/installed/toolpack/.claude-plugin");
+    try tmp.dir.createDirPath(io, "ws");
+
+    const plug_root = try std.fmt.allocPrint(a, "{s}/plugins/installed/toolpack", .{home});
+    defer a.free(plug_root);
+    const plug_manifest = try std.fmt.allocPrint(a, "{s}/.claude-plugin/plugin.json", .{plug_root});
+    defer a.free(plug_manifest);
+    try atomicWriteFile(a, io, plug_manifest, "{\"name\":\"toolpack\",\"version\":\"1.0.0\"}", .default_file);
+
+    const plug_mcp = try std.fmt.allocPrint(a, "{s}/.mcp.json", .{plug_root});
+    defer a.free(plug_mcp);
+    try atomicWriteFile(a, io, plug_mcp, "{\"mcpServers\":{\"plugsrv\":{\"command\":\"echo\",\"args\":[\"${CLAUDE_PLUGIN_ROOT}/srv.js\"]}}}", .default_file);
+
+    const reg_path = try std.fmt.allocPrint(a, "{s}/plugins/registry.json", .{home});
+    defer a.free(reg_path);
+    try atomicWriteFile(a, io, reg_path, "{\"plugins\":[{\"name\":\"toolpack\",\"version\":\"1.0.0\",\"enabled\":true}]}", .fromMode(0o600));
+
+    var tg = TaskGroup.init(io);
+    const NoEnv = struct {
+        fn get(_: ?*const anyopaque, _: []const u8) ?[]const u8 {
+            return null;
+        }
+    };
+    const reg = try McpRegistry.init(a, io, &tg, ws, home, null, .{ .get_fn = NoEnv.get }, null, null);
+    defer reg.deinit();
+    defer {
+        tg.close();
+        tg.wait();
+    }
+
+    const srv = reg.findServerLocked("plugsrv").?;
+    try std.testing.expectEqual(ServerSource.user, srv.source);
+    try std.testing.expect(srv.trusted);
+    const expected_arg = try std.fmt.allocPrint(a, "{s}/srv.js", .{plug_root});
+    defer a.free(expected_arg);
+    try std.testing.expectEqualStrings(expected_arg, srv.args.items[0]);
+
+    _ = try plugins.setEnabled(a, io, ws, home, "toolpack", .user, false);
+    try reg.reload();
+    try std.testing.expect(reg.findServerLocked("plugsrv") == null);
+
+    _ = try plugins.setEnabled(a, io, ws, home, "toolpack", .user, true);
+    try reg.reload();
+    try std.testing.expect(reg.findServerLocked("plugsrv") != null);
 }

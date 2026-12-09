@@ -19,10 +19,13 @@ class RlmSDK:
 
     async def spawn(
         self, task: str, name: str | None = None, background: bool = True,
+        agent: str | None = None,
         *, _factory_context: dict | None = None,
     ) -> dict[str, Any]:
         """Start a subagent. With background=False this waits and returns its result."""
-        args = {"task": task, "name": name, "background": background}
+        args: dict[str, Any] = {"task": task, "name": name, "background": background}
+        if agent is not None:
+            args["agent"] = agent
         if _factory_context is not None:
             args["factory_context"] = _factory_context
         return await self._rpc.host_call_async("rlm.spawn", args)
