@@ -58,7 +58,7 @@ pub const Reply = struct {
                     const value = try doc.readLeaf(tmp, @intCast(i));
                     if (b.kind == .code and b.flags.fenced) {
                         const lang = source[b.payload[0]..b.payload[1]];
-                        try out.span(if (lang.len > 0) lang else "code", .{ .foreground = out.colors.accent, .attributes = Attr.BOLD });
+                        try out.span(if (lang.len > 0) lang else "code", .{ .foreground = out.colors.dim });
                         try out.span("\n", .{});
                         const code = @import("code_highlight.zig");
                         try code.append(out.a, &out.chunks, value.bytes.items, code.language(lang), colors);
@@ -67,7 +67,7 @@ pub const Reply = struct {
                     if (out.text.getLastOrNull() != '\n') try out.span("\n", .{});
                 },
                 .table => i = try out.table(doc, i, tmp, width),
-                .rule => try out.span("────────\n", .{ .foreground = out.colors.accent }),
+                .rule => try out.span("────────────────\n", .{ .foreground = out.colors.dim }),
                 else => {},
             }
         }
@@ -112,9 +112,9 @@ const Output = struct {
                 }
                 const list = blocks[parent.parent_index];
                 const marker = if (parent.flags.task) (if (parent.flags.checked) "☑ " else "☐ ") else if (list.flags.ordered) try tmp.print("{d}. ", .{ordinals[b.parent_index]}) else "• ";
-                try out.span(marker, .{ .foreground = out.colors.accent });
+                try out.span(marker, .{ .foreground = out.colors.muted });
             },
-            .quote => try out.span("│ ", .{ .foreground = out.colors.accent }),
+            .quote => try out.span("│ ", .{ .foreground = out.colors.dim }),
             else => {},
         }
     }
@@ -125,7 +125,7 @@ const Output = struct {
             const s = chunk.scope;
             const code = s.raw or chunk.span.code;
             try out.span(value.bytes.items[pos..][0..chunk.byte_count], .{
-                .foreground = if (s.heading_level > 0) out.colors.amber else if (s.link) out.colors.accent else if (code) out.colors.inline_code else null,
+                .foreground = if (s.heading_level > 0) out.colors.fg_bright else if (s.link) out.colors.accent else if (code) out.colors.inline_code else null,
                 .background = if (code) out.colors.code_bg else null,
                 .attributes = @as(u32, if (bold or s.strong or s.heading_level > 0) Attr.BOLD else 0) |
                     @as(u32, if (s.italic) Attr.ITALIC else 0) | @as(u32, if (s.strikethrough) Attr.STRIKETHROUGH else 0) |
@@ -163,7 +163,7 @@ const Output = struct {
             if (stacked and cell.header and has_rows) continue;
             if (stacked and !cell.header and cell.col < cells.items.len) {
                 if (cell.col == 0 and n > cols) try out.span("\n", .{});
-                try out.span(cells.items[cell.col].value.bytes.items, .{ .foreground = out.colors.accent });
+                try out.span(cells.items[cell.col].value.bytes.items, .{ .foreground = out.colors.muted });
                 try out.span("  ", .{});
             }
             try out.leaf(cell.value, cell.header);
@@ -173,7 +173,7 @@ const Output = struct {
                 const padding = try tmp.alloc(u8, widths[cell.col] - cell.width);
                 @memset(padding, ' ');
                 try out.span(padding, .{});
-                try out.span(" │ ", .{ .foreground = out.colors.accent });
+                try out.span(" │ ", .{ .foreground = out.colors.dim });
             }
         }
         return i - 1;

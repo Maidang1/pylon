@@ -8,10 +8,11 @@ const Io = std.Io;
 
 pub const Key = editing.Key;
 pub const workspaceFiles = @import("prompt_files.zig").workspaceFiles;
-pub const Palette = enum { none, slash, file };
-pub const Option = struct { cmd: []const u8, desc: []const u8 = "", takes_args: bool = false };
+pub const Palette = enum { none, slash, slash_arg, file };
+pub const Option = struct { cmd: []const u8, desc: []const u8 = "", takes_args: bool = false, active: bool = false };
 pub const Context = struct {
     commands: []const Option = &.{},
+    args: []const Option = &.{},
     files: []const []const u8 = &.{},
     history: []const []const u8 = &.{},
     width: usize = 80,
@@ -48,7 +49,7 @@ pub const Prompt = struct {
     chips: std.ArrayList(Chip) = .empty,
     serial: usize = 0,
     palette: Palette = .none,
-    palette_index: usize = 0,
+    palette_index: ?usize = null,
     query_start: usize = 0,
     history_cursor: ?History = null,
     pending: ?Pending = null,
@@ -93,7 +94,7 @@ pub const Prompt = struct {
     fn changed(self: *Prompt) void {
         self.cursor = self.editor.byteCursor();
         self.palette = .none;
-        self.palette_index = 0;
+        self.palette_index = null;
         const value = self.text();
         if (self.shell or value.len == 0) return;
         if (self.history_cursor) |h| if (h.at < h.items.len and std.mem.eql(u8, h.items[h.at], value)) return;
@@ -104,7 +105,38 @@ pub const Prompt = struct {
         } else if (std.mem.findScalar(u8, suffix, '@')) |at| {
             self.palette = .file;
             self.query_start = value.len - suffix.len + at;
+        } else if (value[0] == '/' and std.mem.findScalar(u8, value, '\n') == null) {
+            self.palette = .slash_arg;
+            self.query_start = value.len - suffix.len;
         }
+    }
+
+    pub fn selectedIndex(self: *const Prompt, matches: []const Option) usize {
+        if (matches.len == 0) return 0;
+        if (self.palette_index) |i| return @min(i, matches.len - 1);
+        for (matches, 0..) |opt, i| if (opt.active) return i;
+        return 0;
+    }
+
+    pub fn hasMatches(self: *const Prompt, ctx: Context) bool {
+        return switch (self.palette) {
+            .none => false,
+            .slash => for (ctx.commands) |cmd| {
+                if (std.mem.startsWith(u8, cmd.cmd, self.text())) break true;
+            } else false,
+            .slash_arg => {
+                const query = self.text()[self.query_start..];
+                return for (ctx.args) |opt| {
+                    if (std.ascii.startsWithIgnoreCase(opt.cmd, query)) break true;
+                } else false;
+            },
+            .file => {
+                const query = self.text()[self.query_start + 1 ..];
+                return for (ctx.files) |path| {
+                    if (std.ascii.findIgnoreCase(path, query) != null) break true;
+                } else false;
+            },
+        };
     }
 
     /// Options and generated @file names live in the caller's render arena.
@@ -114,6 +146,12 @@ pub const Prompt = struct {
             .none => {},
             .slash => for (ctx.commands) |cmd| {
                 if (std.mem.startsWith(u8, cmd.cmd, self.text())) try out.append(arena, cmd);
+            },
+            .slash_arg => {
+                const query = self.text()[self.query_start..];
+                for (ctx.args) |opt| {
+                    if (std.ascii.startsWithIgnoreCase(opt.cmd, query)) try out.append(arena, opt);
+                }
             },
             .file => {
                 const query = self.text()[self.query_start + 1 ..];
@@ -130,20 +168,24 @@ pub const Prompt = struct {
     pub fn select(self: *Prompt, ctx: Context, index: usize) !Action {
         return self.complete(ctx, index, false);
     }
-    fn complete(self: *Prompt, ctx: Context, index: usize, tab: bool) !Action {
+    fn complete(self: *Prompt, ctx: Context, index_opt: ?usize, tab: bool) !Action {
         var temp = std.heap.ArenaAllocator.init(self.a);
         defer temp.deinit();
         const a = temp.allocator();
         const matches = try self.options(a, ctx);
+        const index = index_opt orelse self.selectedIndex(matches);
         if (index >= matches.len) return if (tab) .none else self.submitAction();
         const selected = matches[index];
-        const run_bare = std.mem.eql(u8, self.text(), selected.cmd) and
-            (std.mem.eql(u8, selected.cmd, "/loop") or std.mem.eql(u8, selected.cmd, "/theme"));
-        const run = !tab and self.palette == .slash and (!selected.takes_args or run_bare);
-        const value = if (run) selected.cmd else try a.print("{s}{s} ", .{ self.text()[0..self.query_start], selected.cmd });
+        const was_palette = self.palette;
+        const run_bare = was_palette == .slash and std.mem.eql(u8, self.text(), selected.cmd) and
+            std.mem.eql(u8, selected.cmd, "/loop");
+        const run = !tab and (was_palette == .slash or was_palette == .slash_arg) and (!selected.takes_args or run_bare);
+        const prefix = self.text()[0..self.query_start];
+        const value = if (run) try a.print("{s}{s}", .{ prefix, selected.cmd }) else try a.print("{s}{s} ", .{ prefix, selected.cmd });
         try self.setText(value);
-        self.palette = .none;
-        return if (run) self.submitAction() else .none;
+        if (run) return self.submitAction();
+        if (was_palette == .file or !selected.takes_args) self.palette = .none;
+        return .none;
     }
 
     fn browse(self: *Prompt, older: bool, items: []const []const u8) !bool {
@@ -180,8 +222,9 @@ pub const Prompt = struct {
 
     pub fn key(self: *Prompt, k: Key, ctx: Context) !Action {
         if (!self.shell and k.ctrl and k.is("v")) return .clipboard_image;
+        const palette_open = self.hasMatches(ctx);
         if (k.is("escape")) {
-            if (self.palette != .none) self.palette = .none else if (self.shell) self.shell = false else return .interrupt;
+            if (palette_open) self.palette = .none else if (self.shell) self.shell = false else return .interrupt;
             return .none;
         }
         if (k.is("tab") and k.shift) return .unhandled;
@@ -191,12 +234,13 @@ pub const Prompt = struct {
             self.changed();
             return .none;
         }
-        if (self.palette != .none) {
+        if (palette_open) {
             if (k.is("up") or k.is("down")) {
                 var temp = std.heap.ArenaAllocator.init(self.a);
                 defer temp.deinit();
-                const count = (try self.options(temp.allocator(), ctx)).len;
-                if (count > 0) self.palette_index = (self.palette_index + if (k.is("up")) count - 1 else @as(usize, 1)) % count;
+                const matches = try self.options(temp.allocator(), ctx);
+                const cur = self.selectedIndex(matches);
+                if (matches.len > 0) self.palette_index = (cur + if (k.is("up")) matches.len - 1 else @as(usize, 1)) % matches.len;
                 return .none;
             }
             if (k.is("tab") or enter) return self.complete(ctx, self.palette_index, k.is("tab"));
@@ -209,7 +253,7 @@ pub const Prompt = struct {
             const vp = (try self.editor.native.raw().getEditorView(self.view)).view.getViewport();
             try self.editor.resize(ctx.width, if (vp) |v| v.height else 6);
         }
-        if (!self.shell and self.palette == .none and self.chips.items.len == 0 and (history_arrow or shortcut)) {
+        if (!self.shell and !palette_open and self.chips.items.len == 0 and (history_arrow or shortcut)) {
             const older = k.is("up") or k.is("p");
             const layout = try self.editor.layout();
             const row = layout.scroll + layout.row;
@@ -462,19 +506,20 @@ test "Tab completes slash commands without submitting until Enter" {
         .{ .cmd = "/loop", .takes_args = true },
         .{ .cmd = "/theme", .takes_args = true },
     } };
-    const cases = [_]struct { input: []const u8, completed: []const u8 }{
-        .{ .input = "/he", .completed = "/help " },
-        .{ .input = "/help", .completed = "/help " },
-        .{ .input = "/mo", .completed = "/model " },
-        .{ .input = "/loop", .completed = "/loop " },
-        .{ .input = "/theme", .completed = "/theme " },
+    const cases = [_]struct { input: []const u8, completed: []const u8, palette: Palette }{
+        .{ .input = "/he", .completed = "/help ", .palette = .none },
+        .{ .input = "/help", .completed = "/help ", .palette = .none },
+        .{ .input = "/mo", .completed = "/model ", .palette = .slash_arg },
+        .{ .input = "/loop", .completed = "/loop ", .palette = .slash_arg },
+        .{ .input = "/theme", .completed = "/theme ", .palette = .slash_arg },
     };
     for (cases) |case| {
         try prompt.setText(case.input);
         try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "tab" }, ctx));
         try std.testing.expectEqualStrings(case.completed, prompt.text());
         try std.testing.expectEqual(case.completed.len, prompt.cursor);
-        try std.testing.expectEqual(Palette.none, prompt.palette);
+        try std.testing.expectEqual(case.palette, prompt.palette);
+        try std.testing.expect(!prompt.hasMatches(ctx));
         try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));
     }
 
@@ -486,6 +531,73 @@ test "Tab completes slash commands without submitting until Enter" {
     try prompt.setText("/mo");
     try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "return" }, ctx));
     try std.testing.expectEqualStrings("/model ", prompt.text());
+    try std.testing.expectEqual(Palette.slash_arg, prompt.palette);
+}
+
+test "slash argument palette preselects active item, preserves prefix on submit, and yields to @file and free text" {
+    const native = try ot.Context.init(std.testing.allocator, std.testing.io, .{});
+    defer native.deinit() catch unreachable;
+    var prompt = try Prompt.init(std.testing.allocator, native);
+    defer prompt.deinit();
+
+    const tier_args = [_]Option{
+        .{ .cmd = "auto" },
+        .{ .cmd = "default", .active = true },
+        .{ .cmd = "flex" },
+        .{ .cmd = "priority" },
+    };
+    const plugin_args = [_]Option{
+        .{ .cmd = "list" },
+        .{ .cmd = "enable", .takes_args = true },
+    };
+    const ctx_slash: Context = .{
+        .commands = &.{
+            .{ .cmd = "/tier", .takes_args = true },
+            .{ .cmd = "/plugins", .takes_args = true },
+        },
+        .args = &tier_args,
+        .files = &.{"src/main.zig"},
+    };
+
+    try prompt.setText("/ti");
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "return" }, ctx_slash));
+    try std.testing.expectEqualStrings("/tier ", prompt.text());
+    try std.testing.expectEqual(Palette.slash_arg, prompt.palette);
+    try std.testing.expect(prompt.hasMatches(ctx_slash));
+    try std.testing.expectEqual(@as(usize, 1), prompt.selectedIndex(&tier_args));
+
+    // Down rotates from active ("default" at 1) -> 2 ("flex") -> 3 ("priority"), Enter submits "/tier priority".
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "down" }, ctx_slash));
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "down" }, ctx_slash));
+    try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx_slash));
+    try std.testing.expectEqualStrings("/tier priority", prompt.text());
+    try std.testing.expectEqual(Palette.none, prompt.palette);
+
+    // Tab on a leaf arg inserts trailing space and closes palette.
+    try prompt.setText("/tier a");
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "tab" }, ctx_slash));
+    try std.testing.expectEqualStrings("/tier auto ", prompt.text());
+    try std.testing.expectEqual(Palette.none, prompt.palette);
+
+    // Selecting a subcommand with takes_args = true inserts trailing space and keeps .slash_arg.
+    const ctx_plugins: Context = .{ .args = &plugin_args };
+    try prompt.setText("/plugins e");
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "return" }, ctx_plugins));
+    try std.testing.expectEqualStrings("/plugins enable ", prompt.text());
+    try std.testing.expectEqual(Palette.slash_arg, prompt.palette);
+
+    // Non-matching arg text yields hasMatches == false, so Enter submits and Escape interrupts.
+    try prompt.setText("/tier custom");
+    try std.testing.expectEqual(Palette.slash_arg, prompt.palette);
+    try std.testing.expect(!prompt.hasMatches(ctx_slash));
+    try std.testing.expectEqual(Action.interrupt, try prompt.key(.{ .name = "escape" }, ctx_slash));
+    try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx_slash));
+
+    // @file completion still overrides .slash_arg inside slash commands.
+    try prompt.setText("/review @src/ma");
+    try std.testing.expectEqual(Palette.file, prompt.palette);
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "tab" }, ctx_slash));
+    try std.testing.expectEqualStrings("/review @src/main.zig ", prompt.text());
     try std.testing.expectEqual(Palette.none, prompt.palette);
 }
 

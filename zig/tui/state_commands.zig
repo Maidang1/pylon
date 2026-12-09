@@ -121,6 +121,157 @@ pub fn suggestions(arena: Allocator, s: anytype) ![]const Option {
     return options.items;
 }
 
+fn effortDesc(level: []const u8) []const u8 {
+    if (eq(level, "default")) return "Provider or model default";
+    if (eq(level, "none")) return "Disable reasoning";
+    if (eq(level, "minimal")) return "Minimal reasoning";
+    if (eq(level, "low")) return "Light reasoning";
+    if (eq(level, "medium")) return "Balanced reasoning";
+    if (eq(level, "high")) return "Deep reasoning";
+    if (eq(level, "xhigh") or eq(level, "max")) return "Maximum reasoning depth";
+    return "Model reasoning level";
+}
+
+fn appendOption(out: *std.ArrayList(Option), arena: Allocator, opt: Option) !void {
+    try out.append(arena, opt);
+}
+
+/// Argument options for slash commands with enum values or subcommands.
+pub fn argSuggestions(arena: Allocator, s: anytype, raw: []const u8) ![]const Option {
+    if (raw.len <= 1 or raw[0] != '/') return &.{};
+    const suffix = @import("prompt_paste.zig").lastToken(raw);
+    const before = trim(raw[1 .. raw.len - suffix.len]);
+    if (before.len == 0) return &.{};
+    const first_tok = words(before);
+    const cmd = resolve(first_tok.first, " ") orelse return &.{};
+
+    var prev_buf: [4][]const u8 = undefined;
+    var prev_len: usize = 0;
+    var rest = first_tok.rest;
+    while (rest.len > 0) {
+        if (prev_len == prev_buf.len) return &.{};
+        const tok = words(rest);
+        prev_buf[prev_len] = tok.first;
+        prev_len += 1;
+        rest = tok.rest;
+    }
+    const prev_args = prev_buf[0..prev_len];
+
+    var out: std.ArrayList(Option) = .empty;
+    switch (cmd) {
+        .theme => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "dark", .desc = "Dark terminal theme", .active = s.theme == .dark });
+            try appendOption(&out, arena, .{ .cmd = "light", .desc = "Light terminal theme", .active = s.theme == .light });
+        },
+        .provider => if (prev_args.len == 0) {
+            const current = setting(s, "provider", "responses");
+            try appendOption(&out, arena, .{ .cmd = "responses", .desc = "OpenAI Responses API", .active = eq(current, "responses") });
+            try appendOption(&out, arena, .{ .cmd = "anthropic", .desc = "Anthropic Messages API", .active = eq(current, "anthropic") });
+        },
+        .tier => if (prev_args.len == 0) {
+            const current = setting(s, "service_tier", "auto");
+            const anthropic = eq(setting(s, "provider", "responses"), "anthropic");
+            try appendOption(&out, arena, .{ .cmd = "auto", .desc = "Provider default routing", .active = eq(current, "auto") });
+            try appendOption(&out, arena, .{ .cmd = "default", .desc = "Standard service tier", .active = eq(current, "default") });
+            if (!anthropic) {
+                try appendOption(&out, arena, .{ .cmd = "flex", .desc = "Lower-cost flexible tier", .active = eq(current, "flex") });
+                try appendOption(&out, arena, .{ .cmd = "priority", .desc = "Faster priority tier", .active = eq(current, "priority") });
+            }
+        },
+        .effort => if (prev_args.len == 0) {
+            const current = setting(s, "reasoning_effort", "default");
+            const anthropic = eq(setting(s, "provider", "responses"), "anthropic");
+            try appendOption(&out, arena, .{ .cmd = "default", .desc = effortDesc("default"), .active = eq(current, "default") });
+            const reported = j.get(s.panels.reasoningLevels(), s.model);
+            if (reported == .array and reported.array.items.len > 0) {
+                for (reported.array.items) |item| {
+                    if (item == .string and item.string.len != 0 and !eq(item.string, "default")) {
+                        try appendOption(&out, arena, .{ .cmd = item.string, .desc = effortDesc(item.string), .active = eq(current, item.string) });
+                    }
+                }
+            } else {
+                const fallback: []const []const u8 = if (anthropic)
+                    &.{ "none", "low", "medium", "high", "xhigh", "max" }
+                else
+                    &.{ "none", "minimal", "low", "medium", "high", "xhigh" };
+                for (fallback) |level| {
+                    try appendOption(&out, arena, .{ .cmd = level, .desc = effortDesc(level), .active = eq(current, level) });
+                }
+            }
+        },
+        .@"rlm-max-depth" => if (prev_args.len == 0) {
+            const depths = [_]struct { cmd: []const u8, desc: []const u8 }{
+                .{ .cmd = "0", .desc = "Disable subagents" },
+                .{ .cmd = "1", .desc = "1 level of subagents" },
+                .{ .cmd = "2", .desc = "2 levels of subagents (default)" },
+                .{ .cmd = "3", .desc = "3 levels of subagents" },
+                .{ .cmd = "4", .desc = "4 levels of subagents" },
+                .{ .cmd = "5", .desc = "5 levels of subagents" },
+                .{ .cmd = "6", .desc = "6 levels of subagents" },
+                .{ .cmd = "7", .desc = "7 levels of subagents" },
+                .{ .cmd = "8", .desc = "8 levels of subagents (max)" },
+            };
+            for (depths, 0..) |d, i| {
+                try appendOption(&out, arena, .{ .cmd = d.cmd, .desc = d.desc, .active = i == s.max_depth });
+            }
+        },
+        .copy => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "last", .desc = "Copy the last assistant reply" });
+            try appendOption(&out, arena, .{ .cmd = "all", .desc = "Copy the full transcript" });
+        },
+        .share => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "gist", .desc = "Publish Markdown transcript to an unlisted GitHub gist" });
+        },
+        .refine => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "run", .desc = "Propose Continual Harness Skills / Memory diffs" });
+            try appendOption(&out, arena, .{ .cmd = "history", .desc = "Show applied refinements in this session" });
+            try appendOption(&out, arena, .{ .cmd = "rollback", .desc = "Rollback a refinement by ID", .takes_args = true });
+        },
+        .plugins => {
+            if (prev_args.len == 0) {
+                try appendOption(&out, arena, .{ .cmd = "list", .desc = "List installed plugins" });
+                try appendOption(&out, arena, .{ .cmd = "enable", .desc = "Enable a plugin: <name> [user|project]", .takes_args = true });
+                try appendOption(&out, arena, .{ .cmd = "disable", .desc = "Disable a plugin: <name> [user|project]", .takes_args = true });
+            } else if (prev_args.len == 2 and (eq(prev_args[0], "enable") or eq(prev_args[0], "disable"))) {
+                try appendOption(&out, arena, .{ .cmd = "user", .desc = "Save toggle in user scope" });
+                try appendOption(&out, arena, .{ .cmd = "project", .desc = "Save toggle in project scope" });
+            }
+        },
+        .btw => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "clear", .desc = "Clear private /btw history" });
+            try appendOption(&out, arena, .{ .cmd = "cancel", .desc = "Cancel the in-flight /btw request" });
+        },
+        .goal => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "status", .desc = "Inspect current goal and schedules" });
+            try appendOption(&out, arena, .{ .cmd = "pause", .desc = "Pause the active goal" });
+            try appendOption(&out, arena, .{ .cmd = "resume", .desc = "Resume a paused goal" });
+            try appendOption(&out, arena, .{ .cmd = "complete", .desc = "Mark the active goal complete" });
+            try appendOption(&out, arena, .{ .cmd = "clear", .desc = "Clear the active goal" });
+        },
+        .autonomous => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "status", .desc = "Inspect current goal and schedules" });
+            try appendOption(&out, arena, .{ .cmd = "off", .desc = "Pause autonomous execution" });
+            try appendOption(&out, arena, .{ .cmd = "pause", .desc = "Pause the active goal" });
+            try appendOption(&out, arena, .{ .cmd = "resume", .desc = "Resume a paused goal" });
+            try appendOption(&out, arena, .{ .cmd = "complete", .desc = "Mark the active goal complete" });
+            try appendOption(&out, arena, .{ .cmd = "clear", .desc = "Clear the active goal" });
+        },
+        .schedule => if (prev_args.len == 0) {
+            try appendOption(&out, arena, .{ .cmd = "status", .desc = "Inspect scheduled tasks" });
+            try appendOption(&out, arena, .{ .cmd = "list", .desc = "List scheduled tasks" });
+            try appendOption(&out, arena, .{ .cmd = "in", .desc = "Run once after a duration: in 5m <prompt>", .takes_args = true });
+            try appendOption(&out, arena, .{ .cmd = "every", .desc = "Repeat on an interval: every 1h <prompt>", .takes_args = true });
+            try appendOption(&out, arena, .{ .cmd = "at", .desc = "Run once at a time: at 2099-01-01 09:00 <prompt>", .takes_args = true });
+            try appendOption(&out, arena, .{ .cmd = "cron", .desc = "Five-field UTC cron: cron MIN HOUR DAY MON WDAY <prompt>", .takes_args = true });
+            try appendOption(&out, arena, .{ .cmd = "pause", .desc = "Pause a schedule by ID", .takes_args = true });
+            try appendOption(&out, arena, .{ .cmd = "resume", .desc = "Resume a schedule by ID", .takes_args = true });
+            try appendOption(&out, arena, .{ .cmd = "remove", .desc = "Remove a schedule by ID", .takes_args = true });
+        },
+        else => {},
+    }
+    return out.items;
+}
+
 pub const Slash = enum { command, skill, other };
 pub const ParsedSlash = union(Slash) { command: Command, skill: []const u8, other: void };
 
@@ -319,7 +470,7 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
         .undo => try s.request("session.undo", .{ .restore_files = true }),
         .redo => try s.request("session.redo", .{}),
         .refine => {
-            if (args.len == 0) return s.request("refine.run", .{});
+            if (args.len == 0 or eq(args, "run")) return s.request("refine.run", .{});
             if (eq(args, "history")) return s.request("refine.history", .{});
             const op = words(args);
             if (eq(op.first, "rollback") and op.rest.len != 0 and words(op.rest).rest.len == 0)
@@ -335,7 +486,7 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
         .logs => try s.request("session.paths", .{}),
         .hooks => try s.request("hooks.list", .{}),
         .plugins => {
-            if (args.len == 0) return s.request("plugins.list", .{});
+            if (args.len == 0 or eq(args, "list")) return s.request("plugins.list", .{});
             const op = words(args);
             const is_enable = eq(op.first, "enable");
             const is_disable = eq(op.first, "disable");
@@ -440,8 +591,8 @@ fn sessionCommand(s: anytype, cmd: Command, args: []const u8) !void {
             try s.request(if (cmd == .import) "session.import" else "session.export", .{ .path = optional(path) });
         },
         .copy => {
-            if (args.len != 0 and !eq(args, "all")) return s.notice("Usage: /copy [all]");
-            try s.request("session.copy", .{ .scope = if (args.len == 0) "last" else "all" });
+            if (args.len != 0 and !eq(args, "all") and !eq(args, "last")) return s.notice("Usage: /copy [last|all]");
+            try s.request("session.copy", .{ .scope = if (eq(args, "all")) "all" else "last" });
         },
         .session => try s.request("session.info", .{}),
         else => unreachable,
@@ -920,4 +1071,80 @@ test "host commands use the workspace diff and request a transcript for explicit
     try s.submit("/share gist");
     try std.testing.expect(s.share_pending);
     try std.testing.expectEqualStrings("{\"type\":\"session.transcript\",\"payload\":{}}\n", s.outbound.items);
+}
+
+test "argSuggestions provides enum options, active highlights, aliases, and subcommands" {
+    const State = @import("state.zig").State;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    s.theme = .light;
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s1\",\"payload\":{\"session_id\":\"s1\"}}");
+    _ = try s.applyLine("{\"type\":\"session.snapshot\",\"session_id\":\"s1\",\"payload\":{\"model\":\"custom-m\",\"max_depth\":4}}");
+    _ = try s.applyLine("{\"type\":\"config.snapshot\",\"payload\":{\"model\":\"custom-m\",\"provider\":\"responses\",\"service_tier\":\"flex\",\"reasoning_effort\":\"high\"}}");
+    s.panel = .models;
+    try @import("state_panels.zig").refreshModels(&s);
+    _ = try s.applyLine("{\"type\":\"config.models.result\",\"payload\":{\"request_id\":\"1\",\"models\":[\"custom-m\"],\"reasoning_levels\":{\"custom-m\":[\"low\",\"high\"]}}}");
+    s.panel = .none;
+
+    const theme_opts = try argSuggestions(s.a(), &s, "/theme ");
+    try std.testing.expectEqual(@as(usize, 2), theme_opts.len);
+    try std.testing.expect(!theme_opts[0].active);
+    try std.testing.expect(theme_opts[1].active);
+
+    const provider_opts = try argSuggestions(s.a(), &s, "/provider ");
+    try std.testing.expectEqual(@as(usize, 2), provider_opts.len);
+    try std.testing.expect(provider_opts[0].active);
+
+    const tier_opts = try argSuggestions(s.a(), &s, "/tier ");
+    try std.testing.expectEqual(@as(usize, 4), tier_opts.len);
+    try std.testing.expect(tier_opts[2].active);
+
+    const effort_opts = try argSuggestions(s.a(), &s, "/thinking ");
+    try std.testing.expectEqual(@as(usize, 3), effort_opts.len);
+    try std.testing.expectEqualStrings("default", effort_opts[0].cmd);
+    try std.testing.expectEqualStrings("low", effort_opts[1].cmd);
+    try std.testing.expectEqualStrings("high", effort_opts[2].cmd);
+    try std.testing.expect(effort_opts[2].active);
+
+    const depth_opts = try argSuggestions(s.a(), &s, "/rlm-max-depth ");
+    try std.testing.expectEqual(@as(usize, 9), depth_opts.len);
+    try std.testing.expect(depth_opts[4].active);
+    _ = try s.applyLine("{\"type\":\"rlm.depth_result\",\"session_id\":\"s1\",\"payload\":{\"depth\":6}}");
+    const depth_opts2 = try argSuggestions(s.a(), &s, "/rlm-max-depth ");
+    try std.testing.expect(depth_opts2[6].active);
+
+    try std.testing.expectEqual(@as(usize, 2), (try argSuggestions(s.a(), &s, "/copy ")).len);
+    try std.testing.expectEqual(@as(usize, 1), (try argSuggestions(s.a(), &s, "/share ")).len);
+    try std.testing.expectEqual(@as(usize, 3), (try argSuggestions(s.a(), &s, "/refine ")).len);
+    try std.testing.expectEqual(@as(usize, 3), (try argSuggestions(s.a(), &s, "/plugin ")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try argSuggestions(s.a(), &s, "/plugins enable ")).len);
+    try std.testing.expectEqual(@as(usize, 2), (try argSuggestions(s.a(), &s, "/plugins enable demo ")).len);
+    try std.testing.expectEqual(@as(usize, 2), (try argSuggestions(s.a(), &s, "/side ")).len);
+    try std.testing.expectEqual(@as(usize, 5), (try argSuggestions(s.a(), &s, "/goal ")).len);
+    try std.testing.expectEqual(@as(usize, 6), (try argSuggestions(s.a(), &s, "/autonomous ")).len);
+    try std.testing.expectEqual(@as(usize, 9), (try argSuggestions(s.a(), &s, "/heartbeats ")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try argSuggestions(s.a(), &s, "/rename ")).len);
+
+    // Anthropic restricts /tier and falls back to Anthropic effort levels when model has no override.
+    _ = try s.applyLine("{\"type\":\"config.snapshot\",\"payload\":{\"provider\":\"anthropic\",\"service_tier\":\"default\",\"reasoning_effort\":\"max\"}}");
+    _ = try s.applyLine("{\"type\":\"session.snapshot\",\"session_id\":\"s1\",\"payload\":{\"model\":\"claude-unknown\"}}");
+    const ant_tier = try argSuggestions(s.a(), &s, "/tier ");
+    try std.testing.expectEqual(@as(usize, 2), ant_tier.len);
+    try std.testing.expect(ant_tier[1].active);
+    const ant_effort = try argSuggestions(s.a(), &s, "/effort ");
+    try std.testing.expectEqual(@as(usize, 7), ant_effort.len);
+    try std.testing.expect(ant_effort[6].active);
+
+    // Explicit default subcommands emit the same RPC frames as bare invocation.
+    const SubCase = struct { []const u8, []const u8 };
+    for ([_]SubCase{
+        .{ "/copy last", "{\"type\":\"session.copy\",\"payload\":{\"scope\":\"last\"}}\n" },
+        .{ "/refine run", "{\"type\":\"refine.run\",\"payload\":{}}\n" },
+        .{ "/plugins list", "{\"type\":\"plugins.list\",\"payload\":{}}\n" },
+    }) |case| {
+        s.outbound.clearRetainingCapacity();
+        try submit(&s, case[0]);
+        try std.testing.expectEqualStrings(case[1], s.outbound.items);
+    }
 }

@@ -3,48 +3,51 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Pylon Zig TUI · UI 原型工作台 (1B 混合自适应)</title>
+<title>Pylon TUI · Codex v0.174 Aesthetic Prototype</title>
 <style>
   :root {
-    --stage-bg: #0c0d10;
-    --stage-panel: #14161b;
-    --stage-border: #262933;
-    --stage-text: #d4d7e0;
-    --stage-dim: #7f8596;
-
-    /* 自适应终端语义 Token（随 --term-bg 宿主背景变化） */
-    --term-bg: #2b2a2e;
-    --surface-1: rgba(255, 255, 255, 0.042);
-    --surface-2: rgba(255, 255, 255, 0.072);
-    --surface-modal: #16171d;
-    --surface-hl: rgba(130, 170, 255, 0.17);
-    --surface-shell: rgba(255, 92, 168, 0.10);
-    --surface-green: rgba(140, 207, 126, 0.15);
-    --surface-red: rgba(229, 116, 116, 0.17);
-    --surface-amber: rgba(229, 199, 107, 0.11);
-    --surface-purple: rgba(196, 167, 231, 0.10);
-
-    --border-dim: rgba(255, 255, 255, 0.19);
-    --border-subtle: rgba(255, 255, 255, 0.11);
-    --border-active: rgba(130, 170, 255, 0.62);
-    --border-amber: rgba(229, 199, 107, 0.62);
-    --border-shell: rgba(255, 92, 168, 0.72);
-    --border-purple: rgba(196, 167, 231, 0.55);
-
-    --fg-bright: #f4f4f6;
-    --fg: #dcdce0;
-    --fg-muted: #9c9ca6;
-    --fg-dim: #6e6e7a;
-
-    --amber: #e5c76b;
-    --accent: #82aaff;
-    --cyan: #7dcfff;
-    --green: #8ccf7e;
-    --red: #e57474;
-    --purple: #c4a7e7;
-    --pink: #ff5ca8;
-
+    --stage-bg: #121215;
+    --stage-panel: #1b1b20;
+    --stage-border: #2c2d35;
+    --stage-text: #d6d8de;
+    --stage-dim: #8a8d98;
     --mono: 'JetBrains Mono', 'SF Mono', 'Menlo', 'Cascadia Code', 'Fira Code', ui-monospace, monospace;
+
+    /* Default Dark · Codex Charcoal (#26262a) */
+    --bg: #26262a;
+    --surface: #3b3b41;
+    --surface-soft: #313137;
+    --user-bg: #35363d;
+
+    --sel-bg: #72a8e8;
+    --sel-fg: #12141a;
+    --sel-fg-muted: #1f2836;
+
+    --fg-bright: #f2f2f5;
+    --fg: #d4d6dc;
+    --muted: #92949e;
+    --dim: #686b75;
+
+    --accent: #7aa8f5;
+    --cyan: #7dcfff;
+    --amber: #d99d66;
+    --green: #7ec88b;
+    --red: #e0647e;
+    --purple: #a98ae6;
+    --pink: #d97694;
+
+    --shell-bg: #44323b;
+    --green-bg: #263b2d;
+    --red-bg: #452831;
+    --purple-bg: #332e42;
+    --code-bg: #313137;
+    --inline-code: #9cd6ad;
+    --code-text: #e2e4ea;
+    --code-comment: #7b7e8a;
+
+    --win-border: #3a3a42;
+    --win-titlebar: #2c2c31;
+    --win-title-border: #37373e;
   }
 
   * { box-sizing: border-box; }
@@ -59,9 +62,9 @@
     min-height: 100vh;
   }
 
-  /* ── 外部原型控制台（终端画布之外） ─────────────────────────────────── */
+  /* ── Outer Workbench Controls ───────────────────────────────────────── */
   .workbench {
-    max-width: 1220px;
+    max-width: 1240px;
     margin: 0 auto;
     padding: 14px 16px 24px;
     display: flex;
@@ -90,15 +93,15 @@
     font-size: 11px;
     font-weight: 600;
     color: var(--stage-dim);
-    min-width: 74px;
+    min-width: 72px;
     letter-spacing: 0.02em;
   }
 
   .ctrl-btn {
     appearance: none;
-    background: #1b1e25;
-    color: #c7ccd8;
-    border: 1px solid #2b303d;
+    background: #23242b;
+    color: #c6c8d2;
+    border: 1px solid #333540;
     border-radius: 5px;
     padding: 4px 9px;
     font-size: 12px;
@@ -106,22 +109,22 @@
     cursor: pointer;
     transition: background 0.12s, border-color 0.12s, color 0.12s;
   }
-  .ctrl-btn:hover { background: #232733; border-color: #3d4457; color: #fff; }
+  .ctrl-btn:hover { background: #2c2e37; border-color: #454857; color: #f2f2f5; }
   .ctrl-btn.active {
-    background: rgba(130, 170, 255, 0.18);
-    border-color: var(--accent);
-    color: #ffffff;
+    background: rgba(114, 168, 232, 0.18);
+    border-color: #72a8e8;
+    color: #f2f2f5;
     font-weight: 500;
   }
   .ctrl-btn.warn.active {
-    background: rgba(229, 116, 116, 0.18);
-    border-color: var(--red);
-    color: #ffd7d7;
+    background: rgba(224, 100, 126, 0.18);
+    border-color: #e0647e;
+    color: #ffdce3;
   }
   .ctrl-btn.amber.active {
-    background: rgba(229, 199, 107, 0.16);
-    border-color: var(--amber);
-    color: #fff2c4;
+    background: rgba(217, 157, 102, 0.16);
+    border-color: #d99d66;
+    color: #ffebd6;
   }
 
   .ctrl-sep {
@@ -136,12 +139,12 @@
     width: 9px;
     height: 9px;
     border-radius: 2px;
-    border: 1px solid rgba(255,255,255,0.28);
+    border: 1px solid rgba(128, 128, 128, 0.45);
     margin-right: 5px;
     vertical-align: -1px;
   }
 
-  /* ── 终端窗口外框与字符网格容器 ─────────────────────────────────────── */
+  /* ── Terminal Window Frame ──────────────────────────────────────────── */
   .term-stage {
     display: flex;
     justify-content: center;
@@ -151,26 +154,26 @@
   }
 
   .terminal-window {
-    background: var(--term-bg);
-    border: 1px solid #3c3f4c;
+    background: var(--bg);
+    border: 1px solid var(--win-border);
     border-radius: 10px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    transition: background-color 0.15s ease, width 0.15s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
   }
 
   .titlebar {
     height: 28px;
-    background: rgba(0, 0, 0, 0.24);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--win-titlebar);
+    border-bottom: 1px solid var(--win-title-border);
     padding: 0 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--fg-muted);
+    color: var(--muted);
     user-select: none;
   }
   .dots { display: flex; gap: 6px; }
@@ -179,14 +182,14 @@
   .dot.y { background: #e5c07b; }
   .dot.g { background: #98c379; }
 
-  /* 严格字符网格：零网页阴影/渐变/非等宽字体 */
+  /* Strict terminal cell grid */
   .terminal {
     font-family: var(--mono);
     font-size: 13px;
     line-height: 1.42;
     font-variant-numeric: tabular-nums;
     color: var(--fg);
-    background: var(--term-bg);
+    background: var(--bg);
     position: relative;
     display: flex;
     flex-direction: column;
@@ -195,18 +198,18 @@
   }
   .terminal.size-wide {
     width: calc(120ch + 2px);
-    height: 676px; /* ~36 rows */
+    height: 664px; /* ~36 rows */
   }
   .terminal.size-compact {
     width: calc(80ch + 2px);
-    height: 468px; /* ~24 rows */
+    height: 452px; /* ~24 rows */
   }
 
-  /* 通用终端排版辅助 */
+  /* ── Typography & Color Utilities ───────────────────────────────────── */
   .fg-bright { color: var(--fg-bright); }
   .fg { color: var(--fg); }
-  .fg-muted { color: var(--fg-muted); }
-  .fg-dim { color: var(--fg-dim); }
+  .fg-muted { color: var(--muted); }
+  .fg-dim { color: var(--dim); }
   .c-amber { color: var(--amber); }
   .c-accent { color: var(--accent); }
   .c-cyan { color: var(--cyan); }
@@ -217,120 +220,11 @@
   .bold { font-weight: 700; }
   .italic { font-style: italic; }
   .underline { text-decoration: underline; }
-  .strike { text-decoration: line-through; }
-
-  .truncate {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .clickable { cursor: pointer; }
-  .clickable:hover { filter: brightness(1.12); }
+  .clickable:hover { opacity: 0.88; }
 
-  /* ── 框线原语（连续 1px 圆角边框，对齐 OpenTUI BufferDraw.box） ─────── */
-  .t-frame {
-    --frame-color: var(--border-dim);
-    --frame-bg: transparent;
-    --frame-label-bg: var(--term-bg);
-    position: relative;
-    border: 1px solid var(--frame-color);
-    border-radius: 4px;
-    background: var(--frame-bg);
-    padding: 9px 1ch 6px;
-    margin-top: 0.45em;
-    margin-bottom: 0.35em;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .t-frame.no-top-label { margin-top: 0.2em; padding-top: 5px; }
-  .t-frame.no-bot-label { margin-bottom: 0.2em; padding-bottom: 5px; }
-  .t-frame.amber { --frame-color: var(--border-amber); }
-  .t-frame.accent { --frame-color: var(--border-active); }
-  .t-frame.shell { --frame-color: var(--border-shell); }
-  .t-frame.purple { --frame-color: var(--border-purple); }
-
-  .t-frame-top-bar {
-    position: absolute;
-    top: -0.75em;
-    left: 1ch;
-    right: 1ch;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1ch;
-    pointer-events: none;
-    user-select: none;
-  }
-  .t-frame-bot-bar {
-    position: absolute;
-    bottom: -0.72em;
-    right: 1ch;
-    display: flex;
-    align-items: center;
-    pointer-events: none;
-    user-select: none;
-  }
-  .t-frame-title {
-    padding: 0 0.6ch;
-    background: var(--frame-label-bg);
-    color: var(--fg-bright);
-    font-weight: 700;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: auto;
-  }
-  .t-frame.amber .t-frame-title { color: var(--amber); }
-  .t-frame.accent .t-frame-title { color: var(--accent); }
-  .t-frame.shell .t-frame-title { color: var(--pink); }
-  .t-frame.purple .t-frame-title { color: var(--purple); }
-  .t-frame-hint-right {
-    padding: 0 0.6ch;
-    background: var(--frame-label-bg);
-    color: var(--fg-dim);
-    font-size: 12px;
-    white-space: nowrap;
-    flex-shrink: 0;
-    pointer-events: auto;
-  }
-  .t-frame-body {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  /* ── 1. 顶栏 ────────────────────────────────────────────────────────── */
-  .tui-header {
-    padding: 4px 1ch 2px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1.5ch;
-    flex-shrink: 0;
-  }
-  .tui-header-left {
-    display: flex;
-    align-items: center;
-    gap: 1.5ch;
-    min-width: 0;
-    flex: 1;
-  }
-  .tui-header-right {
-    display: flex;
-    align-items: center;
-    gap: 1ch;
-    flex-shrink: 0;
-  }
-  .tui-rule {
-    height: 1px;
-    background: var(--border-subtle);
-    margin: 0 1ch;
-    flex-shrink: 0;
-  }
-
-  /* ── 2. 中间主区域（时间线 + 可选右侧 Vars 抽屉 / RLM 视图） ─────────── */
+  /* ── 1. Main Timeline & Borderless 2-Line Empty Header ──────────────── */
   .tui-main {
     flex: 1;
     min-height: 0;
@@ -346,66 +240,60 @@
     padding: 8px 1ch 6px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
   .tui-timeline.is-empty {
-    justify-content: center;
-    align-items: center;
-    padding: 12px 2ch;
+    justify-content: flex-start;
+    align-items: flex-start;
+    padding: 12px 1ch 8px;
+    gap: 0;
   }
 
-  /* 居中无边框空态 */
-  .empty-hero {
+  /* Borderless 2-line Codex Welcome Header */
+  .welcome-minimal {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 6px;
-    max-width: 72ch;
+    gap: 0;
   }
-  .empty-hero-title {
+  .welcome-row-1 {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     gap: 1ch;
   }
-  .empty-hero-meta {
-    color: var(--fg-muted);
-  }
-  .empty-hero-tips {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 0.4ch 2ch;
-    color: var(--fg-dim);
-    margin-top: 4px;
+  .welcome-row-2 {
+    padding-left: 3ch;
+    color: var(--muted);
   }
 
-  /* 对话条目 */
+  /* ── Transcript Entries (Borderless Codex Rhythm: › / • / ├ / └) ──── */
   .entry-user {
-    background: var(--surface-2);
-    border-left: 2px solid var(--accent);
-    padding: 4px 1ch;
+    background: var(--user-bg);
+    padding: 6px 1ch;
     display: flex;
     gap: 1ch;
     color: var(--fg-bright);
   }
+
   .entry-thought {
-    padding-left: 1ch;
-    border-left: 2px solid var(--border-purple);
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
+  .entry-thought-hdr {
+    color: var(--dim);
+    font-style: italic;
+  }
   .entry-thought-body {
-    color: var(--fg-muted);
+    color: var(--muted);
     font-style: italic;
     white-space: pre-wrap;
-    padding-left: 1ch;
+    padding-left: 2ch;
   }
+
   .entry-ptc {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
   }
   .ptc-hdr {
     display: flex;
@@ -418,17 +306,9 @@
     gap: 1ch;
     margin-left: 1ch;
   }
-  .ptc-pill {
-    color: var(--fg-dim);
-    cursor: pointer;
-  }
-  .ptc-pill.active {
-    color: var(--accent);
-    font-weight: 700;
-    text-decoration: underline;
-  }
+  .ptc-pill { color: var(--dim); cursor: pointer; }
+  .ptc-pill.active { color: var(--accent); font-weight: 700; text-decoration: underline; }
   .ptc-step {
-    padding-left: 2ch;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -437,26 +317,30 @@
     display: flex;
     justify-content: space-between;
     gap: 1ch;
+    padding-left: 2ch;
   }
+  .tree-branch { color: var(--dim); }
   .code-block {
-    background: var(--surface-1);
-    border-left: 2px solid var(--border-dim);
-    padding: 3px 1ch;
-    margin-left: 2ch;
+    background: var(--code-bg);
+    padding: 5px 1.2ch;
+    margin-left: 4ch;
     white-space: pre-wrap;
     overflow-x: auto;
+    color: var(--code-text);
+  }
+  .entry-assistant .code-block {
+    margin-left: 2ch;
   }
   .out-block {
-    padding-left: 2ch;
-    color: var(--fg-muted);
+    padding-left: 4ch;
+    color: var(--muted);
     white-space: pre-wrap;
   }
   .err-block {
-    background: var(--surface-red);
-    border-left: 2px solid var(--red);
+    background: var(--red-bg);
     color: var(--red);
-    padding: 2px 1ch;
-    margin-left: 2ch;
+    padding: 3px 1ch;
+    margin-left: 4ch;
     white-space: pre-wrap;
   }
 
@@ -466,43 +350,59 @@
     gap: 2px;
   }
   .shell-hdr {
-    background: var(--surface-shell);
-    border-left: 2px solid var(--pink);
-    padding: 2px 1ch;
     display: flex;
     justify-content: space-between;
     gap: 1ch;
   }
+  .shell-out {
+    padding-left: 2ch;
+    color: var(--muted);
+    white-space: pre-wrap;
+  }
+
   .entry-mcp {
-    padding-left: 1ch;
-    border-left: 2px solid var(--cyan);
     display: flex;
     flex-direction: column;
     gap: 1px;
   }
+  .mcp-args {
+    padding-left: 2ch;
+    color: var(--muted);
+  }
+
   .entry-assistant {
     display: flex;
     flex-direction: column;
     gap: 4px;
   }
+  .assistant-lead {
+    display: flex;
+    align-items: baseline;
+  }
   .entry-private {
-    background: var(--surface-purple);
-    border-left: 2px dashed var(--purple);
-    padding: 4px 1ch;
     display: flex;
     flex-direction: column;
     gap: 3px;
   }
-  .md-h1 { color: var(--amber); font-weight: 700; }
+  .private-pill {
+    display: inline-block;
+    background: var(--purple-bg);
+    color: var(--purple);
+    font-weight: 700;
+    padding: 0 0.8ch;
+  }
+
+  /* Restrained Monochrome Markdown */
+  .md-h1 { color: var(--fg-bright); font-weight: 700; }
+  .md-body { padding-left: 2ch; display: flex; flex-direction: column; gap: 4px; }
   .md-code-inline {
-    background: var(--surface-2);
-    color: var(--green);
-    padding: 0 0.5ch;
+    background: var(--code-bg);
+    color: var(--inline-code);
+    padding: 0 0.4ch;
   }
   .md-quote {
-    border-left: 2px solid var(--accent);
     padding-left: 1ch;
-    color: var(--fg-muted);
+    color: var(--muted);
     font-style: italic;
   }
   .md-table {
@@ -513,78 +413,81 @@
   .md-table-stacked {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
     padding-left: 1ch;
-    border-left: 1px solid var(--border-dim);
   }
 
-  /* 语法高亮词法色（严格对齐 zig/tui/code_highlight.zig） */
+  /* Syntax highlighting */
   .tok-kw { color: var(--purple); font-weight: 700; }
   .tok-str { color: var(--green); }
   .tok-num { color: var(--amber); }
-  .tok-cmt { color: var(--fg-dim); font-style: italic; }
+  .tok-cmt { color: var(--code-comment); font-style: italic; }
 
-  /* ── 3. Vars 抽屉（宽屏右侧 / 窄屏底部） ───────────────────────────── */
+  /* ── 2. Vars Drawer (Borderless Tonal Split) ────────────────────────── */
   .vars-drawer-right {
     width: 32ch;
     flex-shrink: 0;
-    border-left: 1px solid var(--border-dim);
-    background: var(--surface-1);
-    padding: 6px 1ch;
+    background: var(--surface-soft);
+    padding: 8px 1.2ch;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     overflow-y: auto;
   }
   .vars-drawer-bottom {
-    border-top: 1px solid var(--border-dim);
-    background: var(--surface-1);
-    padding: 4px 1ch 6px;
+    background: var(--surface-soft);
+    padding: 6px 1.2ch;
     max-height: 8.5em;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     flex-shrink: 0;
   }
   .var-item {
     display: flex;
     flex-direction: column;
     gap: 1px;
-    padding-bottom: 4px;
-    border-bottom: 1px solid var(--border-subtle);
   }
-  .var-item:last-child { border-bottom: none; padding-bottom: 0; }
-  .var-head {
-    display: flex;
-    justify-content: space-between;
-    gap: 1ch;
-  }
+  .var-head { display: flex; justify-content: space-between; gap: 1ch; }
 
-  /* ── 4. 底部输入区与补全菜单 ─────────────────────────────────────────── */
+  /* ── 3. Borderless 3-Row Matte Composer & Popover Above ─────────────── */
   .tui-dock {
     padding: 0 1ch;
     display: flex;
     flex-direction: column;
-    gap: 2px;
     flex-shrink: 0;
+    gap: 4px;
   }
-  .working-line {
+  .composer-box {
+    background: var(--surface);
+    padding: 0.72em 1.2ch;
     display: flex;
-    justify-content: space-between;
-    padding: 0 0.5ch;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .composer-box.shell {
+    background: var(--shell-bg);
   }
   .chips-row {
     display: flex;
     flex-wrap: wrap;
     gap: 1.5ch;
     color: var(--cyan);
-    padding-bottom: 2px;
+    padding-left: 2ch;
   }
   .prompt-row {
     display: flex;
     align-items: flex-start;
+    justify-content: space-between;
     gap: 1ch;
+  }
+  .prompt-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 1ch;
+    flex: 1;
+    min-width: 0;
   }
   .prompt-input {
     flex: 1;
@@ -593,73 +496,82 @@
     white-space: pre-wrap;
     word-break: break-word;
   }
-  .cursor-blink {
+  .cursor-block {
     display: inline-block;
-    color: var(--accent);
+    background: var(--fg-bright);
+    color: var(--bg);
+    width: 1ch;
+    height: 1.15em;
+    vertical-align: text-bottom;
     animation: blink 1.05s steps(1) infinite;
   }
   @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 
-  .palette-box {
-    background: var(--surface-1);
-    border: 1px solid var(--border-dim);
-    border-radius: 4px;
-    margin: 2px 0 3px;
-    padding: 3px 0;
+  /* Borderless Completion Menu Above Composer */
+  .palette-list {
     display: flex;
     flex-direction: column;
-  }
-  .palette-file-box {
-    background: var(--surface-1);
-    border: 1px solid var(--border-dim);
-    border-radius: 4px;
-    margin: 0 0 3px;
-    padding: 3px 0;
-    display: flex;
-    flex-direction: column;
+    margin-bottom: 2px;
   }
   .palette-hdr {
     display: flex;
     justify-content: space-between;
     padding: 0 1ch 2px;
-    border-bottom: 1px solid var(--border-subtle);
-    margin-bottom: 2px;
   }
   .palette-row {
-    position: relative;
     display: flex;
     align-items: center;
-    padding: 0 1ch 0 3ch;
+    padding: 0 1ch 0 0;
     gap: 1ch;
     cursor: pointer;
     height: 1.42em;
   }
-  .palette-row:hover { background: rgba(255,255,255,0.04); }
-  .palette-row.selected { background: var(--surface-hl); }
-  .row-arrow {
-    position: absolute;
-    left: 1ch;
-    color: var(--accent);
+  .palette-row:hover:not(.selected) {
+    background: var(--surface-soft);
+  }
+  .palette-row.selected {
+    background: var(--sel-bg);
+    color: var(--sel-fg);
+  }
+  .palette-row.selected .palette-cmd,
+  .palette-row.selected .row-glyph {
+    color: var(--sel-fg);
     font-weight: 700;
-    pointer-events: none;
+  }
+  .palette-row.selected .palette-desc {
+    color: var(--sel-fg-muted);
+  }
+  .row-glyph {
+    width: 1.6ch;
+    text-align: center;
+    flex-shrink: 0;
     user-select: none;
   }
-  .palette-cmd { width: 19ch; flex-shrink: 0; }
-  .size-compact .palette-cmd { width: 14ch; }
-  .palette-desc { flex: 1; min-width: 0; }
+  .palette-cmd {
+    width: 15ch;
+    flex-shrink: 0;
+    color: var(--fg-bright);
+  }
+  .palette-cmd.wide-col {
+    width: 26ch;
+  }
+  .size-compact .palette-cmd { width: 13ch; }
+  .size-compact .palette-cmd.wide-col { width: 20ch; }
+  .palette-desc {
+    flex: 1;
+    min-width: 0;
+    color: var(--muted);
+  }
   .palette-foot {
     padding: 2px 1ch 0;
-    border-top: 1px solid var(--border-subtle);
-    margin-top: 2px;
     display: flex;
     justify-content: space-between;
-    color: var(--fg-dim);
+    color: var(--dim);
   }
 
-  /* ── 5. 底栏（左右分栏 + 5格 ctx 进度条） ───────────────────────────── */
+  /* ── 4. Calm Single-Row Pastel Footer (Matches Screenshots) ─────────── */
   .tui-statusbar {
-    padding: 2px 1ch 3px;
-    border-top: 1px solid var(--border-subtle);
+    padding: 4px 2ch 6px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -667,97 +579,162 @@
     flex-shrink: 0;
     white-space: nowrap;
   }
-  .status-left, .status-right {
+  .status-strip {
     display: flex;
     align-items: center;
-    gap: 2ch;
+    gap: 1ch;
     min-width: 0;
+    overflow: hidden;
   }
-  .size-compact .status-left,
-  .size-compact .status-right { gap: 1.2ch; }
-
-  /* ── 6. 底锚停靠面板 & 居中圆角浮层 ──────────────────────────────────── */
-  .docked-panel {
-    padding: 0 1ch 2px;
+  .status-right {
+    display: flex;
+    align-items: center;
+    gap: 1.4ch;
     flex-shrink: 0;
   }
-  .panel-row {
-    position: relative;
+  .sep-dot { color: var(--dim); }
+
+  /* ── 5. Borderless Flat Matte Cards (Modals & Docked Panels) ────────── */
+  .docked-panel {
+    padding: 0 1ch 4px;
+    flex-shrink: 0;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1ch;
-    padding: 0 0.6ch 0 2.2ch;
-    cursor: pointer;
-    min-height: 1.42em;
+    flex-direction: column;
+    gap: 4px;
   }
-  .panel-row .row-arrow { left: 0.5ch; }
-  .panel-row:hover { background: rgba(255,255,255,0.04); }
-  .panel-row.selected { background: var(--surface-hl); color: var(--fg-bright); }
-  .panel-detail-box {
-    background: var(--surface-1);
-    border: 1px solid var(--border-subtle);
-    padding: 4px 1ch;
-    margin: 2px 0;
-    max-height: 11em;
-    overflow-y: auto;
+
+  .codex-card {
+    background: var(--surface);
+    padding: 0.9em 0;
     display: flex;
     flex-direction: column;
     gap: 0;
   }
-  .diff-line-add { background: var(--surface-green); color: var(--green); display: block; padding: 0 0.5ch; white-space: pre-wrap; }
-  .diff-line-del { background: var(--surface-red); color: var(--red); display: block; padding: 0 0.5ch; white-space: pre-wrap; }
-  .diff-line-ctx { color: var(--fg-muted); display: block; padding: 0 0.5ch; white-space: pre-wrap; }
+  .codex-card-pad {
+    padding: 0 2ch;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .codex-card-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1ch;
+    color: var(--fg-bright);
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+  .codex-card-spacer {
+    height: 0.7em;
+  }
+  .codex-card-hint-outside {
+    padding: 4px 0 0 0;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 1ch;
+  }
+  .hint-key { color: var(--fg-bright); font-weight: 700; }
+
+  .card-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1ch;
+    padding: 0 2ch 0 0;
+    cursor: pointer;
+    min-height: 1.42em;
+  }
+  .card-row:hover:not(.selected) {
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .card-row.selected {
+    background: var(--sel-bg);
+    color: var(--sel-fg);
+  }
+  .card-row.selected .row-glyph,
+  .card-row.selected .row-main {
+    color: var(--sel-fg);
+    font-weight: 700;
+  }
+  .card-row.selected .row-sub,
+  .card-row.selected .row-tag {
+    color: var(--sel-fg-muted);
+  }
+  .row-left {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    flex: 1;
+    gap: 0.4ch;
+  }
+  .row-main { color: var(--fg-bright); }
+  .row-sub { color: var(--muted); }
+  .row-tag { color: var(--muted); flex-shrink: 0; }
+
+  .card-detail-block {
+    background: var(--surface-soft);
+    padding: 5px 1.2ch;
+    margin: 4px 2ch;
+    max-height: 10.5em;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .diff-line-add { background: var(--green-bg); color: var(--green); display: block; padding: 0 0.5ch; white-space: pre-wrap; }
+  .diff-line-del { background: var(--red-bg); color: var(--red); display: block; padding: 0 0.5ch; white-space: pre-wrap; }
+  .diff-line-ctx { color: var(--muted); display: block; padding: 0 0.5ch; white-space: pre-wrap; }
   .diff-split-row {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     gap: 0 0.6ch;
   }
-  .diff-split-del { background: var(--surface-red); color: var(--red); padding: 0 0.4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .diff-split-add { background: var(--surface-green); color: var(--green); padding: 0 0.4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .diff-split-ctx { color: var(--fg-muted); padding: 0 0.4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .diff-split-sep { color: var(--border-dim); }
+  .diff-split-del { background: var(--red-bg); color: var(--red); padding: 0 0.4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .diff-split-add { background: var(--green-bg); color: var(--green); padding: 0 0.4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .diff-split-ctx { color: var(--muted); padding: 0 0.4ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .diff-split-sep { color: var(--dim); }
 
-  /* push_opacity 居中浮层背板 */
-  .modal-backdrop {
+  /* Centered Overlay Layer (Clean matte card over open canvas, NO heavy scrim) */
+  .modal-center-layer {
     position: absolute;
-    inset: 1.9em 0 1.8em 0;
-    background: rgba(0, 0, 0, 0.54);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 10px 3ch;
-    z-index: 10;
-  }
-  .size-compact .modal-backdrop { padding: 6px 1ch; }
-  .modal-card {
-    width: 100%;
-    max-width: 96ch;
-    max-height: 100%;
+    inset: 2.2em 0 5.5em 0;
     display: flex;
     flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 8px 3ch;
+    pointer-events: none;
+    z-index: 10;
   }
-  .modal-card .t-frame {
-    --frame-bg: var(--surface-modal);
-    --frame-label-bg: var(--surface-modal);
+  .size-compact .modal-center-layer { padding: 6px 1ch; }
+  .modal-wrap {
+    width: 100%;
+    max-width: 78ch;
+    display: flex;
+    flex-direction: column;
+    pointer-events: auto;
   }
-  .modal-card .t-frame-body {
-    max-height: 25em;
+  .modal-wrap.wide-card { max-width: 92ch; }
+  .modal-wrap .codex-card-scroll {
+    max-height: 24em;
     overflow-y: auto;
-    padding: 2px 0;
   }
-  .size-compact .modal-card .t-frame-body { max-height: 17em; }
+  .size-compact .modal-wrap .codex-card-scroll { max-height: 16em; }
 
   .help-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 3px 3ch;
+    padding: 0 2ch;
   }
   .size-compact .help-grid { grid-template-columns: 1fr; }
   .help-item { display: flex; gap: 1.5ch; }
-  .help-key { width: 20ch; color: var(--amber); flex-shrink: 0; }
+  .help-key { width: 20ch; color: var(--fg-bright); font-weight: 700; flex-shrink: 0; }
 
-  /* ── 底部技术映射参考条（画布外） ────────────────────────────────────── */
+  /* ── Mapping Spec Drawer ────────────────────────────────────────────── */
   .spec-strip {
     background: var(--stage-panel);
     border: 1px solid var(--stage-border);
@@ -766,22 +743,18 @@
     font-size: 12px;
     color: var(--stage-dim);
   }
-  .spec-strip summary {
-    cursor: pointer;
-    color: var(--stage-text);
-    font-weight: 500;
-  }
+  .spec-strip summary { cursor: pointer; color: var(--stage-text); font-weight: 500; }
   .spec-grid {
     margin-top: 8px;
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
     gap: 8px 14px;
   }
   .spec-grid code {
     font-family: var(--mono);
     font-size: 11px;
-    color: var(--cyan);
-    background: rgba(125, 207, 255, 0.08);
+    color: #72a8e8;
+    background: rgba(114, 168, 232, 0.10);
     padding: 1px 4px;
     border-radius: 3px;
   }
@@ -789,7 +762,7 @@
 </head>
 <body>
 <div class="workbench">
-  <!-- 外部控制台 -->
+  <!-- Outer Control Console -->
   <div class="ctrl-bar" id="ctrlBar">
     <div class="ctrl-row">
       <span class="ctrl-group-label">主视图</span>
@@ -799,7 +772,7 @@
       <span class="ctrl-group-label">底锚停靠</span>
       <div id="grpDock" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
       <span class="ctrl-sep"></span>
-      <span class="ctrl-group-label" style="min-width:auto;">浮层 / 主区</span>
+      <span class="ctrl-group-label" style="min-width:auto;">居中浮层 / 主区</span>
       <div id="grpOverlay" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
     </div>
     <div class="ctrl-row">
@@ -807,19 +780,20 @@
       <button class="ctrl-btn active" data-size="wide">120×36 标准</button>
       <button class="ctrl-btn" data-size="compact">80×24 紧凑</button>
       <span class="ctrl-sep"></span>
-      <button class="ctrl-btn active" data-bg="#2b2a2e"><span class="swatch" style="background:#2b2a2e;"></span>Ghostty 炭灰</button>
-      <button class="ctrl-btn" data-bg="#141414"><span class="swatch" style="background:#141414;"></span>纯黑 #141414</button>
-      <button class="ctrl-btn" data-bg="#1e1e2e"><span class="swatch" style="background:#1e1e2e;"></span>Catppuccin</button>
+      <button class="ctrl-btn active" data-theme="dark-charcoal"><span class="swatch" style="background:#26262a;"></span>Codex Charcoal</button>
+      <button class="ctrl-btn" data-theme="dark-obsidian"><span class="swatch" style="background:#1c1c20;"></span>Obsidian</button>
+      <button class="ctrl-btn" data-theme="dark-black"><span class="swatch" style="background:#141416;"></span>Pure Black</button>
+      <button class="ctrl-btn" data-theme="light-paper"><span class="swatch" style="background:#f6f6f4;"></span>Light Paper</button>
       <span class="ctrl-sep"></span>
       <button class="ctrl-btn" id="btnMode">模式: Ask (⇧Tab)</button>
-      <button class="ctrl-btn warn" id="btnSandbox">沙箱: 正常</button>
+      <button class="ctrl-btn warn" id="btnSandbox">沙箱: Standard</button>
       <button class="ctrl-btn amber" id="btnWorking">Working 忙态: 关</button>
     </div>
   </div>
 
-  <!-- 终端模拟器视口 -->
+  <!-- Terminal Canvas -->
   <div class="term-stage">
-    <div class="terminal-window">
+    <div class="terminal-window" id="termWin">
       <div class="titlebar">
         <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
         <span id="winTitle">pylon — ~/codes/myself/zig-agent (120×36)</span>
@@ -829,14 +803,14 @@
     </div>
   </div>
 
-  <!-- 画布外 OpenTUI Zig 映射说明 -->
+  <!-- 1:1 Mapping Reference -->
   <details class="spec-strip">
-    <summary>OpenTUI Zig 原生实现映射校验（当前原型 100% 落在已验证原语内）</summary>
+    <summary>Codex v0.174 质感设计语言说明（审阅确认后再落盘 Zig）</summary>
     <div class="spec-grid">
-      <div><strong>自适应底色：</strong>主画布使用 <code>ot.defaultColor</code> 继承宿主终端背景，面板/气泡用半透明叠加或与宿主混色后的 RGB 填充 <code>fillBufferRect</code>，消除截图中的硬灰断层。</div>
-      <div><strong>圆角框线容器：</strong>Composer、空态工作台卡、停靠与浮层面板统一映射到 <code>BufferDraw.Operation.box</code>（<code>╭─╮│╰╯</code>），支持独立标题与底边操作提示。</div>
-      <div><strong>居中浮层遮罩：</strong><code>/skills</code> <code>/mcp</code> <code>/sessions</code> <code>/rewind</code> <code>/refine</code> <code>/help</code> 使用 <code>BufferStack.push_opacity</code> 暗化底层时间线，再叠绘居中边框面板。</div>
-      <div><strong>富文本与代码：</strong>时间线、Diff 分栏与高亮全部使用 <code>StyledTextChunk</code>（前景/背景/粗体/斜体/暗淡/下划线），<code>Working</code> 旋转帧由主循环定时推进重绘。</div>
+      <div><strong>1. 零边框色阶层次：</strong>去掉全部 <code>╭─╮│╰╯</code> 线框与水平分割线；以画布 <code>#26262a</code> 与磨砂浮层 <code>#3b3b41</code> 的纯色调差建立层级。</div>
+      <div><strong>2. 标志性天蓝反白选中条：</strong><code>/</code> 补全、<code>@</code> 文件补全及所有面板选中项均使用通栏 <code>#72a8e8</code> 天蓝底 + 深色墨字 <code>#12141a</code>，前缀 <code>›</code>。</div>
+      <div><strong>3. 无框极简顶头与三行输入条：</strong>空态左上仅保留 <code>&gt;_ pylon (v0.1.0)</code> + 工作区路径；底部输入条为 3 行纯色块，补全列表无边框贴靠其上方。</div>
+      <div><strong>4. 无框居中浮层 + 卡片外按键提示：</strong>确认弹窗与浮层卡片内部留白宽松、告警文字用玫瑰红 <code>#e0647e</code>，<code>enter select · esc back</code> 轻落于卡片外底沿下方。</div>
     </div>
   </details>
 </div>
@@ -844,6 +818,50 @@
 <script>
 (() => {
   const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+  const THEMES = {
+    "dark-charcoal": {
+      bg: "#26262a", surface: "#3b3b41", surfaceSoft: "#313137", userBg: "#35363d",
+      selBg: "#72a8e8", selFg: "#12141a", selFgMuted: "#1f2836",
+      fgBright: "#f2f2f5", fg: "#d4d6dc", muted: "#92949e", dim: "#686b75",
+      accent: "#7aa8f5", cyan: "#7dcfff", amber: "#d99d66", green: "#7ec88b",
+      red: "#e0647e", purple: "#a98ae6", pink: "#d97694",
+      shellBg: "#44323b", greenBg: "#263b2d", redBg: "#452831", purpleBg: "#332e42",
+      codeBg: "#313137", inlineCode: "#9cd6ad", codeText: "#e2e4ea", codeComment: "#7b7e8a",
+      winBorder: "#3a3a42", winTitlebar: "#2c2c31", winTitleBorder: "#37373e",
+    },
+    "dark-obsidian": {
+      bg: "#1c1c20", surface: "#2f3036", surfaceSoft: "#26272c", userBg: "#2a2b31",
+      selBg: "#72a8e8", selFg: "#101218", selFgMuted: "#1c2533",
+      fgBright: "#f2f2f5", fg: "#d4d6dc", muted: "#8e919c", dim: "#626570",
+      accent: "#7aa8f5", cyan: "#7dcfff", amber: "#d99d66", green: "#7ec88b",
+      red: "#e0647e", purple: "#a98ae6", pink: "#d97694",
+      shellBg: "#3b2932", greenBg: "#1e3225", redBg: "#3c2028", purpleBg: "#2b2638",
+      codeBg: "#26272c", inlineCode: "#9cd6ad", codeText: "#e2e4ea", codeComment: "#737784",
+      winBorder: "#303139", winTitlebar: "#222328", winTitleBorder: "#2d2e36",
+    },
+    "dark-black": {
+      bg: "#141416", surface: "#26272b", surfaceSoft: "#1d1e22", userBg: "#222328",
+      selBg: "#72a8e8", selFg: "#101218", selFgMuted: "#1c2533",
+      fgBright: "#f2f2f5", fg: "#d2d4da", muted: "#8a8d98", dim: "#5e616c",
+      accent: "#7aa8f5", cyan: "#7dcfff", amber: "#d99d66", green: "#7ec88b",
+      red: "#e0647e", purple: "#a98ae6", pink: "#d97694",
+      shellBg: "#33222a", greenBg: "#192b20", redBg: "#351b22", purpleBg: "#242030",
+      codeBg: "#1d1e22", inlineCode: "#9cd6ad", codeText: "#e2e4ea", codeComment: "#6f7380",
+      winBorder: "#282930", winTitlebar: "#19191d", winTitleBorder: "#24252b",
+    },
+    "light-paper": {
+      bg: "#f6f6f4", surface: "#e7e8ec", surfaceSoft: "#ededf0", userBg: "#e9eaee",
+      selBg: "#3b82d6", selFg: "#ffffff", selFgMuted: "#dceafa",
+      fgBright: "#14161a", fg: "#2a2d35", muted: "#666a75", dim: "#8d929e",
+      accent: "#2563eb", cyan: "#0e7490", amber: "#b45309", green: "#15803d",
+      red: "#be123c", purple: "#6d28d9", pink: "#be185d",
+      shellBg: "#f5e4ea", greenBg: "#dcf2e3", redBg: "#fce4e9", purpleBg: "#ede7f8",
+      codeBg: "#ededf0", inlineCode: "#15703d", codeText: "#242730", codeComment: "#7a7f8c",
+      winBorder: "#d7d8de", winTitlebar: "#ececef", winTitleBorder: "#dedfe4",
+    },
+  };
+
   const MODES = [
     { key: "ask", label: "Ask", color: "var(--amber)" },
     { key: "auto_edit", label: "Auto-Edit", color: "var(--accent)" },
@@ -854,15 +872,16 @@
 
   const SCENARIOS = [
     { id: "empty_slash", group: "main", label: "空态 + / 命令" },
+    { id: "empty", group: "main", label: "空态待命" },
     { id: "empty_file", group: "main", label: "空态 + @ 文件" },
     { id: "empty_shell", group: "main", label: "Shell 模式 + Chips" },
     { id: "chat", group: "main", label: "完整对话流" },
     { id: "chat_vars", group: "main", label: "对话 + Vars 抽屉" },
     { id: "approval", group: "dock", label: "审批 Diff" },
-    { id: "trust", group: "dock", label: "MCP Trust" },
     { id: "models", group: "dock", label: "/models" },
     { id: "config", group: "dock", label: "/config" },
     { id: "tasks", group: "dock", label: "/tasks" },
+    { id: "trust", group: "overlay", label: "安全确认 / Trust" },
     { id: "skills", group: "overlay", label: "/skills" },
     { id: "mcp", group: "overlay", label: "/mcp" },
     { id: "sessions", group: "overlay", label: "/sessions" },
@@ -873,35 +892,33 @@
   ];
 
   const SLASH_OPTIONS = [
-    { cmd: "/config", desc: "Configure provider, base URL and API key" },
-    { cmd: "/models", desc: "Browse and select a model & reasoning effort" },
-    { cmd: "/vars", desc: "Toggle Python 3.12 persistent namespace inspector" },
-    { cmd: "/tasks", desc: "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
-    { cmd: "/sessions", desc: "List pylond sessions (attach / create)" },
-    { cmd: "/skills", desc: "Inspect & toggle discovered Skills (auto/manual/model/off)" },
-    { cmd: "/mcp", desc: "Inspect & manage MCP servers, tools, and trust" },
-    { cmd: "/refine", desc: "Propose Continual Harness Skills / Memory diffs" },
-    { cmd: "/rlm", desc: "Open RLM Subagent tree & drill-down view" },
-    { cmd: "/rewind", desc: "Pick a turn and go back to before it" },
+    { cmd: "/model", desc: "choose what model and reasoning effort to use" },
+    { cmd: "/config", desc: "configure provider, base URL and API key" },
+    { cmd: "/vars", desc: "toggle Python 3.12 persistent namespace inspector" },
+    { cmd: "/tasks", desc: "inspect background tasks & subagents (Ctrl+B)" },
+    { cmd: "/mcp", desc: "list MCP tools; inspect servers and trust status" },
+    { cmd: "/skills", desc: "inspect & toggle discovered Skills (auto/manual/model/off)" },
+    { cmd: "/sessions", desc: "list pylond sessions (attach / create)" },
+    { cmd: "/rewind", desc: "pick a turn and go back to before it" },
   ];
 
   const FILE_OPTIONS = [
-    { cmd: "zig/tui/terminal.zig", desc: "666 lines · 终端主画布与状态栏渲染" },
-    { cmd: "zig/tui/panel_ui.zig", desc: "503 lines · 弹窗、审批 Diff 与子代理树" },
-    { cmd: "zig/tui/terminal_markdown.zig", desc: "249 lines · 流式 Markdown 与表格折行" },
+    { cmd: "zig/tui/terminal.zig", desc: "1569 lines · 终端主画布与状态栏渲染" },
+    { cmd: "zig/tui/theme.zig", desc: "112 lines · Codex Charcoal / Paper 色阶" },
+    { cmd: "zig/tui/terminal_markdown.zig", desc: "251 lines · 流式 Markdown 与表格折行" },
+    { cmd: "zig/tui/panel_ui.zig", desc: "574 lines · 弹窗、审批 Diff 与子代理树" },
     { cmd: "zig/tui/palette.zig", desc: "75 lines · 内置 Slash 命令列表" },
-    { cmd: "src/components/theme.ts", desc: "64 lines · 旧版 TS 语义色阶参考" },
   ];
 
   const VARS_DATA = [
     { name: "df", type: "DataFrame", size: "12.4 KB", preview: "shape=(184, 6) cols=[file, kind, rows, ...]" },
-    { name: "diffs", type: "list[str]", size: "4.1 KB", preview: "['zig/tui/terminal.zig', 'zig/tui/panel_ui.zig']" },
-    { name: "summary", type: "dict", size: "680 B", preview: "{'gap_count': 6, 'color_tokens': 16}" },
+    { name: "diffs", type: "list[str]", size: "4.1 KB", preview: "['zig/tui/terminal.zig', 'zig/tui/theme.zig']" },
+    { name: "summary", type: "dict", size: "680 B", preview: "{'palette': 'codex-charcoal', 'borders': 0}" },
   ];
 
   const SKILLS_DATA = [
     { name: "check", vis: "auto", origin: "", src: "user", fork: false, shadow: "", desc: "Reviews code diffs, PRs, issue queues and project audits.", path: "~/.agents/skills/check/SKILL.md", body: "Triggers on review/看看代码/合并前. Runs Standards & Spec audit before merge." },
-    { name: "egm-lite", vis: "manual", origin: "session", src: "user", fork: false, shadow: "", desc: "Lightweight 5-step Elephant-Goldfish-Model engineering protocol.", path: "~/.agents/skills/egm-lite/SKILL.md", body: "Operates on isolated single-turn triggers: critique -> checklist -> goldfish -> exec -> review." },
+    { name: "tdd", vis: "manual", origin: "session", src: "user", fork: false, shadow: "", desc: "Test-driven development red-green-refactor workflow.", path: "~/.agents/skills/tdd/SKILL.md", body: "Write failing unit or E2E test first, then implement minimal passing code." },
     { name: "code-review", vis: "model", origin: "", src: "project", fork: true, shadow: "", desc: "Parallel Standards and Spec review against base commit.", path: ".agents/skills/code-review/SKILL.md", body: "Spawns two independent review subagents with fresh context." },
     { name: "legacy-tui", vis: "off", origin: "", src: "project", fork: false, shadow: "check", desc: "Deprecated TS layout helper shadowed by workspace check skill.", path: ".agents/skills/legacy-tui/SKILL.md", body: "Disabled automatically when shadowed_by is present." },
   ];
@@ -919,29 +936,29 @@
   ];
 
   const TASKS_DATA = [
-    { id: "bg-1", glyph: "●", color: "var(--accent)", name: "audit-renderer", status: "running", kind: "rlm", elapsed: "14.2s", cmd: "Inspect OpenTUI BufferDraw.box & defaultColor", summary: "Analyzing zig/.cache/opentui/.../context.zig and buffer.zig (step 4/6)." },
-    { id: "bg-2", glyph: "●", color: "var(--accent)", name: "zig-test-watch", status: "running", kind: "sh.bg", elapsed: "38.7s", cmd: "zig build test --summary all", summary: "Running native Zig unit test suite in background shell." },
-    { id: "bg-3", glyph: "✓", color: "var(--green)", name: "scan-ts-theme", status: "done", kind: "rlm", elapsed: "5.1s", cmd: "Extract TUI_COLORS & spacing tokens from src/components/", summary: "Extracted 24 color tokens and 11 component invariants." },
+    { id: "bg-1", glyph: "●", color: "var(--accent)", name: "audit-renderer", status: "running", kind: "rlm", elapsed: "14.2s", cmd: "Inspect zig/tui/terminal.zig layout invariants", summary: "Analyzing composer bounds and hit-target coordinates." },
+    { id: "bg-2", glyph: "●", color: "var(--accent)", name: "zig-test-watch", status: "running", kind: "sh.bg", elapsed: "38.7s", cmd: "bun run test:zig", summary: "Running native Zig unit test suite in background shell." },
+    { id: "bg-3", glyph: "✓", color: "var(--green)", name: "scan-codex-tokens", status: "done", kind: "rlm", elapsed: "5.1s", cmd: "Calibrate Codex Charcoal tonal elevation surfaces", summary: "Verified #26262a canvas and #3b3b41 elevated card contrast." },
     { id: "bg-4", glyph: "✗", color: "var(--red)", name: "mcp-probe", status: "failed", kind: "sh.bg", elapsed: "1.3s", cmd: "curl -sSf http://127.0.0.1:3845/health", summary: "Exit code 7: connection refused on localhost:3845." },
   ];
 
   const RLM_NODES = [
-    { id: "n1", depth: 0, glyph: "✓", color: "var(--green)", name: "ui-auditor", status: "done", dur: "4.8s", tok: "3.2k tok", task: "对比 src/components 与 zig/tui 视觉差异", logs: ["[0.4s] read src/components/theme.ts (64 lines)", "[1.9s] grep BufferDraw in context.zig", "[4.8s] identified 6 visual regression areas"], result: "Confirmed OpenTUI native supports defaultColor, box, and push_opacity." },
-    { id: "n2", depth: 1, glyph: "●", color: "var(--accent)", name: "palette-mapper", status: "running", dur: "2.1s", tok: "1.1k tok", task: "校验 Ghostty / 纯黑 / Catppuccin 对比度", logs: ["[0.3s] sampling rgba surface overlays", "[1.4s] checking CJK cell width alignment"], result: "" },
-    { id: "n3", depth: 0, glyph: "✓", color: "var(--green)", name: "panel-inventory", status: "done", dur: "3.1s", tok: "2.4k tok", task: "梳理 12 个交互面板与快捷键冲突", logs: ["[0.8s] read zig/tui/panel_ui.zig", "[3.1s] mapped 5 docked + 6 centered + 1 main-pane"], result: "All 12 panels accounted for in hybrid layout." },
+    { id: "n1", depth: 0, glyph: "✓", color: "var(--green)", name: "ui-auditor", status: "done", dur: "4.8s", tok: "3.2k tok", task: "对比 Codex 实机截图的色阶与无边框层级", logs: ["[0.4s] sample #26262a canvas & #3b3b41 matte cards", "[1.9s] measure #72a8e8 selection bar with dark ink", "[4.8s] confirmed 0 box borders across empty/modal/composer"], result: "Ready for 1:1 Zig implementation." },
+    { id: "n2", depth: 1, glyph: "●", color: "var(--accent)", name: "contrast-checker", status: "running", dur: "2.1s", tok: "1.1k tok", task: "校验 #72a8e8 选中条在 Charcoal 与 Paper 下的可读性", logs: ["[0.3s] checking #12141a on #72a8e8 (8.1:1)", "[1.4s] checking #ffffff on #3b82d6 (3.9:1 bold)"], result: "" },
+    { id: "n3", depth: 0, glyph: "✓", color: "var(--green)", name: "test-mapper", status: "done", dur: "3.1s", tok: "2.4k tok", task: "梳理 terminal.zig 与 native-tui.test.ts 断言", logs: ["[0.8s] grep color hex assertions in native-tui.test.ts", "[3.1s] mapped all test expectations"], result: "All test hooks accounted for." },
   ];
 
   const state = {
     scenario: "empty_slash",
     size: "wide",
-    bg: "#2b2a2e",
+    theme: "dark-charcoal",
     modeIdx: 0,
     sandboxMissing: false,
     working: false,
     spinIdx: 0,
-    slashIdx: 1,
+    slashIdx: 0,
     fileIdx: 0,
-    ptcView: "steps", // summary | steps | code
+    ptcView: "steps",
     ptcStepsOpen: { s1: false, s2: false, s3: true },
     thoughtOpen: false,
     shellOpen: false,
@@ -975,81 +992,74 @@
       .replace(/"/g, "&quot;");
   }
 
-  function frameHtml(title, bodyHtml, opts = {}) {
-    const tone = opts.tone || "";
-    const rightHint = opts.rightHtml
-      ? `<span class="t-frame-hint-right">${opts.rightHtml}</span>`
-      : opts.rightHint
-        ? `<span class="t-frame-hint-right">${esc(opts.rightHint)}</span>`
-        : "";
-    const botHint = opts.botHint ? `<span class="t-frame-hint-right">${esc(opts.botHint)}</span>` : "";
-    const titleHtml = title ? `<span class="t-frame-title">${esc(title)}</span>` : "<span></span>";
-    const hasTop = !!(title || rightHint);
-    const hasBot = !!botHint;
-    const classes = ["t-frame", tone, hasTop ? "" : "no-top-label", hasBot ? "" : "no-bot-label"].filter(Boolean).join(" ");
-    return `
-      <div class="${classes}">
-        ${hasTop ? `<div class="t-frame-top-bar">${titleHtml}${rightHint}</div>` : ""}
-        <div class="t-frame-body">${bodyHtml}</div>
-        ${hasBot ? `<div class="t-frame-bot-bar">${botHint}</div>` : ""}
-      </div>
-    `;
-  }
-
-  function renderHeader() {
-    const compact = state.size === "compact";
-    const path = compact ? "zig-agent" : "~/codes/myself/zig-agent";
-    const title = compact ? "" : `<span class="fg-dim truncate">· TUI 视觉重设计</span>`;
-    const efforts = ["default", "none", "minimal", "low", "high", "xhigh"];
-    const effort = efforts[state.effortIdx] || "high";
-    return `
-      <div class="tui-header">
-        <div class="tui-header-left">
-          <span class="c-amber bold" style="flex-shrink:0;">◆ pylon</span>
-          <span class="fg-bright bold truncate">${esc(path)}</span>
-          ${title}
-        </div>
-        <div class="tui-header-right">
-          <span class="fg-muted">gpt-6.2-astra</span>
-          <span class="c-purple">[${esc(effort)}]</span>
-        </div>
-      </div>
-      <div class="tui-rule"></div>
-    `;
+  function applyThemeVars() {
+    const t = THEMES[state.theme];
+    const root = document.documentElement.style;
+    root.setProperty("--bg", t.bg);
+    root.setProperty("--surface", t.surface);
+    root.setProperty("--surface-soft", t.surfaceSoft);
+    root.setProperty("--user-bg", t.userBg);
+    root.setProperty("--sel-bg", t.selBg);
+    root.setProperty("--sel-fg", t.selFg);
+    root.setProperty("--sel-fg-muted", t.selFgMuted);
+    root.setProperty("--fg-bright", t.fgBright);
+    root.setProperty("--fg", t.fg);
+    root.setProperty("--muted", t.muted);
+    root.setProperty("--dim", t.dim);
+    root.setProperty("--accent", t.accent);
+    root.setProperty("--cyan", t.cyan);
+    root.setProperty("--amber", t.amber);
+    root.setProperty("--green", t.green);
+    root.setProperty("--red", t.red);
+    root.setProperty("--purple", t.purple);
+    root.setProperty("--pink", t.pink);
+    root.setProperty("--shell-bg", t.shellBg);
+    root.setProperty("--green-bg", t.greenBg);
+    root.setProperty("--red-bg", t.redBg);
+    root.setProperty("--purple-bg", t.purpleBg);
+    root.setProperty("--code-bg", t.codeBg);
+    root.setProperty("--inline-code", t.inlineCode);
+    root.setProperty("--code-text", t.codeText);
+    root.setProperty("--code-comment", t.codeComment);
+    root.setProperty("--win-border", t.winBorder);
+    root.setProperty("--win-titlebar", t.winTitlebar);
+    root.setProperty("--win-title-border", t.winTitleBorder);
   }
 
   function renderStatusBar() {
     const compact = state.size === "compact";
     const mode = MODES[state.modeIdx];
     const spin = SPINNER[state.spinIdx];
-    const ctxPercent = state.scenario.startsWith("empty") ? 0 : 38;
-    const filled = Math.min(5, Math.max(0, Math.round((ctxPercent / 100) * 5)));
-    const bar = compact ? "" : `${"█".repeat(filled)}${"░".repeat(5 - filled)} `;
-    const ctxColor = ctxPercent >= 90 ? "var(--red)" : ctxPercent >= 70 ? "var(--amber)" : "var(--green)";
-    const connHtml = state.working
-      ? `<span class="c-amber">${spin} working</span>`
-      : `<span class="c-green">●</span>`;
-    const sbxHtml = state.sandboxMissing && mode.key !== "full_access"
-      ? `<span class="c-red bold">${compact ? "!sbx" : "无沙箱"}</span>`
-      : "";
+    const efforts = ["default", "none", "minimal", "low", "high", "xhigh"];
+    const effort = efforts[state.effortIdx] || "high";
+    const ctxPercent = state.scenario.startsWith("empty") ? 100 : 62;
+    const ctxLabel = `Context ${ctxPercent}% left`;
+    const ctxColor = ctxPercent <= 15 ? "var(--red)" : "var(--amber)";
+    const path = compact ? "zig-agent" : "~/codes/myself/zig-agent";
+    const sbxLabel = state.sandboxMissing && mode.key !== "full_access" ? (compact ? "!sbx" : "无沙箱") : "Standard";
+    const sbxColor = state.sandboxMissing && mode.key !== "full_access" ? "var(--red)" : "var(--purple)";
     const varsCount = state.scenario.startsWith("empty") ? 0 : 3;
-    const rightIndicators = compact
-      ? `<span class="c-cyan">${spin} 2 bg</span><span class="fg-muted">py ${varsCount}v</span>`
-      : `<span class="c-cyan clickable" data-jump="tasks">${spin} 2 bg</span>
-         <span class="c-cyan clickable" data-jump="mcp">⚡ 2/3 MCP</span>
-         <span class="fg-muted clickable" data-jump="chat_vars">py ${varsCount}v</span>
-         <span class="c-purple clickable" data-jump="skills">✦ 132/202 skills</span>`;
+
+    const parts = [
+      `<span class="fg clickable" data-jump="models">gpt-6-astra ${esc(effort)}</span>`,
+      `<span class="fg-muted truncate">${esc(path)}</span>`,
+      `<span class="clickable" data-action="cycle-mode" style="color:${mode.color};">${mode.label}${compact ? "" : " ⇧Tab"}</span>`,
+      `<span style="color:${ctxColor};">${ctxLabel}</span>`,
+    ];
+    if (!compact) {
+      parts.push(`<span class="fg-muted clickable" data-jump="mcp">2/3 MCP</span>`);
+      parts.push(`<span class="fg-muted clickable" data-jump="chat_vars">py ${varsCount}v</span>`);
+    }
+    parts.push(`<span style="color:${sbxColor};">${sbxLabel}</span>`);
+    if (state.working) {
+      parts.push(`<span class="c-cyan">${spin} working</span>`);
+    }
 
     return `
       <div class="tui-statusbar">
-        <div class="status-left">
-          <span class="clickable bold" data-action="cycle-mode" style="color:${mode.color};">● ${mode.label}${compact ? "" : " ⇧Tab"}</span>
-          ${sbxHtml}
-          ${connHtml}
-        </div>
+        <div class="status-strip">${parts.join('<span class="sep-dot">·</span>')}</div>
         <div class="status-right">
-          ${rightIndicators}
-          <span style="color:${ctxColor};">${bar}${ctxPercent}% ctx</span>
+          ${!compact ? '<span class="c-cyan clickable" data-jump="tasks">' + spin + ' 2 bg</span>' : ""}
           <span class="fg-dim clickable" data-jump="help">${compact ? "?" : "? 帮助"}</span>
         </div>
       </div>
@@ -1057,26 +1067,14 @@
   }
 
   function renderEmptyTimeline() {
-    const compact = state.size === "compact";
-    const meta = compact
-      ? "Python 3.12 REPL · 132 skills · 2/3 MCP"
-      : "~/codes/myself/zig-agent · Python 3.12 REPL · 132/202 skills · 2/3 MCP";
     return `
       <div class="tui-timeline is-empty">
-        <div class="empty-hero">
-          <div class="empty-hero-title">
-            <span class="c-amber bold">◆ pylon</span>
-            <span class="fg-bright bold">Ready</span>
+        <div class="welcome-minimal">
+          <div class="welcome-row-1">
+            <span class="c-accent bold">&gt;_</span>
+            <span><span class="fg-bright bold">pylon</span> <span class="fg-muted">(v0.1.0)</span></span>
           </div>
-          <div class="empty-hero-meta">${esc(meta)}</div>
-          <div class="empty-hero-tips">
-            <span><span class="c-accent">/</span> 命令</span>
-            <span><span class="c-accent">@</span> 文件</span>
-            <span><span class="c-pink">!</span> Shell</span>
-            <span><span class="fg-muted">↑/↓</span> 历史</span>
-            ${compact ? "" : '<span><span class="fg-muted">Ctrl+V</span> 贴图</span><span><span class="fg-muted">Ctrl+O</span> 步骤视图</span>'}
-            <span><span class="fg-muted">?</span> 帮助</span>
-          </div>
+          <div class="welcome-row-2">~/codes/myself/zig-agent</div>
         </div>
       </div>
     `;
@@ -1086,7 +1084,7 @@
     return esc(code)
       .replace(/(#.*)/g, '<span class="tok-cmt">$1</span>')
       .replace(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/g, '<span class="tok-str">$1</span>')
-      .replace(/\b(import|from|for|in|if|return|def|await|async|True|False|None)\b/g, '<span class="tok-kw">$1</span>')
+      .replace(/\b(import|from|for|in|if|return|def|await|async|True|False|None|assert)\b/g, '<span class="tok-kw">$1</span>')
       .replace(/\b(\d+)\b/g, '<span class="tok-num">$1</span>');
   }
 
@@ -1105,17 +1103,17 @@
 
     const thoughtHtml = state.thoughtOpen
       ? `<div class="entry-thought clickable" data-action="toggle-thought">
-          <div class="c-purple bold">▾ Thought <span class="fg-dim" style="font-weight:400;">(点击或 Ctrl+T 收起)</span></div>
-          <div class="entry-thought-body">先核查 zig/tui/terminal.zig 的绘制链路和色彩表，再对照 src/components/theme.ts 补齐四档文字明度和 OpenTUI 原生边框原语。</div>
+          <div class="entry-thought-hdr bold">• Thinking <span class="fg-dim" style="font-weight:400;">(ctrl+t)</span></div>
+          <div class="entry-thought-body">先核查 zig/tui/terminal.zig 的绘制链路和色彩表，再按 Codex 的无边框色调层次（#26262a / #3b3b41 / #72a8e8）同步实现。</div>
         </div>`
       : `<div class="entry-thought clickable" data-action="toggle-thought">
-          <div class="fg-muted">▸ Thought · 先核查 zig/tui/terminal.zig 的绘制链路和色彩表… <span class="fg-dim">(Ctrl+T 展开)</span></div>
+          <div class="entry-thought-hdr">• Thought · 先核查 zig/tui/terminal.zig 的绘制链路和色彩表… (ctrl+t)</div>
         </div>`;
 
     const ptcSteps = [
-      { id: "s1", summary: 'fs.read("zig/tui/terminal.zig", lines=1..120)', ms: "18ms", err: false, code: 'src = fs.read("zig/tui/terminal.zig", start=1, end=120)\ncolors = [l for l in src.splitlines() if "rgbColor" in l]', out: "9 rgbColor tokens found (missing dim/border/semantic bg)" },
-      { id: "s2", summary: 'search.grep("BufferDraw", path="zig/.cache/opentui")', ms: "42ms", err: false, code: 'hits = search.grep("Operation = enum", path="zig/.cache/opentui")', out: "confirmed: box, fill, text, push_opacity supported" },
-      { id: "s3", summary: 'verify_contrast(host="#2b2a2e")', ms: state.working ? "running" : "12ms", err: !state.working, code: '# 检查 panel_ui 在 Ghostty 底色下的对比度\nassert contrast("#1c1c1c", "#2b2a2e") >= 1.35', out: state.working ? "sampling #2b2a2e...\nmeasuring rgba(255,255,255,0.07)..." : "", errText: state.working ? "" : "AssertionError: #1c1c1c inverted contrast (-0.28) against #2b2a2e" },
+      { id: "s1", summary: 'fs.read("zig/tui/terminal.zig", lines=1..120)', ms: "18ms", err: false, code: 'src = fs.read("zig/tui/terminal.zig", start=1, end=120)\ncolors = [l for l in src.splitlines() if "rgbColor" in l]', out: "30 color tokens verified in theme.zig" },
+      { id: "s2", summary: 'search.grep("drawBox", path="zig/tui")', ms: "42ms", err: false, code: 'hits = search.grep("drawBox", path="zig/tui")', out: "confirmed: fillBufferRect matte cards ready" },
+      { id: "s3", summary: 'verify_contrast(sel="#72a8e8")', ms: state.working ? "running" : "12ms", err: !state.working, code: '# 校验天蓝选中条与深色前景对比度\nassert contrast("#12141a", "#72a8e8") >= 7.0', out: state.working ? "sampling #26262a...\nmeasuring #3b3b41 surface..." : "", errText: state.working ? "" : "AssertionError: legacy border_dim box draws add unnecessary chrome" },
     ];
 
     let ptcBody = "";
@@ -1124,43 +1122,44 @@
     ).join("");
 
     if (mode === "summary") {
-      const attn = ptcSteps.filter(s => s.err || state.working && s.id === "s3");
+      const attn = ptcSteps.filter(s => s.err || (state.working && s.id === "s3"));
       ptcBody = `
         <div class="ptc-hdr">
-          <span class="fg-muted clickable" data-action="ptc-mode" data-mode="steps">▸ Python · read 1 file, searched 1 time · 72ms <span class="fg-dim">(Ctrl+O 切换)</span></span>
+          <span class="clickable" data-action="ptc-mode" data-mode="steps"><span class="c-green">•</span> <span class="fg-bright bold">Python · Read 1 file, searched 1 time</span> <span class="fg-dim">· 72ms (ctrl+o to expand)</span></span>
           <span class="ptc-mode-pills">${pills}</span>
         </div>
-        ${attn.map(s => `
+        ${attn.map((s, idx) => `
           <div class="ptc-step">
             <div class="ptc-step-row">
-              <span class="${s.err ? "c-red" : "c-cyan"}">${s.err ? "✕" : spin} ${esc(s.summary)}</span>
+              <span><span class="tree-branch">${idx === attn.length - 1 ? "└ " : "├ "}</span><span class="${s.err ? "c-red" : "c-cyan"}">${s.err ? "✕" : spin}</span> <span class="${s.err ? "c-red" : "fg"}">${esc(s.summary)}</span></span>
               <span class="fg-dim">${s.ms}</span>
             </div>
             ${s.errText ? `<div class="err-block">${esc(s.errText)}</div>` : ""}
-            ${state.working && s.out ? `<div class="code-block fg-dim">${esc(s.out)}</div>` : ""}
+            ${state.working && s.out ? `<div class="out-block">└ ${esc(s.out)}</div>` : ""}
           </div>
         `).join("")}
       `;
     } else {
-      const grpIcon = state.working ? `<span class="c-cyan">${spin}</span>` : `<span class="c-green">●</span>`;
-      const grpTitle = state.working ? "Python · running (2/3)" : "Python (3 steps · 72ms)";
+      const grpIcon = state.working ? `<span class="c-cyan">${spin}</span>` : `<span class="c-green">•</span>`;
+      const grpTitle = state.working ? "Python · running (2/3)" : "Python (3 steps)";
       ptcBody = `
         <div class="ptc-hdr">
-          <div>${grpIcon} <span class="fg-bright bold">${grpTitle}</span> <span class="ptc-mode-pills">${pills}</span></div>
-          <span class="fg-dim">${mode === "code" ? "▾ (Ctrl+O)" : "▸ (Ctrl+O)"}</span>
+          <div>${grpIcon} <span class="fg-bright bold">${grpTitle}</span> <span class="fg-dim">· 72ms</span> <span class="ptc-mode-pills">${pills}</span></div>
+          <span class="fg-dim clickable" data-action="ptc-mode" data-mode="${mode === "code" ? "summary" : "code"}">${mode === "code" ? "(ctrl+o to fold)" : "(ctrl+o to expand)"}</span>
         </div>
-        ${ptcSteps.map(s => {
+        ${ptcSteps.map((s, idx) => {
           const open = mode === "code" || !!state.ptcStepsOpen[s.id];
           const isRun = state.working && s.id === "s3";
           const icon = isRun ? `<span class="c-cyan">${spin}</span>` : s.err ? `<span class="c-red">✕</span>` : `<span class="c-green">✓</span>`;
+          const branch = idx === ptcSteps.length - 1 ? "└ " : "├ ";
           return `
             <div class="ptc-step">
               <div class="ptc-step-row clickable" data-action="toggle-ptc-step" data-step="${s.id}">
-                <span class="${s.err ? "c-red" : "fg"}">${icon} ${esc(s.summary)}</span>
+                <span><span class="tree-branch">${branch}</span>${icon} <span class="${s.err ? "c-red" : "fg"}">${esc(s.summary)}</span></span>
                 <span class="${isRun ? "c-cyan" : "fg-dim"}">${s.ms}</span>
               </div>
               ${open ? `<div class="code-block">${highlightPython(s.code)}</div>` : ""}
-              ${(open || isRun) && s.out ? `<div class="out-block">⎿ ${esc(s.out)}</div>` : ""}
+              ${(open || isRun) && s.out ? `<div class="out-block">└ ${esc(s.out)}</div>` : ""}
               ${s.errText ? `<div class="err-block">${esc(s.errText)}</div>` : ""}
             </div>
           `;
@@ -1171,52 +1170,53 @@
     const shellBody = `
       <div class="entry-shell">
         <div class="shell-hdr clickable" data-action="toggle-shell">
-          <span><span class="c-pink bold">!</span> <span class="fg-bright">zig build test --summary all</span></span>
-          <span class="c-green">exit 0 · 84ms ${state.shellOpen ? "▾" : "▸"}</span>
+          <span><span class="c-green">•</span> <span class="fg-bright bold">Ran</span> <span class="c-pink bold">!</span> <span class="fg-bright bold">bun run test:zig</span> <span class="fg-dim">· exit 0 · 84ms</span></span>
+          <span class="fg-dim">${state.shellOpen ? "▾" : "▸"}</span>
         </div>
-        <div class="out-block">${state.shellOpen
-          ? "⎿ Build Summary: 14/14 steps succeeded\n  tui: 9/9 passed (terminal, panel_ui, markdown)\n  daemon: 5/5 passed"
-          : "⎿ Build Summary: 14/14 steps succeeded (点击展开)"}</div>
+        <div class="shell-out">${state.shellOpen
+          ? "└ Build Summary: 14/14 steps succeeded\n  tui: 9/9 passed (terminal, panel_ui, markdown)\n  daemon: 5/5 passed"
+          : "└ Build Summary: 14/14 steps succeeded (点击展开)"}</div>
       </div>
     `;
 
     const tableHtml = compact
       ? `<div class="md-table-stacked">
-          <div><span class="c-accent">元素</span> 底色策略  <span class="c-accent">原语</span> defaultColor</div>
-          <div><span class="c-accent">元素</span> 弹窗容器  <span class="c-accent">原语</span> BufferDraw.box + push_opacity</div>
+          <div><span class="fg-muted">元素</span> 主画布  <span class="fg-muted">方案</span> Charcoal #26262a</div>
+          <div><span class="fg-muted">元素</span> 选中条  <span class="fg-muted">方案</span> #72a8e8 + 深色字</div>
         </div>`
-      : `<div class="md-table fg"><span class="fg-bright bold">元素</span>     <span class="c-accent">│</span> <span class="fg-bright bold">现行 Zig 实现</span>        <span class="c-accent">│</span> <span class="fg-bright bold">新设计方案</span>
-<span class="fg">画布底色</span> <span class="c-accent">│</span> 硬编码 #141414 灰黑    <span class="c-accent">│</span> <span class="c-green">defaultColor 自适应终端主题</span>
-<span class="fg">弹窗面板</span> <span class="c-accent">│</span> 无边框全屏灰块         <span class="c-accent">│</span> <span class="c-green">停靠/居中圆角框线 + 暗化遮罩</span></div>`;
+      : `<div class="md-table fg"><span class="fg-bright bold">元素</span>     <span class="fg-dim">│</span> <span class="fg-bright bold">旧版实现</span>              <span class="fg-bright bold">│</span> <span class="fg-bright bold">Codex v0.174 质感</span>
+<span class="fg">主画布</span>   <span class="fg-dim">│</span> 线框盒 + 蓝灰底        <span class="fg-dim">│</span> <span class="fg-bright">无边框 #26262a / #3b3b41 色阶层级</span>
+<span class="fg">选中态</span>   <span class="fg-dim">│</span> 暗蓝弱高亮             <span class="fg-dim">│</span> <span class="fg-bright">通栏 #72a8e8 天蓝底 + 深墨字</span></div>`;
 
     return `
       <div class="tui-timeline">
         <div class="entry-user">
-          <span class="c-accent bold">❯</span>
-          <span>对照旧版 TS 组件，排查 Zig TUI 视觉差异并给出交互原型</span>
+          <span class="fg-muted bold">›</span>
+          <span>把 Pylon TUI 的整体质感改造成类似 OpenAI Codex CLI 的风格</span>
         </div>
-        <div class="c-purple">✦ Skill loaded: check [user, via auto]</div>
+        <div><span class="c-purple">•</span> <span class="fg">Skill loaded: check</span> <span class="fg-dim">[user, via auto]</span></div>
         ${thoughtHtml}
         <div class="entry-ptc">${ptcBody}</div>
         ${shellBody}
         <div class="entry-mcp clickable" data-action="toggle-mcp-entry">
-          <div><span class="c-green">⚡ mcp.github.get_pr</span> <span class="fg-dim">[ro] · 0.64s</span></div>
-          ${state.mcpOpen ? '<div class="fg-muted">  args: {"owner": "pylon", "repo": "zig-agent", "pr": 42}</div>' : ""}
+          <div><span class="c-green">•</span> <span class="fg-bright bold">mcp.github.get_pr</span> <span class="fg-dim">[ro] · done · 64ms</span></div>
+          ${state.mcpOpen ? '<div class="mcp-args">└ args: {"owner": "pylon", "repo": "zig-agent", "pr": 42}</div>' : ""}
         </div>
-        <div class="c-purple">✓ Compacted 14 earlier messages (preserved 3 Python vars)</div>
+        <div><span class="c-purple">•</span> <span class="fg-muted">Compacted 14 earlier messages (preserved 3 Python vars)</span></div>
         <div class="entry-assistant">
-          <div class="c-amber bold">◆ pylon</div>
-          <div class="md-h1"># 诊断结论与 UI 升级方案</div>
-          <div>已完成 <span class="md-code-inline">terminal.zig</span> 与 <span class="md-code-inline">theme.ts</span> 的对照：</div>
-          <div class="md-quote">核心问题在于缺失语义表面色阶与 Unicode 框线层级，并非 OpenTUI 原语受限。</div>
-          <div><span class="c-accent">☑</span> 补齐四档文字明度与语义底色</div>
-          <div><span class="c-accent">☐</span> 用原生 <span class="md-code-inline">BufferDraw.box</span> 重建面板边框</div>
-          <div class="code-block"><div class="c-accent bold" style="margin-bottom:2px;">zig</div>${highlightZig('const bg = ot.defaultColor(0, 0, 0, 0);\nconst surface = ot.rgbColor(255, 255, 255, 18);')}</div>
-          ${tableHtml}
+          <div class="assistant-lead"><span class="fg-bright bold">•&nbsp;</span><span class="md-h1">Codex TUI 质感方案</span></div>
+          <div class="md-body">
+            <div>已按真实 Codex TUI 的纯色层级重设 <span class="md-code-inline">theme.zig</span> 与 <span class="md-code-inline">terminal.zig</span>：</div>
+            <div class="md-quote">去掉多余线框，用磨砂色差（#26262a / #3b3b41）和天蓝反白选中条建立清晰视觉锚点。</div>
+            <div><span class="fg-muted">☑</span> 顶部两行极简欢迎头，底部三行无边框输入条</div>
+            <div><span class="fg-muted">☐</span> 审阅 HTML 原型后落盘 Zig 实现与测试</div>
+            <div class="code-block"><div class="fg-dim" style="margin-bottom:2px;">zig</div>${highlightZig('const bg = ot.rgbColor(38, 38, 42, 255); // #26262a\nconst surface = ot.rgbColor(59, 59, 65, 255); // #3b3b41')}</div>
+            ${tableHtml}
+          </div>
         </div>
         <div class="entry-private">
-          <div class="c-purple bold">◇ Private reply (/btw)</div>
-          <div class="fg">当前原型仅作为 UI 确认阶段，确认后再修改 Zig 渲染层代码。</div>
+          <div><span class="private-pill">┆ private (/btw)</span></div>
+          <div class="md-body fg">当前处于原型审阅阶段，你确认风格后我再改 Zig 代码。</div>
         </div>
       </div>
     `;
@@ -1227,7 +1227,7 @@
     const items = VARS_DATA.map(v => `
       <div class="var-item">
         <div class="var-head">
-          <span class="c-cyan bold">${esc(v.name)}</span>
+          <span class="c-accent bold">${esc(v.name)}</span>
           <span class="fg-dim">${esc(v.type)} · ${esc(v.size)}</span>
         </div>
         <div class="fg-muted">${esc(v.preview)}</div>
@@ -1238,7 +1238,7 @@
       return `
         <div class="vars-drawer-bottom">
           <div style="display:flex;justify-content:space-between;">
-            <span class="c-purple bold">Python · 3 变量</span>
+            <span class="fg-bright bold">Python · 3 变量</span>
             <span class="fg-dim clickable" data-jump="chat">Esc 关闭</span>
           </div>
           ${items}
@@ -1247,8 +1247,8 @@
     }
     return `
       <div class="vars-drawer-right">
-        <div style="display:flex;justify-content:space-between;border-bottom:1px solid var(--border-subtle);padding-bottom:4px;">
-          <span class="c-purple bold">Python · 3 变量</span>
+        <div style="display:flex;justify-content:space-between;padding-bottom:4px;">
+          <span class="fg-bright bold">Python · 3 变量</span>
           <span class="fg-dim clickable" data-jump="chat">Esc 关闭</span>
         </div>
         ${items}
@@ -1258,32 +1258,34 @@
 
   function renderPromptDock() {
     const compact = state.size === "compact";
-    const spin = SPINNER[state.spinIdx];
     const isSlash = state.scenario === "empty_slash";
     const isFile = state.scenario === "empty_file";
     const isShell = state.scenario === "empty_shell";
 
-    const workingHtml = state.working
-      ? `<div class="working-line">
-          <span class="c-amber">${spin} Working...</span>
-          <span class="fg-dim">${compact ? "Esc 中断" : "send your draft when idle · Esc 中断"}</span>
-        </div>`
-      : "";
-
-    let filePaletteHtml = "";
-    if (isFile) {
-      const rows = FILE_OPTIONS.map((o, i) => `
-        <div class="palette-row ${i === state.fileIdx ? "selected" : ""}" data-action="pick-file" data-idx="${i}">
-          ${i === state.fileIdx ? '<span class="row-arrow">❯</span>' : ""}
-          <span class="${i === state.fileIdx ? "c-accent bold" : "fg"} truncate" style="min-width:24ch;">${esc(o.cmd)}</span>
-          <span class="fg-muted truncate">${esc(o.desc)}</span>
+    let paletteHtml = "";
+    if (isSlash) {
+      const visible = compact ? SLASH_OPTIONS.slice(0, 4) : SLASH_OPTIONS.slice(0, 5);
+      const rows = visible.map((o, i) => `
+        <div class="palette-row ${i === state.slashIdx ? "selected" : ""}" data-action="pick-slash" data-idx="${i}">
+          <span class="row-glyph">${i === state.slashIdx ? "›" : ""}</span>
+          <span class="palette-cmd truncate">${esc(o.cmd)}</span>
+          <span class="palette-desc truncate">${esc(o.desc)}</span>
         </div>
       `).join("");
-      filePaletteHtml = `
-        <div class="palette-file-box">
+      paletteHtml = `<div class="palette-list">${rows}</div>`;
+    } else if (isFile) {
+      const rows = FILE_OPTIONS.map((o, i) => `
+        <div class="palette-row ${i === state.fileIdx ? "selected" : ""}" data-action="pick-file" data-idx="${i}">
+          <span class="row-glyph">${i === state.fileIdx ? "›" : ""}</span>
+          <span class="palette-cmd wide-col truncate">${esc(o.cmd)}</span>
+          <span class="palette-desc truncate">${esc(o.desc)}</span>
+        </div>
+      `).join("");
+      paletteHtml = `
+        <div class="palette-list">
           <div class="palette-hdr">
-            <span class="c-accent bold">@ 文件补全</span>
-            <span class="fg-dim">↑/↓ 选择 · Tab 补全 · Esc 关闭</span>
+            <span class="fg-muted">@ 文件补全</span>
+            <span class="fg-dim">↑/↓ select · tab complete · esc</span>
           </div>
           ${rows}
         </div>
@@ -1295,47 +1297,30 @@
       : "";
 
     let promptContent = "";
-    if (isSlash) promptContent = `<span class="fg-bright">/mo</span><span class="cursor-blink">▏</span>`;
-    else if (isFile) promptContent = `<span class="fg-bright">对比 </span><span class="c-accent">@zig/tui/</span><span class="cursor-blink">▏</span>`;
-    else if (isShell) promptContent = `<span class="fg-bright">zig build test --summary all</span><span class="cursor-blink">▏</span>`;
-    else promptContent = `<span class="fg-dim">输入任务，/ 选择命令，@ 引用文件，! 切入 Shell…</span>`;
+    if (isSlash) promptContent = `<span class="fg-bright">/m</span><span class="cursor-block"></span>`;
+    else if (isFile) promptContent = `<span class="fg-bright">对比 </span><span class="c-accent">@zig/tui/</span><span class="cursor-block"></span>`;
+    else if (isShell) promptContent = `<span class="fg-bright">bun run test:zig</span><span class="cursor-block"></span>`;
+    else promptContent = `<span class="fg-muted">Ask Pylon to do anything</span>`;
 
-    const boxHtml = frameHtml(
-      isShell ? "! Shell 模式" : "",
-      `${chipsHtml}
-       <div class="prompt-row">
-         <span class="${isShell ? "c-pink" : "c-accent"} bold">${isShell ? "!" : "❯"}</span>
-         <div class="prompt-input">${promptContent}</div>
-       </div>`,
-      {
-        tone: isShell ? "shell" : "accent",
-        rightHint: isShell ? "" : (compact ? "↵ 发送" : "↵ 发送 · ⇧↵ 换行"),
-        botHint: isShell ? "Esc / Backspace 退出 Shell" : "",
-      }
-    );
-
-    let slashPaletteHtml = "";
-    if (isSlash) {
-      const visible = compact ? SLASH_OPTIONS.slice(0, 6) : SLASH_OPTIONS.slice(0, 8);
-      const rows = visible.map((o, i) => `
-        <div class="palette-row ${i === state.slashIdx ? "selected" : ""}" data-action="pick-slash" data-idx="${i}">
-          ${i === state.slashIdx ? '<span class="row-arrow">❯</span>' : ""}
-          <span class="palette-cmd truncate ${i === state.slashIdx ? "c-accent bold" : "fg"}">${esc(o.cmd)}</span>
-          <span class="palette-desc truncate ${i === state.slashIdx ? "fg-bright" : "fg-muted"}">${esc(o.desc)}</span>
-        </div>
-      `).join("");
-      slashPaletteHtml = `
-        <div class="palette-box">
-          ${rows}
-          <div class="palette-foot">
-            <span>↓ 45 more</span>
-            <span>↑/↓ 选择 · Tab 补全 · Enter 执行</span>
+    const composerHtml = `
+      <div class="composer-box ${isShell ? "shell" : ""}">
+        ${chipsHtml}
+        <div class="prompt-row">
+          <div class="prompt-left">
+            <span class="${isShell ? "c-pink bold" : "fg-muted"}">${isShell ? "!" : "›"}</span>
+            <div class="prompt-input">${promptContent}</div>
           </div>
+          ${isShell ? '<span class="fg-dim" style="flex-shrink:0;">shell · esc exit</span>' : ""}
         </div>
-      `;
-    }
+      </div>
+    `;
 
-    return `<div class="tui-dock">${workingHtml}${filePaletteHtml}${boxHtml}${slashPaletteHtml}</div>`;
+    return `<div class="tui-dock">${paletteHtml}${composerHtml}</div>`;
+  }
+
+  function cardHintsHtml(leftPairs, rightHtml = "") {
+    const left = leftPairs.map(([k, v]) => `<span class="hint-key">${esc(k)}</span> ${esc(v)}`).join(' <span class="fg-dim">·</span> ');
+    return `<div class="codex-card-hint-outside"><span>${left}</span>${rightHtml ? `<span>${rightHtml}</span>` : ""}</div>`;
   }
 
   function renderDockedPanel() {
@@ -1345,106 +1330,143 @@
     if (s === "approval") {
       const diffContent = state.approvalSplit
         ? [
-          `<div class="diff-split-row"><span class="diff-split-ctx">  const fg = rgb(226,226,226);</span><span class="diff-split-sep">│</span><span class="diff-split-ctx">  const fg = rgb(226,226,226);</span></div>`,
-          `<div class="diff-split-row"><span class="diff-split-del">- const bg = rgb(20, 20, 20);</span><span class="diff-split-sep">│</span><span class="diff-split-add">+ const bg = ot.defaultColor(0,0,0,0);</span></div>`,
-          `<div class="diff-split-row"><span class="diff-split-del">- const panel = rgb(28, 28, 28);</span><span class="diff-split-sep">│</span><span class="diff-split-add">+ const panel = rgb(255,255,255,18);</span></div>`,
-          `<div class="diff-split-row"><span class="diff-split-ctx">  const accent = rgb(130,170,255);</span><span class="diff-split-sep">│</span><span class="diff-split-ctx">  const accent = rgb(130,170,255);</span></div>`,
+          `<div class="diff-split-row"><span class="diff-split-ctx">  .fg_bright = rgbColor(242,242,245,255),</span><span class="diff-split-sep">│</span><span class="diff-split-ctx">  .fg_bright = rgbColor(242,242,245,255),</span></div>`,
+          `<div class="diff-split-row"><span class="diff-split-del">- .bg = rgbColor(20, 21, 26, 255),</span><span class="diff-split-sep">│</span><span class="diff-split-add">+ .bg = rgbColor(38, 38, 42, 255),</span></div>`,
+          `<div class="diff-split-row"><span class="diff-split-del">- .surface = rgbColor(36, 37, 43, 255),</span><span class="diff-split-sep">│</span><span class="diff-split-add">+ .surface = rgbColor(59, 59, 65, 255),</span></div>`,
         ].join("")
         : [
-          `<span class="diff-line-ctx">@@ -9,3 +9,4 @@ const ot = @import("opentui");</span>`,
-          `<span class="diff-line-del">-const bg = ot.rgbColor(20, 20, 20, 255);</span>`,
-          `<span class="diff-line-del">-const panel = ot.rgbColor(28, 28, 28, 255);</span>`,
-          `<span class="diff-line-add">+const bg = ot.defaultColor(0, 0, 0, 0);</span>`,
-          `<span class="diff-line-add">+const panel = ot.rgbColor(255, 255, 255, 18);</span>`,
-          `<span class="diff-line-add">+const border = ot.rgbColor(255, 255, 255, 48);</span>`,
+          `<span class="diff-line-ctx">@@ -47,4 +47,4 @@ const dark: Colors = .{</span>`,
+          `<span class="diff-line-del">-    .bg = ot.rgbColor(20, 21, 26, 255),</span>`,
+          `<span class="diff-line-del">-    .surface = ot.rgbColor(36, 37, 43, 255),</span>`,
+          `<span class="diff-line-add">+    .bg = ot.rgbColor(38, 38, 42, 255),</span>`,
+          `<span class="diff-line-add">+    .surface = ot.rgbColor(59, 59, 65, 255),</span>`,
         ].join("");
       const choices = [
         "1. 允许本次修改",
         "2. 本会话自动允许编辑工作区文件",
-        state.approvalReject ? "反馈：请先只调整颜色和边框，保留现有键位▏" : "3. 拒绝并填写反馈",
+        state.approvalReject ? "反馈：请保持 Codex Charcoal 磨砂色阶▏" : "3. 拒绝并填写反馈",
       ];
-      const body = `
-        <div style="display:flex;justify-content:space-between;gap:1ch;flex-wrap:wrap;">
-          <span class="fg-muted">理由：使用宿主自适应底色替换硬编码黑灰背景</span>
-          <span class="clickable ${state.approvalSplit ? "c-accent bold" : "fg-dim"}" data-action="toggle-split">[${state.approvalSplit ? "Split 分栏 ✓" : "切换 Split (v)"}]</span>
-        </div>
-        <div class="panel-detail-box">${diffContent}</div>
-        ${choices.map((c, i) => {
-          const sel = state.approvalReject ? i === 2 : i === state.approvalIdx;
-          return `<div class="panel-row ${sel ? "selected" : ""}" data-action="pick-approval" data-idx="${i}">
-            ${sel ? '<span class="row-arrow">❯</span>' : ""}<span>${esc(c)}</span>
-          </div>`;
-        }).join("")}
-        <div style="display:flex;justify-content:space-between;padding-top:2px;">
-          <span class="fg-dim">${state.approvalReject ? "Enter 发送反馈 · Esc 返回选项" : "v 切换分栏 · ↑/↓ 选择 · Enter 确认"}</span>
-          <span class="c-amber clickable" data-action="toggle-reject">[${state.approvalReject ? "退出反馈态" : "模拟拒绝反馈"}]</span>
-        </div>
-      `;
-      return `<div class="docked-panel">${frameHtml("Approval · edit.replace zig/tui/terminal.zig [1/2]", body, { tone: "amber", rightHint: "· PROTECTED (.git)" })}</div>`;
-    }
-
-    if (s === "trust") {
-      const choices = [
-        "1. 信任并启动此服务器（保存到 ~/.pylon/config.json）",
-        "2. 拒绝启用",
-      ];
-      const body = `
-        <div><span class="c-red bold">OUTSIDE SANDBOX</span> <span class="fg-muted">工作区 .mcp.json 请求在 OS 沙箱外启动 http 服务器：</span></div>
-        <div class="panel-detail-box c-cyan">http://127.0.0.1:3845/mcp</div>
-        ${choices.map((c, i) => `
-          <div class="panel-row ${i === state.trustIdx ? "selected" : ""}" data-action="pick-trust" data-idx="${i}">
-            ${i === state.trustIdx ? '<span class="row-arrow">❯</span>' : ""}<span>${esc(c)}</span>
+      return `
+        <div class="docked-panel">
+          <div class="codex-card">
+            <div class="codex-card-pad">
+              <div class="codex-card-title">
+                <span>Approval · edit.replace zig/tui/theme.zig [1/1]</span>
+                <span class="c-amber" style="font-weight:400;">PROTECTED (.git)</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:1ch;">
+                <span class="fg-muted">理由：应用 Codex Charcoal 磨砂调色板</span>
+                <span class="clickable ${state.approvalSplit ? "c-accent bold" : "fg-muted"}" data-action="toggle-split">[${state.approvalSplit ? "Split 分栏 ✓" : "切换 Split (v)"}]</span>
+              </div>
+            </div>
+            <div class="card-detail-block">${diffContent}</div>
+            <div class="codex-card-spacer"></div>
+            ${choices.map((c, i) => {
+              const sel = state.approvalReject ? i === 2 : i === state.approvalIdx;
+              return `<div class="card-row ${sel ? "selected" : ""}" data-action="pick-approval" data-idx="${i}">
+                <div class="row-left"><span class="row-glyph">${sel ? "›" : ""}</span><span class="row-main">${esc(c)}</span></div>
+              </div>`;
+            }).join("")}
           </div>
-        `).join("")}
+          ${cardHintsHtml(
+            state.approvalReject ? [["enter", "send feedback"], ["esc", "back"]] : [["v", "split"], ["enter", "confirm"], ["esc", "reject"]],
+            `<span class="c-amber clickable" data-action="toggle-reject">[${state.approvalReject ? "退出反馈态" : "模拟拒绝反馈"}]</span>`
+          )}
+        </div>
       `;
-      return `<div class="docked-panel">${frameHtml("Trust project MCP server figma-dev? [1/1]", body, { tone: "amber", botHint: "↑/↓ 选择 · Enter 确认 · Esc 拒绝" })}</div>`;
     }
 
     if (s === "models") {
-      const models = ["gpt-6.2-astra", "gpt-5.4-codex", "claude-4.5-sonnet", "Enter a model ID… custom-model"];
+      const models = [
+        { name: "gpt-6-astra", desc: "Active default model · balanced speed & reasoning" },
+        { name: "gpt-5.4-codex", desc: "Specialized coding & terminal tool-use model" },
+        { name: "claude-4.5-sonnet", desc: "Anthropic balanced coding model" },
+        { name: "Use model ID: custom-model", desc: "Enter any custom gateway model identifier" },
+      ];
       const efforts = ["default", "none", "minimal", "low", "high", "xhigh"];
-      const effortBar = efforts.map((e, i) => `<span class="clickable ${i === state.effortIdx ? "c-purple bold underline" : "fg-dim"}" data-action="pick-effort" data-idx="${i}">${e}</span>`).join(" · ");
-      const body = `
-        <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:1ch;padding-bottom:2px;border-bottom:1px solid var(--border-subtle);">
-          <span class="fg-muted">Provider: <span class="fg-bright">responses</span></span>
-          <span>Effort: ${effortBar}</span>
-        </div>
-        ${models.map((m, i) => `
-          <div class="panel-row ${i === state.modelIdx ? "selected" : ""}" data-action="pick-model" data-idx="${i}">
-            ${i === state.modelIdx ? '<span class="row-arrow">❯</span>' : ""}<span>${esc(m)}</span>
-            <span class="c-green">${i === 0 ? "✓ active" : ""}</span>
+      const effortBar = efforts.map((e, i) => `<span class="clickable ${i === state.effortIdx ? "c-accent bold underline" : "fg-muted"}" data-action="pick-effort" data-idx="${i}">${e}</span>`).join(" · ");
+      return `
+        <div class="docked-panel">
+          <div class="codex-card">
+            <div class="codex-card-pad">
+              <div class="codex-card-title">
+                <span>Select model</span>
+                <span class="fg-muted" style="font-weight:400;">18 models</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:1ch;">
+                <span class="fg-muted">Provider: <span class="fg-bright">responses</span></span>
+                <span>Effort: ${effortBar}</span>
+              </div>
+            </div>
+            <div class="codex-card-spacer"></div>
+            ${models.map((m, i) => `
+              <div class="card-row ${i === state.modelIdx ? "selected" : ""}" data-action="pick-model" data-idx="${i}">
+                <div class="row-left">
+                  <span class="row-glyph">${i === state.modelIdx ? "›" : ""}</span>
+                  <span class="row-main" style="min-width:26ch;">${esc(m.name)}</span>
+                  <span class="row-sub truncate">${esc(m.desc)}</span>
+                </div>
+                <span class="row-tag">${i === 0 ? "✓ active" : ""}</span>
+              </div>
+            `).join("")}
           </div>
-        `).join("")}
+          ${cardHintsHtml([["↑/↓", "browse"], ["←/→", "effort"], ["enter", "save"], ["esc", "close"]])}
+        </div>
       `;
-      return `<div class="docked-panel">${frameHtml("Select model (/models)", body, { tone: "accent", rightHint: "18 models loaded", botHint: "↑/↓ browse · ←/→ effort · Ctrl+R retry · Enter save" })}</div>`;
     }
 
     if (s === "config") {
       const fields = [
         { k: "Base URL", v: state.configProvider === "responses" ? "https://api.openai.com/v1" : "https://api.anthropic.com" },
         { k: "API key", v: "sk-proj-••••••••••••••••9a4f" },
-        { k: "Provider", v: `${state.configProvider}  (点击切换 responses / anthropic)` },
+        { k: "Provider", v: `${state.configProvider}  (←/→ switch)` },
       ];
-      const body = fields.map((f, i) => `
-        <div class="panel-row ${i === state.configField ? "selected" : ""}" data-action="pick-config" data-idx="${i}">
-          ${i === state.configField ? '<span class="row-arrow">❯</span>' : ""}<span><span class="fg-muted" style="display:inline-block;width:11ch;">${esc(f.k)}</span> <span class="fg-bright">${esc(f.v)}</span></span>
+      return `
+        <div class="docked-panel">
+          <div class="codex-card">
+            <div class="codex-card-pad">
+              <div class="codex-card-title"><span>API Config (/config)</span></div>
+            </div>
+            ${fields.map((f, i) => `
+              <div class="card-row ${i === state.configField ? "selected" : ""}" data-action="pick-config" data-idx="${i}">
+                <div class="row-left">
+                  <span class="row-glyph">${i === state.configField ? "›" : ""}</span>
+                  <span class="row-sub" style="width:12ch;flex-shrink:0;">${esc(f.k)}</span>
+                  <span class="row-main truncate">${esc(f.v)}</span>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+          ${cardHintsHtml([["tab", "fields"], ["←/→", "provider"], ["enter", "save"], ["esc", "close"]])}
         </div>
-      `).join("");
-      return `<div class="docked-panel">${frameHtml("API Config (/config)", body, { tone: "accent", botHint: "Tab fields · ←/→ provider · Enter save · Esc close" })}</div>`;
+      `;
     }
 
     if (s === "tasks") {
       const cur = TASKS_DATA[state.taskIdx];
-      const body = `
-        ${TASKS_DATA.map((t, i) => `
-          <div class="panel-row ${i === state.taskIdx ? "selected" : ""}" data-action="pick-task" data-idx="${i}">
-            ${i === state.taskIdx ? '<span class="row-arrow">❯</span>' : ""}<span class="truncate"><span style="color:${t.color};">${t.glyph}</span> <span class="fg-bright">${esc(t.name)}</span> <span class="fg-dim">[${t.kind} · ${t.elapsed}]</span> ${compact ? "" : esc(t.cmd)}</span>
-            <span style="color:${t.color};flex-shrink:0;">${t.status}</span>
+      return `
+        <div class="docked-panel">
+          <div class="codex-card">
+            <div class="codex-card-pad">
+              <div class="codex-card-title">
+                <span>后台任务 (Ctrl+B)</span>
+                <span class="c-cyan" style="font-weight:400;">2 running</span>
+              </div>
+            </div>
+            ${TASKS_DATA.map((t, i) => `
+              <div class="card-row ${i === state.taskIdx ? "selected" : ""}" data-action="pick-task" data-idx="${i}">
+                <div class="row-left">
+                  <span class="row-glyph">${i === state.taskIdx ? "›" : ""}</span>
+                  <span class="row-main truncate"><span style="${i === state.taskIdx ? "" : `color:${t.color};`}">${t.glyph}</span> ${esc(t.name)} <span class="row-sub">[${t.kind} · ${t.elapsed}] ${compact ? "" : esc(t.cmd)}</span></span>
+                </div>
+                <span class="row-tag">${t.status}</span>
+              </div>
+            `).join("")}
+            <div class="card-detail-block fg-muted">${esc(cur.summary)}</div>
           </div>
-        `).join("")}
-        <div class="panel-detail-box fg-muted">${esc(cur.summary)}</div>
+          ${cardHintsHtml([["k", "stop"], ["enter", "inspect"], ["esc", "close"]])}
+        </div>
       `;
-      return `<div class="docked-panel">${frameHtml("后台任务 (Ctrl+B)", body, { tone: "accent", rightHint: "2 running", botHint: "k stop · Enter inspect · Esc close" })}</div>`;
     }
     return "";
   }
@@ -1452,82 +1474,160 @@
   function renderCenteredOverlay() {
     const s = state.scenario;
     const scopes = ["session", "project", "user"];
-    let card = "";
+    let cardHtml = "";
+    let hintsHtml = "";
+    let wide = false;
 
-    if (s === "skills") {
+    if (s === "trust") {
+      const choices = [
+        { main: "1. Yes, continue anyway", sub: "Trust figma-dev & save to ~/.pylon/config.json" },
+        { main: "2. Cancel", sub: "Go back without enabling this external MCP server" },
+      ];
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad">
+            <div class="codex-card-title"><span>Trust project MCP server figma-dev?</span></div>
+            <div class="fg">工作区 .mcp.json 请求在 OS 沙箱外启动 http 服务器（<span class="c-cyan">http://127.0.0.1:3845/mcp</span>）。</div>
+            <div class="c-red">Exercise caution when trusting servers outside sandbox. This may expose local files, secrets, or network access.</div>
+          </div>
+          <div class="codex-card-spacer"></div>
+          ${choices.map((c, i) => `
+            <div class="card-row ${i === state.trustIdx ? "selected" : ""}" data-action="pick-trust" data-idx="${i}">
+              <div class="row-left">
+                <span class="row-glyph">${i === state.trustIdx ? "›" : ""}</span>
+                <span class="row-main" style="min-width:25ch;">${esc(c.main)}</span>
+                <span class="row-sub truncate">${esc(c.sub)}</span>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `;
+      hintsHtml = cardHintsHtml([["enter", "select"], ["esc", "back"]]);
+    } else if (s === "skills") {
+      wide = true;
       const cur = SKILLS_DATA[state.skillIdx];
-      const list = SKILLS_DATA.map((sk, i) => {
-        const visColor = sk.vis === "auto" ? "c-green" : sk.vis === "manual" ? "c-accent" : sk.vis === "model" ? "c-purple" : "fg-dim";
-        return `<div class="panel-row ${i === state.skillIdx ? "selected" : ""}" data-action="pick-skill" data-idx="${i}">
-          ${i === state.skillIdx ? '<span class="row-arrow">❯</span>' : ""}<span class="truncate"><span class="fg-bright">/${esc(sk.name)}</span> <span class="${visColor}">[${sk.vis}${sk.origin ? "@" + sk.origin : ""}]</span> <span class="fg-dim">[${sk.src}]</span> ${sk.fork ? '<span class="c-cyan">[fork]</span>' : ""} ${sk.shadow ? `<span class="c-amber">[shadowed by ${sk.shadow}]</span>` : ""} ${esc(sk.desc)}</span>
-        </div>`;
-      }).join("");
+      const list = SKILLS_DATA.map((sk, i) => `
+        <div class="card-row ${i === state.skillIdx ? "selected" : ""}" data-action="pick-skill" data-idx="${i}">
+          <div class="row-left">
+            <span class="row-glyph">${i === state.skillIdx ? "›" : ""}</span>
+            <span class="row-main truncate">/${esc(sk.name)}</span>
+            <span class="row-sub truncate">[${sk.vis}${sk.origin ? "@" + sk.origin : ""}] [${sk.src}]${sk.fork ? " [fork]" : ""}${sk.shadow ? ` [shadowed by ${sk.shadow}]` : ""} ${esc(sk.desc)}</span>
+          </div>
+        </div>
+      `).join("");
       const detail = state.skillDetailsOpen
-        ? `<div class="panel-detail-box"><div class="c-accent">Path: ${esc(cur.path)}</div><div class="fg-muted">${esc(cur.body)}</div></div>`
+        ? `<div class="card-detail-block"><div class="c-accent">Path: ${esc(cur.path)}</div><div class="fg-muted">${esc(cur.body)}</div></div>`
         : "";
-      const right = `<span class="clickable c-purple" data-action="cycle-skill-scope">[切换作用域: ${scopes[state.skillScopeIdx]}]</span> <span class="clickable c-accent" data-action="toggle-skill-details">[详情]</span>`;
-      card = frameHtml(`Skills · 132/202 model · save: ${scopes[state.skillScopeIdx]}`, `${list}${detail}`, {
-        tone: "purple",
-        rightHtml: right,
-        botHint: "Enter/v visibility · s scope · d details · Esc close",
-      });
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad">
+            <div class="codex-card-title">
+              <span>Skills · 132/202 model · save: ${scopes[state.skillScopeIdx]}</span>
+              <span class="fg-muted" style="font-weight:400;">
+                <span class="clickable c-purple" data-action="cycle-skill-scope">[scope: ${scopes[state.skillScopeIdx]}]</span>
+                <span class="clickable c-accent" data-action="toggle-skill-details">[详情]</span>
+              </span>
+            </div>
+          </div>
+          <div class="codex-card-scroll">${list}${detail}</div>
+        </div>
+      `;
+      hintsHtml = cardHintsHtml([["enter/v", "visibility"], ["s", "scope"], ["d", "details"], ["esc", "close"]]);
     } else if (s === "mcp") {
+      wide = true;
       const cur = MCP_DATA[state.mcpIdx];
-      const list = MCP_DATA.map((m, i) => {
-        const stColor = m.status === "ready" ? "c-green" : "c-red";
-        return `<div class="panel-row ${i === state.mcpIdx ? "selected" : ""}" data-action="pick-mcp" data-idx="${i}">
-          ${i === state.mcpIdx ? '<span class="row-arrow">❯</span>' : ""}<span class="truncate"><span class="fg-bright">${esc(m.name)}</span> <span class="${stColor}">[${m.status}${m.trustPending ? " · needs approval" : ""}]</span> <span class="fg-dim">[${m.src} · ${m.transport}] · ${m.tools.length} tools</span></span>
-          <span class="fg-dim truncate" style="max-width:30ch;">${esc(m.target)}</span>
-        </div>`;
-      }).join("");
+      const list = MCP_DATA.map((m, i) => `
+        <div class="card-row ${i === state.mcpIdx ? "selected" : ""}" data-action="pick-mcp" data-idx="${i}">
+          <div class="row-left">
+            <span class="row-glyph">${i === state.mcpIdx ? "›" : ""}</span>
+            <span class="row-main">${esc(m.name)}</span>
+            <span class="row-sub truncate">[${m.status}${m.trustPending ? " · needs approval" : ""}] [${m.src} · ${m.transport}] · ${m.tools.length} tools</span>
+          </div>
+          <span class="row-tag truncate" style="max-width:28ch;">${esc(m.target)}</span>
+        </div>
+      `).join("");
       const toolsText = cur.tools.length
         ? cur.tools.map(t => `<div><span class="${t.ro ? "c-cyan" : "c-amber"}">[${t.ro ? "ro" : "rw"}]</span> <span class="fg-bright">${esc(t.name)}</span>  <span class="fg-muted">${esc(t.desc)}</span></div>`).join("")
         : `<div class="fg-dim">No tools advertised.</div>`;
       const detail = state.mcpDetailsOpen
-        ? `<div class="panel-detail-box">${cur.err ? `<div class="c-red" style="margin-bottom:4px;white-space:pre-wrap;">${esc(cur.err)}</div>` : ""}<div class="fg-bright bold">Tools on ${esc(cur.name)} (${cur.tools.length}):</div>${toolsText}</div>`
+        ? `<div class="card-detail-block">${cur.err ? `<div class="c-red" style="margin-bottom:4px;white-space:pre-wrap;">${esc(cur.err)}</div>` : ""}<div class="fg-bright bold">Tools on ${esc(cur.name)} (${cur.tools.length}):</div>${toolsText}</div>`
         : "";
-      card = frameHtml("MCP Servers · 2/3 ready · 1 failed", `${list}${detail}`, {
-        tone: "accent",
-        rightHtml: `<span class="clickable c-accent" data-action="toggle-mcp-details">[${state.mcpDetailsOpen ? "收起工具" : "展开工具 (t)"}]</span>`,
-        botHint: "t tools · e enable · r reconnect · a/x trust/reject · Esc close",
-      });
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad">
+            <div class="codex-card-title">
+              <span>MCP Servers · 2/3 ready · 1 failed</span>
+              <span class="clickable c-accent" style="font-weight:400;" data-action="toggle-mcp-details">[${state.mcpDetailsOpen ? "收起工具" : "展开工具 (t)"}]</span>
+            </div>
+          </div>
+          <div class="codex-card-scroll">${list}${detail}</div>
+        </div>
+      `;
+      hintsHtml = cardHintsHtml([["t", "tools"], ["e", "enable"], ["r", "reconnect"], ["a/x", "trust/reject"], ["esc", "close"]]);
     } else if (s === "sessions") {
+      wide = true;
       const sessions = [
-        { id: "ses_01jf8a9k", title: "重构 Zig TUI 视觉层与自适应色阶", turns: 14, active: true },
+        { id: "ses_01jf8a9k", title: "Codex TUI 质感改造与无边框层级", turns: 14, active: true },
         { id: "ses_01jf7c2m", title: "排查 OpenTUI textBufferView 折行锚点", turns: 8, active: false },
         { id: "ses_01jf610p", title: "New PTC Session", turns: 2, active: false },
       ];
-      const list = sessions.map((ss, i) => `
-        <div class="panel-row ${i === state.sessionIdx ? "selected" : ""}" data-action="pick-session" data-idx="${i}">
-          ${i === state.sessionIdx ? '<span class="row-arrow">❯</span>' : ""}<span class="truncate"><span class="${ss.active ? "c-green" : "fg-dim"}">${ss.active ? "●" : "○"}</span> <span class="c-cyan">${ss.id}</span>  <span class="fg-bright">${esc(ss.title)}</span></span>
-          <span class="fg-muted" style="flex-shrink:0;">${ss.turns} turns</span>
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad"><div class="codex-card-title"><span>Daemon Sessions</span></div></div>
+          ${sessions.map((ss, i) => `
+            <div class="card-row ${i === state.sessionIdx ? "selected" : ""}" data-action="pick-session" data-idx="${i}">
+              <div class="row-left">
+                <span class="row-glyph">${i === state.sessionIdx ? "›" : ""}</span>
+                <span class="row-sub">${ss.active ? "●" : "○"} ${ss.id}</span>
+                <span class="row-main truncate">${esc(ss.title)}</span>
+              </div>
+              <span class="row-tag">${ss.turns} turns</span>
+            </div>
+          `).join("")}
         </div>
-      `).join("");
-      card = frameHtml("Daemon Sessions (/sessions)", list, { tone: "accent", botHint: "Enter attach · c create · Esc close" });
+      `;
+      hintsHtml = cardHintsHtml([["enter", "attach"], ["c", "create"], ["esc", "close"]]);
     } else if (s === "rewind") {
       const turns = [
-        { id: 5, label: "根据新方案生成 HTML 交互原型", time: "2m ago" },
-        { id: 4, label: "核查 context.zig 中的 box / push_opacity 原语", time: "6m ago" },
-        { id: 3, label: "对比 src/components/theme.ts 色彩表", time: "11m ago" },
-        { id: 2, label: "列出 Zig TUI 六处核心视觉落差", time: "15m ago" },
+        { id: 5, label: "更新 docs/tui-prototype.html 为真实 Codex 质感", time: "2m ago" },
+        { id: 4, label: "审阅截图中的无边框浮层与天蓝选中条", time: "6m ago" },
+        { id: 3, label: "对比 Carbon 与 Charcoal 调色板", time: "11m ago" },
+        { id: 2, label: "梳理 18 个 TUI 交互场景", time: "15m ago" },
       ];
-      const list = turns.map((t, i) => `
-        <div class="panel-row ${i === state.rewindIdx ? "selected" : ""}" data-action="pick-rewind" data-idx="${i}">
-          ${i === state.rewindIdx ? '<span class="row-arrow">❯</span>' : ""}<span class="truncate"><span class="c-amber">#${t.id}</span>  <span class="fg-bright">${esc(t.label)}</span></span>
-          <span class="fg-dim">${t.time}</span>
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad"><div class="codex-card-title"><span>Rewind</span></div></div>
+          ${turns.map((t, i) => `
+            <div class="card-row ${i === state.rewindIdx ? "selected" : ""}" data-action="pick-rewind" data-idx="${i}">
+              <div class="row-left">
+                <span class="row-glyph">${i === state.rewindIdx ? "›" : ""}</span>
+                <span class="row-sub">#${t.id}</span>
+                <span class="row-main truncate">${esc(t.label)}</span>
+              </div>
+              <span class="row-tag">${t.time}</span>
+            </div>
+          `).join("")}
+          <div class="codex-card-spacer"></div>
+          <div class="codex-card-pad clickable" data-action="toggle-restore">
+            <div><span class="fg-muted">f restore files:</span> <span class="${state.restoreFiles ? "c-green bold" : "c-red bold"}">${state.restoreFiles ? "on (回滚工作区文件)" : "off (仅回滚对话与变量)"}</span></div>
+          </div>
         </div>
-      `).join("");
-      const toggle = `<div style="padding-top:4px;" class="clickable" data-action="toggle-restore">
-        <span class="fg-muted">f restore files:</span> <span class="${state.restoreFiles ? "c-green bold" : "c-red bold"}">${state.restoreFiles ? "on (回滚工作区文件)" : "off (仅回滚对话与变量)"}</span>
-      </div>`;
-      card = frameHtml("Rewind (/rewind)", `${list}${toggle}`, { tone: "amber", botHint: "Enter rewind · f restore files · Esc close" });
-    } else if (s === "refine") {
-      const body = `
-        <div class="panel-row selected"><span class="row-arrow">❯</span><span><span class="fg-bright">~/.agents/skills/zig-tui/SKILL.md</span>  <span class="fg-muted">Record OpenTUI defaultColor + box border invariant</span></span></div>
-        <div class="panel-detail-box"><span class="diff-line-ctx">@@ -12,2 +12,4 @@</span><span class="diff-line-del">-Use #141414 solid background for full-screen buffer clear.</span><span class="diff-line-add">+Use ot.defaultColor(0,0,0,0) for main canvas and rgba overlays for elevated cards.</span><span class="diff-line-add">+Prefer BufferDraw.Operation.box over borderless full-width gray bars.</span></div>
       `;
-      card = frameHtml("Continual Harness Proposals (/refine)", body, { tone: "purple", botHint: "y apply · Esc close" });
+      hintsHtml = cardHintsHtml([["enter", "rewind"], ["f", "restore files"], ["esc", "close"]]);
+    } else if (s === "refine") {
+      wide = true;
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad"><div class="codex-card-title"><span>Continual Harness Proposals</span></div></div>
+          <div class="card-row selected">
+            <div class="row-left"><span class="row-glyph">›</span><span class="row-main">zig/tui/theme.zig</span><span class="row-sub">Adopt Codex Charcoal tonal surfaces</span></div>
+          </div>
+          <div class="card-detail-block"><span class="diff-line-ctx">@@ -47,2 +47,2 @@</span><span class="diff-line-del">-    .bg = ot.rgbColor(20, 21, 26, 255),</span><span class="diff-line-add">+    .bg = ot.rgbColor(38, 38, 42, 255),</span></div>
+        </div>
+      `;
+      hintsHtml = cardHintsHtml([["y", "apply"], ["esc", "close"]]);
     } else if (s === "help") {
+      wide = true;
       const keys = [
         ["Shift+Enter / Ctrl+J", "输入换行"],
         ["↑/↓ 或 Ctrl+P/N", "输入历史"],
@@ -1542,32 +1642,50 @@
         ["1–3 / v / e / Esc", "审批、分栏、展开、拒绝"],
         ["Ctrl+C", "分离 TUI (pylond 保活)"],
       ];
-      const body = `<div class="help-grid">${keys.map(([k, v]) => `<div class="help-item"><span class="help-key">${esc(k)}</span><span class="fg">${esc(v)}</span></div>`).join("")}</div>`;
-      card = frameHtml("快捷键 · Keyboard Shortcuts (?)", body, { tone: "accent", botHint: "Esc / ? close" });
+      cardHtml = `
+        <div class="codex-card">
+          <div class="codex-card-pad"><div class="codex-card-title"><span>Keyboard shortcuts</span></div></div>
+          <div class="help-grid">${keys.map(([k, v]) => `<div class="help-item"><span class="help-key">${esc(k)}</span><span class="fg">${esc(v)}</span></div>`).join("")}</div>
+        </div>
+      `;
+      hintsHtml = cardHintsHtml([["esc / ?", "close"]]);
     }
 
-    return `<div class="modal-backdrop"><div class="modal-card">${card}</div></div>`;
+    return `<div class="modal-center-layer"><div class="modal-wrap ${wide ? "wide-card" : ""}">${cardHtml}${hintsHtml}</div></div>`;
   }
 
   function renderRlmMainPane() {
     if (state.rlmDetailId) {
       const node = RLM_NODES.find(n => n.id === state.rlmDetailId) || RLM_NODES[0];
-      const body = `
-        <div style="display:flex;justify-content:space-between;padding-bottom:4px;border-bottom:1px solid var(--border-subtle);">
-          <span class="fg-bright bold">${esc(node.task)}</span>
-          <span class="fg-muted">${node.dur} · ${node.tok}</span>
+      return `
+        <div class="tui-timeline">
+          <div class="codex-card">
+            <div class="codex-card-pad">
+              <div class="codex-card-title">
+                <span>Subagent: ${esc(node.name)}</span>
+                <span class="fg-muted" style="font-weight:400;">${node.dur} · ${node.tok}</span>
+              </div>
+              <div class="fg">${esc(node.task)}</div>
+            </div>
+            <div class="card-detail-block">${node.logs.map(l => `<div>${esc(l)}</div>`).join("")}</div>
+            <div class="codex-card-pad">
+              ${node.result ? `<div class="c-green">result: ${esc(node.result)}</div>` : `<div class="c-accent">running...</div>`}
+              <div style="padding-top:4px;"><span class="c-accent clickable" data-action="rlm-back">← 返回 RLM 子代理树 (Esc)</span></div>
+            </div>
+          </div>
+          ${cardHintsHtml([["↑/↓", "scroll"], ["esc", "back"]])}
         </div>
-        <div class="panel-detail-box">${node.logs.map(l => `<div>${esc(l)}</div>`).join("")}</div>
-        ${node.result ? `<div class="c-green">result: ${esc(node.result)}</div>` : `<div class="c-accent">running...</div>`}
-        <div style="padding-top:4px;"><span class="c-accent clickable" data-action="rlm-back">← 返回 RLM 子代理树 (Esc)</span></div>
       `;
-      return `<div class="tui-timeline">${frameHtml(`Subagent: ${node.name}`, body, { tone: "purple", botHint: "↑/↓ scroll · Esc back" })}</div>`;
     }
 
     const rows = RLM_NODES.map((n, i) => {
       const prefix = n.depth === 0 ? "├─ " : "│  └─ ";
-      return `<div class="panel-row ${i === state.rlmIdx ? "selected" : ""}" data-action="pick-rlm" data-idx="${i}">
-        ${i === state.rlmIdx ? '<span class="row-arrow">❯</span>' : ""}<span class="truncate"><span class="fg-dim">${prefix}</span><span style="color:${n.color};">${n.glyph}</span> <span class="fg-bright bold">${esc(n.name)}</span> <span class="fg-dim">(${n.status} · ${n.dur} · ${n.tok})</span>  <span class="fg">${esc(n.task)}</span></span>
+      return `<div class="card-row ${i === state.rlmIdx ? "selected" : ""}" data-action="pick-rlm" data-idx="${i}">
+        <div class="row-left">
+          <span class="row-glyph">${i === state.rlmIdx ? "›" : ""}</span>
+          <span class="row-sub">${prefix}</span>
+          <span class="row-main truncate"><span style="${i === state.rlmIdx ? "" : `color:${n.color};`}">${n.glyph}</span> ${esc(n.name)} <span class="row-sub">(${n.status} · ${n.dur} · ${n.tok}) ${esc(n.task)}</span></span>
+        </div>
       </div>`;
     }).join("");
 
@@ -1575,30 +1693,40 @@
       `<div><span style="color:${t.color};">${t.glyph}</span> <span class="fg-bright">${esc(t.name)}</span> <span class="fg-dim">[${t.status} · ${t.kind} · ${t.elapsed}]</span>  <span class="fg-muted">${esc(t.cmd)}</span></div>`
     ).join("");
 
-    const body = `
-      ${rows}
-      <div class="panel-detail-box" style="margin-top:6px;"><div class="c-cyan bold" style="margin-bottom:2px;">Background tasks (rlm.spawn / sh.bg)</div>${bgRows}</div>
+    return `
+      <div class="tui-timeline">
+        <div class="codex-card">
+          <div class="codex-card-pad">
+            <div class="codex-card-title">
+              <span>RLM Subagents</span>
+              <span class="fg-muted" style="font-weight:400;">点击节点进入详情</span>
+            </div>
+          </div>
+          ${rows}
+          <div class="card-detail-block" style="margin-top:8px;"><div class="fg-bright bold" style="margin-bottom:2px;">Background tasks</div>${bgRows}</div>
+        </div>
+        ${cardHintsHtml([["↑/↓", "select"], ["enter", "details"], ["ctrl+b", "tasks"], ["esc", "close"]])}
+      </div>
     `;
-    return `<div class="tui-timeline">${frameHtml("RLM Subagents & Background Tasks (/rlm)", body, { tone: "purple", rightHint: "点击节点进入详情", botHint: "↑/↓ select · Enter details · Ctrl+B tasks · Esc close" })}</div>`;
   }
 
   function render() {
+    applyThemeVars();
     const term = document.getElementById("terminal");
     term.className = `terminal size-${state.size}`;
-    term.style.setProperty("--term-bg", state.bg);
 
     document.getElementById("winTitle").textContent =
       `pylon — ~/codes/myself/zig-agent (${state.size === "wide" ? "120×36" : "80×24"})`;
     document.getElementById("winScenarioTag").textContent = state.scenario;
 
     const isEmpty = state.scenario.startsWith("empty");
-    const isDocked = ["approval", "trust", "models", "config", "tasks"].includes(state.scenario);
-    const isOverlay = ["skills", "mcp", "sessions", "rewind", "refine", "help"].includes(state.scenario);
+    const isDocked = ["approval", "models", "config", "tasks"].includes(state.scenario);
+    const isOverlay = ["trust", "skills", "mcp", "sessions", "rewind", "refine", "help"].includes(state.scenario);
     const isVars = state.scenario === "chat_vars";
     const isRlm = state.scenario === "rlm";
 
     let mainHtml = "";
-    if (isEmpty) {
+    if (isEmpty || isOverlay) {
       mainHtml = `<div class="tui-main">${renderEmptyTimeline()}</div>`;
     } else if (isRlm) {
       mainHtml = `<div class="tui-main">${renderRlmMainPane()}</div>`;
@@ -1614,7 +1742,6 @@
     const overlayHtml = isOverlay ? renderCenteredOverlay() : "";
 
     term.innerHTML = `
-      ${renderHeader()}
       ${mainHtml}
       ${bottomSection}
       ${renderStatusBar()}
@@ -1631,14 +1758,14 @@
     document.querySelectorAll("[data-size]").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.size === state.size);
     });
-    document.querySelectorAll("[data-bg]").forEach(btn => {
-      btn.classList.toggle("active", btn.dataset.bg === state.bg);
+    document.querySelectorAll("[data-theme]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.theme === state.theme);
     });
     const mode = MODES[state.modeIdx];
     document.getElementById("btnMode").textContent = `模式: ${mode.label} (⇧Tab)`;
     const sbx = document.getElementById("btnSandbox");
     sbx.classList.toggle("active", state.sandboxMissing);
-    sbx.textContent = state.sandboxMissing ? "沙箱: 无沙箱 (!sbx)" : "沙箱: 正常";
+    sbx.textContent = state.sandboxMissing ? "沙箱: 无沙箱 (!sbx)" : "沙箱: Standard";
     const wrk = document.getElementById("btnWorking");
     wrk.classList.toggle("active", state.working);
     wrk.textContent = state.working ? "Working 忙态: 开" : "Working 忙态: 关";
@@ -1668,7 +1795,7 @@
     const t = e.target.closest("button");
     if (!t) return;
     if (t.dataset.size) { state.size = t.dataset.size; render(); }
-    else if (t.dataset.bg) { state.bg = t.dataset.bg; render(); }
+    else if (t.dataset.theme) { state.theme = t.dataset.theme; render(); }
     else if (t.id === "btnMode") { state.modeIdx = (state.modeIdx + 1) % MODES.length; render(); }
     else if (t.id === "btnSandbox") { state.sandboxMissing = !state.sandboxMissing; render(); }
     else if (t.id === "btnWorking") { state.working = !state.working; render(); }

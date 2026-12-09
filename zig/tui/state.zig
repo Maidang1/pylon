@@ -20,6 +20,7 @@ pub const State = struct {
     panels: panels_api.Panels,
     panel: Panel = .none,
     theme: @import("theme.zig").Theme = .dark,
+    max_depth: u8 = 2,
     vars_visible: bool = false,
     connection: Connection = .disconnected,
     session_id: []const u8 = "",
@@ -153,6 +154,7 @@ pub const State = struct {
         s.session_attached = true;
         s.terminal_status = .idle;
         s.settled_status = .idle;
+        s.max_depth = 2;
         s.vars_visible = false;
         s.workspace = workspace;
         s.requested_session = null;
@@ -246,6 +248,8 @@ pub const State = struct {
             }
             const visible = json.get(p, "skills_model_visible");
             if (visible == .integer) s.skills_count = visible.integer else if (json.get(p, "skills_count") == .integer) s.skills_count = json.int(p, "skills_count");
+            const d = json.get(p, "max_depth");
+            if (d == .integer and d.integer >= 0 and d.integer <= 8) s.max_depth = @intCast(d.integer);
             if (json.get(p, "busy") == .bool) {
                 const busy = json.flag(p, "busy");
                 if (busy and !s.busy) s.settled_status = .idle;

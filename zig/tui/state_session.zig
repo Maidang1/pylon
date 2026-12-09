@@ -16,6 +16,8 @@ pub fn apply(s: anytype, event: []const u8, p: V) !bool {
     } else if (eq(u8, event, "session.paths_result")) {
         try s.noticeFmt("Session journal: {s}\nArtifacts: {s}", .{ j.text(p, "journal"), j.text(p, "artifacts") });
     } else if (eq(u8, event, "rlm.depth_result")) {
+        const d = j.get(p, "depth");
+        if (d == .integer and d.integer >= 0 and d.integer <= 8) s.max_depth = @intCast(d.integer);
         try s.noticeFmt("Maximum subagent depth: {d}", .{j.int(p, "depth")});
     } else if (eq(u8, event, "hooks.state")) {
         var out: std.Io.Writer.Allocating = .init(s.allocator);

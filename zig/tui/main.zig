@@ -162,6 +162,7 @@ const App = struct {
     fn context(app: *App, a: Allocator, history: bool) !editing.Context {
         var ctx: editing.Context = .{ .width = @max(1, app.term.width -| 4) };
         if (app.prompt.palette == .slash) ctx.commands = try protocol.commands.suggestions(a, app.state);
+        if (app.prompt.palette == .slash_arg) ctx.args = try protocol.commands.argSuggestions(a, app.state, app.prompt.text());
         if (app.prompt.palette == .file) {
             if (app.files == null) app.files = editing.workspaceFiles(app.file_arena.allocator(), app.io, app.state.workspace) catch |err| blk: {
                 try app.state.noticeFmt("File completion: {s}", .{@errorName(err)});
@@ -237,7 +238,7 @@ const App = struct {
                     }
                     return;
                 }
-                if (k.is("escape") and s.vars_visible and p.palette == .none) {
+                if (k.is("escape") and s.vars_visible and (p.palette == .none or !p.hasMatches(try app.context(a, false)))) {
                     s.vars_visible = false;
                     return;
                 }

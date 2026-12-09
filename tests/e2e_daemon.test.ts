@@ -2035,7 +2035,7 @@ esac
       expect(await ui.see("Side conversation cleared.")).not.toContain("keyboard question")
       await ui.see("working")
       ui.submit("my follow-up")
-      await ui.see("❯ my follow-up")
+      await ui.see("› my follow-up")
       ui.key("\x1b")
       await ui.see("Interrupted by user")
       await ui.see("working", false)
@@ -2058,7 +2058,7 @@ esac
       ui.key("\x02")
       await ui.see("timer [running")
       ui.key("k")
-      expect(await ui.see("timer [killed")).not.toContain("❯ k")
+      expect(await ui.see("timer [killed")).not.toContain("› k")
     } finally {
       await ui.close()
     }
