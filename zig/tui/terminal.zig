@@ -19,11 +19,69 @@ fn spinnerGlyph(frame: usize) []const u8 {
 
 fn hasRunningEntry(s: *const state.State) bool {
     for (s.entries.items) |e| switch (e.kind) {
+        .thinking => if (!e.complete) return true,
         .ptc, .mcp => if (e.ok == null) return true,
         .shell => if (e.exit_code == null) return true,
         else => {},
     };
     return false;
+}
+
+fn firstNonEmptyLine(bytes: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return "";
+}
+
+fn formatDurationSec(a: Allocator, total_s: u64) ![]const u8 {
+    if (total_s < 60) return a.print("{d}s", .{total_s});
+    if (total_s < 3600) return a.print("{d}m {d}s", .{ total_s / 60, total_s % 60 });
+    return a.print("{d}h {d}m", .{ total_s / 3600, (total_s % 3600) / 60 });
+}
+
+fn activeActivity(a: Allocator, s: *const state.State) !struct { label: []const u8, amber: bool } {
+    if (s.panels.approval() != null or s.panels.trust() != null) {
+        return .{ .label = "Waiting for approval", .amber = true };
+    }
+    var i = s.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = s.entries.items[i];
+        switch (e.kind) {
+            .user => break,
+            .ptc => if (e.ok == null) {
+                const step = try @import("step_summary.zig").step(a, e.code);
+                return .{
+                    .label = if (step.len > 0) try a.print("Running Python · {s}", .{step}) else "Running Python",
+                    .amber = false,
+                };
+            },
+            .shell => if (e.exit_code == null) {
+                const cmd = firstNonEmptyLine(e.command);
+                return .{
+                    .label = if (cmd.len > 0) try a.print("Running ! {s}", .{cmd}) else "Running shell",
+                    .amber = false,
+                };
+            },
+            .mcp => if (e.ok == null) {
+                return .{
+                    .label = try a.print("Calling mcp.{s}.{s}", .{ e.server, e.tool }),
+                    .amber = false,
+                };
+            },
+            .thinking => if (!e.complete) {
+                return .{ .label = "Thinking", .amber = false };
+            },
+            .assistant => if (!e.complete) {
+                return .{ .label = "Responding", .amber = false };
+            },
+            else => {},
+        }
+    }
+    return .{ .label = "Working", .amber = false };
 }
 
 // OpenTUI's rope treats CR, CRLF and LF as one logical line break. Use the
@@ -37,6 +95,16 @@ fn normalized(a: Allocator, bytes: []const u8) ![]const u8 {
 
 fn countLineCells(line: []const u8) !u32 {
     return ot.Context.measureEditText(line, 4, .hidden, .unicode);
+}
+
+fn fitCells(t: *Terminal, a: Allocator, source: []const u8, max_cells: u32) ![]const u8 {
+    if (source.len == 0 or max_cells == 0) return "";
+    try t.ctx.textBufferSetText(t.detail_document, source);
+    const buffer = (try t.ctx.raw().getTextBuffer(t.detail_document)).buffer;
+    if (buffer.measureText(source) <= max_cells) return source;
+    if (max_cells == 1) return "…";
+    const byte = @min(buffer.byteAtCell(max_cells - 1, false), source.len);
+    return a.print("{s}…", .{std.mem.trimEnd(u8, source[0..byte], " ")});
 }
 
 const Content = struct {
@@ -101,17 +169,31 @@ const Content = struct {
     }
     fn thought(c: *Content, t: *Terminal, f: view.Frame, i: usize, width: u32) !void {
         const e = f.state.entries.items[i];
-        if (f.thoughtOpen(i)) {
-            try c.lineStyled("• Thinking", t.colors.dim, null, Attr.BOLD | Attr.ITALIC, i);
+        if (!e.complete) {
+            try c.span(spinnerGlyph(f.spinner_frame), t.colors.cyan, null, Attr.BOLD);
+            try c.span(" Thinking", t.colors.fg_bright, null, Attr.BOLD | Attr.ITALIC);
+            try c.span(" (ctrl+t)\n", t.colors.dim, null, 0);
+            try c.owners.append(c.a, .{ .entry = i });
+            if (f.thoughtOpen(i)) {
+                try c.markdown(t, e, i, width, false);
+            } else {
+                const trimmed = std.mem.trim(u8, e.text, " \t\r\n");
+                if (trimmed.len > 0) try c.preview(t, trimmed, width, 4, true, t.colors.muted, null, i);
+            }
+        } else if (f.thoughtOpen(i)) {
+            try c.span("▾ Thought", t.colors.muted, null, Attr.BOLD | Attr.ITALIC);
+            try c.span(" (ctrl+t)\n", t.colors.dim, null, 0);
+            try c.owners.append(c.a, .{ .entry = i });
             try c.markdown(t, e, i, width, false);
         } else {
-            const first = e.text[0 .. std.mem.findAny(u8, e.text, "\r\n") orelse e.text.len];
-            const header = try c.a.print("• Thought · {s} (ctrl+t)", .{first});
-            const bytes = try normalized(c.a, header);
-            try c.text.appendSlice(c.a, bytes);
-            try c.text.append(c.a, '\n');
-            try c.chunks.append(c.a, .{ .byte_count = @intCast(bytes.len + 1), .foreground = t.colors.dim, .attributes = Attr.ITALIC });
-            try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, bytes, "\n") + 1);
+            const first = firstNonEmptyLine(e.text);
+            try c.span("▸ Thought", t.colors.muted, null, Attr.ITALIC);
+            if (first.len > 0) {
+                try c.span(" · ", t.colors.dim, null, 0);
+                try c.span(first, t.colors.muted, null, Attr.ITALIC);
+            }
+            try c.span(" (ctrl+t)\n", t.colors.dim, null, 0);
+            try c.owners.append(c.a, .{ .entry = i });
         }
     }
     fn pythonCode(c: *Content, t: *Terminal, source: []const u8, i: usize) !void {
@@ -139,8 +221,33 @@ const Content = struct {
         }
         const n = end - start;
         const compact = f.steps == .summary and !any_open;
-        const bullet_color = if (done < n) t.colors.cyan else if (failed) t.colors.red else t.colors.green;
         if (folded_thought and !compact) try c.thought(t, f, start - 1, width);
+        if (!compact and n == 1) {
+            const e = entries[start];
+            const running = e.ok == null;
+            const err = e.ok == false or e.error_text.len != 0;
+            const open = f.toolOpen(start, start);
+            const status_text = if (running) "running" else try c.a.print("{d}ms", .{e.duration_ms});
+            const step_glyph = if (running) spin else if (err) "✕" else "✓";
+            const raw_step = try summary.step(c.a, e.code);
+            const reserve: u32 = @intCast(5 + status_text.len);
+            const step_text = if (!open and width > reserve + 4) try fitCells(t, c.a, raw_step, width -| reserve) else raw_step;
+            try c.span(step_glyph, if (err) t.colors.red else if (running) t.colors.cyan else t.colors.green, null, Attr.BOLD);
+            try c.span(try c.a.print(" {s}", .{step_text}), if (err) t.colors.red else t.colors.fg, null, 0);
+            try c.span(try c.a.print(" · {s}\n", .{status_text}), if (running) t.colors.cyan else t.colors.dim, null, 0);
+            try c.owners.append(c.a, .{ .entry = start });
+            if (open) try c.pythonCode(t, e.code, start);
+            if (open or running) {
+                const trimmed = std.mem.trimEnd(u8, e.stdout, "\r\n");
+                if (trimmed.len > 0) {
+                    try c.preview(t, trimmed, width, if (open) 0 else 4, running, t.colors.muted, null, start);
+                }
+            }
+            if (e.error_text.len > 0) try c.lineStyled(e.error_text, t.colors.red, t.colors.red_bg, 0, start);
+            if (e.truncated and open) try c.line("[output truncated]", t.colors.amber, false, start);
+            return end;
+        }
+        const bullet_color = if (done < n) t.colors.cyan else if (failed) t.colors.red else t.colors.green;
         const hint = if (width < 64) "" else if (f.steps == .code) " (ctrl+o to fold)" else " (ctrl+o to expand)";
         try c.span(if (done < n) spin else "•", bullet_color, null, Attr.BOLD);
         if (compact) {
@@ -170,13 +277,16 @@ const Content = struct {
             const status_text = if (running) "running" else try c.a.print("{d}ms", .{e.duration_ms});
             const step_glyph = if (running) spin else if (err) "✕" else "✓";
             const branch = if (last_visible != null and i == last_visible.?) "  └ " else "  ├ ";
+            const raw_step = try summary.step(c.a, e.code);
+            const reserve: u32 = @intCast(9 + status_text.len);
+            const step_text = if (!open and width > reserve + 4) try fitCells(t, c.a, raw_step, width -| reserve) else raw_step;
             try c.span(branch, t.colors.dim, null, 0);
             try c.span(step_glyph, if (err) t.colors.red else if (running) t.colors.cyan else t.colors.green, null, Attr.BOLD);
-            try c.span(try c.a.print(" {s}", .{try summary.step(c.a, e.code)}), if (err) t.colors.red else t.colors.fg, null, 0);
+            try c.span(try c.a.print(" {s}", .{step_text}), if (err) t.colors.red else t.colors.fg, null, 0);
             try c.span(try c.a.print(" · {s}\n", .{status_text}), if (running) t.colors.cyan else t.colors.dim, null, 0);
             try c.owners.append(c.a, .{ .entry = i });
             if (open) try c.pythonCode(t, e.code, i);
-            if (open or running or (!compact and n == 1)) {
+            if (open or running) {
                 const trimmed = std.mem.trimEnd(u8, e.stdout, "\r\n");
                 if (trimmed.len > 0) {
                     const out = if (open or running) trimmed else try c.a.print("    └ {s}", .{trimmed});
@@ -184,7 +294,7 @@ const Content = struct {
                 }
             }
             if (e.error_text.len > 0) try c.lineStyled(e.error_text, t.colors.red, t.colors.red_bg, 0, i);
-            if (e.truncated and (open or n == 1)) try c.line("[output truncated]", t.colors.amber, false, i);
+            if (e.truncated and open) try c.line("[output truncated]", t.colors.amber, false, i);
         }
         return end;
     }
@@ -249,6 +359,14 @@ const Content = struct {
                             try c.lineStyled("┆ private (/btw)", t.colors.purple, t.colors.purple_bg, Attr.BOLD, i);
                             try c.markdown(t, e, i, width, false);
                         } else {
+                            if (e.worked_ms >= 1000 or (e.worked_steps > 1 and e.worked_ms > 0)) {
+                                const dur = try formatDurationSec(c.a, @intCast(@max(1, @divTrunc(e.worked_ms + 500, 1000))));
+                                const summary_line = if (e.worked_steps > 1)
+                                    try c.a.print("• Worked for {s} · {d} steps", .{ dur, e.worked_steps })
+                                else
+                                    try c.a.print("• Worked for {s}", .{dur});
+                                try c.line(summary_line, t.colors.dim, false, i);
+                            }
                             try c.markdown(t, e, i, width, true);
                         }
                     },
@@ -860,6 +978,8 @@ pub const Terminal = struct {
 
         const docked_modal = f.modal != null and f.modal.?.placement == .docked;
         const status_row = if (t.height > 1) t.height - 1 else t.height;
+        const is_working = f.state.busy or f.state.pending_turn;
+        const show_working_row = is_working and !docked_modal and t.height >= 6;
         var cursor_x: u32 = 0;
         var cursor_y: u32 = 0;
         var cursor_visible = false;
@@ -879,22 +999,24 @@ pub const Terminal = struct {
             const editor_h = @min(max_rows, @max(1, (try p.editor.layout()).rows));
             try p.editor.resize(editor_w, editor_h);
 
+            const working_h: u32 = if (show_working_row) 1 else 0;
             const has_palette = f.options.len > 0;
             const file_mode = p.palette == .file and has_palette;
             const arg_mode = p.palette == .slash_arg and has_palette;
             const slash_mode = (p.palette == .slash or p.palette == .slash_arg) and has_palette;
-            const palette_avail = status_row -| chat_top -| editor_h -| (if (padded) @as(u32, 3) else 1);
+            const palette_avail = status_row -| chat_top -| editor_h -| working_h -| (if (padded) @as(u32, 3) else 1);
             const want_hdr: u32 = if (has_palette and (file_mode or arg_mode) and palette_avail > 1) 1 else 0;
             const palette_h: u32 = if (has_palette) @intCast(@min(f.options.len, @min(8, palette_avail -| want_hdr))) else 0;
             const hdr_h: u32 = if (palette_h > 0) want_hdr else 0;
             const slash_foot_h: u32 = if (slash_mode and palette_h > 0 and f.options.len > palette_h and palette_avail > palette_h + hdr_h) 1 else 0;
             const pal_h: u32 = if (palette_h > 0) palette_h + hdr_h + slash_foot_h else 0;
-            const chip_avail = status_row -| chat_top -| editor_h -| pal_h -| (if (padded) @as(u32, 3) else 1);
+            const chip_avail = status_row -| chat_top -| editor_h -| pal_h -| working_h -| (if (padded) @as(u32, 3) else 1);
             const chip_h: u32 = @intCast(@min(p.chips.items.len, chip_avail));
             const composer_h = chip_h + editor_h + (if (padded) @as(u32, 2) else 0);
 
             const composer_y = status_row -| composer_h;
-            const pal_y = composer_y -| pal_h;
+            const working_y = composer_y -| working_h;
+            const pal_y = working_y -| pal_h;
             const chip_y = composer_y + @intFromBool(padded);
             const editor_y = chip_y + chip_h;
             const room = pal_y -| chat_top;
@@ -931,6 +1053,39 @@ pub const Terminal = struct {
                 }
             }
 
+            if (show_working_row and box_w > 0) {
+                const act = try activeActivity(a, f.state);
+                const spin = spinnerGlyph(f.spinner_frame);
+                const suffix = if (f.busy_elapsed_s) |sec| blk: {
+                    const dur = try formatDurationSec(a, sec);
+                    break :blk if (box_w >= 44)
+                        try a.print(" ({s} · esc to interrupt)", .{dur})
+                    else
+                        try a.print(" ({s} · esc)", .{dur});
+                } else if (box_w >= 44) " (esc to interrupt)" else " (esc)";
+
+                const wx = box_x + 1;
+                const max_w = t.width -| wx -| 1;
+                if (max_w > 0) {
+                    const spin_cells = try countLineCells(spin);
+                    try t.fitted(wx, working_y, max_w, spin, if (act.amber) t.colors.amber else t.colors.cyan, true);
+                    const label_x = wx + spin_cells + 1;
+                    if (label_x < wx + max_w) {
+                        const rem = (wx + max_w) - label_x;
+                        const suffix_cells = try countLineCells(suffix);
+                        const label_cells = try countLineCells(act.label);
+                        if (rem > suffix_cells + 3) {
+                            const label_max = rem - suffix_cells;
+                            try t.fitted(label_x, working_y, label_max, act.label, t.colors.fg_bright, true);
+                            const drawn_label = @min(label_cells, label_max);
+                            try t.fitted(label_x + drawn_label, working_y, suffix_cells, suffix, t.colors.dim, false);
+                        } else {
+                            try t.fitted(label_x, working_y, rem, act.label, t.colors.fg_bright, true);
+                        }
+                    }
+                }
+            }
+
             const composer_bg = if (p.shell) t.colors.shell_bg else t.colors.surface;
             if (composer_h > 0 and box_w > 0) {
                 try ctx.fillBufferRect(t.canvas, box_x, composer_y, box_w, composer_h, composer_bg);
@@ -962,7 +1117,7 @@ pub const Terminal = struct {
             cursor_visible = f.modal == null and t.width > 2 and editor_y < status_row;
         }
 
-        if (t.height > 1) try t.status(f, a);
+        if (t.height > 1) try t.status(f, a, !show_working_row);
         if (f.modal) |m| try t.modal(m, a, chat_top);
         try ctx.controlSession(t.host.session, .{ .cursor = .{ .style = .line, .color = t.colors.fg_bright, .position = .{
             .x = @intCast(cursor_x),
@@ -1014,7 +1169,7 @@ pub const Terminal = struct {
         return start;
     }
 
-    fn status(t: *Terminal, f: view.Frame, a: Allocator) !void {
+    fn status(t: *Terminal, f: view.Frame, a: Allocator, show_working: bool) !void {
         const s = f.state;
         const compact = t.width < 90;
         const spin = spinnerGlyph(f.spinner_frame);
@@ -1070,8 +1225,11 @@ pub const Terminal = struct {
             .{ .text = "Standard", .color = t.colors.purple }
         else
             .{ .text = "", .color = t.colors.dim };
-        const conn_tok: Token = if (s.busy)
-            .{ .text = try a.print("{s} working", .{spin}), .color = t.colors.cyan }
+        const conn_tok: Token = if (s.busy or s.pending_turn)
+            if (show_working)
+                .{ .text = try a.print("{s} working", .{spin}), .color = t.colors.cyan }
+            else
+                .{ .text = "", .color = t.colors.dim }
         else switch (s.connection) {
             .connected => .{ .text = "", .color = t.colors.green },
             .disconnected => .{ .text = "○ 已断开", .color = t.colors.red },
@@ -1079,14 +1237,24 @@ pub const Terminal = struct {
         };
 
         const full_path_w = if (display_path.len > 0) try countLineCells(display_path) else 0;
+        const base_path_w = if (base_path.len > 0) try countLineCells(base_path) else 0;
         const model_w = if (model_str.len > 0) try countLineCells(model_str) else 0;
+        const mode_w = try countLineCells(mode_text);
+        const ctx_w = try countLineCells(ctx_text);
+        const sbx_w = if (sbx_tok.text.len > 0) (try countLineCells(sbx_tok.text)) + 3 else 0;
+        const conn_w = if (conn_tok.text.len > 0) (try countLineCells(conn_tok.text)) + 3 else 0;
+        const essential_w = 1 + mode_w + 3 + ctx_w + sbx_w + conn_w;
+        const show_model = model_w > 0 and (conn_tok.text.len == 0 or essential_w + model_w + 3 <= right_edge);
+        const used_before_path = essential_w + (if (show_model) model_w + 3 else 0);
         const path_text = if (display_path.len > 0) blk: {
-            const avail = right_edge -| (1 + (if (model_w > 0) model_w + 3 else 0) + (try countLineCells(mode_text)) + (try countLineCells(ctx_text)) + 6);
-            break :blk if (full_path_w <= avail) display_path else base_path;
+            const avail = right_edge -| used_before_path;
+            if (full_path_w <= avail) break :blk display_path;
+            if (base_path_w <= avail) break :blk base_path;
+            break :blk "";
         } else "";
 
         const core_tokens = [_]Token{
-            .{ .text = model_str, .color = t.colors.fg },
+            .{ .text = if (show_model) model_str else "", .color = t.colors.fg },
             .{ .text = path_text, .color = t.colors.muted },
             .{ .text = mode_text, .color = mode.color },
             .{ .text = ctx_text, .color = ctx_color },
@@ -1179,10 +1347,11 @@ test "native transcript previews, mouse targets, cursor and reflow share visual 
     try std.testing.expectEqual(t.colors.surface, canvas.get(5, 11).?.bg);
     try p.editor.setText("");
     const head = buf[0..doc.getPlainTextIntoBuffer(&buf)];
-    try std.testing.expect(std.mem.indexOf(u8, head, "START") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "✓ print(42)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "START") == null);
     try std.testing.expect(std.mem.indexOf(u8, head, "END") == null);
-    try std.testing.expect(std.mem.indexOf(u8, head, "more rows") != null);
-    try std.testing.expectEqual(@as(usize, 0), t.click(1, 0).?.group);
+    try std.testing.expect(std.mem.indexOf(u8, head, "more rows") == null);
+    try std.testing.expectEqual(@as(usize, 0), t.click(1, 0).?.entry);
     try std.testing.expect(t.click(0, 0) == null);
     try std.testing.expect(t.click(47, 0) == null);
     try std.testing.expectEqual(@as(u32, 0), t.click(5, 11).?.prompt.x);
@@ -1192,13 +1361,30 @@ test "native transcript previews, mouse targets, cursor and reflow share visual 
     f.disclosures = &disclosures;
     try disclosures.toggle(a, s.entries.items, .{ .entry = 0 }, .steps, false);
     try t.paint(f);
-    try std.testing.expect(std.mem.indexOf(u8, buf[0..doc.getPlainTextIntoBuffer(&buf)], output.written()) != null);
+    const expanded = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "print(42)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, output.written()) != null);
     s.entries.items[0].ok = null;
     disclosures.resetTools();
     try t.paint(f);
     const tail = buf[0..doc.getPlainTextIntoBuffer(&buf)];
     try std.testing.expect(std.mem.indexOf(u8, tail, "START") == null);
     try std.testing.expect(std.mem.indexOf(u8, tail, "END") != null);
+
+    // Completed shell entry still shows head-truncated preview by default.
+    s.entries.items[0].ok = true;
+    try s.entries.append(a, .{
+        .kind = .shell,
+        .command = "echo hi",
+        .stdout = "START\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\nEND",
+        .exit_code = 0,
+        .ok = true,
+    });
+    try t.paint(f);
+    const sh_head = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, sh_head, "START") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh_head, "END") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sh_head, "more rows") != null);
 
     f.modal = .{ .title = "Choose", .rows = &.{ "first", "second" }, .selected = 1 };
     try t.paint(f);
@@ -1377,7 +1563,7 @@ test "modal hit rows stay inside the visible box on small terminals" {
     try std.testing.expect(t.click(b.x + 1, b.y + b.h) == null);
 }
 
-test "busy status appears only once in the footer across layouts and becomes idle" {
+test "busy status appears only once across live status row and footer and becomes idle" {
     const a = std.testing.allocator;
     const ctx = try ot.Context.init(a, std.testing.io, .{});
     defer ctx.deinit() catch unreachable;
@@ -1392,12 +1578,14 @@ test "busy status appears only once in the footer across layouts and becomes idl
     var s = state.State.init(a);
     defer s.deinit();
     s.connection = .connected;
+    s.model = "bytedance/gpt-6-astra-long-model";
+    s.workspace = "/Users/tester/very/long/workspace/path";
     var p = try prompt.Prompt.init(a, ctx);
     defer p.deinit();
     var f: view.Frame = .{ .state = &s, .prompt = &p };
     const canvas = try ctx.raw().getBuffer(t.canvas);
     var screen: [16384]u8 = undefined;
-    for ([_][2]u32{ .{ 100, 24 }, .{ 48, 14 }, .{ 48, 7 } }) |size| {
+    for ([_][2]u32{ .{ 100, 24 }, .{ 48, 14 }, .{ 48, 5 } }) |size| {
         t.host.width = size[0];
         t.host.height = size[1];
         try ctx.resizeSessionRenderer(session, size[0], size[1]);
@@ -1412,7 +1600,14 @@ test "busy status appears only once in the footer across layouts and becomes idl
                 if (busy) {
                     const trimmed = std.mem.trimEnd(u8, visible, " \n");
                     const footer_start = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |i| i + 1 else 0;
-                    try std.testing.expect(std.mem.indexOf(u8, trimmed[footer_start..], "working") != null);
+                    const expect_footer = modal != null or size[1] < 6;
+                    if (expect_footer) {
+                        try std.testing.expect(std.mem.indexOf(u8, trimmed[footer_start..], "working") != null);
+                    } else {
+                        try std.testing.expect(std.mem.indexOf(u8, trimmed[footer_start..], "working") == null);
+                        try std.testing.expect(std.mem.indexOf(u8, trimmed[0..footer_start], "Working") != null);
+                        try std.testing.expect(std.mem.indexOf(u8, trimmed[0..footer_start], "esc") != null);
+                    }
                 }
             }
         }
@@ -1511,4 +1706,150 @@ test "top header is removed and brand, workspace, model move into footer" {
     try std.testing.expect(std.mem.indexOf(u8, footer_row, "Ask ⇧Tab") != null);
     try std.testing.expect(std.mem.indexOf(u8, footer_row, "Context 100% left") != null);
     try std.testing.expect(std.mem.indexOf(u8, footer_row, "? 帮助") != null);
+}
+
+test "streaming thinking renders live tail preview and settles into folded thought" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 80, 20, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 80, .height = 20, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    try s.entries.append(a, .{ .kind = .thinking, .text = "\n\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6", .complete = false });
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+
+    try t.paint(.{ .state = &s, .prompt = &p, .spinner_frame = 0 });
+    const doc = (try ctx.raw().getTextBuffer(t.document)).buffer;
+    var buf: [4096]u8 = undefined;
+    const streaming_text = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, streaming_text, "Thinking (ctrl+t)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, streaming_text, "line 6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, streaming_text, "line 1") == null);
+
+    s.entries.items[0].complete = true;
+    s.transcript_revision += 1;
+    try t.paint(.{ .state = &s, .prompt = &p, .spinner_frame = 1 });
+    const folded_text = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, folded_text, "▸ Thought · line 1 (ctrl+t)") != null);
+
+    try t.paint(.{ .state = &s, .prompt = &p, .thinking_expanded = true });
+    const expanded_text = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, expanded_text, "▾ Thought (ctrl+t)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded_text, "line 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded_text, "line 6") != null);
+}
+
+test "live status row reflects active phase and turn.outcome renders worked summary" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 80, 20, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 80, .height = 20, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    s.connection = .connected;
+    s.busy = true;
+    try s.entries.append(a, .{ .kind = .user, .text = "inspect repo" });
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    const canvas = try ctx.raw().getBuffer(t.canvas);
+    var screen: [16384]u8 = undefined;
+
+    try t.paint(.{ .state = &s, .prompt = &p, .busy_elapsed_s = 12 });
+    try std.testing.expect(std.mem.indexOf(u8, screen[0..try canvas.writeResolvedChars(&screen, true)], "Working (12s · esc to interrupt)") != null);
+
+    try s.entries.append(a, .{ .kind = .thinking, .text = "checking", .complete = false });
+    try t.paint(.{ .state = &s, .prompt = &p, .busy_elapsed_s = 125 });
+    try std.testing.expect(std.mem.indexOf(u8, screen[0..try canvas.writeResolvedChars(&screen, true)], "Thinking (2m 5s · esc to interrupt)") != null);
+
+    s.entries.items[1].complete = true;
+    try s.entries.append(a, .{ .kind = .ptc, .code = "fs.list('.')" });
+    try t.paint(.{ .state = &s, .prompt = &p, .busy_elapsed_s = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, screen[0..try canvas.writeResolvedChars(&screen, true)], "Running Python · fs.list('.') (3s · esc to interrupt)") != null);
+
+    s.entries.items[2].ok = true;
+    try s.entries.append(a, .{ .kind = .assistant, .text = "Done.", .complete = false });
+    try t.paint(.{ .state = &s, .prompt = &p, .busy_elapsed_s = 4 });
+    try std.testing.expect(std.mem.indexOf(u8, screen[0..try canvas.writeResolvedChars(&screen, true)], "Responding (4s · esc to interrupt)") != null);
+
+    _ = try s.applyLine("{\"type\":\"approval.request\",\"payload\":{\"call_id\":\"c1\",\"kind\":\"sh.run\",\"command\":\"ls\"}}");
+    try t.paint(.{ .state = &s, .prompt = &p, .busy_elapsed_s = 4 });
+    const approval_screen = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, approval_screen, "Waiting for approval (4s · esc to interrupt)") != null);
+    try t.paint(.{ .state = &s, .prompt = &p, .busy_elapsed_s = 4, .modal = .{ .title = "Approval", .placement = .docked, .rows = &.{"Allow once"} } });
+    const docked_approval_screen = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, docked_approval_screen, "working") != null);
+    _ = try s.applyLine("{\"type\":\"approval.resolved\",\"payload\":{\"call_id\":\"c1\"}}");
+
+    s.entries.items[3].complete = true;
+    s.busy = false;
+    _ = try s.applyLine("{\"type\":\"turn.outcome\",\"payload\":{\"duration_ms\":4200,\"model_steps\":2}}");
+    try t.paint(.{ .state = &s, .prompt = &p });
+    const done_screen = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, done_screen, "• Worked for 4s · 2 steps") != null);
+}
+
+test "single-step Python renders one clickable command line and expands on click" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 44, 16, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 44, .height = 16, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    try s.entries.append(a, .{
+        .kind = .ptc,
+        .code = "fs.list('.')\nfs.read('README.md', start_line=1, end_line=150)",
+        .stdout = "row 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6",
+        .ok = true,
+        .duration_ms = 160,
+        .truncated = true,
+    });
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    var disclosures: view.Disclosures = .{};
+    defer disclosures.deinit(a);
+    const f: view.Frame = .{ .state = &s, .prompt = &p, .disclosures = &disclosures };
+
+    try t.paint(f);
+    const doc = (try ctx.raw().getTextBuffer(t.document)).buffer;
+    const native = (try ctx.raw().getTextBufferView(t.viewport)).view;
+    var buf: [2048]u8 = undefined;
+    const collapsed = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expectEqual(@as(u32, 2), native.getVirtualLineCount()); // 1 line + trailing newline
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "Python (1 step") == null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "✓ fs.list('.')") != null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "… · 160ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "row 1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "[output truncated]") == null);
+
+    const hit = t.click(2, 0).?;
+    try std.testing.expectEqual(@as(usize, 0), hit.entry);
+    try disclosures.toggle(a, s.entries.items, hit, f.steps, f.thinking_expanded);
+    try t.paint(f);
+    const expanded = buf[0..doc.getPlainTextIntoBuffer(&buf)];
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "start_line=1, end_line=150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "row 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "row 6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expanded, "[output truncated]") != null);
 }

@@ -23,6 +23,8 @@ pub const Entry = struct {
     ok: ?bool = null,
     exit_code: ?i64 = null,
     duration_ms: i64 = 0,
+    worked_ms: i64 = 0,
+    worked_steps: i64 = 0,
     spawned_subagents: ?i64 = null,
     read_only: bool = false,
     timed_out: bool = false,
@@ -70,6 +72,7 @@ const Event = enum {
     @"consult.error",
     @"ptc.kernel_started",
     @"session.restore_result",
+    @"turn.outcome",
 };
 
 /// Consume one live or replayed event. The parsed payload can be freed on return.
@@ -165,6 +168,7 @@ pub fn apply(s: anytype, event: []const u8, p: Value, seq: i64) !bool {
         },
         .@"ptc.kernel_started" => return kernelStarted(s, p),
         .@"session.restore_result" => try restoreResult(s, p),
+        .@"turn.outcome" => return annotateTurnOutcome(s, p),
     }
     return true;
 }
@@ -327,6 +331,24 @@ fn restoreResult(s: anytype, p: Value) !void {
     try system(s, try s.str(out.written()), if (effects.len > 0) .warn else .success);
 }
 
+fn annotateTurnOutcome(s: anytype, p: Value) bool {
+    const duration_ms = j.int(p, "duration_ms");
+    const model_steps = j.int(p, "model_steps");
+    if (duration_ms <= 0 and model_steps <= 0) return false;
+    var i = s.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = &s.entries.items[i];
+        if (e.kind == .user) break;
+        if (e.kind == .assistant and !e.private) {
+            e.worked_ms = duration_ms;
+            e.worked_steps = model_steps;
+            return true;
+        }
+    }
+    return false;
+}
+
 const TestState = struct {
     allocator: std.mem.Allocator = std.testing.allocator,
     arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
@@ -487,4 +509,22 @@ test "usage and restore notices" {
     try std.testing.expectEqual(Tone.success, s.entries.getLast().tone);
     try std.testing.expect(!try s.receive("error", 9, "{}"));
     try std.testing.expect(!try s.receive("daemon.status", 10, "{}"));
+}
+
+test "turn.outcome annotates current turn assistant entry without crossing user boundary" {
+    var s: TestState = .{};
+    defer s.deinit();
+    try s.emit("user.message", 1, "{\"text\":\"Turn 1\"}");
+    try s.emit("llm.text_done", 2, "{\"text\":\"First reply\"}");
+    try s.emit("user.message", 3, "{\"text\":\"Turn 2\"}");
+    try s.emit("consult.answer", 0, "{\"text\":\"Private side reply\"}");
+    try std.testing.expect(!try s.receive("turn.outcome", 4, "{\"duration_ms\":3200,\"model_steps\":2}"));
+    try std.testing.expectEqual(@as(i64, 0), s.entries.items[1].worked_ms);
+    try std.testing.expect(!try s.receive("turn.outcome", 5, "{\"duration_ms\":0,\"model_steps\":0}"));
+    try s.emit("llm.text_done", 6, "{\"text\":\"Second reply\"}");
+    try s.emit("turn.outcome", 7, "{\"duration_ms\":4200,\"model_steps\":3}");
+    try std.testing.expectEqual(@as(usize, 5), s.entries.items.len);
+    try std.testing.expectEqual(@as(i64, 0), s.entries.items[1].worked_ms);
+    try std.testing.expectEqual(@as(i64, 4200), s.entries.items[4].worked_ms);
+    try std.testing.expectEqual(@as(i64, 3), s.entries.items[4].worked_steps);
 }

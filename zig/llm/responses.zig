@@ -252,6 +252,9 @@ fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
     if (!std.mem.eql(u8, cfg.reasoning_effort, "default")) {
         try w.writeAll(",\"reasoning\":{\"effort\":");
         try frames.writeJsonString(w, cfg.reasoning_effort);
+        if (!std.mem.eql(u8, cfg.reasoning_effort, "none")) {
+            try w.writeAll(",\"summary\":\"auto\"");
+        }
         try w.writeByte('}');
     }
     try w.writeAll(",\"instructions\":");
@@ -356,10 +359,22 @@ const Collector = struct {
                 try self.text.writer.writeAll(d);
                 if (hooks.on_text) |cb| cb(hooks.ctx, d);
             }
-        } else if (std.mem.eql(u8, ev_type, "response.reasoning_summary_text.delta")) {
+        } else if (std.mem.eql(u8, ev_type, "response.reasoning_summary_part.added")) {
+            const written = self.reasoning.written();
+            if (written.len > 0 and written[written.len - 1] != '\n') {
+                try self.reasoning.writer.writeAll("\n\n");
+                if (hooks.on_reasoning) |cb| cb(hooks.ctx, "\n\n");
+            }
+        } else if (std.mem.eql(u8, ev_type, "response.reasoning_summary_text.delta") or
+            std.mem.eql(u8, ev_type, "response.reasoning_text.delta"))
+        {
             if (frames.getStringField(obj, "delta")) |d| {
                 try self.reasoning.writer.writeAll(d);
                 if (hooks.on_reasoning) |cb| cb(hooks.ctx, d);
+            }
+        } else if (std.mem.eql(u8, ev_type, "response.reasoning_summary_text.done")) {
+            if (self.reasoning.written().len == 0) {
+                if (frames.getStringField(obj, "text")) |t| try self.reasoning.writer.writeAll(t);
             }
         } else if (std.mem.eql(u8, ev_type, "response.output_item.added") or
             std.mem.eql(u8, ev_type, "response.output_item.done"))
@@ -376,6 +391,22 @@ const Collector = struct {
                         for (content.array.items) |part| {
                             if (part != .object) continue;
                             if (frames.getStringField(part.object, "text")) |t| try self.text.writer.writeAll(t);
+                        }
+                    }
+                }
+            } else if (is_done and std.mem.eql(u8, item_type, "reasoning") and self.reasoning.written().len == 0) {
+                const parts_val = item.get("summary") orelse item.get("content");
+                if (parts_val) |parts| {
+                    if (parts == .array) {
+                        var wrote_any = false;
+                        for (parts.array.items) |part| {
+                            if (part != .object) continue;
+                            if (frames.getStringField(part.object, "text")) |t| {
+                                if (t.len == 0) continue;
+                                if (wrote_any) try self.reasoning.writer.writeAll("\n\n");
+                                try self.reasoning.writer.writeAll(t);
+                                wrote_any = true;
+                            }
                         }
                     }
                 }
@@ -471,8 +502,59 @@ test "Responses payload encodes configured reasoning effort" {
         } else {
             const reasoning = frames.getObjectField(obj, "reasoning").?;
             try std.testing.expectEqualStrings(effort, frames.getStringField(reasoning, "effort").?);
+            if (std.mem.eql(u8, effort, "none")) {
+                try std.testing.expect(!reasoning.contains("summary"));
+            } else {
+                try std.testing.expectEqualStrings("auto", frames.getStringField(reasoning, "summary").?);
+            }
         }
     }
+}
+
+test "Collector collects reasoning deltas, part breaks, and output_item fallback" {
+    const alloc = std.testing.allocator;
+    var streamed = std.ArrayList(u8).empty;
+    defer streamed.deinit(alloc);
+    const Ctx = struct {
+        buf: *std.ArrayList(u8),
+        a: Allocator,
+        fn onReasoning(ptr: ?*anyopaque, delta: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.buf.appendSlice(self.a, delta) catch unreachable;
+        }
+    };
+    var hook_ctx: Ctx = .{ .buf = &streamed, .a = alloc };
+
+    var c = Collector.init(alloc);
+    defer c.deinit();
+    const events = [_][]const u8{
+        \\{"type":"response.reasoning_summary_part.added"}
+        ,
+        \\{"type":"response.reasoning_summary_text.delta","delta":"First part"}
+        ,
+        \\{"type":"response.reasoning_summary_part.added"}
+        ,
+        \\{"type":"response.reasoning_text.delta","delta":"Second part"}
+        ,
+        \\{"type":"response.completed","response":{}}
+    };
+    for (events) |e| try std.testing.expectEqual(@as(?[]u8, null), try c.handle(e, .{ .ctx = &hook_ctx, .on_reasoning = Ctx.onReasoning }));
+    var r = try c.finish();
+    defer r.deinit(alloc);
+    try std.testing.expectEqualStrings("First part\n\nSecond part", r.reasoning);
+    try std.testing.expectEqualStrings("First part\n\nSecond part", streamed.items);
+
+    var fallback = Collector.init(alloc);
+    defer fallback.deinit();
+    const fallback_events = [_][]const u8{
+        \\{"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"Alpha"},{"type":"summary_text","text":"Beta"}]}}
+        ,
+        \\{"type":"response.completed","response":{}}
+    };
+    for (fallback_events) |e| try std.testing.expectEqual(@as(?[]u8, null), try fallback.handle(e, .{}));
+    var r2 = try fallback.finish();
+    defer r2.deinit(alloc);
+    try std.testing.expectEqualStrings("Alpha\n\nBeta", r2.reasoning);
 }
 
 test "Collector keeps parallel function calls separate and reads usage" {

@@ -100,6 +100,7 @@ pub const Frame = struct {
     steps: Steps = .steps,
     disclosures: ?*const Disclosures = null,
     spinner_frame: usize = 0,
+    busy_elapsed_s: ?u64 = null,
     pub fn toolOpen(f: Frame, i: usize, group: ?usize) bool {
         return if (f.disclosures) |d| d.toolOpen(i, group, f.steps == .code) else f.steps == .code;
     }

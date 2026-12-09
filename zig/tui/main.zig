@@ -65,6 +65,7 @@ pub fn main(init: std.process.Init) !void {
     var timeline_generation = state.timeline_generation;
     var spinner_frame: usize = 0;
     var next_spin = clock.now(init.io).addDuration(.fromMilliseconds(100));
+    var busy_started: ?std.Io.Timestamp = null;
     while (!state.want_detach) {
         _ = frame.reset(.retain_capacity);
         const a = frame.allocator();
@@ -106,12 +107,19 @@ pub fn main(init: std.process.Init) !void {
             generation = state.attachment_generation;
             prompt.resetHistory();
             app.previous_panel = .none;
+            busy_started = null;
             terminal.scroll(std.math.minInt(i32));
         }
         if (state.turn_accepted) {
             state.turn_accepted = false;
             try prompt.accepted();
         } else if (!state.pending_turn) prompt.rejected();
+        const is_active = state.busy or state.pending_turn;
+        if (is_active and busy_started == null) {
+            busy_started = now;
+        } else if (!is_active) {
+            busy_started = null;
+        }
         if (state.clipboard) |text| {
             if (terminal.copy(text)) |_| {
                 try state.notice("Copied to the terminal clipboard.");
@@ -120,7 +128,8 @@ pub fn main(init: std.process.Init) !void {
         }
         if (dirty) {
             const ctx = try app.context(a, false);
-            try terminal.draw(.{ .state = &state, .prompt = &prompt, .modal = try app.focusedPanel().render(&state, a, terminal.width, terminal.ctx), .options = try prompt.options(a, ctx), .disclosures = &app.disclosures, .steps = app.steps, .thinking_expanded = app.thinking, .spinner_frame = spinner_frame });
+            const busy_elapsed_s: ?u64 = if (busy_started) |started| @intCast(@divTrunc(@max(started.durationTo(now).toMilliseconds(), 0), 1000)) else null;
+            try terminal.draw(.{ .state = &state, .prompt = &prompt, .modal = try app.focusedPanel().render(&state, a, terminal.width, terminal.ctx), .options = try prompt.options(a, ctx), .disclosures = &app.disclosures, .steps = app.steps, .thinking_expanded = app.thinking, .spinner_frame = spinner_frame, .busy_elapsed_s = busy_elapsed_s });
             dirty = false;
         }
         const ev = try terminal.nextEvent(30, client.fd());
@@ -132,8 +141,9 @@ pub fn main(init: std.process.Init) !void {
 
 const j = @import("state_json.zig");
 fn hasActiveSpinner(s: *const protocol.State) bool {
-    if (s.busy) return true;
+    if (s.busy or s.pending_turn) return true;
     for (s.entries.items) |e| switch (e.kind) {
+        .thinking => if (!e.complete) return true,
         .ptc, .mcp => if (e.ok == null) return true,
         .shell => if (e.exit_code == null) return true,
         else => {},
