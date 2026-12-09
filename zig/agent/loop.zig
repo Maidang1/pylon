@@ -50,7 +50,6 @@ pub fn runSkillThread(s: *Session, payload_ptr: *SkillInvokePayload) void {
 
     const checkpoint = rewind.beginTurn(s, "skill", display);
     defer rewind.endTurn(s, checkpoint);
-    ensureSessionStartHook(s);
     _ = runSkillBody(s, payload_ptr.name, trimmed_args, display);
 }
 
@@ -62,9 +61,9 @@ pub fn runTurnThread(s: *Session, prompt: []u8, image_item: ?[]u8, literal_text:
     defer s.allocator.free(prompt);
     defer s.end();
     const checkpoint = rewind.beginTurn(s, "prompt", prompt);
-    ensureSessionStartHook(s);
     const outcome = if (literal_text) blk: {
         s.emitMessage("user.message", "text", prompt, true);
+        ensureSessionStartHook(s);
         if (runUserPromptSubmitHook(s, prompt)) |reason| {
             defer s.allocator.free(reason);
             s.emitError("Blocked by UserPromptSubmit hook: {s}", .{reason});
@@ -322,6 +321,7 @@ pub fn imageMessageItem(a: Allocator, text: []const u8, images: std.json.Value) 
 
 fn runPrompt(s: *Session, prompt: []const u8, image_item: ?[]const u8) TurnOutcome {
     s.emitMessage("user.message", "text", prompt, true);
+    ensureSessionStartHook(s);
 
     const trimmed = std.mem.trim(u8, prompt, " \r\n\t");
     if (s.parent == null and trimmed.len > 1 and trimmed[0] == '!') {
@@ -387,8 +387,8 @@ pub const ManagedTurn = union(enum) {
 
 /// A scheduled prompt always goes through the model, including prompts starting with '!'.
 pub fn runManagedPrompt(s: *Session, prompt: []const u8, managed: ?*ManagedTurn) TurnOutcome {
-    ensureSessionStartHook(s);
     s.emitMessage("user.message", "text", prompt, true);
+    ensureSessionStartHook(s);
     return recordAndRun(s, prompt, null, managed);
 }
 
@@ -480,6 +480,7 @@ fn freeVisibilityRules(a: Allocator, rules: []skills_mod.VisibilityRule) void {
 fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []const u8) TurnOutcome {
     const a = s.allocator;
     s.emitMessage("user.message", "text", display, true);
+    ensureSessionStartHook(s);
 
     const rules = s.copySkillVisibility(a) catch return .failed;
     defer freeVisibilityRules(a, rules);

@@ -280,7 +280,8 @@ fn settledPrefixLen(frame: view.Frame) usize {
             },
             .shell => if (e.exit_code == null) return i,
             .mcp => if (e.ok == null) return i,
-            .user, .compact, .skill, .system => {},
+            .user => if (e.pending_echo) return i,
+            .compact, .skill, .system => {},
             .ptc => unreachable,
         }
         i += 1;
@@ -389,8 +390,8 @@ pub const Terminal = struct {
         t.ctx.destroy(t.document) catch {};
         t.ctx.destroy(t.canvas) catch {};
     }
-    pub fn nextEvent(t: *Terminal, timeout_ms: i32) !view.Event {
-        const ev = try t.host.nextEvent(timeout_ms);
+    pub fn nextEvent(t: *Terminal, timeout_ms: i32, wake_fd: ?std.posix.fd_t) !view.Event {
+        const ev = try t.host.nextEvent(timeout_ms, wake_fd);
         if (ev == .resize) try t.resizeSurface();
         return ev;
     }

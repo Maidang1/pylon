@@ -137,9 +137,9 @@ pub const Prompt = struct {
         const matches = try self.options(a, ctx);
         if (index >= matches.len) return if (tab) .none else self.submitAction();
         const selected = matches[index];
-        const run_bare = !tab and std.mem.eql(u8, self.text(), selected.cmd) and
+        const run_bare = std.mem.eql(u8, self.text(), selected.cmd) and
             (std.mem.eql(u8, selected.cmd, "/loop") or std.mem.eql(u8, selected.cmd, "/theme"));
-        const run = self.palette == .slash and (!selected.takes_args or run_bare);
+        const run = !tab and self.palette == .slash and (!selected.takes_args or run_bare);
         const value = if (run) selected.cmd else try a.print("{s}{s} ", .{ self.text()[0..self.query_start], selected.cmd });
         try self.setText(value);
         self.palette = .none;
@@ -448,6 +448,45 @@ test "pressing Up at the oldest entry preserves edits to the recalled text" {
     try std.testing.expectEqualStrings("oldest!", prompt.text());
     _ = try prompt.key(.{ .name = "down" }, ctx);
     try std.testing.expectEqualStrings("draft", prompt.text());
+}
+
+test "Tab completes slash commands without submitting until Enter" {
+    const native = try ot.Context.init(std.testing.allocator, std.testing.io, .{});
+    defer native.deinit() catch unreachable;
+    var prompt = try Prompt.init(std.testing.allocator, native);
+    defer prompt.deinit();
+
+    const ctx: Context = .{ .commands = &.{
+        .{ .cmd = "/help" },
+        .{ .cmd = "/model", .takes_args = true },
+        .{ .cmd = "/loop", .takes_args = true },
+        .{ .cmd = "/theme", .takes_args = true },
+    } };
+    const cases = [_]struct { input: []const u8, completed: []const u8 }{
+        .{ .input = "/he", .completed = "/help " },
+        .{ .input = "/help", .completed = "/help " },
+        .{ .input = "/mo", .completed = "/model " },
+        .{ .input = "/loop", .completed = "/loop " },
+        .{ .input = "/theme", .completed = "/theme " },
+    };
+    for (cases) |case| {
+        try prompt.setText(case.input);
+        try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "tab" }, ctx));
+        try std.testing.expectEqualStrings(case.completed, prompt.text());
+        try std.testing.expectEqual(case.completed.len, prompt.cursor);
+        try std.testing.expectEqual(Palette.none, prompt.palette);
+        try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));
+    }
+
+    try prompt.setText("/he");
+    try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));
+    try std.testing.expectEqualStrings("/help", prompt.text());
+    try std.testing.expectEqual(Palette.none, prompt.palette);
+
+    try prompt.setText("/mo");
+    try std.testing.expectEqual(Action.none, try prompt.key(.{ .name = "return" }, ctx));
+    try std.testing.expectEqualStrings("/model ", prompt.text());
+    try std.testing.expectEqual(Palette.none, prompt.palette);
 }
 
 test "file completion replaces the whole mention for scoped package paths" {

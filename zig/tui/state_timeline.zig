@@ -30,6 +30,7 @@ pub const Entry = struct {
     truncated: bool = false,
     private: bool = false,
     complete: bool = false,
+    pending_echo: bool = false,
     // Geometric buffers live in the session arena; appending one token is amortized O(1).
     text_buffer: std.ArrayList(u8) = .empty,
     stdout_buffer: std.ArrayList(u8) = .empty,
@@ -77,7 +78,17 @@ pub fn apply(s: anytype, event: []const u8, p: Value, seq: i64) !bool {
     switch (ev) {
         .@"user.message" => {
             if (j.get(p, "text") != .string) return false;
-            try s.entries.append(s.allocator, try textEntry(s, .user, seq, j.text(p, "text")));
+            const text = j.text(p, "text");
+            if (@hasField(@TypeOf(s.*), "pending_echo_text")) s.pending_echo_text = null;
+            for (s.entries.items) |*e| {
+                if (e.kind == .user and e.pending_echo) {
+                    e.id = try s.a().print("user-{d}", .{seq});
+                    e.text = try s.str(text);
+                    e.pending_echo = false;
+                    return true;
+                }
+            }
+            try s.entries.append(s.allocator, try textEntry(s, .user, seq, text));
         },
         .@"llm.text_delta", .@"llm.text_done" => return prose(s, .assistant, p, seq, ev == .@"llm.text_done"),
         .@"llm.reasoning_delta", .@"llm.reasoning_done" => return prose(s, .thinking, p, seq, ev == .@"llm.reasoning_done"),

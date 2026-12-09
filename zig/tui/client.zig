@@ -18,6 +18,10 @@ pub const Client = struct {
         self.partial.deinit(self.allocator);
     }
 
+    pub fn fd(self: *const Client) ?std.posix.fd_t {
+        return if (self.stream) |stream| stream.socket.handle else null;
+    }
+
     pub fn disconnect(self: *Client, state: *State) void {
         if (self.stream) |stream| stream.close(self.io);
         self.stream = null;

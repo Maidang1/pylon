@@ -168,18 +168,23 @@ pub fn words(input: []const u8) Words {
 fn noticeFmt(s: anytype, comptime fmt: []const u8, args: anytype) !void {
     try s.noticeFmt(fmt, args);
 }
-fn start(s: anytype, event: []const u8, payload: anytype) !void {
+fn start(s: anytype, event: []const u8, payload: anytype, echo_text: ?[]const u8) !void {
     if (s.connection != .connected or s.busy or s.pending_turn) return;
     try s.request(event, payload);
     s.pending_turn = true;
+    s.pending_echo_text = echo_text;
 }
 pub fn submitShell(s: anytype, raw: []const u8) !void {
     const command = trim(raw);
-    if (command.len != 0) try start(s, "shell.exec", .{ .command = command });
+    if (command.len != 0) try start(s, "shell.exec", .{ .command = command }, null);
 }
 pub fn submitWithImages(s: anytype, text: []const u8, images: []const []const u8) !void {
-    if (images.len != 0) return start(s, "prompt.submit", .{ .text = text, .images = images });
-    if (text.len != 0) try start(s, "prompt.submit", .{ .text = text });
+    if (s.connection != .connected or s.busy or s.pending_turn) return;
+    if (images.len != 0) {
+        const echo = try s.a().print("[Images: {d}] {s}", .{ images.len, text });
+        return start(s, "prompt.submit", .{ .text = text, .images = images }, echo);
+    }
+    if (text.len != 0) try start(s, "prompt.submit", .{ .text = text }, try s.str(text));
 }
 pub const DraftAction = enum { keep, clear_text, clear_all };
 pub fn runBuiltin(s: anytype, cmd: Command, args: []const u8) !DraftAction {
@@ -215,7 +220,15 @@ pub fn submit(s: anytype, raw: []const u8) !void {
                 _ = try runBuiltin(s, cmd, input.rest);
                 return;
             },
-            .skill => |name| return start(s, "skill.invoke", .{ .name = name, .args = input.rest }),
+            .skill => |name| {
+                if (s.connection != .connected or s.busy or s.pending_turn) return;
+                const trimmed_args = trim(input.rest);
+                const display = if (trimmed_args.len > 0)
+                    try s.a().print("/{s} {s}", .{ name, trimmed_args })
+                else
+                    try s.a().print("/{s}", .{name});
+                return start(s, "skill.invoke", .{ .name = name, .args = input.rest }, display);
+            },
             .other => {},
         }
     }

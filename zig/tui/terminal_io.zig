@@ -286,7 +286,7 @@ pub const Host = struct {
     }
     /// Event payloads are borrowed until the next call. A late standalone Esc
     /// resolves even when the terminal sends no more bytes.
-    pub fn nextEvent(h: *Host, ms: i32) !Event {
+    pub fn nextEvent(h: *Host, ms: i32, wake_fd: ?std.posix.fd_t) !Event {
         const end = if (ms < 0) std.math.maxInt(u64) else h.now() + @as(u64, @intCast(ms)) * std.time.ns_per_ms;
         var polled = false;
         while (true) {
@@ -321,14 +321,19 @@ pub const Host = struct {
             // Keep long waits responsive to signals and PTY geometry changes.
             const wake = @min(end, h.deadline orelse end, now_ns + 100 * std.time.ns_per_ms);
             const timeout = std.math.divCeil(u64, wake -| now_ns, std.time.ns_per_ms) catch unreachable;
-            var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = wake_fd orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const nfds: std.posix.nfds_t = if (wake_fd != null) 2 else 1;
             polled = true;
-            const ready = std.c.poll(&fds, fds.len, @intCast(timeout));
+            const ready = std.c.poll(&fds, nfds, @intCast(timeout));
             switch (std.c.errno(ready)) {
                 .SUCCESS => if (ready == 0) continue,
                 .INTR => continue,
                 else => |err| return std.posix.unexpectedErrno(err),
             }
+            if (fds[0].revents == 0) return .none;
             const n = std.c.read(0, &h.input, h.input.len);
             switch (std.c.errno(n)) {
                 .SUCCESS => {

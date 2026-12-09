@@ -43,6 +43,7 @@ pub const State = struct {
     mcp_failed: i64 = 0,
     pending_turn: bool = false,
     turn_accepted: bool = false,
+    pending_echo_text: ?[]const u8 = null,
     /// Incremented on each attach, including an undo/redo replay of the same ID.
     attachment_generation: usize = 0,
     /// Changes to existing rows, including removals later offset by appends in one frame.
@@ -124,6 +125,7 @@ pub const State = struct {
         s.busy = false;
         s.awaiting_config_save = false;
         s.pending_turn = false;
+        s.pending_echo_text = null;
         s.requested_tasks = false;
         s.show_context = false;
         s.share_pending = false;
@@ -157,6 +159,7 @@ pub const State = struct {
         s.busy = false;
         s.pending_turn = false;
         s.turn_accepted = false;
+        s.pending_echo_text = null;
         s.show_context = false;
         s.requested_tasks = false;
         s.share_pending = false;
@@ -266,6 +269,9 @@ pub const State = struct {
             } else if (eq(u8, phase, "idle")) {
                 s.busy = false;
                 s.terminal_status = s.settled_status;
+                for (s.entries.items) |*e| if (e.kind == .user and e.pending_echo) {
+                    e.pending_echo = false;
+                };
             } else return false;
         } else if (eq(u8, event, "turn.finished")) {
             const outcome = json.text(p, "outcome");
@@ -282,6 +288,14 @@ pub const State = struct {
         } else if (eq(u8, event, "turn.accepted")) {
             s.turn_accepted = s.pending_turn;
             s.pending_turn = false;
+            if (s.turn_accepted) {
+                if (s.pending_echo_text) |echo_text| {
+                    s.pending_echo_text = null;
+                    try s.entries.append(s.allocator, .{ .kind = .user, .id = "user-pending", .text = echo_text, .pending_echo = true });
+                }
+            } else {
+                s.pending_echo_text = null;
+            }
         } else if (eq(u8, event, "error")) {
             if (try panels_api.apply(s, event, p)) return true;
             if (seq == 0) {
@@ -289,6 +303,7 @@ pub const State = struct {
                 panels_api.resolutionError(&s.panels, json.text(p, "message"));
             }
             s.pending_turn = false;
+            s.pending_echo_text = null;
             s.show_context = false;
             s.requested_tasks = false;
             const msg = json.text(p, "message");
@@ -417,6 +432,51 @@ test "transcript revision covers edits, empty completions, and replacements with
     _ = try s.applyLine(delta);
     try std.testing.expectEqual(2, s.entries.items.len);
     try std.testing.expectEqual(6, s.transcript_revision);
+}
+
+test "turn.accepted displays optimistic user entry and reconciles with user.message" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s1\",\"payload\":{\"session_id\":\"s1\"}}");
+
+    // 1. turn.accepted before user.message appends pending_echo entry and reconciles in place.
+    try s.submitWithImages("hello world", &.{});
+    try std.testing.expect(s.pending_turn);
+    try std.testing.expect(try s.applyLine("{\"type\":\"turn.accepted\",\"session_id\":\"s1\",\"payload\":{}}"));
+    try std.testing.expect(s.turn_accepted);
+    try std.testing.expect(!s.pending_turn);
+    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
+    try std.testing.expectEqual(timeline.Kind.user, s.entries.items[0].kind);
+    try std.testing.expect(s.entries.items[0].pending_echo);
+    try std.testing.expectEqualStrings("hello world", s.entries.items[0].text);
+
+    try std.testing.expect(try s.applyLine("{\"type\":\"user.message\",\"session_id\":\"s1\",\"seq\":7,\"payload\":{\"text\":\"hello world\"}}"));
+    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
+    try std.testing.expect(!s.entries.items[0].pending_echo);
+    try std.testing.expectEqualStrings("user-7", s.entries.items[0].id);
+    try std.testing.expectEqualStrings("hello world", s.entries.items[0].text);
+    try std.testing.expectEqual(@as(usize, 1), s.transcript_revision);
+
+    // 2. user.message arriving before turn.accepted does not duplicate the entry.
+    try s.submitWithImages("second", &.{});
+    try std.testing.expect(try s.applyLine("{\"type\":\"user.message\",\"session_id\":\"s1\",\"seq\":8,\"payload\":{\"text\":\"second\"}}"));
+    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
+    try std.testing.expect(try s.applyLine("{\"type\":\"turn.accepted\",\"session_id\":\"s1\",\"payload\":{}}"));
+    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
+
+    // 3. error rejection clears pending_echo_text without adding a user entry.
+    try s.submitWithImages("rejected", &.{});
+    try std.testing.expect(s.pending_echo_text != null);
+    try std.testing.expect(try s.applyLine("{\"type\":\"error\",\"session_id\":\"s1\",\"seq\":0,\"payload\":{\"message\":\"busy\"}}"));
+    try std.testing.expect(s.pending_echo_text == null);
+    try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
+    try std.testing.expectEqual(timeline.Kind.system, s.entries.items[2].kind);
+
+    // 4. shell.exec + turn.accepted does not add a user entry.
+    try s.submitShell("ls");
+    try std.testing.expect(try s.applyLine("{\"type\":\"turn.accepted\",\"session_id\":\"s1\",\"payload\":{}}"));
+    try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
 }
 
 test {

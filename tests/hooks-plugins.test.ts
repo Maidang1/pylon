@@ -532,6 +532,10 @@ exit 0
     const reqCountBefore = requests.length
     const blkTurn = await runTurn("this is FORBIDDEN_PROMPT")
     expect(blkTurn.outcome).toBe("failed")
+    const userMsgIdx = blkTurn.events.findIndex((e) => e.type === "user.message")
+    const sessionStartIdx = blkTurn.events.findIndex((e) => e.type === "hook.executed" && e.payload.event === "SessionStart")
+    expect(userMsgIdx).toBeGreaterThanOrEqual(0)
+    expect(sessionStartIdx).toBeGreaterThan(userMsgIdx)
     expect(blkTurn.events.some((e) => e.type === "error" && String(e.payload.message).includes("prompt rejected by policy"))).toBe(true)
     expect(requests.length).toBe(reqCountBefore)
 

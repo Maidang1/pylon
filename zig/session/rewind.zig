@@ -644,6 +644,7 @@ fn pruneSnapshots(s: *Session) void {
     defer keep_kernel.deinit(a);
     var keep_files: journal_mod.IdSet = .empty;
     defer keep_files.deinit(a);
+    var has_unkept_files = false;
     {
         s.file_mutex.lockUncancelable(s.rt.io);
         defer s.file_mutex.unlock(s.rt.io);
@@ -659,9 +660,15 @@ fn pruneSnapshots(s: *Session) void {
             keep_files.put(a, id.*, {}) catch return;
             if (s.journal.get(id.*)) |u| keep_files.put(a, u.target, {}) catch return;
         }
+        for (s.journal.nodes.items) |n| {
+            if ((n.kind == .turn or n.kind == .undo) and n.sha != null and !keep_files.contains(n.id)) {
+                has_unkept_files = true;
+                break;
+            }
+        }
     }
     pruneKernelSnapshots(s, &keep_kernel);
-    s.workspace.shadow.pruneRefs(s.id, &keep_files);
+    if (has_unkept_files) s.workspace.shadow.pruneRefs(s.id, &keep_files);
 }
 
 fn pruneKernelSnapshots(s: *Session, keep: *const journal_mod.IdSet) void {

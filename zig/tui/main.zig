@@ -123,7 +123,7 @@ pub fn main(init: std.process.Init) !void {
             try terminal.draw(.{ .state = &state, .prompt = &prompt, .modal = try app.focusedPanel().render(&state, a, terminal.width, terminal.ctx), .options = try prompt.options(a, ctx), .disclosures = &app.disclosures, .steps = app.steps, .thinking_expanded = app.thinking, .spinner_frame = spinner_frame });
             dirty = false;
         }
-        const ev = try terminal.nextEvent(30);
+        const ev = try terminal.nextEvent(30, client.fd());
         if (ev == .none) continue;
         app.handle(ev, a) catch |err| try state.noticeFmt("{s}", .{@errorName(err)});
         dirty = true;
