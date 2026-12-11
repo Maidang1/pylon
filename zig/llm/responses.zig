@@ -68,6 +68,8 @@ pub const TurnResult = struct {
     calls: std.ArrayList(FunctionCall),
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
+    cache_read_tokens: ?u64 = null,
+    cache_creation_tokens: ?u64 = null,
 
     pub fn deinit(self: *TurnResult, allocator: Allocator) void {
         if (self.native_history) |item| allocator.free(item);
@@ -284,6 +286,8 @@ const Collector = struct {
     calls: std.ArrayList(PendingCall) = .empty,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
+    cache_read_tokens: ?u64 = null,
+    cache_creation_tokens: ?u64 = null,
     /// Set by response.completed (or a `[DONE]` sentinel). A stream that ends
     /// without it was cut off and must not count as an answer. response.incomplete
     /// is a provider-reported truncation, so it fails the turn instead.
@@ -428,6 +432,9 @@ const Collector = struct {
                 if (frames.getObjectField(r, "usage")) |u| {
                     if (frames.getIntField(u, "input_tokens")) |n| self.input_tokens = @intCast(@max(n, 0));
                     if (frames.getIntField(u, "output_tokens")) |n| self.output_tokens = @intCast(@max(n, 0));
+                    if (frames.getObjectField(u, "input_tokens_details")) |details| {
+                        if (frames.getIntField(details, "cached_tokens")) |n| self.cache_read_tokens = @intCast(@max(n, 0));
+                    }
                 }
             }
         } else if (std.mem.eql(u8, ev_type, "response.incomplete")) {
@@ -483,6 +490,8 @@ const Collector = struct {
             .calls = calls,
             .input_tokens = self.input_tokens,
             .output_tokens = self.output_tokens,
+            .cache_read_tokens = self.cache_read_tokens,
+            .cache_creation_tokens = self.cache_creation_tokens,
         };
     }
 };
@@ -574,7 +583,7 @@ test "Collector keeps parallel function calls separate and reads usage" {
         ,
         \\{"type":"response.output_text.delta","delta":"hi"}
         ,
-        \\{"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":5}}}
+        \\{"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":5,"input_tokens_details":{"cached_tokens":9}}}}
     };
     for (events) |e| try std.testing.expectEqual(@as(?[]u8, null), try c.handle(e, .{}));
     var r = try c.finish();
@@ -584,7 +593,9 @@ test "Collector keeps parallel function calls separate and reads usage" {
     try std.testing.expectEqualStrings("{\"code\":\"1\"}", r.calls.items[0].arguments);
     try std.testing.expectEqualStrings("{\"code\":\"2\"}", r.calls.items[1].arguments);
     try std.testing.expectEqualStrings("hi", r.text);
-    try std.testing.expectEqual(@as(u64, 12), r.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 12), r.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 9), r.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), r.cache_creation_tokens);
 }
 
 test "Collector surfaces response.failed" {

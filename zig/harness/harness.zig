@@ -59,7 +59,7 @@ const BASE_INSTRUCTIONS =
     \\- sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None, escalate=False, justification=None) -> {'id'}; sh.bg_status(id)
     \\- skills.list() -> list[{'name','description','source','entrypoint'}]; await skills.invoke(name, args=None); skills.run(name, *args, timeout=120) runs a personal run.py through sh.run if entrypoint is present
     \\- mcp.servers(); mcp.tools(server); mcp.describe(server, tool); mcp.search(query); await mcp.call(server, tool, arguments=None) (or await mcp.<server>.<tool>(**kwargs))
-    \\- harness.read_memory() -> str; before working in a subdirectory, read its additional instructions with harness.instructions_for(directory)
+    \\- harness.read_memory() -> str; harness.search_history(query, role=None, limit=10) -> list[{'entry_id','role','kind','snippet'}]; before working in a subdirectory, read its additional instructions with harness.instructions_for(directory)
     \\
 ;
 
@@ -73,7 +73,7 @@ const RLM_MESSAGING =
 const RLM_INSTRUCTIONS =
     \\- rlm.factory.validate(path) checks a local machine.toml. await rlm.factory.run(path, params={...}) runs its agent DAG and returns status and child handles. In a factory child use await rlm.factory.inputs() and await rlm.factory.emit(port=value).
     \\- await rlm.gather([task, ...]) runs subagents in parallel and returns [{'name','ok','result',...}]
-    \\- await rlm.spawn(task, name=None, background=True, agent=None) -> {'id'}; await rlm.wait(id) -> result
+    \\- await rlm.spawn(task, name=None, background=True, agent=None, model=None) -> {'id'}; await rlm.wait(id) -> result
     \\- await rlm.collect(task_ids=None, timeout_ms=0) snapshots direct children; a positive timeout waits up to that many milliseconds for all selected tasks.
     \\- await rlm.messages(task_id=None, role=None, start=-10, limit=10) reads current-branch history from this session or a direct child. Match tool results to calls by call_id.
     \\
@@ -136,10 +136,18 @@ fn writeModeInstructions(w: *std.Io.Writer, mode: frames.PermissionMode, profile
 
 pub const InstructionsResult = struct {
     text: []u8,
+    mode_section: []u8,
+    skills_index: []u8,
+    agents_index: []u8,
+    mcp_index: []u8,
     diagnostics: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *InstructionsResult, a: Allocator) void {
         a.free(self.text);
+        a.free(self.mode_section);
+        a.free(self.skills_index);
+        a.free(self.agents_index);
+        a.free(self.mcp_index);
         for (self.diagnostics.items) |d| a.free(d);
         self.diagnostics.deinit(a);
         self.* = undefined;
@@ -247,7 +255,12 @@ pub const HarnessManager = struct {
         try w.writeAll(RLM_MESSAGING);
         if (allow_rlm) try w.writeAll(RLM_INSTRUCTIONS) else try w.writeAll("- Maximum subagent depth reached. You can still message your parent or siblings.\n");
         try w.writeAll(TAIL_INSTRUCTIONS);
-        try writeModeInstructions(w, mode, profile);
+        var mode_aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer mode_aw.deinit();
+        try writeModeInstructions(&mode_aw.writer, mode, profile);
+        const mode_section = try mode_aw.toOwnedSlice();
+        errdefer self.allocator.free(mode_section);
+        try w.writeAll(mode_section);
         try w.print("\nWorkspace root: {s}\n", .{self.workspace});
         if (extra_note) |note| {
             if (note.len > 0) try w.print("{s}\n", .{note});
@@ -272,9 +285,11 @@ pub const HarnessManager = struct {
 
         var idx_res = try skills.formatPromptIndex(self.allocator, &disc);
         defer idx_res.deinit(self.allocator);
-        if (idx_res.text.len > 0) {
+        const skills_index = try self.allocator.dupe(u8, idx_res.text);
+        errdefer self.allocator.free(skills_index);
+        if (skills_index.len > 0) {
             try w.writeByte('\n');
-            try w.writeAll(idx_res.text);
+            try w.writeAll(skills_index);
         }
 
         var agents_disc = self.discoverAgents() catch agents.DiscoveryResult{};
@@ -282,18 +297,27 @@ pub const HarnessManager = struct {
         for (agents_disc.diagnostics.items) |d| {
             try diags.append(self.allocator, try self.allocator.dupe(u8, d));
         }
-        const agents_idx = try agents.formatPromptIndex(self.allocator, &agents_disc);
-        defer self.allocator.free(agents_idx);
-        if (agents_idx.len > 0) {
+        const agents_index = try agents.formatPromptIndex(self.allocator, &agents_disc);
+        errdefer self.allocator.free(agents_index);
+        if (agents_index.len > 0) {
             try w.writeByte('\n');
-            try w.writeAll(agents_idx);
+            try w.writeAll(agents_index);
         }
 
-        if (mcp_index.len > 0) {
+        const mcp_index_copy = try self.allocator.dupe(u8, mcp_index);
+        errdefer self.allocator.free(mcp_index_copy);
+        if (mcp_index_copy.len > 0) {
             try w.writeByte('\n');
-            try w.writeAll(mcp_index);
+            try w.writeAll(mcp_index_copy);
         }
-        return .{ .text = try aw.toOwnedSlice(), .diagnostics = diags };
+        return .{
+            .text = try aw.toOwnedSlice(),
+            .mode_section = mode_section,
+            .skills_index = skills_index,
+            .agents_index = agents_index,
+            .mcp_index = mcp_index_copy,
+            .diagnostics = diags,
+        };
     }
 
     /// Validates a skill proposal's frontmatter (returns null when valid, or an owned reason).

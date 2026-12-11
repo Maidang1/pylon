@@ -251,6 +251,9 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
         defer c.a.free(mem);
         return .{ .ok = try c.jsonString(mem) };
     }
+    if (eql(u8, tool, "harness.search_history")) {
+        return .{ .ok = try c.s.searchHistoryJson(try c.need("query"), try optionalStringArg(c, "role"), try integerArg(c, "limit", 10)) };
+    }
     return fail(c, "Unknown host tool: {s}", .{tool});
 }
 
@@ -738,15 +741,19 @@ fn rlmSpawn(c: Ctx) !Outcome {
     const task = try c.need("task");
     const background = c.flag("background") orelse true;
     const agent_opt = c.str("agent");
+    const explicit_model = c.str("model");
     var extra_note: ?[]u8 = null;
     defer if (extra_note) |n| c.a.free(n);
+    var agent_model: ?[]u8 = null;
+    defer if (agent_model) |m| c.a.free(m);
     if (agent_opt) |agent_name| {
         var disc = try c.s.workspace.harness.discoverAgents();
         defer disc.deinit(c.a);
         const ag = disc.findActive(agent_name) orelse return fail(c, "Unknown subagent definition: '{s}'", .{agent_name});
         extra_note = try ag.formatChildNote(c.a);
+        if (ag.model) |m| agent_model = try c.a.dupe(u8, m);
     }
-    const id = try c.s.rt.scheduler.spawnWithAgent(c.s, task, c.str("name") orelse agent_opt, background, c.args.get("factory_context"), extra_note);
+    const id = try c.s.rt.scheduler.spawnWithAgent(c.s, task, c.str("name") orelse agent_opt, background, c.args.get("factory_context"), extra_note, explicit_model orelse agent_model);
     defer c.a.free(id);
     if (!background) return .{ .ok = try c.s.rt.scheduler.wait(c.s, id) };
     return .{ .ok = try c.s.rt.scheduler.statusJson(c.s, id) };

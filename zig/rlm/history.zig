@@ -24,6 +24,7 @@ pub const TreeNode = struct {
     result: []const u8,
     duration: []const u8,
     tokens: []const u8,
+    model: ?[]const u8 = null,
     logs: ?[]const []const u8 = null,
 };
 

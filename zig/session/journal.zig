@@ -86,6 +86,8 @@ pub const Meta = struct {
     skill_visibility: std.StringHashMapUnmanaged(skills_mod.Visibility) = .empty,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_creation_tokens: u64 = 0,
     updated_at_ms: i64 = 0,
 
     pub fn deinit(self: *Meta, a: Allocator) void {
@@ -397,6 +399,8 @@ pub const Journal = struct {
             .usage => {
                 meta.input_tokens += @intCast(@max(frames.getIntField(obj, "input_tokens") orelse 0, 0));
                 meta.output_tokens += @intCast(@max(frames.getIntField(obj, "output_tokens") orelse 0, 0));
+                meta.cache_read_tokens += @intCast(@max(frames.getIntField(obj, "cache_read_tokens") orelse 0, 0));
+                meta.cache_creation_tokens += @intCast(@max(frames.getIntField(obj, "cache_creation_tokens") orelse 0, 0));
             },
             else => {},
         }

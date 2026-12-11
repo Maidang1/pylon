@@ -100,6 +100,124 @@ pub fn read(j: *journal.Journal, role: ?[]const u8, start: i64, limit: i64) ![]u
     return buffer.toOwnedSlice();
 }
 
+const SearchRow = struct {
+    entry_id: u64,
+    role: Role,
+    kind: []const u8,
+    snippet: []const u8,
+    call_id: ?[]const u8 = null,
+};
+
+fn utf8FloorPos(s: []const u8, pos: usize) usize {
+    var n = @min(pos, s.len);
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
+fn utf8CeilPos(s: []const u8, pos: usize) usize {
+    var n = @min(pos, s.len);
+    while (n < s.len and (s[n] & 0xC0) == 0x80) n += 1;
+    return n;
+}
+
+fn formatSnippet(a: std.mem.Allocator, text: []const u8, match_pos: usize) ![]u8 {
+    const window: usize = 400;
+    if (text.len <= window) return a.dupe(u8, text);
+    const half = window / 2;
+    const raw_start = match_pos -| half;
+    const raw_end = @min(text.len, raw_start + window);
+    const start = utf8CeilPos(text, raw_start);
+    const end = utf8FloorPos(text, raw_end);
+    const slice = if (start < end) text[start..end] else "";
+    return std.fmt.allocPrint(a, "{s}{s}{s}", .{
+        if (start > 0) "…" else "",
+        slice,
+        if (end < text.len) "…" else "",
+    });
+}
+
+const SearchScan = struct {
+    allocator: std.mem.Allocator,
+    tokens: []const []const u8,
+    role: ?Role,
+    remaining: i64,
+    output: *std.json.Stringify,
+    failed: bool = false,
+
+    fn each(scan: *SearchScan, id: u64, kind: journal.Kind, obj: std.json.ObjectMap) void {
+        if (scan.failed or scan.remaining <= 0) return;
+        const row = message(id, kind, obj) orelse return;
+        if (scan.role != null and scan.role.? != row.role) return;
+        var formatted_call: ?[]u8 = null;
+        defer if (formatted_call) |text| scan.allocator.free(text);
+        var text = row.text;
+        if (std.mem.eql(u8, row.kind, "function_call")) {
+            if (field(obj.get("item").?.object, "name")) |name| {
+                formatted_call = std.fmt.allocPrint(scan.allocator, "{s}({s})", .{ name, row.text }) catch {
+                    scan.failed = true;
+                    return;
+                };
+                text = formatted_call.?;
+            }
+        }
+        var first_match: ?usize = null;
+        for (scan.tokens) |tok| {
+            const pos = std.ascii.findIgnoreCase(text, tok) orelse return;
+            if (first_match == null or pos < first_match.?) first_match = pos;
+        }
+        const snippet = formatSnippet(scan.allocator, text, first_match orelse 0) catch {
+            scan.failed = true;
+            return;
+        };
+        defer scan.allocator.free(snippet);
+        scan.output.write(SearchRow{
+            .entry_id = row.entry_id,
+            .role = row.role,
+            .kind = row.kind,
+            .snippet = snippet,
+            .call_id = row.call_id,
+        }) catch {
+            scan.failed = true;
+            return;
+        };
+        scan.remaining -= 1;
+    }
+};
+
+/// Searches active-branch entries (including pre-compaction history) for all
+/// whitespace-separated query tokens (case-insensitive).
+pub fn search(j: *journal.Journal, query: []const u8, role: ?[]const u8, limit: i64) ![]u8 {
+    const filter = if (role) |r| std.meta.stringToEnum(Role, r) orelse return error.InvalidRole else null;
+    if (limit < 0) return error.InvalidLimit;
+    const capped = @min(limit, 50);
+    if (capped == 0) return j.allocator.dupe(u8, "[]");
+    const a = j.allocator;
+
+    var tokens: std.ArrayList([]const u8) = .empty;
+    defer tokens.deinit(a);
+    var it = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (it.next()) |tok| try tokens.append(a, tok);
+    if (tokens.items.len == 0) return a.dupe(u8, "[]");
+
+    var set = try j.pathSet(a);
+    defer set.deinit(a);
+    var buffer: std.Io.Writer.Allocating = .init(a);
+    defer buffer.deinit();
+    var out: std.json.Stringify = .{ .writer = &buffer.writer, .options = .{ .emit_null_optional_fields = false } };
+    try out.beginArray();
+    var scan = SearchScan{
+        .allocator = a,
+        .tokens = tokens.items,
+        .role = filter,
+        .remaining = capped,
+        .output = &out,
+    };
+    try j.forEachIn(&set, &scan, SearchScan.each);
+    if (scan.failed) return error.OutOfMemory;
+    try out.endArray();
+    return buffer.toOwnedSlice();
+}
+
 test "read pages active branch messages after filtering and across compaction" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -151,4 +269,18 @@ test "read pages active branch messages after filtering and across compaction" {
     try std.testing.expectEqualStrings("[]", empty);
     try std.testing.expectError(error.InvalidRole, read(&j, "other", 0, 0));
     try std.testing.expectError(error.InvalidLimit, read(&j, null, 0, -1));
+
+    const found_pre = try search(&j, "HELLO", "user", 10);
+    defer a.free(found_pre);
+    try std.testing.expect(std.mem.indexOf(u8, found_pre, "\"entry_id\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, found_pre, "\"snippet\":\"hello\"") != null);
+
+    // Off-branch entries undone before redo must not match.
+    const off_branch = try search(&j, "off branch", null, 10);
+    defer a.free(off_branch);
+    try std.testing.expectEqualStrings("[]", off_branch);
+
+    const empty_query = try search(&j, "   ", null, 10);
+    defer a.free(empty_query);
+    try std.testing.expectEqualStrings("[]", empty_query);
 }

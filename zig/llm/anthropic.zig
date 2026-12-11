@@ -55,6 +55,27 @@ fn isDuplicateText(native_text: []const u8, content: []const u8) bool {
     return content.len > 0 and eql(u8, native_text, content);
 }
 
+fn isCacheableBlockType(block_type: []const u8) bool {
+    return eql(u8, block_type, "text") or eql(u8, block_type, "tool_result") or
+        eql(u8, block_type, "tool_use") or eql(u8, block_type, "image");
+}
+
+fn markLastCacheableBlock(a: Allocator, messages: []Message) !void {
+    if (messages.len == 0) return;
+    const last_content = &messages[messages.len - 1].content;
+    if (last_content.* != .array) return;
+    const items = last_content.array.items;
+    var i = items.len;
+    while (i > 0) {
+        i -= 1;
+        if (items[i] != .object) continue;
+        const block_type = frames.getStringField(items[i].object, "type") orelse continue;
+        if (!isCacheableBlockType(block_type)) continue;
+        try items[i].object.put(a, "cache_control", try object(a, .{ .type = "ephemeral" }));
+        return;
+    }
+}
+
 pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -128,8 +149,22 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
             } else return error.InvalidHistoryItem;
         }
     }
+    try markLastCacheableBlock(a, messages.items);
     const schema = (try json(a, llm.PTC_TOOL_SCHEMA_JSON)).array.items[0].object;
-    const tools = [_]Value{try object(a, .{ .name = try str(schema, "name"), .description = try str(schema, "description"), .input_schema = schema.get("parameters").? })};
+    const tools = [_]Value{try object(a, .{
+        .name = try str(schema, "name"),
+        .description = try str(schema, "description"),
+        .input_schema = schema.get("parameters").?,
+        .cache_control = try object(a, .{ .type = "ephemeral" }),
+    })};
+    const system: ?[1]Value = if (req.instructions.len > 0)
+        .{try object(a, .{
+            .type = "text",
+            .text = req.instructions,
+            .cache_control = try object(a, .{ .type = "ephemeral" }),
+        })}
+    else
+        null;
     const effort = cfg.reasoning_effort;
     const adaptive = std.meta.stringToEnum(enum { low, medium, high, xhigh, max }, effort) != null;
     if (!adaptive and !eql(u8, effort, "default") and !eql(u8, effort, "none")) {
@@ -146,7 +181,7 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
     };
     return std.json.Stringify.valueAlloc(allocator, .{
         .model = cfg.model,
-        .system = req.instructions,
+        .system = system,
         .messages = messages.items,
         .stream = true,
         .max_tokens = @as(u32, 8192),
@@ -311,6 +346,8 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
     if (usage.input_tokens != null or usage.cache_read_input_tokens != null or usage.cache_creation_input_tokens != null) {
         result.input_tokens = (usage.input_tokens orelse 0) + (usage.cache_read_input_tokens orelse 0) + (usage.cache_creation_input_tokens orelse 0);
     }
+    result.cache_read_tokens = usage.cache_read_input_tokens;
+    result.cache_creation_tokens = usage.cache_creation_input_tokens;
     result.output_tokens = usage.output_tokens;
     return .{ .ok = result };
 }
@@ -318,11 +355,11 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
 test "Messages usage retains missing sides and reported zero" {
     const a = std.testing.allocator;
     const stop = "data: {\"type\":\"message_stop\"}\n\n";
-    const cases = [_]struct { usage: []const u8, input: ?u64, output: ?u64 }{
-        .{ .usage = "{}", .input = null, .output = null },
-        .{ .usage = "{\"usage\":{\"output_tokens\":0}}", .input = null, .output = 0 },
-        .{ .usage = "{\"usage\":{\"input_tokens\":0}}", .input = 0, .output = null },
-        .{ .usage = "{\"usage\":{\"cache_read_input_tokens\":7}}", .input = 7, .output = null },
+    const cases = [_]struct { usage: []const u8, input: ?u64, output: ?u64, cache_read: ?u64, cache_create: ?u64 }{
+        .{ .usage = "{}", .input = null, .output = null, .cache_read = null, .cache_create = null },
+        .{ .usage = "{\"usage\":{\"output_tokens\":0}}", .input = null, .output = 0, .cache_read = null, .cache_create = null },
+        .{ .usage = "{\"usage\":{\"input_tokens\":0}}", .input = 0, .output = null, .cache_read = null, .cache_create = null },
+        .{ .usage = "{\"usage\":{\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":3}}", .input = 10, .output = null, .cache_read = 7, .cache_create = 3 },
     };
     for (cases) |case| {
         const stream = try std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{s}}}\n\n{s}", .{ case.usage, stop });
@@ -333,6 +370,8 @@ test "Messages usage retains missing sides and reported zero" {
         defer result.deinit(a);
         try std.testing.expectEqual(case.input, result.ok.input_tokens);
         try std.testing.expectEqual(case.output, result.ok.output_tokens);
+        try std.testing.expectEqual(case.cache_read, result.ok.cache_read_tokens);
+        try std.testing.expectEqual(case.cache_create, result.ok.cache_creation_tokens);
     }
 }
 
@@ -391,6 +430,45 @@ test "native block dedupe drops only the portable mirrors of its own turn" {
     try std.testing.expect(gate_seen); // distinct assistant message survives the native block
     try std.testing.expectEqual(@as(usize, 1), tool_uses); // call matched by id, not by position
     try std.testing.expectEqual(@as(usize, 1), tool_results);
+}
+
+test "Anthropic buildPayload sets ephemeral cache_control on system, tools, and last cacheable block" {
+    const a = std.testing.allocator;
+    const payload = try buildPayload(a, .{ .model = "claude", .base_url = "", .api_key = "" }, .{
+        .instructions = "sys prompt",
+        .items = &.{
+            \\{"role":"user","content":"first"}
+            ,
+            \\{"type":"pylon_anthropic_content","content":[{"type":"text","text":"reply"},{"type":"thinking","thinking":"thought"}]}
+            ,
+        },
+    });
+    defer a.free(payload);
+    var parsed = try std.json.parseFromSlice(Value, a, payload, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const sys = root.get("system").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sys.len);
+    try std.testing.expectEqualStrings("sys prompt", frames.getStringField(sys[0].object, "text").?);
+    try std.testing.expectEqualStrings("ephemeral", frames.getStringField(frames.getObjectField(sys[0].object, "cache_control").?, "type").?);
+
+    const tool = root.get("tools").?.array.items[0].object;
+    try std.testing.expectEqualStrings("ephemeral", frames.getStringField(frames.getObjectField(tool, "cache_control").?, "type").?);
+
+    const msgs = root.get("messages").?.array.items;
+    const last_blocks = msgs[msgs.len - 1].object.get("content").?.array.items;
+    // thinking block must not get cache_control; preceding text block does.
+    try std.testing.expect(last_blocks[1].object.get("cache_control") == null);
+    try std.testing.expectEqualStrings("ephemeral", frames.getStringField(frames.getObjectField(last_blocks[0].object, "cache_control").?, "type").?);
+
+    const empty_sys = try buildPayload(a, .{ .model = "claude", .base_url = "", .api_key = "" }, .{
+        .instructions = "",
+        .items = &.{"{\"role\":\"user\",\"content\":\"hi\"}"},
+    });
+    defer a.free(empty_sys);
+    var parsed_empty = try std.json.parseFromSlice(Value, a, empty_sys, .{});
+    defer parsed_empty.deinit();
+    try std.testing.expect(parsed_empty.value.object.get("system") == null);
 }
 
 test "Anthropic buildPayload degrades unsupported effort and tier without failing" {

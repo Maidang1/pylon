@@ -7,7 +7,8 @@ const LastCommit = @import("shadow_git.zig").LastCommit;
 const Runtime = @import("../runtime.zig").Runtime;
 const PtcBridge = @import("../ptc/bridge.zig").PtcBridge;
 const shell = @import("../ptc/shell.zig");
-const RefineProposal = @import("../harness/harness.zig").RefineProposal;
+const harness_mod = @import("../harness/harness.zig");
+const RefineProposal = harness_mod.RefineProposal;
 const skills_mod = @import("../harness/skills.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
 const reviewer = @import("../agent/reviewer.zig");
@@ -165,6 +166,9 @@ pub const Session = struct {
     proposals: std.ArrayList(RefineProposal) = .empty,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_creation_tokens: u64 = 0,
+    cache_reported: bool = false,
     last_text: []u8,
     next_approval: u64 = 1,
     next_shell_exec: u64 = 1,
@@ -183,8 +187,16 @@ pub const Session = struct {
     reported_diagnostics: std.ArrayList([]u8) = .empty,
     /// Extra note injected into system prompt for `context: fork` child sessions.
     skill_dir_note: ?[]u8 = null,
+    /// Optional model override (e.g. routed subagent model).
+    model_override: ?[]u8 = null,
     /// Tracks whether SessionStart hook has already fired in this process for this session.
     session_start_hook_fired: bool = false,
+    /// Compaction-window frozen system prompt prefix and its dynamic section snapshots.
+    frozen_instructions: ?[]u8 = null,
+    frozen_mode_section: ?[]u8 = null,
+    frozen_skills_index: ?[]u8 = null,
+    frozen_agents_index: ?[]u8 = null,
+    frozen_mcp_index: ?[]u8 = null,
 
     /// Serializes seq assignment, session-file writes and publishing, so every
     /// client observes events in seq order and replay+subscribe is atomic.
@@ -283,6 +295,9 @@ pub const Session = struct {
         }
         self.input_tokens = m.input_tokens;
         self.output_tokens = m.output_tokens;
+        self.cache_read_tokens = m.cache_read_tokens;
+        self.cache_creation_tokens = m.cache_creation_tokens;
+        self.cache_reported = m.cache_read_tokens > 0 or m.cache_creation_tokens > 0;
         self.updated_at_ms = @max(m.updated_at_ms, header.created_at_ms);
         self.seq = self.journal.max_id;
 
@@ -314,6 +329,8 @@ pub const Session = struct {
         for (self.reported_diagnostics.items) |d| a.free(d);
         self.reported_diagnostics.deinit(a);
         if (self.skill_dir_note) |note| a.free(note);
+        if (self.model_override) |m| a.free(m);
+        self.unfreezeInstructionsLocked();
         self.policy_storage.deinit();
         self.journal.deinit();
         if (self.archived_nodes_json) |json| a.free(json);
@@ -675,6 +692,7 @@ pub const Session = struct {
         self.user_messages.deinit(a);
         self.user_messages = ctx.user_msgs;
         self.history_bytes = bytes;
+        self.unfreezeInstructionsLocked();
     }
 
     /// Captures the replay boundary: the entries on the current path at this
@@ -763,6 +781,9 @@ pub const Session = struct {
         }
         const sc = self.workspace.harness.skillsCounts(rules);
         const mc = self.workspace.mcp.counts();
+        const usage = self.usageSnapshot();
+        const effective_model = try self.effectiveModelDup(self.allocator, settings.model);
+        defer self.allocator.free(effective_model);
         var o = try frames.JsonObject.init(self.allocator);
         defer o.deinit();
         try o.str("session_id", self.id);
@@ -773,7 +794,8 @@ pub const Session = struct {
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.str("mode", self.policy().getMode().toString());
         try o.str("sandbox", self.rt.sandbox.toString());
-        try o.str("model", settings.model);
+        try o.str("model", effective_model);
+        try o.str("subagent_model", settings.subagent_model);
         try o.int("skills_count", @intCast(sc.model_visible));
         try o.int("skills_model_visible", @intCast(sc.model_visible));
         try o.int("skills_total", @intCast(sc.total));
@@ -782,7 +804,13 @@ pub const Session = struct {
         try o.int("mcp_failed", @intCast(mc.failed));
         try o.boolean("busy", self.isBusy());
         try o.boolean("kernel_alive", self.kernel.isAlive());
-        try o.int("total_tokens", @intCast(self.totalTokens()));
+        try o.int("total_tokens", @intCast(usage.input_tokens + usage.output_tokens));
+        try o.int("input_tokens", @intCast(usage.input_tokens));
+        try o.int("output_tokens", @intCast(usage.output_tokens));
+        try o.int("cache_read_tokens", @intCast(usage.cache_read_tokens));
+        try o.int("cache_creation_tokens", @intCast(usage.cache_creation_tokens));
+        try o.boolean("cache_reported", usage.cache_reported);
+        try o.boolean("prefix_frozen", usage.prefix_frozen);
         try o.int("history_bytes", @intCast(self.historyBytes()));
         try o.int("compact_threshold", @import("../agent/loop.zig").AUTO_COMPACT_BYTES);
         try o.int("turn_count", @intCast(self.root().turnCount()));
@@ -1021,12 +1049,19 @@ pub const Session = struct {
         self.history.clearRetainingCapacity();
         try self.history.append(a, item);
         self.history_bytes = item.len;
+        self.unfreezeInstructionsLocked();
     }
 
     pub fn messagesJson(self: *Session, role: ?[]const u8, start: i64, limit: i64) ![]u8 {
         self.file_mutex.lockUncancelable(self.rt.io);
         defer self.file_mutex.unlock(self.rt.io);
         return @import("messages.zig").read(&self.journal, role, start, limit);
+    }
+
+    pub fn searchHistoryJson(self: *Session, query: []const u8, role: ?[]const u8, limit: i64) ![]u8 {
+        self.file_mutex.lockUncancelable(self.rt.io);
+        defer self.file_mutex.unlock(self.rt.io);
+        return @import("messages.zig").search(&self.journal, query, role, limit);
     }
 
     /// History items for an LLM request. Valid while the caller holds the turn
@@ -1102,17 +1137,151 @@ pub const Session = struct {
         return self.allocator.dupe(u8, self.last_text);
     }
 
+    pub const WindowInstructions = struct {
+        instructions: []u8,
+        delta_notice: ?[]u8,
+
+        pub fn deinit(self: *WindowInstructions, a: Allocator) void {
+            a.free(self.instructions);
+            if (self.delta_notice) |n| a.free(n);
+            self.* = undefined;
+        }
+    };
+
+    fn unfreezeInstructionsLocked(self: *Session) void {
+        const a = self.allocator;
+        inline for (.{ "frozen_instructions", "frozen_mode_section", "frozen_skills_index", "frozen_agents_index", "frozen_mcp_index" }) |field| {
+            if (@field(self, field)) |buf| {
+                a.free(buf);
+                @field(self, field) = null;
+            }
+        }
+    }
+
+    pub fn setModelOverride(self: *Session, model: []const u8) !void {
+        const trimmed = std.mem.trim(u8, model, " \r\n\t");
+        const dup = if (trimmed.len > 0) try self.allocator.dupe(u8, trimmed) else null;
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        if (self.model_override) |old| self.allocator.free(old);
+        self.model_override = dup;
+    }
+
+    pub fn modelOverrideDup(self: *Session, a: Allocator) !?[]u8 {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return if (self.model_override) |m| try a.dupe(u8, m) else null;
+    }
+
+    pub fn effectiveModelDup(self: *Session, a: Allocator, default_model: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return try a.dupe(u8, self.model_override orelse default_model);
+    }
+
+    pub fn hasFrozenInstructions(self: *Session) bool {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return self.frozen_instructions != null;
+    }
+
+    pub fn frozenInstructionsDup(self: *Session) !?[]u8 {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return if (self.frozen_instructions) |fi| try self.allocator.dupe(u8, fi) else null;
+    }
+
+    /// Freezes the assembled instructions for the current compaction window.
+    /// Any mid-window changes to dynamic sections are emitted once as a trailing
+    /// developer notice instead of mutating the cached system prompt prefix.
+    pub fn resolveWindowInstructions(self: *Session, current: *const harness_mod.InstructionsResult) !WindowInstructions {
+        const a = self.allocator;
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+
+        if (self.frozen_instructions == null) {
+            errdefer self.unfreezeInstructionsLocked();
+            self.frozen_instructions = try a.dupe(u8, current.text);
+            self.frozen_mode_section = try a.dupe(u8, current.mode_section);
+            self.frozen_skills_index = try a.dupe(u8, current.skills_index);
+            self.frozen_agents_index = try a.dupe(u8, current.agents_index);
+            self.frozen_mcp_index = try a.dupe(u8, current.mcp_index);
+            return .{ .instructions = try a.dupe(u8, self.frozen_instructions.?), .delta_notice = null };
+        }
+
+        const sections = .{
+            .{ "frozen_mode_section", current.mode_section, "Permission mode" },
+            .{ "frozen_skills_index", current.skills_index, "Skills index" },
+            .{ "frozen_agents_index", current.agents_index, "Subagents index" },
+            .{ "frozen_mcp_index", current.mcp_index, "MCP servers index" },
+        };
+        var delta: std.Io.Writer.Allocating = .init(a);
+        defer delta.deinit();
+        inline for (sections) |sec| {
+            const field = sec[0];
+            const next_val = sec[1];
+            const label = sec[2];
+            const prev_val = @field(self, field) orelse "";
+            if (!std.mem.eql(u8, prev_val, next_val)) {
+                const updated = try a.dupe(u8, next_val);
+                if (@field(self, field)) |old| a.free(old);
+                @field(self, field) = updated;
+                if (delta.written().len == 0) {
+                    try delta.writer.writeAll("[Session update — system prompt prefix frozen for prompt cache]");
+                }
+                const body = std.mem.trim(u8, next_val, " \r\n\t");
+                try delta.writer.print("\n\n### {s}\n{s}", .{ label, if (body.len > 0) body else "(none)" });
+            }
+        }
+        return .{
+            .instructions = try a.dupe(u8, self.frozen_instructions.?),
+            .delta_notice = if (delta.written().len > 0) try delta.toOwnedSlice() else null,
+        };
+    }
+
+    pub const UsageSnapshot = struct {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
+        cache_reported: bool,
+        prefix_frozen: bool,
+    };
+
+    pub fn usageSnapshot(self: *Session) UsageSnapshot {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return .{
+            .input_tokens = self.input_tokens,
+            .output_tokens = self.output_tokens,
+            .cache_read_tokens = self.cache_read_tokens,
+            .cache_creation_tokens = self.cache_creation_tokens,
+            .cache_reported = self.cache_reported,
+            .prefix_frozen = self.frozen_instructions != null,
+        };
+    }
+
     /// Counts reported tokens and journals which counts the provider supplied for this request.
-    pub fn addUsage(self: *Session, input: ?u64, output: ?u64) void {
+    pub fn addUsage(self: *Session, input: ?u64, output: ?u64, cache_read: ?u64, cache_creation: ?u64) void {
         {
             self.mutex.lockUncancelable(self.rt.io);
             defer self.mutex.unlock(self.rt.io);
             self.input_tokens += input orelse 0;
             self.output_tokens += output orelse 0;
+            if (cache_read) |cr| {
+                self.cache_read_tokens += cr;
+                self.cache_reported = true;
+            }
+            if (cache_creation) |cc| {
+                self.cache_creation_tokens += cc;
+                self.cache_reported = true;
+            }
         }
         const extra = std.json.Stringify.valueAlloc(self.allocator, .{
             .input_tokens = input,
             .output_tokens = output,
+            .cache_read_tokens = cache_read,
+            .cache_creation_tokens = cache_creation,
         }, .{ .emit_null_optional_fields = false }) catch return;
         defer self.allocator.free(extra);
         _ = self.appendEntry(.{ .kind = .usage }, extra, .leaf) catch |err|

@@ -394,7 +394,8 @@ pub const Panels = struct {
         if (p.expanded and tree.len > 0) {
             const node = tree[p.index].row;
             const result = text(node, "result");
-            return .{ .placement = .main_pane, .tone = .purple, .title = try a.print("Subagent: {s}", .{text(node, "name")}), .details = try a.print("{s} ({s} · {s})\n{s}{s}{s}", .{ text(node, "task"), text(node, "duration"), text(node, "tokens"), try rows_ui.list(a, j.get(node, "logs"), "\n"), if (result.len > 0) "\nresult: " else "", result }), .scroll = &p.detail_scroll, .hint = "↑/↓ scroll · Home/End · Esc back" };
+            const node_model = std.fs.path.basename(text(node, "model"));
+            return .{ .placement = .main_pane, .tone = .purple, .title = try a.print("Subagent: {s}", .{text(node, "name")}), .details = try a.print("{s} ({s}{s}{s} · {s})\n{s}{s}{s}", .{ text(node, "task"), if (node_model.len > 0) node_model else "", if (node_model.len > 0) " · " else "", text(node, "duration"), text(node, "tokens"), try rows_ui.list(a, j.get(node, "logs"), "\n"), if (result.len > 0) "\nresult: " else "", result }), .scroll = &p.detail_scroll, .hint = "↑/↓ scroll · Home/End · Esc back" };
         }
         const rows = try a.alloc([]const u8, tree.len);
         for (tree, 0..) |node, i| {
@@ -406,7 +407,11 @@ pub const Panels = struct {
                 try prefix.appendSlice(a, "└─ ");
             }
             const r = node.row;
-            rows[i] = try a.print("{s}{s} {s} ({s} · {s} · {s})  {s}", .{ prefix.items, rows_ui.glyph(text(r, "status")), text(r, "name"), text(r, "status"), text(r, "duration"), text(r, "tokens"), text(r, "task") });
+            const node_model = std.fs.path.basename(text(r, "model"));
+            rows[i] = if (node_model.len > 0)
+                try a.print("{s}{s} {s} ({s} · {s} · {s} · {s})  {s}", .{ prefix.items, rows_ui.glyph(text(r, "status")), text(r, "name"), text(r, "status"), node_model, text(r, "duration"), text(r, "tokens"), text(r, "task") })
+            else
+                try a.print("{s}{s} {s} ({s} · {s} · {s})  {s}", .{ prefix.items, rows_ui.glyph(text(r, "status")), text(r, "name"), text(r, "status"), text(r, "duration"), text(r, "tokens"), text(r, "task") });
         }
         var details: std.Io.Writer.Allocating = .init(a);
         const tasks = s.panels.rows(.tasks);

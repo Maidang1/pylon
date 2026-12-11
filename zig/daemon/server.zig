@@ -592,7 +592,7 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "config.set")) {
             const effort = try Runtime.parseReasoningEffort(p);
-            for ([_][]const u8{ "base_url", "api_key", "model" }) |field| {
+            for ([_][]const u8{ "base_url", "api_key", "model", "subagent_model" }) |field| {
                 if (p.get(field)) |value| {
                     if (value != .string) return self.replyError(conn, null, "{s} must be a string", .{field});
                 }
@@ -601,6 +601,7 @@ pub const DaemonServer = struct {
                 frames.getStringField(p, "base_url"),
                 frames.getStringField(p, "api_key"),
                 frames.getStringField(p, "model"),
+                frames.getStringField(p, "subagent_model"),
                 effort,
                 try Runtime.parseTier(p),
                 try Runtime.parseProvider(p),
@@ -762,6 +763,12 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "session.inspect")) return self.sendSnapshot(conn, s);
         if (eql(u8, cmd, "prompt.inspect")) {
+            if (try s.frozenInstructionsDup()) |frozen| {
+                defer self.allocator.free(frozen);
+                const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .text = frozen }, .{});
+                defer self.allocator.free(json);
+                return self.reply(conn, s.id, "prompt.instructions", json);
+            }
             var result = try loop.instructions(s);
             defer result.deinit(self.allocator);
             const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .text = result.text }, .{});

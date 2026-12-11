@@ -106,6 +106,19 @@ pub fn apply(s: anytype, event: []const u8, p: Value, seq: i64) !bool {
                 const used: i128 = @max(0, j.int(p, "history_bytes"));
                 s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(limit, 2), limit)));
             }
+            if (@hasField(@TypeOf(s.*), "total_input_tokens")) {
+                inline for (.{
+                    .{ "total_input_tokens", "total_input_tokens" },
+                    .{ "total_output_tokens", "total_output_tokens" },
+                    .{ "total_cache_read_tokens", "total_cache_read_tokens" },
+                    .{ "total_cache_creation_tokens", "total_cache_creation_tokens" },
+                }) |pair| {
+                    const v = j.get(p, pair[0]);
+                    if (v == .integer) @field(s, pair[1]) = @intCast(@max(0, v.integer));
+                }
+                if (j.get(p, "cache_reported") == .bool) s.cache_reported = j.flag(p, "cache_reported");
+                if (j.get(p, "prefix_frozen") == .bool) s.prefix_frozen = j.flag(p, "prefix_frozen");
+            }
         },
         .@"ptc.exec_start" => try s.entries.append(s.allocator, try callEntry(s, .ptc, p, seq)),
         .@"shell.exec_start" => try s.entries.append(s.allocator, try callEntry(s, .shell, p, seq)),

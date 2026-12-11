@@ -26,6 +26,7 @@ pub const State = struct {
     session_id: []const u8 = "",
     workspace: []const u8 = "",
     model: []const u8 = "",
+    subagent_model: []const u8 = "",
     mode: []const u8 = "ask",
     sandbox: []const u8 = "",
     title: []const u8 = "",
@@ -37,6 +38,12 @@ pub const State = struct {
     want_detach: bool = false,
     latest_speed: ?f64 = null,
     ctx_percent: u8 = 0,
+    total_input_tokens: u64 = 0,
+    total_output_tokens: u64 = 0,
+    total_cache_read_tokens: u64 = 0,
+    total_cache_creation_tokens: u64 = 0,
+    cache_reported: bool = false,
+    prefix_frozen: bool = false,
     skills_count: i64 = 0,
     skills_total: i64 = 0,
     mcp_ready: i64 = 0,
@@ -167,11 +174,18 @@ pub const State = struct {
         s.share_pending = false;
         s.clipboard = null;
         s.model = "";
+        s.subagent_model = "";
         s.mode = "ask";
         s.title = "";
         s.sandbox = "";
         s.ctx_percent = 0;
         s.latest_speed = null;
+        s.total_input_tokens = 0;
+        s.total_output_tokens = 0;
+        s.total_cache_read_tokens = 0;
+        s.total_cache_creation_tokens = 0;
+        s.cache_reported = false;
+        s.prefix_frozen = false;
         s.skills_count = 0;
         s.skills_total = 0;
         s.mcp_ready = 0;
@@ -238,7 +252,7 @@ pub const State = struct {
             if (eq(u8, json.text(p, "request_id"), "config.save")) s.awaiting_config_save = true;
             return false;
         } else if (eq(u8, event, "session.snapshot")) {
-            inline for (.{ "workspace", "model", "mode", "sandbox", "title" }) |key| {
+            inline for (.{ "workspace", "model", "subagent_model", "mode", "sandbox", "title" }) |key| {
                 const value = json.get(p, key);
                 if (value == .string and !eq(u8, @field(s, key), value.string)) @field(s, key) = try s.str(value.string);
             }
@@ -246,6 +260,17 @@ pub const State = struct {
                 const v = json.get(p, key);
                 if (v == .integer) @field(s, key) = v.integer;
             }
+            inline for (.{
+                .{ "input_tokens", "total_input_tokens" },
+                .{ "output_tokens", "total_output_tokens" },
+                .{ "cache_read_tokens", "total_cache_read_tokens" },
+                .{ "cache_creation_tokens", "total_cache_creation_tokens" },
+            }) |pair| {
+                const v = json.get(p, pair[0]);
+                if (v == .integer) @field(s, pair[1]) = @intCast(@max(0, v.integer));
+            }
+            if (json.get(p, "cache_reported") == .bool) s.cache_reported = json.flag(p, "cache_reported");
+            if (json.get(p, "prefix_frozen") == .bool) s.prefix_frozen = json.flag(p, "prefix_frozen");
             const visible = json.get(p, "skills_model_visible");
             if (visible == .integer) s.skills_count = visible.integer else if (json.get(p, "skills_count") == .integer) s.skills_count = json.int(p, "skills_count");
             const d = json.get(p, "max_depth");
@@ -260,7 +285,27 @@ pub const State = struct {
             s.updateContext(p);
             if (s.show_context) {
                 s.show_context = false;
-                try s.noticeFmt("{s} · {s} · {s}\n{d} tokens · history {d} / {d} bytes · {d} turns", .{ s.title, s.model, s.mode, json.int(p, "total_tokens"), json.int(p, "history_bytes"), json.int(p, "compact_threshold"), json.int(p, "turn_count") });
+                const sub_part = if (s.subagent_model.len > 0) try s.a().print(" · sub:{s}", .{s.subagent_model}) else "";
+                const hit = s.cacheHitPercent();
+                const cache_part = if (hit) |pct|
+                    try s.a().print(" (in {d} · cache {d} [{d}%] · out {d})", .{ s.total_input_tokens, s.total_cache_read_tokens, pct, s.total_output_tokens })
+                else if (s.total_input_tokens > 0 or s.total_output_tokens > 0)
+                    try s.a().print(" (in {d} · out {d})", .{ s.total_input_tokens, s.total_output_tokens })
+                else
+                    "";
+                const prefix_part = if (s.prefix_frozen) "frozen" else "unfrozen";
+                try s.noticeFmt("{s} · {s}{s} · {s}\n{d} tokens{s} · prefix: {s}\nhistory {d} / {d} bytes · {d} turns", .{
+                    s.title,
+                    s.model,
+                    sub_part,
+                    s.mode,
+                    json.int(p, "total_tokens"),
+                    cache_part,
+                    prefix_part,
+                    json.int(p, "history_bytes"),
+                    json.int(p, "compact_threshold"),
+                    json.int(p, "turn_count"),
+                });
             }
         } else if (eq(u8, event, "mode.changed")) {
             s.mode = try s.str(json.text(p, "mode"));
@@ -329,6 +374,11 @@ pub const State = struct {
             const used: i128 = @max(0, json.int(p, "history_bytes"));
             s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(threshold, 2), threshold)));
         }
+    }
+
+    pub fn cacheHitPercent(s: *const State) ?u8 {
+        if (!s.cache_reported or s.total_input_tokens == 0) return null;
+        return @intCast(@min(100, (s.total_cache_read_tokens * 100 + s.total_input_tokens / 2) / s.total_input_tokens));
     }
 };
 
@@ -481,6 +531,27 @@ test "turn.accepted displays optimistic user entry and reconciles with user.mess
     try s.submitShell("ls");
     try std.testing.expect(try s.applyLine("{\"type\":\"turn.accepted\",\"session_id\":\"s1\",\"payload\":{}}"));
     try std.testing.expectEqual(@as(usize, 3), s.entries.items.len);
+}
+
+test "cache hit metrics, prefix_frozen, subagent_model and /context summary update from snapshots and usage" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s1\",\"payload\":{\"session_id\":\"s1\"}}");
+    try std.testing.expectEqual(@as(?u8, null), s.cacheHitPercent());
+
+    try s.submit("/context");
+    _ = try s.applyLine("{\"type\":\"session.snapshot\",\"session_id\":\"s1\",\"payload\":{\"title\":\"Demo\",\"model\":\"claude-opus\",\"subagent_model\":\"claude-haiku\",\"mode\":\"ask\",\"total_tokens\":1200,\"input_tokens\":1000,\"output_tokens\":200,\"cache_read_tokens\":850,\"cache_creation_tokens\":100,\"cache_reported\":true,\"prefix_frozen\":true,\"history_bytes\":512,\"compact_threshold\":1024,\"turn_count\":3}}");
+    try std.testing.expectEqual(@as(?u8, 85), s.cacheHitPercent());
+    try std.testing.expect(s.prefix_frozen);
+    try std.testing.expectEqualStrings("claude-haiku", s.subagent_model);
+    const ctx_notice = s.entries.getLast().text;
+    try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "sub:claude-haiku") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "cache 850 [85%]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "prefix: frozen") != null);
+
+    _ = try s.applyLine("{\"type\":\"llm.usage\",\"session_id\":\"s1\",\"payload\":{\"elapsed_ms\":100,\"output_tokens\":50,\"total_input_tokens\":2000,\"total_output_tokens\":250,\"total_cache_read_tokens\":1800,\"total_cache_creation_tokens\":100,\"cache_reported\":true,\"prefix_frozen\":true}}");
+    try std.testing.expectEqual(@as(?u8, 90), s.cacheHitPercent());
 }
 
 test {

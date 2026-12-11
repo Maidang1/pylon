@@ -13,3 +13,11 @@ class HarnessSDK:
     def instructions_for(self, directory: str) -> str:
         """Additional instructions from workspace descendants, outermost first."""
         return self._rpc.host_call_sync("harness.instructions_for", {"directory": directory})
+
+    def search_history(
+        self, query: str, *, role: str | None = None, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """Search active-branch conversation history (including pre-compaction turns)."""
+        return self._rpc.host_call_sync(
+            "harness.search_history", {"query": query, "role": role, "limit": limit}
+        )

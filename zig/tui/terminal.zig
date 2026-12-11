@@ -1261,7 +1261,20 @@ pub const Terminal = struct {
             sbx_tok,
             conn_tok,
         };
+        const cache_pct = s.cacheHitPercent();
+        const cache_tok: Token = if (cache_pct) |pct| .{
+            .text = try a.print("Cache {d}%", .{pct}),
+            .color = if (pct >= 70) t.colors.green else if (pct >= 30) t.colors.amber else t.colors.muted,
+        } else .{ .text = "", .color = t.colors.muted };
+        const sub_name = std.fs.path.basename(s.subagent_model);
+        const sub_tok: Token = if (!compact and sub_name.len > 0)
+            .{ .text = try a.print("sub:{s}", .{sub_name}), .color = t.colors.purple }
+        else
+            .{ .text = "", .color = t.colors.muted };
+
         const opt_tokens = [_]Token{
+            cache_tok,
+            sub_tok,
             .{ .text = if (s.mcp_enabled > 0 or s.mcp_failed > 0) try a.print("{d}/{d} MCP", .{ s.mcp_ready, s.mcp_enabled }) else "", .color = if (s.mcp_failed > 0) t.colors.red else t.colors.muted },
             .{ .text = if (!compact) try a.print("py {d}v", .{s.panels.rows(.vars).len}) else "", .color = t.colors.muted },
             .{ .text = if (!compact and (s.skills_total > 0 or s.skills_count > 0)) try a.print("{d}/{d} skills", .{ s.skills_count, s.skills_total }) else "", .color = t.colors.muted },
@@ -1472,10 +1485,16 @@ test "docked modal preserves conversation above and split diff colors both sides
     t.host.height = 36;
     try ctx.resizeSessionRenderer(session, 120, 36);
     s.ctx_percent = 0;
+    s.cache_reported = true;
+    s.total_input_tokens = 1000;
+    s.total_cache_read_tokens = 920;
+    s.subagent_model = "claude-haiku-4-5";
     try t.paint(f);
     var wide_screen: [16384]u8 = undefined;
     const wide_visible = wide_screen[0..try canvas.writeResolvedChars(&wide_screen, true)];
     try std.testing.expect(std.mem.indexOf(u8, wide_visible, "Context 100% left") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wide_visible, "Cache 92%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wide_visible, "sub:claude-haiku-4-5") != null);
 
     var spans: std.ArrayList(ot.context.StyledTextChunk) = .empty;
     defer spans.deinit(a);

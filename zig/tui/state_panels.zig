@@ -221,14 +221,21 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
             !eq(u8, j.text(previous, "base_url"), j.text(v, "base_url"));
         try p.set(.config, v);
         s.model = j.text(p.config(), "model");
+        if (@hasField(Host, "subagent_model")) {
+            const sub = j.text(p.config(), "subagent_model");
+            if (!eq(u8, s.subagent_model, sub)) s.subagent_model = try s.str(sub);
+        }
         if (@hasField(Host, "awaiting_config_save") and s.awaiting_config_save) {
             s.awaiting_config_save = false;
             const has_key = j.flag(v, "has_api_key");
             const effort = j.text(v, "reasoning_effort");
             const tier = j.text(v, "service_tier");
+            const sub = j.text(v, "subagent_model");
+            const sub_part = if (sub.len > 0) try s.a().print(" · subagent_model={s}", .{sub}) else "";
             const key = j.text(v, "api_key_masked");
-            try notice(s, if (has_key) .success else .warn, "Saved API config (~/.pylon/config.json): model={s} · effort={s} · tier={s} · base_url={s} · api_key={s}", .{
+            try notice(s, if (has_key) .success else .warn, "Saved API config (~/.pylon/config.json): model={s}{s} · effort={s} · tier={s} · base_url={s} · api_key={s}", .{
                 s.model,
+                sub_part,
                 if (effort.len > 0) effort else "default",
                 if (tier.len > 0) tier else "auto",
                 j.text(v, "base_url"),

@@ -9,6 +9,7 @@ const Spec = struct { desc: []const u8, takes_args: bool = false };
 const specs = .{
     .config = Spec{ .desc = "Configure provider, base URL and API key" },
     .models = Spec{ .desc = "Browse and select a model" },
+    .@"subagent-model" = Spec{ .desc = "Show or set subagent/compaction model (or 'inherit')", .takes_args = true },
     .theme = Spec{ .desc = "Show or set the terminal theme (dark or light)", .takes_args = true },
     .vars = Spec{ .desc = "Toggle Python 3.12 persistent namespace inspector" },
     .tasks = Spec{ .desc = "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
@@ -416,7 +417,7 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
             _ = try @import("client_host.zig").command(s, name, args);
             return;
         },
-        .tier, .fast, .effort, .provider, .logout => return configCommand(s, cmd, args),
+        .tier, .fast, .effort, .provider, .@"subagent-model", .logout => return configCommand(s, cmd, args),
         .vars => {
             s.vars_visible = !s.vars_visible;
             if (s.vars_visible and s.connection == .connected) try s.request("vars.request", .{});
@@ -536,6 +537,18 @@ fn configCommand(s: anytype, cmd: Command, args: []const u8) !void {
         .effort => {
             if (args.len == 0) return noticeFmt(s, "Reasoning effort: {s}", .{setting(s, "reasoning_effort", "default")});
             return s.saveConfig(.{ .reasoning_effort = args });
+        },
+        .@"subagent-model" => {
+            const current = setting(s, "subagent_model", "");
+            if (args.len == 0) {
+                if (current.len > 0) return noticeFmt(s, "Subagent model: {s}", .{current});
+                const main_model = setting(s, "model", "");
+                return noticeFmt(s, "Subagent model: inherit ({s})", .{if (main_model.len > 0) main_model else s.model});
+            }
+            if (eq(args, "inherit") or eq(args, "default") or eq(args, "off") or eq(args, "clear")) {
+                return s.saveConfig(.{ .subagent_model = "" });
+            }
+            return s.saveConfig(.{ .subagent_model = args });
         },
         .tier, .fast => {
             const current = setting(s, "service_tier", "auto");
@@ -1147,4 +1160,23 @@ test "argSuggestions provides enum options, active highlights, aliases, and subc
         try submit(&s, case[0]);
         try std.testing.expectEqualStrings(case[1], s.outbound.items);
     }
+
+    // /subagent-model inspects, sets, or clears subagent_model in config.set.
+    s.outbound.clearRetainingCapacity();
+    try submit(&s, "/subagent-model");
+    try std.testing.expectEqualStrings("", s.outbound.items);
+    try std.testing.expect(std.mem.indexOf(u8, s.entries.getLast().text, "inherit (claude-unknown)") != null);
+
+    try submit(&s, "/subagent-model claude-haiku");
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"rpc.flush\",\"payload\":{\"request_id\":\"config.save\"}}\n{\"type\":\"config.set\",\"payload\":{\"subagent_model\":\"claude-haiku\"}}\n",
+        s.outbound.items,
+    );
+
+    s.outbound.clearRetainingCapacity();
+    try submit(&s, "/subagent-model inherit");
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"rpc.flush\",\"payload\":{\"request_id\":\"config.save\"}}\n{\"type\":\"config.set\",\"payload\":{\"subagent_model\":\"\"}}\n",
+        s.outbound.items,
+    );
 }

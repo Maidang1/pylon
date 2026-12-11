@@ -11,6 +11,9 @@ const Allocator = std.mem.Allocator;
 
 const MAX_PARALLEL_SUBAGENTS = 4;
 const RESULT_TAIL_BYTES = 4 * 1024;
+const MAX_SUBAGENT_RESULT_BYTES = 16 * 1024;
+const SUBAGENT_HEAD_BYTES = 4 * 1024;
+const SUBAGENT_TAIL_BYTES = 4 * 1024;
 
 pub const TaskStatus = enum {
     queued,
@@ -369,7 +372,7 @@ pub const RlmScheduler = struct {
     }
 
     pub fn spawnWithContext(self: *RlmScheduler, owner: *Session, task_desc: []const u8, name_opt: ?[]const u8, background: bool, factory_context: ?std.json.Value) ![]u8 {
-        return self.spawnWithAgent(owner, task_desc, name_opt, background, factory_context, null);
+        return self.spawnWithAgent(owner, task_desc, name_opt, background, factory_context, null, null);
     }
 
     pub fn spawnWithAgent(
@@ -380,7 +383,16 @@ pub const RlmScheduler = struct {
         background: bool,
         factory_context: ?std.json.Value,
         extra_note: ?[]const u8,
+        model_opt: ?[]const u8,
     ) ![]u8 {
+        var settings = try self.rt.llmSnapshot();
+        defer settings.deinit(self.rt.allocator);
+        const explicit_model = if (model_opt) |m| blk: {
+            const tr = std.mem.trim(u8, m, " \r\n\t");
+            break :blk if (tr.len > 0) tr else null;
+        } else null;
+        const resolved_model: ?[]const u8 = explicit_model orelse if (settings.subagent_model.len > 0) settings.subagent_model else null;
+
         const t = try self.newTask(owner, .subagent, "rlm", name_opt, task_desc, background);
         {
             errdefer t.deinit(self.rt.allocator);
@@ -392,6 +404,7 @@ pub const RlmScheduler = struct {
             if (extra_note) |note| {
                 if (note.len > 0) t.child.?.skill_dir_note = try self.rt.allocator.dupe(u8, note);
             }
+            if (resolved_model) |m| try t.child.?.setModelOverride(m);
             try self.register(t);
         }
         self.rt.tasks.spawn(runSubagent, .{ self, t, null }) catch {
@@ -537,23 +550,27 @@ pub const RlmScheduler = struct {
         defer if (agents_disc) |*d| d.deinit(a);
 
         for (items) |item| {
-            const desc, const name, const agent_opt = switch (item) {
-                .string => |s| .{ s, @as(?[]const u8, null), @as(?[]const u8, null) },
+            const desc, const name, const agent_opt, const model_opt = switch (item) {
+                .string => |s| .{ s, @as(?[]const u8, null), @as(?[]const u8, null), @as(?[]const u8, null) },
                 .object => |o| .{
                     frames.getStringField(o, "task") orelse return error.MissingTask,
                     frames.getStringField(o, "name"),
                     frames.getStringField(o, "agent"),
+                    frames.getStringField(o, "model"),
                 },
                 else => return error.InvalidTask,
             };
             var extra_note: ?[]u8 = null;
             defer if (extra_note) |n| a.free(n);
+            var agent_model: ?[]u8 = null;
+            defer if (agent_model) |m| a.free(m);
             if (agent_opt) |ag_name| {
                 if (agents_disc == null) agents_disc = try owner.workspace.harness.discoverAgents();
                 const ag = agents_disc.?.findActive(ag_name) orelse return error.UnknownSubagent;
                 extra_note = try ag.formatChildNote(a);
+                if (ag.model) |m| agent_model = try a.dupe(u8, m);
             }
-            try ids.append(a, try self.spawnWithAgent(owner, desc, name orelse agent_opt, false, null, extra_note));
+            try ids.append(a, try self.spawnWithAgent(owner, desc, name orelse agent_opt, false, null, extra_note, model_opt orelse agent_model));
         }
 
         var aw: std.Io.Writer.Allocating = .init(a);
@@ -763,6 +780,22 @@ pub const RlmScheduler = struct {
         return self.taskJsonLocked(t, true);
     }
 
+    fn formatSubagentResult(a: Allocator, task_id: []const u8, result: []const u8) ![]u8 {
+        if (result.len <= MAX_SUBAGENT_RESULT_BYTES) return a.dupe(u8, result);
+        var head_len: usize = SUBAGENT_HEAD_BYTES;
+        while (head_len > 0 and SUBAGENT_HEAD_BYTES - head_len < 3 and (result[head_len] & 0xC0) == 0x80) head_len -= 1;
+        var tail_start = result.len -| SUBAGENT_TAIL_BYTES;
+        const min_tail = tail_start;
+        while (tail_start < result.len and tail_start - min_tail < 3 and (result[tail_start] & 0xC0) == 0x80) tail_start += 1;
+        if (tail_start <= head_len) return a.dupe(u8, result);
+        return std.fmt.allocPrint(a, "{s}\n...({d} bytes omitted; call await rlm.messages(task_id=\"{s}\") for full transcript)...\n{s}", .{
+            result[0..head_len],
+            tail_start - head_len,
+            task_id,
+            result[tail_start..],
+        });
+    }
+
     fn taskJsonLocked(self: *RlmScheduler, t: *Task, full: bool) ![]u8 {
         const end = t.finished_ms orelse self.rt.nowMs();
         var o = try frames.JsonObject.init(self.rt.allocator);
@@ -776,9 +809,17 @@ pub const RlmScheduler = struct {
         if (t.child) |c| {
             try o.str("session_id", c.id);
             try o.int("tokens", @intCast(c.totalTokens()));
+            const model_override = c.modelOverrideDup(self.rt.allocator) catch null;
+            defer if (model_override) |m| self.rt.allocator.free(m);
+            if (model_override) |m| try o.str("model", m);
         }
         if (t.log_path) |p| try o.str("log", p);
-        const shown = if (full) t.result else t.result[0..@min(t.result.len, 240)];
+        var bounded_result: ?[]u8 = null;
+        defer if (bounded_result) |br| self.rt.allocator.free(br);
+        const shown = if (full and t.kind == .subagent and t.factory_context == null and t.result.len > MAX_SUBAGENT_RESULT_BYTES) blk: {
+            bounded_result = try formatSubagentResult(self.rt.allocator, t.id, t.result);
+            break :blk bounded_result.?;
+        } else if (full) t.result else t.result[0..@min(t.result.len, 240)];
         try o.str(if (t.kind == .subagent) "result" else "output", shown);
         try o.str("summary", t.result[0..@min(t.result.len, 240)]);
         return o.finish();
@@ -820,6 +861,8 @@ pub const RlmScheduler = struct {
         const a = self.rt.allocator;
         const elapsed = @max((t.finished_ms orelse self.rt.nowMs()) - t.started_ms, 0);
         const tokens = child.totalTokens();
+        const model_override = child.modelOverrideDup(a) catch null;
+        defer if (model_override) |m| a.free(m);
         var dur_buf: [32]u8 = undefined;
         var tok_buf: [32]u8 = undefined;
         const node = history.TreeNode{
@@ -831,6 +874,7 @@ pub const RlmScheduler = struct {
             .status = t.status.toString(),
             .duration = try std.fmt.bufPrint(&dur_buf, "{d}.{d}s", .{ @divTrunc(elapsed, 1000), @divTrunc(@mod(elapsed, 1000), 100) }),
             .tokens = try std.fmt.bufPrint(&tok_buf, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }),
+            .model = model_override,
             .result = if (format == .snapshot) history.resultPreview(t.result) else t.result,
             .logs = if (format == .snapshot) child.activity_lines.items else null,
         };
@@ -858,7 +902,7 @@ pub const RlmScheduler = struct {
                 self.next_seq = @max(self.next_seq, seq + 1);
             }
         }
-        root.archived_nodes_json = try std.json.Stringify.valueAlloc(self.rt.allocator, nodes, .{});
+        root.archived_nodes_json = try std.json.Stringify.valueAlloc(self.rt.allocator, nodes, .{ .emit_null_optional_fields = false });
     }
 
     pub fn publishActivity(self: *RlmScheduler, child: *Session, parent: *Session, line: []const u8, json: []const u8) void {

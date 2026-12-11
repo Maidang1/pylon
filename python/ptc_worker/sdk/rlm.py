@@ -14,18 +14,20 @@ class RlmSDK:
         return FactorySDK(self, self._rpc)
 
     async def gather(self, tasks: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
-        """Run subagents in parallel; each task is a string or {'task': ..., 'name': ...}."""
+        """Run subagents in parallel; each task is a string or {'task': ..., 'name': ..., 'agent': ..., 'model': ...}."""
         return await self._rpc.host_call_async("rlm.gather", {"tasks": tasks})
 
     async def spawn(
         self, task: str, name: str | None = None, background: bool = True,
-        agent: str | None = None,
+        agent: str | None = None, model: str | None = None,
         *, _factory_context: dict | None = None,
     ) -> dict[str, Any]:
         """Start a subagent. With background=False this waits and returns its result."""
         args: dict[str, Any] = {"task": task, "name": name, "background": background}
         if agent is not None:
             args["agent"] = agent
+        if model is not None:
+            args["model"] = model
         if _factory_context is not None:
             args["factory_context"] = _factory_context
         return await self._rpc.host_call_async("rlm.spawn", args)

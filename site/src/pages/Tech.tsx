@@ -19,11 +19,11 @@ const SECTIONS = [
 const SOURCE: { path: string; role: string }[] = [
   { path: "zig/agent/long_tasks.zig · quality_gate.zig · cron.zig", role: "目标预算、完成检查、定时提示" },
   { path: "zig/agent/steering.zig · consult.zig", role: "回合内投递、后续队列与连接内的旁问" },
-  { path: "zig/session/tree.zig · archive.zig", role: "按历史回合复制路径、导入导出会话" },
+  { path: "zig/session/journal.zig · messages.zig · archive.zig", role: "树形会话文件、跨压缩历史检索、导入导出会话" },
   { path: "python/ptc_worker/sdk/factory.py · factory_machine.py", role: "任务图校验、子任务调度、输入输出绑定" },
   { path: "zig/harness/context.zig · skills.zig · revisions.zig", role: "项目指令、技能发现、提案历史和回滚" },
   { path: "src/client/acp.ts · rpc-cli.ts · headless-cli.ts", role: "编辑器、协议转发和单回合脚本入口" },
-  { path: "zig/llm/anthropic.zig", role: "Messages 请求构造、流式内容和工具调用还原" },
+  { path: "zig/llm/anthropic.zig", role: "Messages 请求构造（含 ephemeral cache_control 断点）、流式内容与缓存用量解析" },
   { path: "zig/main.zig", role: "入口：参数、信号（TERM / INT / HUP 优雅退出）、有序关机" },
   { path: "zig/runtime.zig", role: "进程级共享状态：配置（0600 落盘）、TaskGroup、各子系统" },
   { path: "zig/daemon/server.zig", role: "Unix socket、单实例检查、每连接有界发送队列 + writer 线程、命令路由" },
@@ -163,10 +163,10 @@ export function Tech() {
             </p>
             <ol className="numbered">
               <li>写入 <code>user.message</code> 事件，把 user item 追加到 history。</li>
-              <li>history 超过 400KB 时先自动 compact。</li>
+              <li>history 超过 400KB 时先自动 compact（摘要置顶活跃约束，早期原文可用 <code>harness.search_history</code> 检索）。</li>
               <li>
-                用 AGENTS.md + Memory + Skills 索引 + 当前权限模式说明拼出 instructions，发起流式请求（Responses 使用
-                <code>parallel_tool_calls:true</code>）。
+                首次组装出 AGENTS.md + Memory + Skills/Agents/MCP 索引 + 权限模式说明后，在当前压缩窗口内冻结前缀以保住提示词缓存；窗口中途变化追加为尾部{" "}
+                <code>developer</code> 通知，发起流式请求（Responses 使用 <code>parallel_tool_calls:true</code>）。
               </li>
               <li>文本和推理增量实时推送；最终文本写入 history，发出 <code>llm.text_done</code> 和 <code>llm.usage</code>。</li>
               <li>
@@ -432,6 +432,9 @@ git update-ref refs/pylon/<session_id>/<entry_id> $commit`}</Code>
               <li>
                 <code>rlm.gather</code> 阻塞等待全部完成；<code>rlm.spawn(background=True)</code> 立即返回，<code>rlm.wait(id)</code> 取结果，完成时发出{" "}
                 <code>bg.task_done</code>。
+              </li>
+              <li>
+                可通过 <code>/subagent-model</code>、Agent frontmatter 的 <code>model</code> 或 <code>rlm.spawn(..., model=...)</code> 把子任务和后台压缩路由到轻模型；超长返回采用头尾截断并提示通过 <code>rlm.messages</code> 取回全文。
               </li>
               <li>
                 <code>bg.kill</code>：子 Agent → 中断子会话；shell → kill 进程组。子会话文件写在父会话的 <code>session-artifacts/&lt;parent&gt;/rlm/</code> 下。

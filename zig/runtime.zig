@@ -35,16 +35,19 @@ pub const LlmSettings = struct {
     base_url: []u8,
     api_key: []u8,
     model: []u8,
+    subagent_model: []u8,
     reasoning_effort: []u8,
 
-    fn init(allocator: Allocator, cfg: llm.Config) !LlmSettings {
+    fn init(allocator: Allocator, cfg: llm.Config, subagent_model: []const u8) !LlmSettings {
         const base_url = try allocator.dupe(u8, cfg.base_url);
         errdefer allocator.free(base_url);
         const api_key = try allocator.dupe(u8, cfg.api_key);
         errdefer allocator.free(api_key);
         const model = try allocator.dupe(u8, cfg.model);
         errdefer allocator.free(model);
-        return .{ .provider = cfg.provider, .tier = cfg.tier, .base_url = base_url, .api_key = api_key, .model = model, .reasoning_effort = try allocator.dupe(u8, cfg.reasoning_effort) };
+        const sub = try allocator.dupe(u8, subagent_model);
+        errdefer allocator.free(sub);
+        return .{ .provider = cfg.provider, .tier = cfg.tier, .base_url = base_url, .api_key = api_key, .model = model, .subagent_model = sub, .reasoning_effort = try allocator.dupe(u8, cfg.reasoning_effort) };
     }
 
     pub fn config(self: *const LlmSettings) llm.Config {
@@ -59,6 +62,7 @@ pub const LlmSettings = struct {
         allocator.free(self.base_url);
         allocator.free(self.api_key);
         allocator.free(self.model);
+        allocator.free(self.subagent_model);
         allocator.free(self.reasoning_effort);
         self.* = undefined;
     }
@@ -117,7 +121,7 @@ pub const Runtime = struct {
             .llm_settings = undefined,
         };
         errdefer self.store.deinit();
-        self.llm_settings = try LlmSettings.init(allocator, defaults);
+        self.llm_settings = try LlmSettings.init(allocator, defaults, "");
         errdefer self.llm_settings.deinit(allocator);
         self.scheduler = RlmScheduler.init(self);
         self.sessions = SessionManager.init(self);
@@ -236,7 +240,7 @@ pub const Runtime = struct {
     pub fn llmSnapshot(self: *Runtime) !LlmSettings {
         self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
-        return LlmSettings.init(self.allocator, self.llm_settings.config());
+        return LlmSettings.init(self.allocator, self.llm_settings.config(), self.llm_settings.subagent_model);
     }
 
     fn configFilePath(self: *Runtime) ![]u8 {
@@ -270,6 +274,7 @@ pub const Runtime = struct {
             frames.getStringField(obj, "base_url"),
             frames.getStringField(obj, "api_key"),
             frames.getStringField(obj, "model"),
+            frames.getStringField(obj, "subagent_model"),
             effort,
             tier,
             provider,
@@ -296,9 +301,10 @@ pub const Runtime = struct {
         return std.meta.stringToEnum(llm.Provider, value.string) orelse error.InvalidProvider;
     }
 
-    fn updatedSettings(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier, provider: llm.Provider) !LlmSettings {
+    fn updatedSettings(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, subagent_model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier, provider: llm.Provider) !LlmSettings {
         const current = self.llm_settings.forProvider(provider, self.environ_map);
         const endpoint = @import("llm/models.zig").Endpoint.select(current, trimmedSetting(base_url), api_key);
+        const resolved_sub = if (subagent_model) |s| std.mem.trim(u8, s, " \r\n\t") else self.llm_settings.subagent_model;
         return LlmSettings.init(self.allocator, .{
             .provider = provider,
             .base_url = endpoint.base_url,
@@ -306,21 +312,21 @@ pub const Runtime = struct {
             .model = trimmedSetting(model) orelse current.model,
             .reasoning_effort = effort orelse current.reasoning_effort,
             .tier = tier orelse current.tier,
-        });
+        }, resolved_sub);
     }
 
     /// Updates the LLM settings and persists them to `<home>/config.json`
     /// with owner-only permissions (preserving unrelated keys like skills/mcpServers/mcp_trust).
     pub fn updateLlmConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier) !void {
-        return self.updateProviderConfig(base_url, api_key, model, effort, tier, null);
+        return self.updateProviderConfig(base_url, api_key, model, null, effort, tier, null);
     }
 
-    pub fn updateProviderConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier, provider: ?llm.Provider) !void {
+    pub fn updateProviderConfig(self: *Runtime, base_url: ?[]const u8, api_key: ?[]const u8, model: ?[]const u8, subagent_model: ?[]const u8, effort: ?[]const u8, tier: ?llm.ServiceTier, provider: ?llm.Provider) !void {
         const path = try self.configFilePath();
         defer self.allocator.free(path);
         self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
-        var next = try self.updatedSettings(base_url, if (api_key) |key| std.mem.trim(u8, key, " \r\n\t") else null, model, effort, tier, provider orelse self.llm_settings.provider);
+        var next = try self.updatedSettings(base_url, if (api_key) |key| std.mem.trim(u8, key, " \r\n\t") else null, model, subagent_model, effort, tier, provider orelse self.llm_settings.provider);
         errdefer next.deinit(self.allocator);
         try patchConfigJson(self.allocator, self.io, path, .fromMode(0o600), next, struct {
             fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: LlmSettings) !void {
@@ -330,6 +336,7 @@ pub const Runtime = struct {
                 try root.put(arena, "service_tier", .{ .string = @tagName(c.tier) });
                 try root.put(arena, "reasoning_effort", .{ .string = c.reasoning_effort });
                 try root.put(arena, "model", .{ .string = try arena.dupe(u8, c.model) });
+                try root.put(arena, "subagent_model", .{ .string = try arena.dupe(u8, c.subagent_model) });
             }
         }.mutate);
         self.llm_settings.deinit(self.allocator);
@@ -465,6 +472,7 @@ pub const Runtime = struct {
         try o.str("provider", @tagName(snap.provider));
         try o.str("base_url", snap.base_url);
         try o.str("model", snap.model);
+        try o.str("subagent_model", snap.subagent_model);
         try o.str("reasoning_effort", snap.reasoning_effort);
         try o.str("service_tier", @tagName(snap.tier));
         try o.boolean("has_api_key", key.len > 0);
@@ -550,6 +558,7 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     try std.testing.expectEqualStrings("default", rt.llm_settings.reasoning_effort);
     try rt.updateLlmConfig(null, null, null, "xhigh", .flex);
     try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4", null, null);
+    try rt.updateProviderConfig(null, null, null, "claude-haiku-4-5", null, null, null);
     try rt.setSkillVisibilityConfig(.user, ws, "deploy", "manual");
     try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, null);
     try rt.setMcpServerEnabledConfig(.user, ws, "sqlite", false);
@@ -569,11 +578,18 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     var snap = try restored.llmSnapshot();
     defer snap.deinit(a);
     try std.testing.expectEqualStrings("xhigh", snap.config().reasoning_effort);
+    try std.testing.expectEqualStrings("claude-haiku-4-5", snap.subagent_model);
     const public_json = try restored.configSnapshotJson();
     defer a.free(public_json);
     var public = try std.json.parseFromSlice(std.json.Value, a, public_json, .{});
     defer public.deinit();
     try std.testing.expectEqualStrings("xhigh", frames.getStringField(public.value.object, "reasoning_effort").?);
+    try std.testing.expectEqualStrings("claude-haiku-4-5", frames.getStringField(public.value.object, "subagent_model").?);
+
+    try restored.updateProviderConfig(null, null, null, "", null, null, null);
+    var cleared = try restored.llmSnapshot();
+    defer cleared.deinit(a);
+    try std.testing.expectEqualStrings("", cleared.subagent_model);
 
     const skills = frames.getObjectField(obj, "skills").?;
     try std.testing.expectEqual(false, frames.getBoolField(skills, "claude_compat").?);

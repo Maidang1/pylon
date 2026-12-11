@@ -97,7 +97,7 @@ pub fn review(s: *Session, action: Action) !Review {
     switch (outcome) {
         .failed => |msg| return .{ .unavailable = try a.dupe(u8, msg[0..@min(msg.len, 200)]) },
         .ok => |r| {
-            s.addUsage(r.input_tokens, r.output_tokens);
+            s.addUsage(r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_creation_tokens);
             return parseDecision(a, r.text);
         },
     }

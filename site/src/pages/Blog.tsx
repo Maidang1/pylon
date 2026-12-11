@@ -1,9 +1,10 @@
 import type { Post } from "../components/Blog"
 import { ChapterNav, PrevNext } from "../components/Reading"
+import { efficiencyPost } from "../posts/efficiency"
 import { permissionsPost } from "../posts/permissions"
 import { persistencePost } from "../posts/persistence"
 
-export const POSTS: Post[] = [persistencePost, permissionsPost]
+export const POSTS: Post[] = [efficiencyPost, persistencePost, permissionsPost]
 
 /** A list of articles sharing one route prefix and one back link. */
 export type Shelf = { posts: Post[]; base: string; back: [href: string, label: string]; kind: string }

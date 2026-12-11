@@ -164,19 +164,26 @@ pub fn formatShellHistory(
     if (truncated) try w.writeAll("(output truncated)\n");
     if (stdout.len == 0 and stderr.len == 0) try w.writeAll("(no output)\n");
 
-    return truncateToolOutput(a, try aw.toOwnedSlice(), "\n...(shell output truncated)\n");
+    return truncateToolOutput(a, try aw.toOwnedSlice(), "rerun with head/tail/rg to inspect omitted output");
 }
 
-/// Caps model-visible tool output at MAX_TOOL_OUTPUT bytes without splitting a
-/// UTF-8 sequence (a split character would put invalid UTF-8 into history).
-fn truncateToolOutput(a: Allocator, out: []u8, note: []const u8) ![]u8 {
+/// Caps model-visible tool output at MAX_TOOL_OUTPUT bytes using a UTF-8-safe
+/// head+tail window with an actionable recovery hint when content is omitted.
+fn truncateToolOutput(a: Allocator, out: []u8, recovery_hint: []const u8) ![]u8 {
     if (out.len <= MAX_TOOL_OUTPUT) return out;
     defer a.free(out);
-    const keep = utf8Floor(out, MAX_TOOL_OUTPUT);
-    const shrunk = try a.alloc(u8, keep + note.len);
-    @memcpy(shrunk[0..keep], out[0..keep]);
-    @memcpy(shrunk[keep..], note);
-    return shrunk;
+    const head_budget = (MAX_TOOL_OUTPUT * 2) / 3;
+    const tail_budget = MAX_TOOL_OUTPUT - head_budget;
+    const head_len = utf8Floor(out, head_budget);
+    const tail_start = utf8Ceil(out, out.len -| tail_budget);
+    if (tail_start <= head_len) return a.dupe(u8, out);
+    const omitted = tail_start - head_len;
+    return std.fmt.allocPrint(a, "{s}\n...({d} bytes omitted; showing head+tail — {s})...\n{s}", .{
+        out[0..head_len],
+        omitted,
+        recovery_hint,
+        out[tail_start..],
+    });
 }
 
 /// Largest cut point <= `max` that does not fall inside a UTF-8 sequence.
@@ -185,6 +192,14 @@ fn utf8Floor(s: []const u8, max: usize) usize {
     var n = max;
     // Back off over continuation bytes (at most 3 for valid UTF-8).
     while (n > 0 and max - n < 3 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
+/// Smallest cut point >= `min` that does not fall inside a UTF-8 sequence.
+fn utf8Ceil(s: []const u8, min: usize) usize {
+    if (min >= s.len) return s.len;
+    var n = min;
+    while (n < s.len and n - min < 3 and (s[n] & 0xC0) == 0x80) n += 1;
     return n;
 }
 
@@ -279,6 +294,10 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
     ) catch return if (res.cancelled) .interrupted else .failed;
     defer a.free(hist_text);
 
+    syncWindowDelta(s) catch |err| {
+        s.emitError("Failed to record session update: {s}", .{@errorName(err)});
+        return if (res.cancelled) .interrupted else .failed;
+    };
     const item = messageItem(a, "user", hist_text) catch |err| {
         s.emitError("Failed to record shell command in history: {s}", .{@errorName(err)});
         return if (res.cancelled) .interrupted else .failed;
@@ -288,7 +307,7 @@ pub fn runShellBody(s: *Session, command: []const u8) TurnOutcome {
         s.emitError("Failed to record shell command in history: {s}", .{@errorName(err)});
         return if (res.cancelled) .interrupted else .failed;
     };
-    emitUsage(s, 0, 0, 0);
+    emitUsage(s, 0, 0, null, null, 0);
 
     if (res.cancelled or s.isCancelled()) return interrupted(s);
     return runModelLoop(s);
@@ -458,7 +477,24 @@ fn runStopHook(s: *Session, stop_hook_active: bool) ?[]u8 {
     return null;
 }
 
+fn syncWindowDelta(s: *Session) !void {
+    if (!s.hasFrozenInstructions()) return;
+    var instr_res = try instructions(s);
+    defer instr_res.deinit(s.allocator);
+    var win = try s.resolveWindowInstructions(&instr_res);
+    defer win.deinit(s.allocator);
+    if (win.delta_notice) |notice| {
+        const dev_item = try messageItem(s.allocator, "developer", notice);
+        defer s.allocator.free(dev_item);
+        try s.appendHistory(dev_item);
+    }
+}
+
 fn recordAndRun(s: *Session, prompt: []const u8, image_item: ?[]const u8, managed: ?*ManagedTurn) TurnOutcome {
+    syncWindowDelta(s) catch |err| {
+        s.emitError("Failed to record session update: {s}", .{@errorName(err)});
+        return .failed;
+    };
     const user_item = image_item orelse (messageItem(s.allocator, "user", prompt) catch return .failed);
     defer if (image_item == null) s.allocator.free(user_item);
     s.appendHistory(user_item) catch |err| {
@@ -555,6 +591,10 @@ fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []cons
     session_mod.writeEscapedAttr(&msg_w.writer, display) catch return .failed;
     msg_w.writer.print("\">\n{s}\n</skill>", .{rendered}) catch return .failed;
 
+    syncWindowDelta(s) catch |err| {
+        s.emitError("Failed to record session update: {s}", .{@errorName(err)});
+        return .failed;
+    };
     const user_item = messageItem(a, "user", msg_w.written()) catch return .failed;
     defer a.free(user_item);
     s.appendHistory(user_item) catch |err| {
@@ -668,8 +708,19 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     const a = s.allocator;
     var settings = s.rt.llmSnapshot() catch return .failed;
     defer settings.deinit(a);
+    const model_override = s.modelOverrideDup(a) catch return .failed;
+    defer if (model_override) |m| a.free(m);
+    var cfg = settings.config();
+    if (model_override) |m| cfg.model = m;
     var instr_res = instructions(s) catch return .failed;
     defer instr_res.deinit(a);
+    var win = s.resolveWindowInstructions(&instr_res) catch return .failed;
+    defer win.deinit(a);
+    if (win.delta_notice) |notice| {
+        const dev_item = messageItem(a, "developer", notice) catch return .failed;
+        defer a.free(dev_item);
+        s.appendHistory(dev_item) catch return .failed;
+    }
 
     var mcp_diags = s.workspace.mcp.copyDiagnostics(a) catch std.ArrayList([]u8).empty;
     defer {
@@ -683,8 +734,8 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
     s.syncDiagnostics(all_diags.items);
 
     const started_ms = s.rt.nowMs();
-    var outcome = llm.stream(a, s.rt.io, settings.config(), .{
-        .instructions = instr_res.text,
+    var outcome = llm.stream(a, s.rt.io, cfg, .{
+        .instructions = win.instructions,
         .items = s.historyItems(),
     }, .{
         .ctx = s,
@@ -705,8 +756,8 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn) StepResult {
         .ok => |*r| r,
     };
 
-    s.addUsage(r.input_tokens, r.output_tokens);
-    emitUsage(s, r.input_tokens orelse 0, r.output_tokens orelse 0, s.rt.nowMs() - started_ms);
+    s.addUsage(r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_creation_tokens);
+    emitUsage(s, r.input_tokens orelse 0, r.output_tokens orelse 0, r.cache_read_tokens, r.cache_creation_tokens, s.rt.nowMs() - started_ms);
     if (r.reasoning.len > 0) s.emitMessage("llm.reasoning_done", "text", r.reasoning, true);
     if (r.native_history) |item| s.appendHistory(item) catch return .failed;
     if (r.text.len > 0) {
@@ -761,13 +812,22 @@ fn onText(ctx: ?*anyopaque, delta: []const u8) void {
     s.emitMessage("llm.text_delta", "delta", delta, false);
 }
 
-fn emitUsage(s: *Session, input: u64, output: u64, elapsed_ms: i64) void {
+fn emitUsage(s: *Session, input: u64, output: u64, cache_read: ?u64, cache_creation: ?u64, elapsed_ms: i64) void {
+    const usage = s.usageSnapshot();
     var o = frames.JsonObject.init(s.allocator) catch return;
     defer o.deinit();
     o.int("input_tokens", @intCast(input)) catch return;
     o.int("elapsed_ms", elapsed_ms) catch return;
     o.int("output_tokens", @intCast(output)) catch return;
-    o.int("total_tokens", @intCast(s.totalTokens())) catch return;
+    if (cache_read) |cr| o.int("cache_read_tokens", @intCast(cr)) catch return;
+    if (cache_creation) |cc| o.int("cache_creation_tokens", @intCast(cc)) catch return;
+    o.int("total_tokens", @intCast(usage.input_tokens + usage.output_tokens)) catch return;
+    o.int("total_input_tokens", @intCast(usage.input_tokens)) catch return;
+    o.int("total_output_tokens", @intCast(usage.output_tokens)) catch return;
+    o.int("total_cache_read_tokens", @intCast(usage.cache_read_tokens)) catch return;
+    o.int("total_cache_creation_tokens", @intCast(usage.cache_creation_tokens)) catch return;
+    o.boolean("cache_reported", usage.cache_reported) catch return;
+    o.boolean("prefix_frozen", usage.prefix_frozen) catch return;
     o.int("history_bytes", @intCast(s.historyBytes())) catch return;
     o.int("compact_threshold", AUTO_COMPACT_BYTES) catch return;
     const json = o.finish() catch return;
@@ -923,7 +983,7 @@ pub fn renderExecResult(a: Allocator, result_json: []const u8) ![]u8 {
     if (truncated) try w.writeAll("(output truncated; the full text is in the variable `_last_overflow_output`)\n");
     if (stdout.len == 0 and stderr.len == 0 and value.len == 0 and err_text.len == 0 and subprocess.len == 0) try w.writeAll("(no output)\n");
 
-    return truncateToolOutput(a, try aw.toOwnedSlice(), "\n...(tool output truncated)\n");
+    return truncateToolOutput(a, try aw.toOwnedSlice(), "inspect _last_overflow_output or filter/slice in python_repl");
 }
 
 // ------------------------------------------------------------- items
@@ -958,17 +1018,25 @@ fn functionOutputItem(a: Allocator, call_id: []const u8, output: []const u8) ![]
 // ------------------------------------------------------- compaction
 
 const COMPACT_INSTRUCTIONS =
-    \\You compress coding-agent conversations. Write a dense summary of the conversation so far that lets the agent continue seamlessly:
-    \\the user's goals and constraints, decisions made, files inspected or changed (with paths), important findings, Python REPL variables
-    \\that hold useful state, open problems, and the next steps. Do not call tools. Output only the summary.
+    \\You compress coding-agent conversations. Start with a concise "## Active Constraints & User Corrections" section listing every standing user constraint, prohibition, preference, and correction (carry forward prior ones unchanged unless superseded).
+    \\Then summarize goals, decisions made, files inspected or changed (with paths), important findings, Python REPL variables that hold useful state, open problems, and next steps.
+    \\Note that pre-compaction details remain searchable via `harness.search_history(query)` in `python_repl`. Do not call tools. Output only the summary.
 ;
 
 /// One-shot model call without tools. The caller owns the result.
-fn complete(s: *Session, system_text: []const u8, items: []const []const u8) !llm.TurnResult {
+fn complete(s: *Session, system_text: []const u8, items: []const []const u8, prefer_helper_model: bool) !llm.TurnResult {
     const a = s.allocator;
     var settings = try s.rt.llmSnapshot();
     defer settings.deinit(a);
-    const outcome = try llm.stream(a, s.rt.io, settings.config(), .{
+    const model_override = try s.modelOverrideDup(a);
+    defer if (model_override) |m| a.free(m);
+    var cfg = settings.config();
+    if (model_override) |m| {
+        cfg.model = m;
+    } else if (prefer_helper_model and settings.subagent_model.len > 0) {
+        cfg.model = settings.subagent_model;
+    }
+    const outcome = try llm.stream(a, s.rt.io, cfg, .{
         .instructions = system_text,
         .items = items,
         .with_tools = false,
@@ -980,7 +1048,7 @@ fn complete(s: *Session, system_text: []const u8, items: []const []const u8) !ll
             return error.ModelFailed;
         },
         .ok => |r| {
-            s.addUsage(r.input_tokens, r.output_tokens);
+            s.addUsage(r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_creation_tokens);
             return r;
         },
     }
@@ -1105,7 +1173,7 @@ fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger) !void {
     const items = try std.mem.concat(a, []const u8, &.{ history, &.{request} });
     defer a.free(items);
 
-    var result = try complete(s, COMPACT_INSTRUCTIONS, items);
+    var result = try complete(s, COMPACT_INSTRUCTIONS, items, true);
     defer result.deinit(a);
     const summary = result.text;
     if (std.mem.trim(u8, summary, " \r\n\t").len == 0) return error.EmptySummary;
@@ -1158,7 +1226,7 @@ pub fn reviewThread(s: *Session, input: []u8) void {
         return;
     };
     defer a.free(request);
-    var answer = complete(s, "Review the supplied Git changes. Report actionable regressions with file and line evidence, highest impact first. Mark omitted or unreviewable files. If there are no findings, say so.", &.{request}) catch |err| {
+    var answer = complete(s, "Review the supplied Git changes. Report actionable regressions with file and line evidence, highest impact first. Mark omitted or unreviewable files. If there are no findings, say so.", &.{request}, false) catch |err| {
         if (err != error.ModelFailed) s.emitError("Review failed: {s}", .{@errorName(err)});
         return;
     };
@@ -1227,7 +1295,7 @@ fn refine(s: *Session) !void {
 
     const request = try messageItem(a, "user", transcript.written());
     defer a.free(request);
-    var answer = try complete(s, REFINE_INSTRUCTIONS, &.{request});
+    var answer = try complete(s, REFINE_INSTRUCTIONS, &.{request}, false);
     defer answer.deinit(a);
 
     var dropped: std.ArrayList([]u8) = .empty;
@@ -1328,17 +1396,24 @@ test "formatShellHistory captures command, status, streams, and truncation" {
     const big = try alloc.alloc(u8, MAX_TOOL_OUTPUT + 512);
     defer alloc.free(big);
     @memset(big, 'x');
+    @memcpy(big[big.len - 12 ..], "TAIL_MARKER!");
     const clamped = try formatShellHistory(alloc, "cat big", 0, 10, big, "", false, false, true);
     defer alloc.free(clamped);
-    try std.testing.expect(clamped.len <= MAX_TOOL_OUTPUT + 64);
-    try std.testing.expect(std.mem.indexOf(u8, clamped, "...(shell output truncated)") != null);
+    try std.testing.expect(clamped.len <= MAX_TOOL_OUTPUT + 160);
+    try std.testing.expect(std.mem.indexOf(u8, clamped, "showing head+tail") != null);
+    try std.testing.expect(std.mem.indexOf(u8, clamped, "rerun with head/tail/rg") != null);
+    try std.testing.expect(std.mem.endsWith(u8, clamped, "TAIL_MARKER!\n(output truncated)\n"));
 }
 
-test "utf8Floor never cuts inside a multibyte character" {
+test "utf8Floor and utf8Ceil never cut inside a multibyte character" {
     const s = "ab中文"; // 'a' 'b' then two 3-byte characters
     try std.testing.expectEqual(@as(usize, 2), utf8Floor(s, 2));
     try std.testing.expectEqual(@as(usize, 2), utf8Floor(s, 3));
     try std.testing.expectEqual(@as(usize, 2), utf8Floor(s, 4));
     try std.testing.expectEqual(@as(usize, 5), utf8Floor(s, 5));
     try std.testing.expectEqual(s.len, utf8Floor(s, 100));
+    try std.testing.expectEqual(@as(usize, 2), utf8Ceil(s, 2));
+    try std.testing.expectEqual(@as(usize, 5), utf8Ceil(s, 3));
+    try std.testing.expectEqual(@as(usize, 5), utf8Ceil(s, 4));
+    try std.testing.expectEqual(@as(usize, 5), utf8Ceil(s, 5));
 }

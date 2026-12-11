@@ -17,7 +17,7 @@ const T = 30_000
 // ---------------------------------------------------------------------------
 
 type Item = Record<string, any>
-const requests: Array<{ instructions: string; input: Item[]; tools: boolean }> = []
+const requests: Array<{ model: string; instructions: string; input: Item[]; tools: boolean }> = []
 let callSeq = 0
 
 function sse(events: unknown[], delayMs = 0): Response {
@@ -62,7 +62,7 @@ function callEvents(codes: string[]): unknown[] {
 
 function respond(body: any): Response {
   const input: Item[] = body.input ?? []
-  requests.push({ instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
+  requests.push({ model: String(body.model ?? ""), instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
   const last = input[input.length - 1] ?? {}
   if (!Array.isArray(body.tools)) {
     if (String(body.instructions).includes("Answer the user's side question")) {
@@ -2298,7 +2298,12 @@ esac
         client.submitPrompt("check instructions")
         await nextAns
         await nextIdle
-        expect(requests[beforeNextStep]!.instructions).toContain("- deploy:")
+        expect(requests[beforeNextStep]!.instructions).toBe(requests[beforeManual]!.instructions)
+        expect(
+          requests[beforeNextStep]!.input.some(
+            (it) => it.role === "developer" && String(it.content).includes("- deploy:"),
+          ),
+        ).toBe(true)
 
         const c2 = new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false })
         await c2.connect()
@@ -2568,7 +2573,12 @@ esac
         const dynIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 20_000)
         client.submitPrompt('RUN: print("DYN:", await mcp.mock.dynamic_tool())')
         await dynIdle
-        expect(requests[beforeDyn]!.instructions).toContain("dynamic_tool")
+        expect(requests[beforeDyn]!.instructions).toBe(requests[beforeNoticeCheck]!.instructions)
+        expect(
+          requests[beforeDyn]!.input.some(
+            (it) => it.role === "developer" && String(it.content).includes("dynamic_tool"),
+          ),
+        ).toBe(true)
       },
     )
     delete process.env.MOCK_MCP_CANCEL_LOG
@@ -2711,4 +2721,52 @@ esac
       httpServer.stop(true)
     }
   }, 60_000)
+
+  test("subagent_model routes spawned children and harness.search_history retrieves pre-compaction turns", async () => {
+    const c = await freshSession("sess-eff-e2e")
+    try {
+      c.setMode("full_access")
+      await c.waitForEvent((e) => e.type === "mode.changed" && e.payload.mode === "full_access")
+
+      const cfgAck = c.waitForEvent((e) => e.type === "config.snapshot" && e.payload.subagent_model === "flash-worker")
+      c.send("config.set", { subagent_model: "flash-worker" })
+      await cfgAck
+
+      const beforeSpawn = requests.length
+      const spawnIdle = waitIdle(c)
+      const spawnDone = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt('RUN: r = await rlm.spawn("SUBTASK: routed-default", background=False); e = await rlm.spawn("SUBTASK: routed-explicit", background=False, model="mini-override"); print(r.get("model"), e.get("model"))')
+      const sp = await spawnDone
+      await spawnIdle
+      expect(String(sp.payload.stdout)).toContain("flash-worker mini-override")
+      const spawnedModels = requests.slice(beforeSpawn).map((r) => r.model)
+      expect(spawnedModels).toContain("flash-worker")
+      expect(spawnedModels).toContain("mini-override")
+
+      const turnIdle = waitIdle(c)
+      c.submitPrompt("NeedleBeforeCompact: xylophone-42")
+      await turnIdle
+
+      const cmpDone = c.waitForEvent((e) => e.type === "compact.summary", 20_000)
+      const cmpIdle = waitIdle(c)
+      c.runCompact()
+      await cmpDone
+      await cmpIdle
+      // Compaction uses subagent_model when configured.
+      expect(requests.at(-1)!.model).toBe("flash-worker")
+
+      const searchIdle = waitIdle(c)
+      const searchRes = c.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)
+      c.submitPrompt('RUN: hits = harness.search_history("xylophone" + "-42", role="user"); print(len(hits), hits[0]["snippet"] if hits else "")')
+      const sr = await searchRes
+      await searchIdle
+      expect(String(sr.payload.stdout)).toBe("1 NeedleBeforeCompact: xylophone-42\n")
+
+      const clearAck = c.waitForEvent((e) => e.type === "config.snapshot" && e.payload.subagent_model === "")
+      c.send("config.set", { subagent_model: "" })
+      await clearAck
+    } finally {
+      c.close()
+    }
+  }, T)
 })

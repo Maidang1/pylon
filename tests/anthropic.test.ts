@@ -88,12 +88,18 @@ test("native Messages authenticates, streams signed thinking and replays tools, 
           expect(headers.get("authorization")).toBeNull()
           expect(headers.get("anthropic-version")).toBe("2023-06-01")
           expect(body.model).toBe("test-claude")
-          expect(body.system).toContain("python_repl")
+          expect(body.system).toEqual([
+            { type: "text", text: expect.stringContaining("python_repl"), cache_control: { type: "ephemeral" } },
+          ])
           expect(body.stream).toBe(true)
           expect(body.max_tokens).toBeGreaterThan(0)
           expect(body.thinking).toEqual({ type: "adaptive" })
           expect(body.output_config).toEqual({ effort: "high" })
-          expect(body.tools[0]).toMatchObject({ name: "python_repl", input_schema: { required: ["code"] } })
+          expect(body.tools[0]).toMatchObject({
+            name: "python_repl",
+            input_schema: { required: ["code"] },
+            cache_control: { type: "ephemeral" },
+          })
         }
         const messages = requests[1]!.body.messages
         expect(messages.map((m: Data) => m.role)).toEqual(["user", "assistant", "user"])
@@ -107,13 +113,13 @@ test("native Messages authenticates, streams signed thinking and replays tools, 
         ])
         expect(messages[2].content).toEqual([
           { type: "tool_result", tool_use_id: "toolu_a", content: expect.stringContaining("42") },
-          { type: "tool_result", tool_use_id: "toolu_b", content: expect.stringContaining("49") },
+          { type: "tool_result", tool_use_id: "toolu_b", content: expect.stringContaining("49"), cache_control: { type: "ephemeral" } },
         ])
         const payloads = (type: string) => events.filter(e => e.type === type).map(e => e.payload)
         expect(payloads("llm.reasoning_delta").map(p => p.delta)).toEqual(["Calculate."])
         expect(payloads("llm.text_delta").map(p => p.delta)).toEqual(["Checking.", "All ", "done."])
         expect(payloads("llm.text_done").at(-1)?.text).toBe("All done.")
-        expect(payloads("llm.usage").map(p => [p.input_tokens, p.output_tokens])).toEqual([[9, 12], [9, 5]])
+        expect(payloads("llm.usage").map(p => [p.input_tokens, p.output_tokens, p.cache_read_tokens, p.cache_creation_tokens])).toEqual([[9, 12, 4, 2], [9, 5, 4, 2]])
       })
   } finally { mock.stop(true) }
 }, 25_000)
