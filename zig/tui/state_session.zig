@@ -7,6 +7,11 @@ pub fn apply(s: anytype, event: []const u8, p: V) !bool {
     if (eq(u8, event, "session.exported")) {
         try s.noticeFmt("Exported session to {s}", .{j.text(p, "path")});
     } else if (eq(u8, event, "session.renamed")) {
+        if (j.text(p, "session_id").len > 0) {
+            if (eq(u8, j.text(p, "session_id"), s.session_id)) s.title = try s.str(j.text(p, "title"));
+            if (s.panel == .sessions) try s.refreshSessions();
+            return true;
+        }
         s.title = try s.str(j.text(p, "title"));
         try s.noticeFmt("Renamed session to {s}", .{s.title});
     } else if (eq(u8, event, "session.info_result")) {

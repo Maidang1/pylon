@@ -94,7 +94,7 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 | `type` | 说明 |
 | :--- | :--- |
 | `session.create {title, session_id?}` / `session.attach {session_id\|"latest"}` / `session.list {query?, scope?}` | 会话管理；`session_id` 仅允许 `[A-Za-z0-9_-]{1,64}`；`/clear` 即 `session.create` |
-| `session.undo {turn_id?, restore_files?, kill_bg?}` / `session.redo` / `turn.list` | 撤销 / 重做（对话、内核快照、工作区文件一起回退），见 `docs/persistence-design.md` |
+| `session.undo {turn_id?, restore_files?, include_unattributed?, kill_bg?}` / `session.redo` / `turn.list` | 撤销 / 重做（对话、内核快照、工作区文件一起回退），见 `docs/persistence-design.md` |
 | `prompt.submit {text}` | 运行一个 turn（会话忙时拒绝） |
 | `stream.interrupt` | 中断当前 turn |
 | `approval.resolve {call_id, decision: allow\|always\|reject, feedback?}` | 审批；拒绝理由会作为 `HostCallError` 返回给模型 |

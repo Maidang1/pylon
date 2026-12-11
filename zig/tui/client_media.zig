@@ -87,10 +87,10 @@ test "local attachment commands preserve the draft on errors and serialize order
         try std.testing.expect(state.pending_turn);
         state.outbound.clearRetainingCapacity();
         _ = try state.applyLine("{\"type\":\"error\",\"payload\":{\"message\":\"busy\"}}");
-        prompt.rejected();
+        try prompt.rejected();
     }
-    try prompt.markPending();
     const draft = try prompt.submission(state.a());
+    try prompt.markPending();
     try state.submitWithImages(draft.text, draft.image_urls);
     _ = try state.applyLine("{\"type\":\"turn.accepted\",\"payload\":{}}");
     try std.testing.expect(state.turn_accepted);

@@ -55,6 +55,7 @@ export interface McpServerInfo {
 }
 
 export interface SessionSnapshot {
+  long_tasks_result?: boolean
   factory_cli?: boolean
   session_id: string
   workspace: string

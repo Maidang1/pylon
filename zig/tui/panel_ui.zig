@@ -33,7 +33,7 @@ fn limitLines(bytes: []const u8, limit: usize) []const u8 {
 const scopes = [_][]const u8{ "session", "project", "user" };
 const model_row_limit = 10;
 const visibilities = [_][]const u8{ "auto", "manual", "model", "off" };
-const shortcuts = "Shift+Enter / Ctrl+J   输入换行\n↑/↓ 或 Ctrl+P/N       输入历史\nCtrl+V                粘贴图片\n!                     Shell 模式\nShift+Tab             切换权限模式\nEsc                   关闭面板或中断生成\nCtrl+O                切换 Python 步骤视图\nCtrl+T                展开思考过程\nCtrl+B                后台任务\nPgUp / PgDn           滚动时间线\n1–3 / v / Esc         审批、切换分栏、拒绝";
+const shortcuts = "←                     空输入框打开会话管理\nShift+Enter / Ctrl+J   输入换行\n↑/↓ 或 Ctrl+P/N       输入历史\nCtrl+V                粘贴图片\n!                     Shell 模式\nShift+Tab             切换权限模式\nEsc                   关闭面板或中断生成\nCtrl+O                切换 Python 步骤视图\nCtrl+T                展开思考过程\nCtrl+B                后台任务\nPgUp / PgDn           滚动时间线\n1–3 / v / Esc         审批、切换分栏、拒绝";
 
 fn approvalChoices(item: Value) []const []const u8 {
     const kind = text(item, "kind");
@@ -107,6 +107,7 @@ fn splitDiff(a: Allocator, ctx: *ot.Context, patch: []const u8, width: usize) ![
 }
 
 pub const Panels = struct {
+    browser: @import("session_browser.zig").Browser = .{},
     alloc: Allocator,
     active: state_mod.Panel = .none,
     generation: usize = 0,
@@ -115,7 +116,7 @@ pub const Panels = struct {
     expanded: bool = false,
     split: bool = false,
     reject: bool = false,
-    restore_files: bool = true,
+    file_restore: enum { recorded, off, all } = .recorded,
     scope: usize = 0,
     provider: []const u8 = "responses",
     field: usize = 0,
@@ -128,6 +129,7 @@ pub const Panels = struct {
         return .{ .alloc = a };
     }
     pub fn deinit(p: *Panels) void {
+        p.browser.deinit(p.alloc);
         p.alloc.free(p.interrupt_id);
         p.draft.deinit(p.alloc);
         p.secret.deinit(p.alloc);
@@ -144,6 +146,10 @@ pub const Panels = struct {
         p.detail_scroll = 0;
     }
     pub fn scroll(p: *Panels, s: *State, a: Allocator, up: bool) !void {
+        if (s.panel == .sessions and s.panels.approval() == null and s.panels.trust() == null) {
+            if (!p.browser.editing) try p.browser.key(s, .{ .name = if (up) "up" else "down" }, a);
+            return;
+        }
         if (s.panel == .models and s.panels.approval() == null and s.panels.trust() == null) {
             const choices = try p.modelChoices(s, a);
             const last = choices.ids.items.len -| 1;
@@ -158,6 +164,7 @@ pub const Panels = struct {
     pub fn sync(p: *Panels, s: *State) !void {
         const id = if (s.panels.approval()) |v| text(v, "call_id") else if (s.panels.trust()) |v| text(v, "server") else "";
         if (p.generation == s.attachment_generation and p.active == s.panel and eq(p.interrupt_id, id)) return;
+        if (s.panel != p.active or p.generation != s.attachment_generation) p.browser.deinit(p.alloc);
         const owned = try p.alloc.dupe(u8, id);
         p.alloc.free(p.interrupt_id);
         p.interrupt_id = owned;
@@ -167,7 +174,7 @@ pub const Panels = struct {
         p.reject = false;
         p.expanded = false;
         p.split = false;
-        p.restore_files = true;
+        p.file_restore = .recorded;
         p.effort = null;
         p.detail_scroll = 0;
         p.draft.clearRetainingCapacity();
@@ -189,6 +196,7 @@ pub const Panels = struct {
         return null;
     }
     pub fn paste(p: *Panels, s: *State, bytes: []const u8) !void {
+        if (s.panel == .sessions and s.panels.approval() == null and s.panels.trust() == null) return p.browser.paste(p.alloc, bytes);
         const field = p.editField(s) orelse return;
         const before = field.items.len;
         for (bytes) |c| {
@@ -291,6 +299,7 @@ pub const Panels = struct {
         }
         if (s.panels.trust()) |item| return .{ .placement = .docked, .tone = .amber, .right_hint = "OUTSIDE SANDBOX", .scroll = &p.detail_scroll, .title = try a.print("Trust project MCP server {s}? [1/{d}]", .{ text(item, "server"), s.panels.trust_requests.items.len }), .details = try a.print("工作区 .mcp.json 请求在 OS 沙箱外启动 {s} 服务器。\n{s}", .{ text(item, "transport"), fallback(text(item, "command"), text(item, "url")) }), .rows = &.{ "1. 信任并启动此服务器（保存到 ~/.pylon/config.json）", "2. 拒绝启用" }, .selected = p.index };
         if (s.panel == .none) return null;
+        if (s.panel == .sessions) return .{ .title = "Sessions", .browser = try p.browser.page(s, a) };
         if (s.panel == .help) return .{ .placement = .centered, .tone = .accent, .scroll = &p.detail_scroll, .title = "快捷键 · Keyboard shortcuts", .details = shortcuts, .hint = "Esc / ? close" };
         if (s.panel == .config) {
             const cfg = s.panels.config();
@@ -332,7 +341,6 @@ pub const Panels = struct {
         const rows = try a.alloc([]const u8, items.len);
         for (items, 0..) |r, i| rows[i] = switch (s.panel) {
             .vars => try a.print("{s} · {s} {s}   {s}", .{ text(r, "name"), text(r, "type"), text(r, "size"), text(r, "preview") }),
-            .sessions => try a.print("{s}   {s} · {d} turns", .{ text(r, "id"), fallback(text(r, "title"), text(r, "first_prompt")), j.int(r, "turn_count") }),
             .rewind => try a.print("#{d}  {s}", .{ j.int(r, "id"), text(r, "label") }),
             .tasks => try rows_ui.task(a, r),
             .skills => try rows_ui.skill(a, r),
@@ -353,7 +361,6 @@ pub const Panels = struct {
         const title = switch (s.panel) {
             .vars => "Python variables",
             .tasks => "后台任务 (Ctrl+B)",
-            .sessions => "Daemon Sessions",
             .rewind => "Rewind",
             .skills => try a.print("Skills · {d}/{d} model · save: {s}", .{ s.skills_count, s.skills_total, scopes[p.scope] }),
             .mcp => try a.print("MCP Servers · {d}/{d} ready · {d} failed", .{ s.mcp_ready, s.mcp_enabled, s.mcp_failed }),
@@ -362,8 +369,11 @@ pub const Panels = struct {
         };
         const hint = switch (s.panel) {
             .tasks => "k stop · Esc close",
-            .sessions => "Enter attach · c create · Esc close",
-            .rewind => try a.print("Enter rewind · f restore files: {s} · Esc close", .{if (p.restore_files) "on" else "off"}),
+            .rewind => try a.print("f files: {s} · Enter rewind · Esc", .{switch (p.file_restore) {
+                .recorded => "recorded agent writes",
+                .off => "off",
+                .all => "ALL turn changes, including your edits",
+            }}),
             .skills => try a.print("Enter/v visibility · * all · s scope: {s} · d details · Esc close", .{scopes[p.scope]}),
             .mcp => "t tools · e enable · r reconnect · a/x trust/reject · Esc close",
             .refine => "y apply · Esc close",
@@ -436,6 +446,7 @@ pub const Panels = struct {
 
     pub fn key(p: *Panels, s: *State, k: Key, a: Allocator) !void {
         try p.sync(s);
+        if (s.panel == .sessions and s.panels.approval() == null and s.panels.trust() == null) return p.browser.key(s, k, a);
         if (!k.plain()) {
             if (k.ctrl and !k.meta and !k.super and k.is("r") and s.panel == .models and s.panels.approval() == null and s.panels.trust() == null) try api.refreshModels(s);
             return;
@@ -527,13 +538,12 @@ pub const Panels = struct {
             p.index = rotate(p.index, rows.len, k.is("up"));
             return;
         }
-        if (s.panel == .sessions and k.is("c")) {
-            try s.request("session.create", .{ .title = "New PTC Session" });
-            s.panel = .none;
-            return;
-        }
         if (s.panel == .rewind and k.is("f")) {
-            p.restore_files = !p.restore_files;
+            p.file_restore = switch (p.file_restore) {
+                .recorded => .off,
+                .off => .all,
+                .all => .recorded,
+            };
             return;
         }
         if (rows.len == 0) return;
@@ -541,12 +551,12 @@ pub const Panels = struct {
         const row = rows[p.index];
         const name = text(row, "name");
         switch (s.panel) {
-            .sessions => if (enter) {
-                try s.request("session.attach", .{ .session_id = text(row, "id") });
-                s.panel = .none;
-            },
             .rewind => if (enter) {
-                try s.request("session.undo", .{ .turn_id = j.int(row, "id"), .restore_files = p.restore_files });
+                if (p.file_restore == .all) {
+                    try s.request("session.undo", .{ .turn_id = j.int(row, "id"), .restore_files = true, .include_unattributed = true });
+                } else {
+                    try s.request("session.undo", .{ .turn_id = j.int(row, "id"), .restore_files = p.file_restore == .recorded });
+                }
                 s.panel = .none;
             },
             .rlm => if (enter) {

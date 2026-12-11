@@ -291,11 +291,13 @@ git update-ref refs/pylon/<session_id>/<entry_id> $commit
 
 ### 8.3 恢复
 
-只恢复 **两个快照之间发生变化的路径**，避免误伤同一 workspace 里其他会话或用户在别处的改动。记目标快照为 G、当前快照为 C（撤销：G = `T.files`，C = `U.files_from`；重做：G = `U.files_from`，C = `T.files`）：
+默认的文件撤销只处理能够归属于所选回合的写入。其他编辑器、终端或会话在同一工作区创建的文件会保留。缺少写入归属记录的历史回合也使用这个默认值。
 
-1. `paths = git diff --name-only --no-renames <G> <C>`。
-2. 对每个路径：在 G 中存在 → `git checkout <G> -- <path>`（经会话 index，写回内容与可执行位）；在 G 中不存在 → 删除文件，并清理随之变空的目录。
-3. 结果里列出 `restored` / `deleted`；撤销前已保存现场，所以不需要冲突确认。
+SDK 文件工具直接记录写入前后的内容。Python 内核在同一个单元格内观察普通文件的写入和关闭；关闭时若文件已被编辑器原子替换，会保留该路径。如果另一个进程在句柄关闭前原地写入同一文件，关闭时读取的内容可能混合两者的写入。跨单元格保持打开的句柄和子进程写入可通过完整回合快照恢复。
+
+在 `/rewind` 面板按 `f` 可切换文件恢复范围：已记录的 Agent 写入、关闭、回合内的全部变更。全部变更包含同一时间段内用户自己的编辑，适合在确认文件范围后恢复普通 shell 或子进程造成的变更。
+
+撤销会把所选回合的逆向变更合并到当前工作区。遇到与回合结束之后的编辑冲突时，在写回之前停止。重做应用该次撤销实际保存的变更；解决冲突后可以重试。
 
 ### 8.4 保护与限制
 
@@ -355,7 +357,7 @@ git update-ref refs/pylon/<session_id>/<entry_id> $commit
 |---|---|---|
 | TUI → daemon | `turn.list` | `{}` |
 | daemon → TUI | `turn.list_result` | `{ leaf, redo_available, items: [{ id, op, label, ts_ms, has_files, has_kernel }] }`，items 为当前路径上的 `turn`（新到旧） |
-| TUI → daemon | `session.undo` | `{ turn_id?, restore_files?: true, kill_bg?: false }`，`turn_id` 缺省为路径上最近的 turn |
+| TUI → daemon | `session.undo` | `{ turn_id?, restore_files?: true, include_unattributed?: false, kill_bg?: false }`，`turn_id` 缺省为路径上最近的 turn |
 | TUI → daemon | `session.redo` | `{ kill_bg?: false }` |
 | daemon → TUI | `session.restore_result` | `{ op: "undo" \| "redo", entry_id, turn_id, redo_available, files: { restored, deleted, uncovered, disabled_reason? }, kernel: { reset: true, has_snapshot }, notes: [] }` |
 | TUI → daemon | `session.list` | 增加 `query`、`scope` |

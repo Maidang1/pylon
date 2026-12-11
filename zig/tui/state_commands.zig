@@ -13,7 +13,7 @@ const specs = .{
     .theme = Spec{ .desc = "Show or set the terminal theme (dark or light)", .takes_args = true },
     .vars = Spec{ .desc = "Toggle Python 3.12 persistent namespace inspector" },
     .tasks = Spec{ .desc = "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
-    .sessions = Spec{ .desc = "List pylond sessions (attach / create)" },
+    .sessions = Spec{ .desc = "Manage workspace sessions (← from an empty prompt)" },
     .skills = Spec{ .desc = "Inspect & toggle discovered Skills (auto/manual/model/off)" },
     .mcp = Spec{ .desc = "Inspect & manage MCP servers, tools, and trust" },
     .hooks = Spec{ .desc = "Inspect discovered lifecycle hooks" },
@@ -362,6 +362,12 @@ pub fn runBuiltin(s: anytype, cmd: Command, args: []const u8) !DraftAction {
         else => .clear_text,
     };
 }
+pub fn submitSkill(s: anytype, name: []const u8, args: []const u8) !void {
+    if (s.connection != .connected or s.busy or s.pending_turn) return;
+    const display = if (args.len > 0) try s.a().print("/{s} {s}", .{ name, args }) else try s.a().print("/{s}", .{name});
+    try start(s, "skill.invoke", .{ .name = name, .args = args }, display);
+}
+
 pub fn submit(s: anytype, raw: []const u8) !void {
     const text = trim(raw);
     if (std.mem.startsWith(u8, text, "!")) return submitShell(s, text[1..]);
@@ -372,15 +378,7 @@ pub fn submit(s: anytype, raw: []const u8) !void {
                 _ = try runBuiltin(s, cmd, input.rest);
                 return;
             },
-            .skill => |name| {
-                if (s.connection != .connected or s.busy or s.pending_turn) return;
-                const trimmed_args = trim(input.rest);
-                const display = if (trimmed_args.len > 0)
-                    try s.a().print("/{s} {s}", .{ name, trimmed_args })
-                else
-                    try s.a().print("/{s}", .{name});
-                return start(s, "skill.invoke", .{ .name = name, .args = input.rest }, display);
-            },
+            .skill => |name| return submitSkill(s, name, input.rest),
             .other => {},
         }
     }
@@ -437,7 +435,7 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
             s.panel = if (s.panel == panel) .none else panel;
             if (s.connection != .connected) return;
             switch (panel) {
-                .sessions => try s.request("session.list", .{ .scope = "workspace", .query = "" }),
+                .sessions => try s.refreshSessions(),
                 .tasks => try s.request("bg.list", .{}),
                 .skills => try s.request("skills.list", .{}),
                 .mcp => try s.request("mcp.list", .{}),

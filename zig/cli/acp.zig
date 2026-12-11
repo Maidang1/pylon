@@ -64,6 +64,7 @@ const Session = struct {
     replay: std.ArrayList(V) = .empty,
     prompt_id: ?V = null,
     generation: usize = 0,
+    busy: bool = false,
     outcome: ?[]const u8 = null,
     failure: []const u8 = "",
     attempts: usize = 0,
@@ -103,7 +104,7 @@ const Bridge = struct {
 
     pub fn deinit(self: *Bridge) void {
         for (self.sessions.items) |s| {
-            if (s.prompt_id != null) if (s.connection) |*c| c.send("stream.interrupt", struct {}{}) catch {};
+            if (s.prompt_id != null and s.outcome == null) if (s.connection) |*c| c.send("stream.interrupt", struct {}{}) catch {};
             s.deinit();
             if (s.owned) self.allocator.destroy(s);
         }
@@ -168,7 +169,7 @@ const Bridge = struct {
                     const p = field(v, "params");
                     if (!wire.paramsValid("session/cancel", p)) return;
                     if (self.get(text(p, "sessionId"))) |s| {
-                        if (s.prompt_id != null) if (s.connection) |*conn| {
+                        if (s.prompt_id != null and s.outcome == null) if (s.connection) |*conn| {
                             conn.send("stream.interrupt", struct {}{}) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
                         };
                     }
@@ -207,7 +208,7 @@ const Bridge = struct {
         const sid = text(p, "sessionId");
         if (eq(method, "session/close")) {
             if (self.get(sid)) |s| {
-                if (s.prompt_id != null) if (s.connection) |*conn| conn.send("stream.interrupt", struct {}{}) catch {};
+                if (s.prompt_id != null and s.outcome == null) if (s.connection) |*conn| conn.send("stream.interrupt", struct {}{}) catch {};
                 try self.lost(s, "Session closed by client");
                 s.phase = .closed;
                 s.id = null;
@@ -216,6 +217,7 @@ const Bridge = struct {
         }
         const s = self.get(sid) orelse return self.failure(id, -32002, "Unknown ACP session", null);
         if (s.prompt_id != null) return self.invalid(id, -32600, "A prompt is already running");
+        if (s.phase == .ready and s.busy) return self.invalid(id, -32600, "Session has a running turn.");
         const prompt = wire.prompt(self.scratch.allocator(), field(p, "prompt")) catch |err| switch (err) {
             error.EmptyPrompt => return self.invalid(id, -32602, "Empty prompt"),
             error.UnsupportedPrompt => return self.invalid(id, -32602, "Unsupported prompt content"),
@@ -228,6 +230,18 @@ const Bridge = struct {
         s.failure = "";
         s.connection.?.send("prompt.submit", prompt) catch return self.lost(s, "Daemon disconnected while waiting for a reply");
     }
+    fn claimable(self: *Bridge, id: []const u8, opening: ?*Session) bool {
+        for (self.sessions.items) |other| {
+            if (other == opening or other.phase == .closed) continue;
+            const claimed = other.id orelse other.requested_id orelse continue;
+            if (!eq(id, claimed)) continue;
+            if (other.phase != .disconnected) return false;
+            // A fresh load replaces the disconnected session's identity.
+            other.disconnect();
+            other.id = null;
+        }
+        return true;
+    }
     fn open(self: *Bridge, id: V, method: []const u8, p: V) !void {
         const operation: Operation = if (eq(method, "session/new")) .new else if (eq(method, "session/load")) .load else .list;
         const cwd = if (operation == .list and field(p, "cwd") == .null) self.ctx.paths.workspace else text(p, "cwd");
@@ -236,20 +250,9 @@ const Bridge = struct {
         if (operation != .list) {
             const dirs = field(p, "additionalDirectories");
             if (dirs == .array and dirs.array.items.len > 0) return self.invalid(id, -32602, "Only the session workspace is supported.");
-            if (requested_id) |sid| {
-                if (self.get(sid)) |existing| {
-                    if (existing.phase == .disconnected) {
-                        existing.disconnect();
-                        existing.id = null;
-                    } else return self.invalid(id, -32600, "Session is already open.");
-                }
-                for (self.sessions.items) |pending| {
-                    if (pending.phase == .closed or pending.phase == .ready or pending.phase == .disconnected) continue;
-                    if (pending.requested_id) |other| if (eq(sid, other)) return self.invalid(id, -32600, "Session is already open.");
-                }
-            }
             const servers = field(p, "mcpServers");
             if (servers == .array and servers.array.items.len > 0) return self.invalid(id, -32602, "Use local Pylon MCP configuration for this workspace.");
+            if (requested_id) |sid| if (!self.claimable(sid, null)) return self.invalid(id, -32600, "Session is already open.");
         }
         // Do not repeatedly restart a daemon while this bridge owns sessions.
         if (!self.startup_checked) {
@@ -349,6 +352,11 @@ const Bridge = struct {
                 if (sessions != .array or sessions.array.items.len == 0) return self.lost(s, "No sessions in this workspace");
                 const resolved = text(sessions.array.items[0], "id");
                 if (resolved.len == 0) return self.lost(s, "No sessions in this workspace");
+                if (!self.claimable(resolved, s)) {
+                    try self.invalid(s.request_id, -32600, "Session is already open.");
+                    s.disconnect();
+                    return;
+                }
                 // "latest" is only an input alias: the snapshot check and the
                 // replay buffer both match on requested_id, so they must see
                 // the daemon's real id from here on.
@@ -396,15 +404,21 @@ const Bridge = struct {
             }
             return;
         }
-        if (s.prompt_id == null) return;
         const matches = eq(text(ev, "session_id"), s.id.?);
-        if (matches) {
+        const status = matches and eq(kind, "daemon.status");
+        const state = text(p, "state");
+        if (status) {
+            if (eq(state, "running")) s.busy = true;
+            if (eq(state, "idle")) s.busy = false;
+        }
+        if (s.prompt_id == null) return;
+        if (matches and s.outcome == null) {
             if (eq(kind, "turn.finished")) s.outcome = try s.active.allocator().dupe(u8, text(p, "outcome"));
             if (eq(kind, "error")) s.failure = try s.active.allocator().dupe(u8, text(p, "message"));
             if (eq(kind, "approval.request")) try self.askPermission(s, p);
             if (try wire.update(self.scratch.allocator(), ev, false)) |u| try self.notify(s.id.?, u);
         }
-        if ((direct and eq(kind, "error")) or (matches and eq(kind, "daemon.status") and eq(text(p, "state"), "idle") and s.outcome != null)) {
+        if ((direct and eq(kind, "error")) or (status and (eq(state, "idle") or eq(state, "running")) and s.outcome != null)) {
             const request_id = s.prompt_id.?;
             s.prompt_id = null;
             defer s.clearActive();
@@ -438,7 +452,7 @@ const Bridge = struct {
             if (!wire.sameId(field(frame, "id"), .{ .integer = permission.id })) continue;
             _ = self.permissions.swapRemove(i);
             const s = permission.session;
-            if (s.prompt_id != null and s.generation == permission.generation) if (s.connection) |*conn| {
+            if (s.prompt_id != null and s.outcome == null and s.generation == permission.generation) if (s.connection) |*conn| {
                 conn.send("approval.resolve", .{ .call_id = permission.call_id, .decision = if (wire.approved(frame)) "allow" else "reject" }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
             };
             return;

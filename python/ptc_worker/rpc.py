@@ -115,7 +115,10 @@ class RpcTransport:
     def cancel_host_call(self, req_id: str) -> None:
         """Abandons a pending call and asks the host to stop it (kills its process group)."""
         with self._pending_lock:
-            self._pending.pop(req_id, None)
+            pending = self._pending.pop(req_id, None)
+        if pending is None:
+            return
+        pending.cancel()
         try:
             self.send({"type": "host_cancel", "id": req_id})
         except Exception:
@@ -141,10 +144,9 @@ class RpcTransport:
     async def host_call_async(self, tool: str, args: dict[str, Any]) -> Any:
         req_id, fut = self.submit_host_call(tool, args)
         try:
-            return await asyncio.wrap_future(fut)
+            return await asyncio.shield(asyncio.wrap_future(fut))
         except asyncio.CancelledError:
-            if not fut.done():
-                self.cancel_host_call(req_id)
+            self.cancel_host_call(req_id)
             raise
 
     def close(self) -> None:

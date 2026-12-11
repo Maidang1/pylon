@@ -233,6 +233,67 @@ pub const SessionManager = struct {
 
     pub const ListScope = enum { workspace, all };
 
+    pub fn managementJson(self: *SessionManager, workspace: *Workspace) ![]u8 {
+        const a = self.rt.allocator;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const Row = struct {
+            id: []const u8,
+            title: []const u8,
+            first_prompt: []const u8,
+            status: []const u8,
+            updated_at_ms: i64,
+            model: ?[]const u8 = null,
+            children: []const @import("../rlm/scheduler.zig").RlmScheduler.SessionRow,
+            fn newer(_: void, x: @This(), y: @This()) bool {
+                if (x.updated_at_ms == y.updated_at_ms) return std.mem.lessThan(u8, x.id, y.id);
+                return x.updated_at_ms > y.updated_at_ms;
+            }
+        };
+        var rows: std.ArrayList(Row) = .empty;
+        var loaded_ids: std.StringHashMapUnmanaged(void) = .empty;
+        const loaded = blk: {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
+            break :blk try arena.dupe(*Session, self.sessions.items);
+        };
+        var config = try self.rt.llmSnapshot();
+        defer config.deinit(a);
+        for (loaded) |root| {
+            if (root.parent != null or root.workspace != workspace) continue;
+            try loaded_ids.put(arena, root.id, {});
+            const title = try root.titleDup();
+            defer a.free(title);
+            const first_prompt = try root.firstPromptDup();
+            defer a.free(first_prompt);
+            try rows.append(arena, .{
+                .id = root.id,
+                .title = try arena.dupe(u8, title),
+                .first_prompt = try arena.dupe(u8, first_prompt),
+                .updated_at_ms = @max(root.created_at_ms, root.updatedAtMs()),
+                .status = if (root.isBusy()) "running" else "idle",
+                .model = try root.effectiveModelDup(arena, config.model),
+                .children = try self.rt.scheduler.sessionRows(arena, root.id, root),
+            });
+        }
+        var saved = try self.rt.store.indexSnapshot();
+        defer store_mod.freeIndexList(a, &saved);
+        for (saved.items) |entry| {
+            if (loaded_ids.contains(entry.id) or !journal_mod.sameWorkspace(a, self.rt.io, entry.workspace, workspace.path)) continue;
+            try rows.append(arena, .{
+                .id = entry.id,
+                .title = entry.title,
+                .first_prompt = entry.first_prompt,
+                .status = "inactive",
+                .updated_at_ms = entry.updated_at_ms,
+                .children = try self.rt.scheduler.sessionRows(arena, entry.id, null),
+            });
+        }
+        std.mem.sort(Row, rows.items, {}, Row.newer);
+        return std.json.Stringify.valueAlloc(a, .{ .sessions = rows.items }, .{});
+    }
+
     /// `{"sessions":[…]}` from the index, newest first. `query` matches title,
     /// first prompt and workspace (case-insensitive; every word must match).
     /// The attached session is listed even before its file exists.

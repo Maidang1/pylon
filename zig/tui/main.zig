@@ -38,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
     defer state.deinit();
     state.workspace = try state.str(paths.workspace);
     state.theme = theme;
+    state.version = init.environ_map.get("PYLON_VERSION") orelse "dev";
     state.changelog = init.environ_map.get("PYLON_CHANGELOG") orelse "";
     var terminal = try Terminal.init(allocator, init.io, init.environ_map);
     defer terminal.deinit();
@@ -113,7 +114,7 @@ pub fn main(init: std.process.Init) !void {
         if (state.turn_accepted) {
             state.turn_accepted = false;
             try prompt.accepted();
-        } else if (!state.pending_turn) prompt.rejected();
+        } else if (!state.pending_turn) try prompt.rejected();
         const is_active = state.busy or state.pending_turn;
         if (is_active and busy_started == null) {
             busy_started = now;
@@ -212,7 +213,10 @@ const App = struct {
                 } else app.term.wheel(m.x, m.y, m.action == .wheel_up),
                 .click => if (app.term.click(m.x, m.y)) |hit| {
                     if (Panels.visible(s)) {
-                        if (hit == .modal) modal.selectRow(s, hit.modal) else if (hit == .modal_details) {
+                        if (hit == .modal and modal == app.panels and s.panel == .sessions) {
+                            const page = try modal.browser.page(s, a);
+                            if (!page.editing and hit.modal < page.rows.len) try modal.browser.select(s.allocator, page.rows[hit.modal]);
+                        } else if (hit == .modal) modal.selectRow(s, hit.modal) else if (hit == .modal_details) {
                             modal.expanded = !modal.expanded;
                             modal.detail_scroll = 0;
                         }
@@ -246,6 +250,10 @@ const App = struct {
                         s.panel = app.previous_panel;
                         app.previous_panel = .none;
                     }
+                    return;
+                }
+                if (k.is("left") and k.plain() and !k.shift and p.palette == .none and !p.shell and p.text().len == 0 and p.chips.items.len == 0) {
+                    try s.submit("/sessions");
                     return;
                 }
                 if (k.is("escape") and s.vars_visible and (p.palette == .none or !p.hasMatches(try app.context(a, false)))) {
@@ -290,7 +298,8 @@ const App = struct {
     fn submit(app: *App, a: Allocator) !void {
         const p = app.prompt;
         const s = app.state;
-        const raw = @import("prompt_paste.zig").trim(p.text());
+        // Dispatch can outlive the editor contents once markPending opens the next draft.
+        const raw = @import("prompt_paste.zig").trim(try a.dupe(u8, p.text()));
         if (!p.shell and try @import("client_media.zig").command(s, p, app.io, raw)) return;
         const slash: protocol.commands.ParsedSlash = if (!p.shell and !p.hasImages()) protocol.commands.classifySlash(s, raw) else .other;
         if (slash == .command) {
@@ -302,13 +311,16 @@ const App = struct {
             return p.clearText();
         }
         if (s.connection != .connected or s.busy or s.pending_turn or p.pending != null) return;
+        const message = if (!p.shell and slash == .other) try p.submission(a) else null;
+        const args = if (slash == .skill) try p.skillArguments(a, protocol.commands.words(raw).rest) else "";
         try p.markPending();
-        errdefer p.rejected();
-        if (p.shell) try s.submitShell(raw) else if (slash == .skill) try s.submit(raw) else {
-            const draft = try p.submission(a);
+        errdefer p.rejected() catch |err| std.log.err("Could not restore the unsent draft: {s}", .{@errorName(err)});
+        if (message) |draft| {
             try s.submitWithImages(draft.text, draft.image_urls);
-        }
-        if (!s.pending_turn) p.rejected();
+        } else if (slash == .skill) {
+            try protocol.commands.submitSkill(s, slash.skill, args);
+        } else try s.submitShell(raw);
+        if (!s.pending_turn) try p.rejected();
     }
 };
 

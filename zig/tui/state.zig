@@ -30,6 +30,8 @@ pub const State = struct {
     mode: []const u8 = "ask",
     sandbox: []const u8 = "",
     title: []const u8 = "",
+    session_browser_error: []const u8 = "",
+    version: []const u8 = "dev",
     changelog: []const u8 = "",
     busy: bool = false,
     terminal_status: TerminalStatus = .idle,
@@ -106,6 +108,11 @@ pub const State = struct {
         try s.outbound.appendSlice(s.allocator, out.written());
     }
 
+    pub fn refreshSessions(s: *State) !void {
+        s.session_browser_error = "";
+        try s.request("session.list", .{ .scope = "workspace", .view = "manager" });
+    }
+
     pub fn saveConfig(s: *State, fields: anytype) !void {
         if (s.connection != .connected) return s.notice("Daemon is not connected; cannot save /config.");
         // A config.get from opening the panel can still be in flight. The daemon
@@ -157,6 +164,7 @@ pub const State = struct {
         s.arena.deinit();
         s.arena = arena;
         s.attachment_generation += 1;
+        s.session_browser_error = "";
         s.session_id = new_id;
         s.session_attached = true;
         s.terminal_status = .idle;
@@ -246,6 +254,7 @@ pub const State = struct {
             const id = json.text(p, "session_id");
             if (id.len == 0) return false;
             try s.attach(id);
+            if (s.panel == .sessions) try s.refreshSessions();
         } else if ((requires_session or session_id.len != 0) and (!s.session_attached or !eq(u8, session_id, s.session_id))) {
             return false;
         } else if (eq(u8, event, "rpc.flushed")) {
@@ -310,6 +319,7 @@ pub const State = struct {
         } else if (eq(u8, event, "mode.changed")) {
             s.mode = try s.str(json.text(p, "mode"));
         } else if (eq(u8, event, "daemon.status")) {
+            const was_busy = s.busy;
             const phase = json.text(p, "state");
             if (eq(u8, phase, "running")) {
                 s.busy = true;
@@ -322,6 +332,7 @@ pub const State = struct {
                     e.pending_echo = false;
                 };
             } else return false;
+            if (s.panel == .sessions and was_busy != s.busy) try s.refreshSessions();
         } else if (eq(u8, event, "turn.finished")) {
             const outcome = json.text(p, "outcome");
             s.settled_status = if (eq(u8, outcome, "completed"))
@@ -347,6 +358,11 @@ pub const State = struct {
             }
         } else if (eq(u8, event, "error")) {
             if (try panels_api.apply(s, event, p)) return true;
+            const message = json.text(p, "message");
+            if (seq == 0 and s.panel == .sessions and (std.mem.startsWith(u8, message, "session.list failed:") or std.mem.startsWith(u8, message, "session.rename failed:"))) {
+                s.session_browser_error = try s.str(message);
+                return true;
+            }
             if (seq == 0) {
                 s.awaiting_config_save = false;
                 panels_api.resolutionError(&s.panels, json.text(p, "message"));
@@ -358,7 +374,9 @@ pub const State = struct {
             const msg = json.text(p, "message");
             if (seq == 0 and std.mem.startsWith(u8, msg, "session.transcript failed: ")) s.share_pending = false;
             try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(if (msg.len == 0) "Error" else msg), .tone = .@"error" });
-        } else if (try sessions.apply(s, event, p)) {} else if (try panels_api.apply(s, event, p)) {} else if (try @import("client_host.zig").apply(s, event, p)) {} else {
+        } else if (try sessions.apply(s, event, p)) {} else if (try panels_api.apply(s, event, p)) {
+            if (s.panel == .sessions and eq(u8, event, "rlm.tree_update")) try s.refreshSessions();
+        } else if (try @import("client_host.zig").apply(s, event, p)) {} else {
             const previous_count = s.entries.items.len;
             const changed = try timeline.apply(s, event, p, seq);
             if (changed and (eq(u8, event, "compact.summary") or eq(u8, event, "consult.cleared"))) s.timeline_generation +%= 1;

@@ -23,6 +23,18 @@ test("subagent details survive reattach and daemon restart alongside new tasks",
       result: "answer: inspect first", logs: ["[llm.text_done] answer: inspect first"] })
     expect(await attach()).toEqual([first])
     await f.restart()
+    const manager = async () => (await f.request("session.list", { view: "manager", scope: "workspace" }, "session.list_result")).payload.sessions
+    await f.snapshot("session.create", { session_id: "browser-origin" })
+    const rows = await manager()
+    expect(rows).toContainEqual(expect.objectContaining({ id: "browser-origin", status: "idle" }))
+    expect(rows).toContainEqual(expect.objectContaining({ id: session_id, status: "inactive", children: [
+      expect.objectContaining({ session_id: first.session_id, parent_session_id: session_id, name: "first", status: "done" }),
+    ] }))
+    expect((await manager()).find((row: { id: string }) => row.id === session_id).status).toBe("inactive")
+    await f.request("session.rename", { session_id, title: "Renamed from browser" }, "session.renamed")
+    expect((await f.request("session.info", {}, "session.info_result")).session_id).toBe("browser-origin")
+    await f.restart()
+    expect(await manager()).toContainEqual(expect.objectContaining({ id: session_id, title: "Renamed from browser", status: "inactive" }))
     expect(await attach()).toEqual([first])
     await gather("second")
     const both = tree()
@@ -31,5 +43,7 @@ test("subagent details survive reattach and daemon restart alongside new tasks",
     expect(both[1]).toMatchObject({ name: "second", status: "done", logs: ["[llm.text_done] answer: inspect second"] })
     expect(both[1]!.id).not.toBe(first.id)
     expect(both[1]!.session_id).not.toBe(first.session_id)
+    const child = await f.snapshot("session.attach", { session_id: first.session_id })
+    expect(child.payload).toMatchObject({ parent_id: session_id, session_id: first.session_id })
   })
 }, 20_000)

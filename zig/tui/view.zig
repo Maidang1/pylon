@@ -16,6 +16,7 @@ pub const Hit = union(enum) { palette: usize, modal_details, modal: usize, entry
 pub const ModalPlacement = enum { docked, centered, main_pane };
 pub const ModalTone = enum { accent, amber, purple };
 pub const Modal = struct {
+    browser: ?@import("session_browser.zig").Page = null,
     title: []const u8,
     placement: ModalPlacement = .centered,
     tone: ModalTone = .accent,

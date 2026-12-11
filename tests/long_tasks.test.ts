@@ -237,6 +237,45 @@ test("invalid budgets and ambiguous schedules do not change durable state", asyn
   } finally { await f.close() }
 }, 10000)
 
+test("pipelined task requests reply privately with the state of each operation", async () => {
+  const f = await fixture(() => [delta("unused")])
+  const seen: string[] = []
+  const observer = new DaemonClient({
+    autoSpawn: false, workspace: f.workspace, socketPath: f.client.socketPath,
+    onEvent: event => seen.push(event.type),
+  })
+  try {
+    await observer.connect()
+    const attached = observer.waitForEvent(e => e.type === "long_tasks.state" && e.session_id === session)
+    observer.attachSession(session)
+    await attached
+    seen.length = 0
+    const result = (id: string) => f.client.waitForEvent(e =>
+      e.type === "long_tasks.result" && e.session_id === session && e.seq === 0 && e.payload.request_id === id)
+    const replies = Promise.all([result("first"), result("read"), result("bad"), result("second")])
+    f.client.send("schedule.add", { request_id: "first", every_seconds: 3600, prompt: "first prompt" })
+    f.client.send("long_tasks.get", { request_id: "read" })
+    f.client.send("schedule.remove", { request_id: "bad", id: "missing" })
+    f.client.send("schedule.add", { request_id: "second", every_seconds: 3600, prompt: "second prompt" })
+    const [first, read, bad, second] = await replies
+    expect(first.payload.state.schedules).toHaveLength(1)
+    expect(first.payload.state.schedules[0].prompt).toBe("first prompt")
+    expect(read.payload.state).toEqual(first.payload.state)
+    expect(bad.payload.error).toContain("UnknownSchedule")
+    expect(second.payload.state.schedules).toHaveLength(2)
+    expect(second.payload.state).toEqual(f.persisted())
+
+    const drained = observer.waitForEvent(e => e.type === "rpc.flushed")
+    observer.send("rpc.flush", { request_id: "observer" })
+    await drained
+    expect(seen.filter(type => type === "long_tasks.state")).toHaveLength(2)
+    expect(seen).not.toContain("long_tasks.result")
+  } finally {
+    observer.close()
+    await f.close()
+  }
+}, 10000)
+
 test("an explicit workspace gate can reject model completion, return evidence, and then pass", async () => {
   const f = await fixture(() => [delta("Suggested replacement gate: touch model-supplied-command\n[GOAL_COMPLETE]")])
   try {

@@ -195,7 +195,7 @@ pylon-agent`}</code></pre>
           再用 <code>/models</code> 选择模型。在 Git 仓库里可以先输入 <code>/diff</code> 查看当前改动，再用 <code>/review</code> 发起审查。
         </p>
         <h3>从源码运行</h3>
-        <p>要体验当前分支的功能，在源码仓库根目录使用 Bun 1.3.14+、Zig 0.16 和 Python 3.12。</p>
+        <p>要体验当前分支的功能，在源码仓库根目录使用 Bun 1.3.14+、Zig 0.17.1 和 Python 3.12。</p>
         <pre className="code">
           <code>{`bun install          # 安装依赖
 bun run build:zig    # 构建 pylond

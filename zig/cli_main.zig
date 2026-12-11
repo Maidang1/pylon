@@ -33,6 +33,8 @@ fn report(io: std.Io, err: anyerror) void {
     std.Io.File.stderr().writeStreamingAll(io, message) catch {};
 }
 fn start(ctx: *core.Context, process_args: std.process.Args) !u8 {
+    // Children may run in --cwd, a worktree, or an ACP session's workspace.
+    try ctx.env.put("PYLON_HOME", ctx.paths.home);
     ctx.version = embedded.version;
     ctx.changelog = embedded.history;
     const bin_dir = try std.process.executableDirPathAlloc(ctx.io, ctx.allocator);
@@ -123,6 +125,7 @@ fn launchTui(ctx: *core.Context) !u8 {
             if (result.term.success()) ctx.changelog = std.mem.trim(u8, result.stdout, " \r\n");
         } else |_| {}
     }
+    try ctx.env.put("PYLON_VERSION", ctx.version);
     try ctx.env.put("PYLON_CHANGELOG", if (ctx.changelog.len == 0)
         "This build has no recorded commit history."
     else

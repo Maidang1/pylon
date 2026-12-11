@@ -1,5 +1,4 @@
-//! Durable goals and scheduled prompts for the native CLI. Mutations wait for a
-//! durable state event; the seq=0 attachment snapshot is not an acknowledgement.
+//! Durable goals and scheduled prompts for the native CLI.
 const std = @import("std");
 const core = @import("../client.zig");
 const parser = @import("tasks_parser.zig");
@@ -56,8 +55,11 @@ fn parse(a: std.mem.Allocator, argv: []const []const u8) !Parsed {
         args = args[0 .. args.len - 1];
         json = true;
     }
-    for (args) |arg| if (eq(arg, "--help")) return .help;
     const schedule = command == .schedule;
+    for (args) |arg| {
+        if (schedule and eq(arg, "--")) break;
+        if (eq(arg, "--help")) return .help;
+    }
     if (args.len < @as(usize, if (schedule) 2 else 1)) return error.TaskUsage;
     const session = args[if (schedule) @as(usize, 1) else 0];
     if (session.len == 0) return error.TaskUsage;
@@ -80,21 +82,28 @@ fn parse(a: std.mem.Allocator, argv: []const []const u8) !Parsed {
     return .{ .command = .{ .command = command, .session = session, .args = try std.mem.join(a, " ", words.items), .json = json } };
 }
 
+fn taskSnapshot(conn: *core.Connection, session: ?[]const u8) !std.json.Value {
+    const restart = "This daemon needs a restart to acknowledge task commands. After active work finishes, run 'pylon-agent daemon restart' and retry.";
+    // --goal creates a session to get its snapshot. Check the workspace
+    // handshake first so a legacy daemon never receives session.create.
+    if (session == null and !conn.supports_long_tasks_result) return conn.ctx.fail(restart);
+    const snapshot = try conn.snapshot(session, false);
+    if (!core.boolean(field(snapshot, "payload"), "long_tasks_result")) return conn.ctx.fail(restart);
+    return snapshot;
+}
+
 pub fn run(ctx: *core.Context, argv: []const []const u8) !u8 {
     if (argv.len > 0 and eq(argv[0], "--goal")) {
         const goal = parseStart(argv[1..]) catch |err| return ctx.fail(switch (err) {
             error.StartUsage => start_usage,
             error.InvalidPositiveInteger => "Token budget must be a positive integer.",
         });
-        var conn = try ctx.connect();
+        var conn = try ctx.connectOptions(.{ .restart_stale = false });
         defer conn.deinit();
-        const snapshot = try conn.snapshot(null, false);
-        // The daemon trims the objective before storing it, so match the state
-        // event against the trimmed text (a trailing newline from `$(cat file)`
-        // would otherwise never match and report a false timeout).
-        const objective = trim(goal.objective);
-        try conn.send("goal.set", .{ .objective = objective, .max_tokens = goal.max_tokens });
-        _ = try wait(ctx, &conn, false, objective);
+        const snapshot = try taskSnapshot(&conn, null);
+        const id = try core.uuid(ctx);
+        try conn.send("goal.set", .{ .request_id = id, .objective = trim(goal.objective), .max_tokens = goal.max_tokens });
+        _ = try wait(ctx, &conn, id);
         ctx.session_id = text(field(snapshot, "payload"), "session_id");
         ctx.open_tui = true;
         return 0;
@@ -108,37 +117,37 @@ pub fn run(ctx: *core.Context, argv: []const []const u8) !u8 {
         return 0;
     }
     const command = parsed.command;
-    var conn = try ctx.connect();
+    var conn = try ctx.connectOptions(.{ .restart_stale = false });
     defer conn.deinit();
-    _ = try conn.snapshot(command.session, false);
+    _ = try taskSnapshot(&conn, command.session);
     const result = try parser.parse(ctx.allocator, ctx.io, command.command, command.args);
     const frame = switch (result) {
         .invalid => |message| return ctx.fail(message),
         .frame => |frame| frame,
     };
-    try conn.sendValue(frame.kind, frame.payload);
-    const state = try wait(ctx, &conn, eq(frame.kind, "long_tasks.get"), null);
+    const id = try core.uuid(ctx);
+    var payload = frame.payload;
+    try payload.object.put(ctx.allocator, "request_id", .{ .string = id });
+    try conn.sendValue(frame.kind, payload);
+    const state = try wait(ctx, &conn, id);
     try ctx.print("{s}\n", .{if (command.json) try core.stringify(ctx.allocator, state) else try describe(ctx.allocator, state)});
     return 0;
 }
 
-fn matches(event: std.json.Value, read: bool, objective: ?[]const u8) bool {
-    if (!eq(text(event, "type"), "long_tasks.state")) return false;
-    if (!read and core.integer(event, "seq") <= 0) return false;
-    if (objective) |expected| return eq(text(field(field(event, "payload"), "goal"), "objective"), expected);
-    return true;
-}
-fn wait(ctx: *core.Context, conn: *core.Connection, read: bool, objective: ?[]const u8) !std.json.Value {
+fn wait(ctx: *core.Context, conn: *core.Connection, id: []const u8) !std.json.Value {
     const deadline = std.Io.Timestamp.now(ctx.io, .awake).toMilliseconds() + 5000;
     while (true) {
         const remaining = deadline - std.Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
         if (remaining <= 0) break;
         const event = try conn.next(@intCast(remaining)) orelse break;
         const payload = field(event, "payload");
-        if (eq(text(event, "type"), "error") and core.integer(event, "seq") == 0) return ctx.fail(text(payload, "message"));
-        if (matches(event, read, objective)) return payload;
+        if (!eq(text(event, "type"), "long_tasks.result") or core.integer(event, "seq") != 0 or !eq(text(payload, "request_id"), id)) continue;
+        if (field(payload, "error") == .string) return ctx.fail(text(payload, "error"));
+        const state = field(payload, "state");
+        if (state != .object) return ctx.fail("Daemon returned an invalid task result");
+        return state;
     }
-    return ctx.fail("Timed out waiting for daemon event long_tasks.state");
+    return ctx.fail("Timed out waiting for daemon event long_tasks.result");
 }
 
 pub fn describe(a: std.mem.Allocator, state: std.json.Value) ![]const u8 {
@@ -222,18 +231,14 @@ test "new goals require an objective and accept safe Number-style token budgets"
     try std.testing.expectError(error.InvalidPositiveInteger, parseStart(&.{ "x", "--goal-token-budget", "0" }));
 }
 
-test "task acknowledgement ignores attach state and unrelated goal events" {
+test "schedule help stops at the add prompt separator" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const snapshot = (try std.json.parseFromSlice(std.json.Value, arena.allocator(),
-        \\{"type":"long_tasks.state","seq":0,"payload":{"goal":{"objective":"wanted"}}}
-    , .{})).value;
-    try std.testing.expect(matches(snapshot, true, null));
-    try std.testing.expect(!matches(snapshot, false, null));
-    var event = snapshot;
-    try event.object.put(arena.allocator(), "seq", .{ .integer = 1 });
-    try std.testing.expect(matches(event, false, "wanted"));
-    try std.testing.expect(!matches(event, false, "other"));
+    const a = arena.allocator();
+    try std.testing.expect((try parse(a, &.{ "schedule", "--help" })) == .help);
+    try std.testing.expect((try parse(a, &.{ "schedule", "add", "id", "in", "--help", "--", "text" })) == .help);
+    const cmd = (try parse(a, &.{ "schedule", "--json", "add", "id", "in", "5m", "--", "--help", "--", "--json" })).command;
+    try std.testing.expectEqualStrings("in 5m --help -- --json", cmd.args);
 }
 
 test "task description includes budgets, gate evidence, reasons and all cadences" {

@@ -62,7 +62,6 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
     try stdin.start();
     var flush_id: ?[]const u8 = null;
     defer if (flush_id) |id| allocator.free(id);
-    var flush_deadline: ?std.Io.Timestamp = null;
     while (true) {
         var progressed = false;
         if (try stdin.poll()) |bytes| {
@@ -81,7 +80,6 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
             if (stdin.eof) {
                 flush_id = try core.uuid(&socket_ctx);
                 conn.send("rpc.flush", .{ .request_id = flush_id.? }) catch |err| return connectionError(ctx, err);
-                flush_deadline = std.Io.Clock.awake.now(ctx.io).addDuration(.fromMilliseconds(5000));
             } else try stdin.start();
         }
         // Limit each pass so a busy session never starves controller input.
@@ -93,9 +91,6 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
                 if (core.eq(core.text(event, "type"), "rpc.flushed") and core.eq(core.text(core.field(event, "payload"), "request_id"), id)) return 0;
             }
             try frame_ctx.print("{s}\n", .{try core.stringify(scratch.allocator(), event)});
-        }
-        if (flush_deadline) |deadline| {
-            if (std.Io.Clock.awake.now(ctx.io).compare(.gte, deadline)) return ctx.fail("Timed out waiting for daemon event after 5000ms");
         }
         if (!progressed) try ctx.io.sleep(.fromMilliseconds(5), .awake);
     }

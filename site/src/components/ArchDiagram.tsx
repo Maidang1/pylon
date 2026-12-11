@@ -36,7 +36,7 @@ export function ArchDiagram() {
         {/* pylond */}
         <rect x="310" y="24" width="324" height="392" rx="8" className="d-box d-box-main" />
         <text x="330" y="56" className="d-title">pylond</text>
-        <text x="402" y="56" className="d-mono">Zig 0.16 守护进程</text>
+        <text x="402" y="56" className="d-mono">Zig 0.17.1 守护进程</text>
         {modules.map(([name, desc], i) => (
           <g key={name} transform={`translate(330 ${76 + i * 41})`}>
             <rect width="284" height="34" rx="4" className="d-module" />

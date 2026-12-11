@@ -309,8 +309,7 @@ fn installOne(
     spec: []const u8,
     explicit_mkt: ?[]const u8,
     force: bool,
-    is_update: bool,
-    preserve_enabled: bool,
+    update_name: ?[]const u8,
 ) ![]const u8 {
     const a = ctx.allocator;
     const uh = try userHome(ctx);
@@ -324,6 +323,10 @@ fn installOne(
         return store.fail(ctx, "Invalid plugin at {s}: {s}", .{ resolved.dir, joined });
     }
 
+    if (update_name) |expected| {
+        if (!eq(val.name, expected)) return store.fail(ctx, "Cannot update plugin '{s}': source manifest names plugin '{s}'.", .{ expected, val.name });
+    }
+
     const installed_root = try store.join(ctx, &.{ base, "installed" });
     try cwd.createDirPath(ctx.io, installed_root);
     const dest = try store.join(ctx, &.{ installed_root, val.name });
@@ -335,11 +338,11 @@ fn installOne(
     for (entries.items, 0..) |entry, idx| {
         if (eq(entry.name, val.name)) {
             existing_idx = idx;
-            if (preserve_enabled) enabled_state = entry.enabled;
+            if (update_name != null) enabled_state = entry.enabled;
             break;
         }
     }
-    if (existing_idx != null and !force and !is_update) {
+    if (existing_idx != null and !force and update_name == null) {
         return store.fail(ctx, "Plugin '{s}' is already installed ({s}). Use --force or 'pylon-agent plugin update {s}'.", .{ val.name, scope.toString(), val.name });
     }
 
@@ -389,7 +392,7 @@ fn installOne(
         return err;
     };
 
-    const verb = if (is_update) "Updated" else "Installed";
+    const verb = if (update_name != null) "Updated" else "Installed";
     return std.fmt.allocPrint(
         ctx.allocator,
         "{s} plugin {s} ({s}) [{s}] (skills={d}, commands={d}, prompts={d}, agents={d}, hooks={d}, mcp={d}, lsp={d})",
@@ -433,7 +436,7 @@ fn cmdInstall(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
 
     const base = try store.join(ctx, &.{ lhome, "plugins" });
     const proj: ?[]const u8 = if (local) try projectRoot(ctx) else null;
-    return installOne(ctx, base, if (local) .project else .user, proj, spec, null, force, false, false);
+    return installOne(ctx, base, if (local) .project else .user, proj, spec, null, force, null);
 }
 
 fn cmdList(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
@@ -568,7 +571,7 @@ fn cmdUpdate(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
         else
             entry.source;
         if (spec.len == 0) return store.fail(ctx, "Plugin '{s}' has no recorded source to update from.", .{entry.name});
-        try msgs.append(ctx.allocator, try installOne(ctx, base, scope, proj, spec, entry.marketplace, true, true, true));
+        try msgs.append(ctx.allocator, try installOne(ctx, base, scope, proj, spec, entry.marketplace, false, entry.name));
     }
     if (name != null and !found) return store.fail(ctx, "Plugin '{s}' is not installed.", .{name.?});
     return std.mem.join(ctx.allocator, "\n", msgs.items);

@@ -90,7 +90,7 @@ export function App() {
       <main>
         <Page route={route} />
       </main>
-      <footer className="site-foot">pylon · 本地单用户 PTC-first 编程 Agent 原型 · Zig 0.16 · Python 3.12 · Bun + OpenTUI</footer>
+      <footer className="site-foot">pylon · 本地单用户 PTC-first 编程 Agent 原型 · Zig 0.17.1 · Python 3.12 · 原生 OpenTUI</footer>
     </div>
   )
 }

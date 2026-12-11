@@ -36,6 +36,7 @@ beforeAll(() => {
 [ -x "$PYLON_DAEMON_BIN" ] && [ -r "$PYLON_PYTHON_SCRIPT" ] || exit 2
 [ -n "$PYLON_CHANGELOG" ] || exit 3
 printf '%s\\n' "$$" "$PWD" "$PYLON_DAEMON_BIN" "$PYLON_PYTHON_SCRIPT" "$PYLON_SOCK" "$#"
+printf '%s\\n' "$PYLON_HOME"
 if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then
   echo terminal-ready
   read -r input
@@ -46,17 +47,19 @@ exit 37
 })
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
-function checkDispatch(command: string[], packaged = false) {
-  const proc = Bun.spawnSync([...command, "--daemon-socket", "custom.sock", "--cwd", workspace], {
-    cwd: root, env: { ...env, PATH: "" }, stdout: "pipe", stderr: "pipe",
+async function checkDispatch(command: string[], packaged = false) {
+  const proc = Bun.spawn([...command, "--daemon-socket", "custom.sock", "--cwd", workspace], {
+    cwd: root, env: { ...env, PYLON_HOME: "home", PATH: "" }, stdout: "pipe", stderr: "pipe",
   })
-  expect(proc.stderr.toString()).toBe("")
-  expect(proc.exitCode).toBe(37)
-  const [pid, cwd, daemon, python, socket, argc] = proc.stdout.toString().trimEnd().split("\n")
+  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+  expect(stderr).toBe("")
+  expect(code).toBe(37)
+  const [pid, cwd, daemon, python, socket, argc, childHome] = stdout.trimEnd().split("\n")
   expect(pid).toBe(String(proc.pid))
   expect(cwd).toBe(workspace)
   expect(socket).toBe(join(root, "custom.sock"))
   expect(argc).toBe("0")
+  expect(childHome).toBe(home)
   if (packaged) {
     expect(daemon).toStartWith(join(home, "runtime") + "/")
     expect(python).toBe(join(dirname(daemon!), "python/ptc_worker/runtime.py"))
@@ -74,8 +77,24 @@ describe("native launcher", () => {
     expect(result.stdout.toString()).toMatch(/^pylon \S+\n$/)
   })
 
-  test("development handoff preserves cwd, environment, PID and exit status", () => {
-    checkDispatch([entry])
+  test("development handoff preserves cwd, environment, PID and exit status", async () => {
+    await checkDispatch([entry])
+  })
+
+  test("daemon spawn receives the resolved home after --cwd", () => {
+    const daemon = join(bin, "capture-home")
+    writeFileSync(daemon, `#!/bin/sh
+printf '%s\\n' "$PWD" "$PYLON_HOME" "$@" > daemon-launch.txt
+exit 1
+`, { mode: 0o755 })
+    const result = Bun.spawnSync([entry, "--cwd", workspace, "sessions"], {
+      cwd: root, env: { ...env, PYLON_HOME: "home", PYLON_DAEMON_BIN: daemon },
+    })
+    expect(result.exitCode).toBe(1)
+    const [cwd, childHome, ...args] = readFileSync(join(workspace, "daemon-launch.txt"), "utf8").trimEnd().split("\n")
+    expect(cwd).toBe(workspace)
+    expect(childHome).toBe(home)
+    expect(args.slice(0, 4)).toEqual(["--socket", join(home, "pylond.sock"), "--home", home])
   })
 
   test("native process inherits terminal input, output and signals", async () => {
@@ -107,7 +126,7 @@ describe("native launcher", () => {
     await terminalRun(true)
   })
 
-  test("native release extracts its runtime without Bun and changes its cache when the TUI changes", () => {
+  test("native release extracts its runtime without Bun and changes its cache when the TUI changes", async () => {
     const packed = join(root, "pylon-agent")
     function build() {
       const proc = Bun.spawnSync([process.execPath, "scripts/build-release.ts", "--skip-zig", "--optimize", "debug", "--version", "1.2.3", "--outfile", packed], {
@@ -123,11 +142,11 @@ describe("native launcher", () => {
     expect(help.exitCode).toBe(0)
     expect(help.stdout.toString()).toContain("pylon-agent daemon restart")
     expect(existsSync(home)).toBe(false)
-    const first = checkDispatch([packed], true)
-    expect(checkDispatch([packed], true)).toBe(first)
+    const first = await checkDispatch([packed], true)
+    expect(await checkDispatch([packed], true)).toBe(first)
     writeFileSync(tui, readFileSync(tui, "utf8") + "# changed TUI\n")
     build()
-    const changed = checkDispatch([packed], true)
+    const changed = await checkDispatch([packed], true)
     expect(changed).not.toBe(first)
     expect(readFileSync(join(dirname(changed!), "pylon-tui"), "utf8")).toEndWith("# changed TUI\n")
     // A single native executable remains usable after moving it and removing both
@@ -136,6 +155,6 @@ describe("native launcher", () => {
     renameSync(packed, installed)
     rmSync(checkout, { recursive: true })
     rmSync(home, { recursive: true })
-    expect(checkDispatch([installed], true)).toBe(changed)
+    expect(await checkDispatch([installed], true)).toBe(changed)
   }, 120_000)
 })

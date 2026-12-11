@@ -872,6 +872,7 @@ pub const RlmScheduler = struct {
             .name = t.name,
             .task = t.cmd,
             .status = t.status.toString(),
+            .updated_at_ms = t.finished_ms orelse t.started_ms,
             .duration = try std.fmt.bufPrint(&dur_buf, "{d}.{d}s", .{ @divTrunc(elapsed, 1000), @divTrunc(@mod(elapsed, 1000), 100) }),
             .tokens = try std.fmt.bufPrint(&tok_buf, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }),
             .model = model_override,
@@ -893,7 +894,7 @@ pub const RlmScheduler = struct {
         if (root.archived_nodes_json != null) return;
         var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
         defer arena.deinit();
-        const nodes = try history.loadNodes(root, arena.allocator());
+        const nodes = try history.loadNodes(root.rt, root.id, arena.allocator());
         // Reserve old handles before allocating the first new task in this root.
         for (nodes) |node| {
             const id = node.id;
@@ -916,6 +917,45 @@ pub const RlmScheduler = struct {
             return;
         };
         parent.emit("rlm.child_event", json, false);
+    }
+
+    pub const SessionRow = struct {
+        session_id: []const u8,
+        parent_session_id: []const u8,
+        name: []const u8,
+        status: []const u8,
+        model: ?[]const u8 = null,
+        updated_at_ms: ?i64 = null,
+    };
+
+    /// Return only the fields needed by the workspace browser, without attaching
+    /// a client or loading an inactive conversation into the session manager.
+    pub fn sessionRows(self: *RlmScheduler, arena: Allocator, id: []const u8, loaded: ?*Session) ![]const SessionRow {
+        var rows: std.ArrayList(SessionRow) = .empty;
+        if (loaded) |root| {
+            self.lock();
+            defer self.unlock();
+            try self.loadHistoryLocked(root);
+            const archived = try std.json.parseFromSliceLeaky([]SessionRow, arena, root.archived_nodes_json.?, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            try rows.appendSlice(arena, archived);
+            for (self.tasks.items) |task| {
+                const child = task.child orelse continue;
+                if (task.owner.root() != root) continue;
+                try rows.append(arena, .{
+                    .session_id = child.id,
+                    .parent_session_id = task.owner.id,
+                    .name = try arena.dupe(u8, task.name),
+                    .status = task.status.toString(),
+                    .model = try child.modelOverrideDup(arena),
+                    .updated_at_ms = task.finished_ms orelse task.started_ms,
+                });
+            }
+        } else {
+            for (try history.loadNodes(self.rt, id, arena)) |node| {
+                try rows.append(arena, .{ .session_id = node.session_id, .parent_session_id = node.parent_session_id, .name = node.name, .status = node.status, .model = node.model, .updated_at_ms = node.updated_at_ms });
+            }
+        }
+        return rows.items;
     }
 
     /// Snapshot delivery and live activity share the same ordering lock.

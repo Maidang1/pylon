@@ -65,7 +65,11 @@ pub fn beginTurn(s: *Session, op: []const u8, text: []const u8) ?u64 {
         return null;
     };
     pruneSnapshots(s);
-    return if (sha != null) id else null;
+    if (sha == null) return null;
+    s.file_mutex.lockUncancelable(s.rt.io);
+    defer s.file_mutex.unlock(s.rt.io);
+    s.turn_writes = .{};
+    return id;
 }
 
 pub fn endTurn(s: *Session, turn: ?u64) void {
@@ -75,10 +79,32 @@ pub fn endTurn(s: *Session, turn: ?u64) void {
 
 fn recordEnd(s: *Session, id: u64) !void {
     const a = s.allocator;
-    const before = s.git_last.commit orelse return;
-    const captured = if (s.executed_code) try s.workspace.shadow.captureTree(s.id) else null;
-    defer if (captured) |after| a.free(after);
-    a.free(try s.workspace.shadow.saveTransition(s.id, id, before, captured orelse before));
+    var before: []const u8 = undefined;
+    var writes = blk: {
+        s.file_mutex.lockUncancelable(s.rt.io);
+        defer s.file_mutex.unlock(s.rt.io);
+        const owned = s.turn_writes orelse @import("shadow_git.zig").TurnWrites{};
+        before = s.journal.get(id).?.sha.?;
+        s.turn_writes = null;
+        break :blk owned;
+    };
+    defer writes.deinit(a);
+    if (!s.executed_code and writes.paths.count() == 0) {
+        a.free(try s.workspace.shadow.saveTransition(s.id, id, before, before));
+        return;
+    }
+    try s.workspace.shadow.saveTurnWrites(s.id, id, before, &writes);
+}
+
+pub fn recordWrite(s: *Session, path: []const u8, before: @import("shadow_git.zig").BlobId, after: @import("shadow_git.zig").BlobId) void {
+    const root = s.root();
+    root.file_mutex.lockUncancelable(root.rt.io);
+    defer root.file_mutex.unlock(root.rt.io);
+    if (root.turn_writes) |*writes| writes.record(root.allocator, path, before, after) catch {
+        // A gap would break the chain of evidence. Keep the full endpoint only.
+        writes.deinit(root.allocator);
+        root.turn_writes = null;
+    };
 }
 
 /// `{"leaf":…,"redo_available":…,"items":[…]}`: turns on the current path,
@@ -119,9 +145,9 @@ pub fn turnsJson(s: *Session) ![]u8 {
 
 /// Thread entry for `session.undo`; the caller holds `s.tryBegin()`.
 /// `turn_id` null undoes the newest turn on the path.
-pub fn undoThread(s: *Session, turn_id: ?u64, restore_files: bool) void {
+pub fn undoThread(s: *Session, turn_id: ?u64, restore_files: bool, include_unattributed: bool) void {
     defer s.end();
-    undo(s, turn_id, restore_files) catch |err| s.emitError("Undo failed: {s}", .{@errorName(err)});
+    undo(s, turn_id, restore_files, include_unattributed) catch |err| s.emitError("Undo failed: {s}", .{@errorName(err)});
 }
 
 /// Thread entry for `session.redo`; the caller holds `s.tryBegin()`.
@@ -145,7 +171,7 @@ fn turnInfo(a: Allocator, n: *const journal_mod.Node) !TurnInfo {
     return .{ .id = n.id, .parent = n.parent, .has_kernel = n.flag, .label = try a.dupe(u8, n.label orelse "") };
 }
 
-fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
+fn undo(s: *Session, turn_id: ?u64, restore_files: bool, include_unattributed: bool) !void {
     const a = s.allocator;
     var target: TurnInfo = undefined;
     var from_leaf: ?u64 = undefined;
@@ -184,7 +210,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
         var current = try a.dupe(u8, files_from.?);
         defer a.free(current);
         for (turns) |id| {
-            const tree = s.workspace.shadow.reverseTurn(s.id, id, current) catch |err| switch (err) {
+            const tree = s.workspace.shadow.reverseTurn(s.id, id, current, include_unattributed) catch |err| switch (err) {
                 error.WorkspaceEditConflict => return s.emitError("Undo stopped: a file changed after the agent turn. Keep your edit and use /rewind with file restore off, or resolve the change first.", .{}),
                 else => return err,
             } orelse break;
@@ -217,7 +243,8 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool) !void {
     try collectUndoneMcpSideEffects(s, from_leaf, target.parent, &mcp_effects);
     const mcp_note = try formatMcpSideEffectsNote(a, mcp_effects.items);
     defer a.free(mcp_note);
-    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). Workspace files {s}. {s}{s} External side effects (network requests, writes outside the workspace) were not undone.{s}", .{ target.id, target.label, if (!restore_files) "were left as they are" else if (files_to != null) "were reverted for the selected turns, preserving later edits" else "could not be restored", kernel_note, redo_kernel_note, mcp_note });
+    const files_notice = if (!restore_files) "Workspace files were left as they are." else if (files_to == null) "Workspace files could not be restored." else if (include_unattributed) "File undo included the complete selected turn snapshots." else "File undo was limited to recorded agent writes. Unattributed changes were kept.";
+    const notice = try std.fmt.allocPrint(a, "[pylon] The user undid the conversation back to before turn #{d} (\"{s}\"). {s} {s}{s} External side effects (network requests, writes outside the workspace) were not undone.{s}", .{ target.id, target.label, files_notice, kernel_note, redo_kernel_note, mcp_note });
     defer a.free(notice);
     {
         var o = try frames.JsonObject.init(a);
@@ -289,7 +316,7 @@ fn redo(s: *Session) !void {
         if (try s.workspace.shadow.captureTree(s.id)) |current| {
             files_from = current;
             files_to = s.workspace.shadow.mergeTransition(s.id, turn_files.?, current, undo_files.?) catch |err| switch (err) {
-                error.WorkspaceEditConflict => return s.emitError("Redo stopped: a file changed after the undo. Resolve the change before retrying.", .{}),
+                error.WorkspaceEditConflict => return s.emitMessage("error", "message", journal_mod.redo_conflict_message, false),
                 else => return err,
             };
         }

@@ -21,7 +21,6 @@ pub const Action = enum { none, submit, help, interrupt, clipboard_image, unhand
 pub const Submission = struct { text: []const u8, image_urls: []const []const u8 };
 pub const Chip = struct {
     id: usize,
-    serial: usize,
     bytes: usize,
     lines: ?usize = null,
     text: ?[]const u8 = null,
@@ -37,7 +36,17 @@ pub const Chip = struct {
     }
 };
 
-const Pending = struct { raw: []const u8, shell: bool, serial: usize };
+const Draft = struct {
+    raw: []const u8 = "",
+    shell: bool = false,
+    chips: std.ArrayList(Chip) = .empty,
+
+    fn deinit(self: *Draft, a: Allocator) void {
+        a.free(self.raw);
+        for (self.chips.items) |chip| chip.deinit(a);
+        self.chips.deinit(a);
+    }
+};
 const History = struct { storage: std.heap.ArenaAllocator, items: []const []const u8, draft: []const u8, at: usize };
 
 pub const Prompt = struct {
@@ -47,12 +56,13 @@ pub const Prompt = struct {
     cursor: usize = 0,
     shell: bool = false,
     chips: std.ArrayList(Chip) = .empty,
-    serial: usize = 0,
     palette: Palette = .none,
     palette_index: ?usize = null,
     query_start: usize = 0,
     history_cursor: ?History = null,
-    pending: ?Pending = null,
+    pending: ?Draft = null,
+    // On rejection, restore the submitted draft for retry and park any later input.
+    follow_up: ?Draft = null,
 
     pub fn init(a: Allocator, native: *ot.Context) !Prompt {
         const editor = try editing.Editor.init(a, native);
@@ -60,7 +70,8 @@ pub const Prompt = struct {
     }
 
     pub fn deinit(self: *Prompt) void {
-        self.rejected();
+        if (self.pending) |*draft| draft.deinit(self.a);
+        if (self.follow_up) |*draft| draft.deinit(self.a);
         self.resetHistory();
         self.clearChips();
         self.chips.deinit(self.a);
@@ -292,12 +303,10 @@ pub const Prompt = struct {
         errdefer chip.deinit(self.a);
         var next = chip;
         next.id = if (self.chips.getLastOrNull()) |last| last.id + 1 else 1;
-        self.serial += 1;
-        next.serial = self.serial;
         try self.chips.append(self.a, next);
     }
     fn image(self: *Prompt, img: media.Image) !void {
-        try self.addChip(.{ .id = 0, .serial = 0, .bytes = img.bytes, .image_url = img.url });
+        try self.addChip(.{ .id = 0, .bytes = img.bytes, .image_url = img.url });
     }
 
     pub fn paste(self: *Prompt, io: Io, bytes: []const u8) !void {
@@ -309,7 +318,7 @@ pub const Prompt = struct {
         const value = try paste_text.clean(temp.allocator(), bytes);
         if (!self.shell) {
             const lines = std.mem.count(u8, value, "\n") + 1;
-            if (lines > 4) return self.addChip(.{ .id = 0, .serial = 0, .lines = lines, .bytes = value.len, .text = try self.a.dupe(u8, value) });
+            if (lines > 4) return self.addChip(.{ .id = 0, .lines = lines, .bytes = value.len, .text = try self.a.dupe(u8, value) });
         }
         if (value.len != 0) {
             try self.editor.insert(value);
@@ -346,28 +355,50 @@ pub const Prompt = struct {
         return .{ .text = try std.mem.join(arena, "\n\n", parts.items), .image_urls = urls.items };
     }
 
+    pub fn skillArguments(self: *const Prompt, arena: Allocator, inline_args: []const u8) ![]const u8 {
+        if (self.chips.items.len == 0) return inline_args;
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (inline_args.len > 0) try parts.append(arena, inline_args);
+        for (self.chips.items) |chip| {
+            if (chip.text) |part| try parts.append(arena, part);
+        }
+        return std.mem.join(arena, "\n\n", parts.items);
+    }
+
+    fn exchangeDraft(self: *Prompt, next: Draft) !Draft {
+        const previous: Draft = .{ .raw = try self.a.dupe(u8, self.text()), .shell = self.shell, .chips = self.chips };
+        errdefer self.a.free(previous.raw);
+        try self.editor.setText(next.raw);
+        self.a.free(next.raw);
+        self.shell = next.shell;
+        self.chips = next.chips;
+        self.resetHistory();
+        self.changed();
+        return previous;
+    }
+
     pub fn markPending(self: *Prompt) !void {
         if (self.pending != null) return error.DraftAlreadyPending;
-        self.pending = .{ .raw = try self.a.dupe(u8, self.text()), .shell = self.shell, .serial = self.serial };
+        self.pending = try self.exchangeDraft(self.follow_up orelse .{});
+        self.follow_up = null;
+    }
+    pub fn rejected(self: *Prompt) !void {
+        const pending = self.pending orelse return;
+        self.follow_up = try self.exchangeDraft(pending);
+        self.pending = null;
         self.palette = .none;
     }
-    pub fn rejected(self: *Prompt) void {
-        if (self.pending) |draft| self.a.free(draft.raw);
-        self.pending = null;
-    }
     pub fn accepted(self: *Prompt) !void {
-        const draft = self.pending orelse return;
-        if (std.mem.eql(u8, self.text(), draft.raw)) try self.clearText();
-        if (draft.shell) self.shell = false else {
-            var count: usize = 0;
-            for (self.chips.items) |chip| {
-                if (chip.serial > draft.serial) break;
-                chip.deinit(self.a);
-                count += 1;
+        if (self.pending) |*draft| {
+            // Shell commands do not submit attachments. Keep them in the composer.
+            if (draft.shell and draft.chips.items.len > 0) {
+                try self.chips.insertSlice(self.a, 0, draft.chips.items);
+                draft.chips.clearRetainingCapacity();
+                for (self.chips.items, 1..) |*chip, id| chip.id = id;
             }
-            self.chips.replaceRangeAssumeCapacity(0, count, &.{});
+            draft.deinit(self.a);
+            self.pending = null;
         }
-        self.rejected();
     }
 };
 
@@ -459,14 +490,18 @@ test "a rejected turn is retryable and acknowledgement consumes only the submitt
     try prompt.setText("first caption");
     try prompt.paste(io, "GIF89a");
     try prompt.markPending();
-    prompt.rejected();
-    try prompt.accepted();
-    try std.testing.expectEqualStrings("first caption", prompt.text());
-    try std.testing.expect(prompt.hasImages());
-
-    try prompt.markPending();
+    try std.testing.expectEqualStrings("", prompt.text());
+    try std.testing.expect(!prompt.hasImages());
     try prompt.setText("next caption");
     try prompt.paste(io, "GIF87a");
+    try prompt.rejected();
+    const retry = try prompt.submission(arena.allocator());
+    try std.testing.expectEqualStrings("first caption", retry.text);
+    try std.testing.expectEqual(1, retry.image_urls.len);
+    try std.testing.expectEqualStrings("data:image/gif;base64,R0lGODlh", retry.image_urls[0]);
+
+    try prompt.markPending();
+    try std.testing.expectEqualStrings("next caption", prompt.text());
     try prompt.accepted();
     const next = try prompt.submission(arena.allocator());
     try std.testing.expectEqualStrings("next caption", next.text);

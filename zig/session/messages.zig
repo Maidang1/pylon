@@ -109,7 +109,8 @@ const SearchRow = struct {
 };
 
 fn utf8FloorPos(s: []const u8, pos: usize) usize {
-    var n = @min(pos, s.len);
+    if (pos >= s.len) return s.len;
+    var n = pos;
     while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
     return n;
 }
@@ -283,4 +284,13 @@ test "read pages active branch messages after filtering and across compaction" {
     const empty_query = try search(&j, "   ", null, 10);
     defer a.free(empty_query);
     try std.testing.expectEqualStrings("[]", empty_query);
+}
+
+test "history snippet can end at the last byte of a long message" {
+    var text: [403]u8 = undefined;
+    @memset(text[0..400], 'a');
+    @memcpy(text[400..], "猫");
+    const snippet = try formatSnippet(std.testing.allocator, &text, 400);
+    defer std.testing.allocator.free(snippet);
+    try std.testing.expect(std.mem.endsWith(u8, snippet, "猫"));
 }

@@ -570,6 +570,17 @@ fn optId(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     return if (v >= 0) @intCast(v) else null;
 }
 
+pub const redo_conflict_message = "Redo stopped: a file changed after the undo. Resolve the change before retrying.";
+
+fn isTransparentEvent(obj: std.json.ObjectMap) bool {
+    const event = frames.getStringField(obj, "event") orelse return false;
+    if (std.mem.eql(u8, event, "mode.changed")) return true;
+    // Older daemons persisted a retryable redo conflict as the new leaf.
+    if (!std.mem.eql(u8, event, "error")) return false;
+    const payload = frames.getObjectField(obj, "payload") orelse return false;
+    return std.mem.eql(u8, frames.getStringField(payload, "message") orelse "", redo_conflict_message);
+}
+
 fn parseNode(a: Allocator, obj: std.json.ObjectMap, kind: Kind) !Node {
     var node: Node = .{
         .id = optId(obj, "id") orelse return error.MissingId,
@@ -578,7 +589,7 @@ fn parseNode(a: Allocator, obj: std.json.ObjectMap, kind: Kind) !Node {
     };
     errdefer node.deinit(a);
     switch (kind) {
-        .event => node.flag = std.mem.eql(u8, frames.getStringField(obj, "event") orelse "", "mode.changed"),
+        .event => node.flag = isTransparentEvent(obj),
         .turn => {
             if (frames.getStringField(obj, "files")) |s| node.sha = try a.dupe(u8, s);
             if (frames.getStringField(obj, "label")) |l| node.label = try a.dupe(u8, l);
@@ -980,4 +991,20 @@ test "replay streams the captured path in bounded batches without gaps or duplic
         while (try replay.readBatch(&j, &ctx, Collector.each, 1 << 20)) {}
         try std.testing.expectEqualSlices(u64, expected.items, seen.items);
     }
+}
+
+test "an older journal with a persisted redo conflict can be retried" {
+    const a = std.testing.allocator;
+    var journal = try Journal.init(a, std.testing.io, "/tmp/unused.jsonl");
+    defer journal.deinit();
+    try journal.add(.{ .kind = .undo, .id = 1 });
+    var old = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"id":2,"parent_id":1,"event":"error","payload":{"message":"Redo stopped: a file changed after the undo. Resolve the change before retrying."}}
+    , .{});
+    defer old.deinit();
+    try journal.add(try parseNode(a, old.value.object, .event));
+    try std.testing.expectEqual(@as(u64, 1), journal.redoTarget().?.id);
+    var retained = try journal.redoChain(a);
+    defer retained.deinit(a);
+    try std.testing.expect(retained.contains(1));
 }

@@ -13,7 +13,7 @@ Implements the core agent execution engine, turn/model loop, mid-turn steering q
 - `[reviewer.zig:Action]`, `[reviewer.zig:Review]`, `[reviewer.zig:exceedsSizeLimit]`, `[reviewer.zig:review]`: Reasoning-blind LLM safety reviewer for escalated host actions.
 - `[consult.zig:Chat]` (`ask`, `cancel`, `clear`, `deinit`): Per-connection private side-question conversation over session history.
 - `[cron.zig:Cron]` (`parse`, `nextAfter`): 5-field UTC cron parser and next-run timestamp calculator.
-- `[long_tasks.zig:Control]`, `[long_tasks.zig:handles]`, `[long_tasks.zig:command]`, `[long_tasks.zig:snapshotLocked]`, `[long_tasks.zig:interrupt]`, `[long_tasks.zig:restore]`, `[long_tasks.zig:drive]`: Persistent goal/schedule/loop command handler, startup crash recovery, and 200 ms scheduler loop.
+- `[long_tasks.zig:Control]`, `[long_tasks.zig:handles]`, `[long_tasks.zig:commandLocked]`, `[long_tasks.zig:interrupt]`, `[long_tasks.zig:restore]`, `[long_tasks.zig:drive]`: Persistent goal/schedule/loop command handler, startup crash recovery, and 200 ms scheduler loop.
 - `[quality_gate.zig:Result]`, `[quality_gate.zig:execute]`: Sandboxed shell verification gate runner.
 
 ## Invariants
@@ -25,7 +25,7 @@ Implements the core agent execution engine, turn/model loop, mid-turn steering q
 - `[reviewer.zig:review]`: Rejects actions > 16 KiB (`exceedsSizeLimit`) as `.unavailable`, sends only up to 6 root real user messages (`with_tools = false`) so agent reasoning cannot authorize actions, and requires `"decision"` to be `"allow"` or `"block"`.
 - `[consult.zig:Chat.ask]` & `[consult.zig:Question.run]`: Reject empty or concurrent consultations, copy history under `s.mutex`, disable tools, and verify `chat.active == q` before mutating `chat.history`; `Chat.deinit` blocks on `cond` until `workers == 0`.
 - `[cron.zig:Cron.parse]` & `[cron.zig:Cron.nextAfter]`: Require 5 fields, apply OR semantics (`either_day`) when both day-of-month and weekday are constrained, and bound search to one 400-year Gregorian cycle (`146097` days + 1).
-- `[long_tasks.zig:command]`, `[long_tasks.zig:tick]`, `[long_tasks.zig:finish]`, `[long_tasks.zig:restoreSession]`: Require root sessions, serialize mutations under `long_tasks.mutex`, enforce UTC timezones and single schedule triggers (`at_ms`/`every_seconds`/`cron`), run at most one worker per session, require `.passed` quality gates before goal completion, and transition any in-flight crashed goal/schedule to `.paused` on startup.
+- `[long_tasks.zig:commandLocked]`, `[long_tasks.zig:tick]`, `[long_tasks.zig:finish]`, `[long_tasks.zig:restoreSession]`: Require root sessions, serialize mutations under `long_tasks.mutex`, enforce UTC timezones and single schedule triggers (`at_ms`/`every_seconds`/`cron`), run at most one worker per session, require `.passed` quality gates before goal completion, and transition any in-flight crashed goal/schedule to `.paused` on startup.
 - `[quality_gate.zig:execute]`: Refuses to run unsandboxed if the mode requires a sandbox and `s.rt.sandbox == .unavailable`, returning `.status = .error`.
 
 ## Side Effects

@@ -10,6 +10,7 @@ pub const Paths = struct {
     workspace: []const u8,
     binary: []const u8,
     python: []const u8,
+    environ_map: ?*const std.process.Environ.Map = null,
 
     pub fn init(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !Paths {
         const bin_dir = try std.process.executableDirPathAlloc(io, arena);
@@ -17,6 +18,7 @@ pub const Paths = struct {
         const home = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_HOME") orelse try std.fs.path.join(arena, &.{ env.get("HOME") orelse return error.HomeNotSet, ".pylon" }) });
         return .{
             .home = home,
+            .environ_map = env,
             .socket = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_SOCK") orelse try std.fs.path.join(arena, &.{ home, "pylond.sock" }) }),
             .workspace = workspace,
             .binary = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_DAEMON_BIN") orelse try std.fs.path.join(arena, &.{ bin_dir, "pylond" }) }),
@@ -32,6 +34,7 @@ pub const Paths = struct {
         return std.process.spawn(io, .{
             .argv = &.{ paths.binary, "--socket", paths.socket, "--home", paths.home, "--python-script", paths.python, "--workspace", paths.workspace },
             .cwd = .{ .path = paths.workspace },
+            .environ_map = paths.environ_map,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,

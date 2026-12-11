@@ -71,6 +71,7 @@ pub const Context = struct {
             errdefer conn.deinit();
             const selected = try conn.request("workspace.select", .{ .path = self.paths.workspace }, "workspace.selected");
             conn.supports_session_trace = boolean(field(selected, "payload"), "session_trace");
+            conn.supports_long_tasks_result = boolean(field(selected, "payload"), "long_tasks_result");
             return conn;
         }
         unreachable;
@@ -127,6 +128,7 @@ pub const Connection = struct {
     stream: std.Io.net.Stream,
     buffer: std.ArrayList(u8) = .empty,
     supports_session_trace: bool = false,
+    supports_long_tasks_result: bool = false,
 
     /// No spawning or workspace mutation: also used by `daemon status`.
     pub fn open(ctx: *Context) !Connection {

@@ -29,6 +29,12 @@ fn validateTitle(raw: []const u8) ![]const u8 {
     return title;
 }
 
+pub fn rename(s: *Session, p: std.json.ObjectMap) ![]const u8 {
+    const title = try validateTitle(frames.getStringField(p, "title") orelse return error.MissingTitle);
+    try s.rename(title);
+    return title;
+}
+
 pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Result {
     switch (cmd) {
         .info => {
@@ -36,11 +42,7 @@ pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Resu
             defer s.allocator.free(snap);
             return .{ .reply = .{ .event = "session.info_result", .payload = try a.dupe(u8, snap) } };
         },
-        .rename => {
-            const title = try validateTitle(frames.getStringField(p, "title") orelse return error.MissingTitle);
-            try s.rename(title);
-            return reply(a, "session.renamed", .{ .title = title });
-        },
+        .rename => return reply(a, "session.renamed", .{ .title = try rename(s, p) }),
         .fork, .tree => {
             const id: ?u64 = if (p.contains("turn_id")) id: {
                 const n = frames.getIntField(p, "turn_id") orelse return error.ExpectedTurnId;

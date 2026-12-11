@@ -47,6 +47,41 @@ pub const Restored = struct {
     }
 };
 
+/// Git blob ids from observed writes. The all-zero id means the path was absent.
+pub const BlobId = [40]u8;
+pub const absent: BlobId = @splat('0');
+pub fn blobId(bytes: []const u8) BlobId {
+    var buf: [48]u8 = undefined;
+    const header = std.fmt.bufPrint(&buf, "blob {d}\x00", .{bytes.len}) catch unreachable;
+    var hash = std.crypto.hash.Sha1.init(.{});
+    hash.update(header);
+    hash.update(bytes);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+pub const TurnWrites = struct {
+    const Change = struct { before: BlobId, after: BlobId, continuous: bool = true };
+    paths: std.StringHashMapUnmanaged(Change) = .empty,
+
+    pub fn deinit(self: *TurnWrites, a: Allocator) void {
+        var it = self.paths.keyIterator();
+        while (it.next()) |p| a.free(p.*);
+        self.paths.deinit(a);
+        self.* = .{};
+    }
+
+    pub fn record(self: *TurnWrites, a: Allocator, path: []const u8, before: BlobId, after: BlobId) !void {
+        if (self.paths.getPtr(path)) |change| {
+            if (!std.mem.eql(u8, &change.after, &before)) change.continuous = false;
+            change.after = after;
+        } else {
+            const owned = try a.dupe(u8, path);
+            errdefer a.free(owned);
+            try self.paths.put(a, owned, .{ .before = before, .after = after });
+        }
+    }
+};
+
 /// A bare repository per workspace under `<home>/shadow/`, used only through
 /// plumbing commands with an isolated environment: it never touches the
 /// user's own `.git`, HEAD, index or config (§8.1).
@@ -188,6 +223,10 @@ pub const ShadowGit = struct {
     /// Runs git with the isolated environment (passed through `env`, since
     /// the process runner only takes argv).
     fn git(self: *ShadowGit, session_id: []const u8, args: []const []const u8, max_output: usize) !shell.RunResult {
+        return self.gitInput(session_id, args, max_output, null);
+    }
+
+    fn gitInput(self: *ShadowGit, session_id: []const u8, args: []const []const u8, max_output: usize, input: ?[]const u8) !shell.RunResult {
         const a = self.allocator;
         const git_dir_env = try std.fmt.allocPrint(a, "GIT_DIR={s}", .{self.git_dir});
         defer a.free(git_dir_env);
@@ -221,7 +260,7 @@ pub const ShadowGit = struct {
         defer a.free(argv);
         @memcpy(argv[0..fixed.len], &fixed);
         @memcpy(argv[fixed.len..], args);
-        return shell.run(a, self.io, .{ .argv = argv, .cwd = self.workspace, .timeout_ms = GIT_TIMEOUT_MS, .max_output = max_output });
+        return shell.run(a, self.io, .{ .argv = argv, .cwd = self.workspace, .timeout_ms = GIT_TIMEOUT_MS, .max_output = max_output, .stdin_data = input });
     }
 
     fn gitOut(self: *ShadowGit, session_id: []const u8, args: []const []const u8) ![]u8 {
@@ -290,6 +329,79 @@ pub const ShadowGit = struct {
         return pair;
     }
 
+    /// Stage only regular-file changes whose observed endpoints match both trees.
+    /// Unobserved shell/subprocess writes and interrupted write chains stay on disk.
+    pub fn saveTurnWrites(self: *ShadowGit, session_id: []const u8, id: u64, before: []const u8, writes: *const TurnWrites) !void {
+        const a = self.allocator;
+        const live = (try self.captureTree(session_id)) orelse return error.SnapshotsDisabled;
+        defer a.free(live);
+        const filtered = if (writes.paths.count() > 0)
+            self.attributedUndoTree(session_id, before, live, writes) catch |err| {
+                a.free(try self.saveTransition(session_id, id, before, live));
+                return err;
+            }
+        else
+            null;
+        const tree = filtered orelse {
+            a.free(try self.saveTransition(session_id, id, before, live));
+            return;
+        };
+        defer a.free(tree);
+        // Both modes start at the full end tree. Parent 1 restores the original
+        // checkpoint. Parent 2 reverses just the observed writes, keeping other
+        // turn-time edits on both sides of the three-way merge.
+        const safe = try self.gitOut(session_id, &.{ "commit-tree", tree, "-m", "pylon attributed undo" });
+        defer a.free(safe);
+        const pair = try self.gitOut(session_id, &.{ "commit-tree", live, "-p", before, "-p", safe, "-m", "pylon turn endpoints" });
+        defer a.free(pair);
+        try self.setRef(session_id, id, pair);
+    }
+
+    fn attributedUndoTree(self: *ShadowGit, session_id: []const u8, before: []const u8, live: []const u8, writes: *const TurnWrites) !?[]u8 {
+        const a = self.allocator;
+        var diff = try self.git(session_id, &.{ "diff-tree", "-r", "-t", "--no-renames", "--no-abbrev", "--raw", "-z", before, live }, 64 * 1024 * 1024);
+        defer diff.deinit(a);
+        if (diff.exit_code != 0 or diff.truncated) return error.GitFailed;
+        const index = try std.fmt.allocPrint(a, "{s}.merge", .{session_id});
+        defer a.free(index);
+        var entries: std.Io.Writer.Allocating = .init(a);
+        defer entries.deinit();
+        var records = std.mem.tokenizeScalar(u8, diff.stdout, 0);
+        // A file/directory replacement spans paths without write evidence.
+        // Leave that structural change to the whole-turn option.
+        var removed: std.StringHashMapUnmanaged(void) = .empty;
+        defer removed.deinit(a);
+        while (records.next()) |header| {
+            const path = records.next() orelse return error.GitFailed;
+            if (std.mem.endsWith(u8, header, " D")) try removed.put(a, path, {});
+        }
+        records.reset();
+        while (records.next()) |header| {
+            const path = records.next() orelse return error.GitFailed;
+            const change = writes.paths.get(path) orelse continue;
+            var fields = std.mem.tokenizeScalar(u8, header, ' ');
+            const old_mode = fields.next() orelse return error.GitFailed;
+            const mode = fields.next() orelse return error.GitFailed;
+            const old = fields.next() orelse return error.GitFailed;
+            const new = fields.next() orelse return error.GitFailed;
+            if (!change.continuous or !std.mem.eql(u8, old, &change.before) or !std.mem.eql(u8, new, &change.after)) continue;
+            if (!std.mem.eql(u8, mode, "100644") and !std.mem.eql(u8, mode, "100755")) continue;
+            if (!std.mem.eql(u8, old_mode, ":000000") and !std.mem.eql(u8, old_mode[1..], mode)) continue;
+            var ancestor: ?[]const u8 = path;
+            const collision = while (ancestor) |name| : (ancestor = std.fs.path.dirname(name)) {
+                if (removed.contains(name)) break true;
+            } else false;
+            if (collision) continue;
+            try entries.writer.print("{s} {s}\t{s}\x00", .{ old_mode[1..], old, path });
+        }
+        if (entries.written().len == 0) return null;
+        a.free(try self.gitOut(index, &.{ "read-tree", "--reset", "-i", live }));
+        var updated = try self.gitInput(index, &.{ "update-index", "-z", "--index-info" }, 1024 * 1024, entries.written());
+        defer updated.deinit(a);
+        if (updated.exit_code != 0) return error.GitFailed;
+        return try self.gitOut(index, &.{"write-tree"});
+    }
+
     /// Apply before -> after to an independent tree in the shadow index.
     /// A conflicting user edit stops the operation before touching live files.
     pub fn mergeTransition(self: *ShadowGit, session_id: []const u8, before: []const u8, current: []const u8, after: []const u8) ![]u8 {
@@ -300,12 +412,23 @@ pub const ShadowGit = struct {
         a.free(try self.gitOut(index, &.{ "read-tree", "-i", "-m", "--aggressive", before, current, after }));
         const conflicts = try self.gitOut(index, &.{ "ls-files", "--unmerged" });
         defer a.free(conflicts);
-        if (conflicts.len != 0) return error.WorkspaceEditConflict;
+        if (conflicts.len != 0) {
+            // read-tree leaves file/directory changes unmerged even when the
+            // live tree exactly matches the source. No merge is needed then.
+            var same = try self.git(index, &.{ "diff", "--quiet", before, current, "--" }, 1024);
+            defer same.deinit(a);
+            if (same.exit_code == 1) return error.WorkspaceEditConflict;
+            if (same.exit_code != 0) return error.GitFailed;
+            const tree = try std.fmt.allocPrint(a, "{s}^{{tree}}", .{after});
+            defer a.free(tree);
+            return self.gitOut(index, &.{ "rev-parse", tree });
+        }
         return self.gitOut(index, &.{"write-tree"});
     }
 
-    /// A legacy or unfinished turn has no end snapshot (no parent).
-    pub fn reverseTurn(self: *ShadowGit, session_id: []const u8, id: u64, current: []const u8) !?[]u8 {
+    /// Parentless checkpoints have no end snapshot. Historical one-parent
+    /// transitions have no write evidence and require whole-turn opt-in.
+    pub fn reverseTurn(self: *ShadowGit, session_id: []const u8, id: u64, current: []const u8, include_unattributed: bool) !?[]u8 {
         var buf: [160]u8 = undefined;
         const ref = try std.fmt.bufPrint(&buf, "refs/pylon/{s}/{d}", .{ session_id, id });
         var endpoint = try self.git(session_id, &.{ "rev-list", "-1", "--parents", ref }, 1024);
@@ -314,7 +437,9 @@ pub const ShadowGit = struct {
         var words = std.mem.tokenizeAny(u8, endpoint.stdout, " \r\n");
         const end = words.next() orelse return null;
         const start = words.next() orelse return null;
-        return try self.mergeTransition(session_id, end, current, start);
+        const attributed = words.next();
+        const target = if (include_unattributed) start else attributed orelse return try self.allocator.dupe(u8, current);
+        return try self.mergeTransition(session_id, end, current, target);
     }
 
     /// Makes the workspace match `target` for every path that differs between
@@ -641,4 +766,55 @@ test "ShadowGit pruneRefs drops unkept refs and leaves their commits unreachable
     try std.testing.expect(std.mem.indexOf(u8, reachable.stdout, commits[0]) == null);
     try std.testing.expect(std.mem.indexOf(u8, reachable.stdout, commits[1]) == null);
     try std.testing.expect(std.mem.indexOf(u8, reachable.stdout, commits[2]) != null);
+}
+
+test "legacy turn transitions keep live files by default and can still be fully reversed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDir(io, "workspace", .default_dir);
+    const ws = try tmp.dir.realPathFileAlloc(io, "workspace", a);
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var sg = try ShadowGit.init(a, io, home, ws);
+    var last: LastCommit = .{};
+    const before = (try sg.snapshot("legacy", 1, &last)).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/draft", .data = "unattributed" });
+    const after = (try sg.captureTree("legacy")).?;
+    _ = try sg.saveTransition("legacy", 1, before, after);
+    const safe = (try sg.reverseTurn("legacy", 1, after, false)).?;
+    try std.testing.expectEqualStrings(after, safe);
+    const full = (try sg.reverseTurn("legacy", 1, after, true)).?;
+    try std.testing.expectEqualStrings(last.tree.?, full);
+}
+
+test "attributing an added file cannot replace a checkpoint directory or its descendants" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "workspace/notes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/notes/draft", .data = "user" });
+    const ws = try tmp.dir.realPathFileAlloc(io, "workspace", a);
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var sg = try ShadowGit.init(a, io, home, ws);
+    var last: LastCommit = .{};
+    const before = (try sg.snapshot("types", 1, &last)).?;
+    try tmp.dir.deleteTree(io, "workspace/notes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/notes", .data = "agent" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/independent", .data = "agent" });
+    var writes: TurnWrites = .{};
+    try writes.record(a, "notes", absent, blobId("agent"));
+    try writes.record(a, "independent", absent, blobId("agent"));
+    try sg.saveTurnWrites("types", 1, before, &writes);
+    const after = (try sg.captureTree("types")).?;
+    const safe = (try sg.reverseTurn("types", 1, after, false)).?;
+    const delta = try sg.gitOut("types", &.{ "diff", "--name-only", after, safe });
+    try std.testing.expectEqualStrings("independent", delta);
+    const full = (try sg.reverseTurn("types", 1, after, true)).?;
+    try std.testing.expectEqualStrings(last.tree.?, full);
 }

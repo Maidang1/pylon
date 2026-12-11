@@ -118,15 +118,6 @@ fn save(s: *Session, a: Allocator, st: State) !void {
     s.emit("long_tasks.state", json, false);
 }
 
-/// Caller holds the task mutex until the reply is queued, preserving update order.
-pub fn snapshotLocked(s: *Session) ![]u8 {
-    var arena = std.heap.ArenaAllocator.init(s.allocator);
-    defer arena.deinit();
-    var st = try load(s, arena.allocator());
-    if (st.goal) |*g| g.settleUsage(s);
-    return std.json.Stringify.valueAlloc(s.allocator, st, .{});
-}
-
 fn positive(p: std.json.ObjectMap, field: []const u8) !?i64 {
     if (!p.contains(field)) return null;
     const n = frames.getIntField(p, field) orelse return error.ExpectedPositiveInteger;
@@ -142,17 +133,19 @@ fn requiredText(p: std.json.ObjectMap, field: []const u8) ![]const u8 {
 }
 
 pub fn handles(cmd: []const u8) bool {
-    return eql(u8, cmd, "loop.add") or std.mem.startsWith(u8, cmd, "goal.") or std.mem.startsWith(u8, cmd, "schedule.");
+    return eql(u8, cmd, "long_tasks.get") or eql(u8, cmd, "loop.add") or std.mem.startsWith(u8, cmd, "goal.") or std.mem.startsWith(u8, cmd, "schedule.");
 }
 
-pub fn command(s: *Session, cmd: []const u8, p: std.json.ObjectMap) !void {
+/// The caller holds the task mutex through reply enqueue. Mutations return the
+/// state they committed, even when a worker is already waiting for the mutex.
+pub fn commandLocked(s: *Session, a: Allocator, cmd: []const u8, p: std.json.ObjectMap) !State {
+    if (eql(u8, cmd, "long_tasks.get")) {
+        var snapshot = try load(s, a);
+        if (snapshot.goal) |*g| g.settleUsage(s);
+        return snapshot;
+    }
     if (s.parent != null) return error.RootSessionRequired;
     const ctl = &s.long_tasks;
-    ctl.mutex.lockUncancelable(s.rt.io);
-    defer ctl.mutex.unlock(s.rt.io);
-    var arena = std.heap.ArenaAllocator.init(s.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     var st = try load(s, a);
     const now = s.rt.nowMs();
     const goal_running = if (ctl.worker) |w| w.schedule_id == null else false;
@@ -261,6 +254,7 @@ pub fn command(s: *Session, cmd: []const u8, p: std.json.ObjectMap) !void {
     if (supersede) ctl.worker.?.superseded = true;
     if (cancel) s.interrupt();
     s.updateIndex();
+    return st;
 }
 
 /// Esc stops a pending continuation even in the gap between two model turns.

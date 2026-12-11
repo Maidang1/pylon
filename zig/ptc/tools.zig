@@ -357,6 +357,12 @@ fn permissionsOf(c: Ctx, full: []const u8) std.Io.File.Permissions {
     return st.permissions;
 }
 
+fn recordWorkspaceWrite(c: Ctx, path: *const policy.ResolvedPath, before: ?[]const u8, after: []const u8) void {
+    if (!path.inside) return;
+    const shadow = @import("../session/shadow_git.zig");
+    @import("../session/rewind.zig").recordWrite(c.s, c.displayPath(path.full), if (before) |b| shadow.blobId(b) else shadow.absent, shadow.blobId(after));
+}
+
 fn writeFile(c: Ctx, kind: []const u8) !Outcome {
     const content = try c.need("content");
     var rp = try c.resolve(try c.need("path"));
@@ -386,6 +392,7 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
             else => return err,
         };
     } else try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
+    recordWorkspaceWrite(c, &rp, current, content);
     return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"bytes\":{d},\"created\":{s}}}", .{ content.len, if (current == null) "true" else "false" }) };
 }
 
@@ -436,6 +443,7 @@ fn editReplace(c: Ctx) !Outcome {
     if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{display});
 
     try atomicWriteFile(c.a, c.io, rp.full, updated, permissionsOf(c, rp.full));
+    recordWorkspaceWrite(c, &rp, current, updated);
     return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"replaced\":{d}}}", .{if (replace_all) count else 1}) };
 }
 

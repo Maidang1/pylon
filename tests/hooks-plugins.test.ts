@@ -140,6 +140,29 @@ describe("plugin & hooks CLI", () => {
     expect(cli(["plugin", "list"], { emptyPath: true }).out.trim()).toBe("No installed plugins.")
   })
 
+  test("plugin update rejects a source renamed to another installed plugin", () => {
+    const original = join(root, "original")
+    const other = join(root, "other")
+    makePlugin(original, "alpha-kit")
+    makePlugin(other, "beta-kit")
+    expect(cli(["plugin", "install", original]).code).toBe(0)
+    expect(cli(["plugin", "install", other]).code).toBe(0)
+
+    const registryPath = join(home, "plugins", "registry.json")
+    const registry = readFileSync(registryPath, "utf8")
+    makePlugin(original, "beta-kit", "2.0.0")
+    for (const args of [["alpha-kit"], []]) {
+      const result = cli(["plugin", "update", ...args])
+      expect(result.code).toBe(1)
+      expect(result.err).toContain("Cannot update plugin 'alpha-kit': source manifest names plugin 'beta-kit'")
+      expect(readFileSync(registryPath, "utf8")).toBe(registry)
+      for (const name of ["alpha-kit", "beta-kit"]) {
+        const manifest = join(home, "plugins", "installed", name, ".claude-plugin", "plugin.json")
+        expect(JSON.parse(readFileSync(manifest, "utf8"))).toMatchObject({ name, version: "1.0.0" })
+      }
+    }
+  })
+
   test("marketplace add, search, git-subdir install, update, and remove", () => {
     // 1. Local marketplace
     const mkt = join(root, "local-mkt")

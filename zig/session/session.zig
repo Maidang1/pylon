@@ -134,6 +134,7 @@ pub const Session = struct {
 
     /// Only the root's policy is used (see `policy()`).
     policy_storage: Policy,
+    initial_mode: frames.PermissionMode,
     kernel: PtcBridge,
     cancel: llm.Cancel,
     shell_cancel: shell.CancelToken = .{},
@@ -145,6 +146,8 @@ pub const Session = struct {
     git_last: LastCommit = .{},
     /// Set by a root turn only when it executes Python or a shell.
     executed_code: bool = false,
+    /// Write evidence for the active root checkpoint, protected by file_mutex.
+    turn_writes: ?@import("shadow_git.zig").TurnWrites = null,
     /// Direct children registered by this session, including foreground gathers and skill forks.
     spawned_subagents: std.atomic.Value(u64) = .init(0),
 
@@ -242,6 +245,7 @@ pub const Session = struct {
             .depth = if (opts.parent) |p| p.depth + 1 else 0,
             .created_at_ms = opts.created_at_ms,
             .policy_storage = Policy.init(allocator, rt.io, opts.mode),
+            .initial_mode = opts.mode,
             .kernel = undefined,
             .cancel = llm.Cancel.init(rt.io),
             .last_text = try allocator.dupe(u8, ""),
@@ -337,6 +341,7 @@ pub const Session = struct {
         for (self.activity_lines.items) |line| a.free(line);
         self.activity_lines.deinit(a);
         self.git_last.deinit(a);
+        if (self.turn_writes) |*writes| writes.deinit(a);
         if (self.first_prompt) |f| a.free(f);
         a.free(self.artifact_dir);
         a.free(self.last_text);
@@ -491,31 +496,33 @@ pub const Session = struct {
     /// Refreshes this root session's row in `sessions/index.json`.
     pub fn updateIndex(self: *Session) void {
         if (self.parent != null) return;
-        const title = self.titleDup() catch return;
-        defer self.allocator.free(title);
-        const first = self.firstPromptDup() catch return;
-        defer self.allocator.free(first);
-        var exists: bool = undefined;
-        var turns: u64 = undefined;
-        var updated: i64 = undefined;
-        {
+        const entry = blk: {
+            self.mutex.lockUncancelable(self.rt.io);
+            defer self.mutex.unlock(self.rt.io);
             self.file_mutex.lockUncancelable(self.rt.io);
             defer self.file_mutex.unlock(self.rt.io);
-            exists = self.journal.exists;
-            turns = self.journal.turnCount();
-            updated = self.updated_at_ms;
-        }
-        if (!exists) return;
-        self.rt.store.upsertIndex(.{
-            .id = self.id,
-            .title = title,
-            .workspace = @constCast(self.workspace.path),
-            .first_prompt = first,
-            .mode = self.policy().getMode(),
-            .turn_count = turns,
-            .created_at_ms = self.created_at_ms,
-            .updated_at_ms = updated,
-        });
+            if (!self.journal.exists) return;
+            const title = self.allocator.dupe(u8, self.title) catch return;
+            const first = self.allocator.dupe(u8, self.first_prompt orelse "") catch {
+                self.allocator.free(title);
+                return;
+            };
+            const stat = std.Io.Dir.cwd().statFile(self.rt.io, self.journal.path, .{}) catch null;
+            break :blk @import("store.zig").IndexEntry{
+                .id = self.id,
+                .title = title,
+                .workspace = @constCast(self.workspace.path),
+                .first_prompt = first,
+                .mode = self.policy().getMode(),
+                .turn_count = self.journal.turnCount(),
+                .created_at_ms = self.created_at_ms,
+                .updated_at_ms = self.updated_at_ms,
+                .journal_size = if (stat) |st| st.size else null,
+            };
+        };
+        defer self.allocator.free(entry.title);
+        defer self.allocator.free(entry.first_prompt);
+        self.rt.store.upsertIndex(entry);
     }
 
     /// `kernel-state.<ext>` (latest snapshot) or `kernel/<entry>.<ext>`.
@@ -584,11 +591,24 @@ pub const Session = struct {
     /// members of `extra` (a JSON object). Takes ownership of the node's
     /// strings. Uses `node.id` when set, else the next seq. Caller holds file_mutex.
     fn appendEntryLocked(self: *Session, node: Node, extra: []const u8, parent: ParentRef) !u64 {
+        {
+            var owned = node;
+            errdefer owned.deinit(self.allocator);
+            try self.ensureFileLocked();
+            if (self.parent == null and self.initial_mode != .ask and self.journal.leaf() == null) {
+                const meta = try std.json.Stringify.valueAlloc(self.allocator, .{ .mode = self.initial_mode.toString() }, .{});
+                defer self.allocator.free(meta);
+                _ = try self.writeEntryLocked(.{ .kind = .session_info }, meta, .leaf);
+            }
+        }
+        return self.writeEntryLocked(node, extra, parent);
+    }
+
+    fn writeEntryLocked(self: *Session, node: Node, extra: []const u8, parent: ParentRef) !u64 {
         const a = self.allocator;
         var n = node;
         var transferred = false;
         errdefer if (!transferred) n.deinit(a);
-        try self.ensureFileLocked();
         if (n.id == 0) {
             self.seq += 1;
             n.id = self.seq;
@@ -788,6 +808,7 @@ pub const Session = struct {
         defer o.deinit();
         try o.str("session_id", self.id);
         try o.str("workspace", self.workspace.path);
+        try o.boolean("long_tasks_result", true);
         try o.str("title", title);
         try o.int("max_depth", self.maxDepth());
         if (self.factory_cli) try o.boolean("factory_cli", true);

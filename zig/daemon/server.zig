@@ -34,6 +34,7 @@ const ReplayJob = struct {
     session: *Session,
     cursor: Session.Replay,
     attached: []u8,
+    queued_before: usize = 0,
 
     fn deinit(self: *ReplayJob, a: Allocator) void {
         self.cursor.deinit(a);
@@ -89,8 +90,7 @@ const ClientConn = struct {
 
     /// Installs (or replaces) the pending history replay. Called while the
     /// session's file lock is held, so no live frame for that session can be
-    /// queued before the job is visible: the writer always emits the replay
-    /// first, then everything queued behind it, in order.
+    /// queued between capturing the path and recording its queue position.
     fn installReplay(self: *ClientConn, job: *ReplayJob) void {
         const a = self.server.allocator;
         self.mutex.lockUncancelable(self.io());
@@ -100,6 +100,7 @@ const ClientConn = struct {
             return;
         }
         if (self.replay) |old| old.deinit(a);
+        job.queued_before = self.queue.items.len;
         self.replay = job;
         self.cond.signal(self.io());
     }
@@ -182,32 +183,17 @@ const ClientConn = struct {
                 self.mutex.unlock(self.io());
                 break;
             }
-            if (self.replay) |job| {
-                // History first: it is the head of this connection's stream.
-                self.replay = null;
-                self.mutex.unlock(self.io());
-                const ok = self.streamReplay(job, &sw.interface);
-                job.deinit(a);
-                if (!ok) {
-                    self.close();
-                    break;
-                }
-                continue;
-            }
+            const replay = self.replay;
+            self.replay = null;
             std.mem.swap(std.ArrayList([]u8), &batch, &self.queue);
             self.queued_bytes = 0;
             self.mutex.unlock(self.io());
 
-            var failed = false;
-            for (batch.items) |line| {
-                if (!failed and !writeFrame(&sw.interface, line)) failed = true;
-                a.free(line);
-            }
+            const ok = self.writeBatch(&sw.interface, batch.items, replay);
+            if (replay) |job| job.deinit(a);
+            for (batch.items) |line| a.free(line);
             batch.clearRetainingCapacity();
-            if (!failed) sw.interface.flush() catch {
-                failed = true;
-            };
-            if (failed) {
+            if (!ok) {
                 self.close();
                 break;
             }
@@ -216,6 +202,23 @@ const ClientConn = struct {
         self.writer_running = false;
         self.cond.broadcast(self.io());
         self.mutex.unlock(self.io());
+    }
+
+    fn writeBatch(self: *ClientConn, w: *std.Io.Writer, batch: []const []u8, replay: ?*ReplayJob) bool {
+        // Earlier live frames and replies belong before the new attached
+        // marker. Only frames queued after its capture follow the replay.
+        const boundary = if (replay) |job| job.queued_before else batch.len;
+        for (batch[0..boundary]) |line| {
+            if (!writeFrame(w, line)) return false;
+        }
+        if (replay) |job| {
+            if (!self.streamReplay(job, w)) return false;
+        }
+        for (batch[boundary..]) |line| {
+            if (!writeFrame(w, line)) return false;
+        }
+        w.flush() catch return false;
+        return true;
     }
 
     fn deinit(self: *ClientConn) void {
@@ -266,7 +269,8 @@ pub const DaemonServer = struct {
         const io = self.rt.io;
         if (self.server) |*srv| srv.deinit(io);
         if (self.owns_socket) {
-            std.Io.Dir.cwd().deleteFile(io, self.socket_path) catch {};
+            if (socketExists(io, self.socket_path) catch false)
+                std.Io.Dir.cwd().deleteFile(io, self.socket_path) catch {};
             std.Io.Dir.cwd().deleteFile(io, self.pid_path) catch {};
         }
         self.clients.deinit(self.allocator);
@@ -339,19 +343,7 @@ pub const DaemonServer = struct {
 
     pub fn listenAndServe(self: *DaemonServer) !void {
         const io = self.rt.io;
-        if (std.fs.path.dirname(self.socket_path)) |parent| {
-            try std.Io.Dir.cwd().createDirPath(io, parent);
-            chmodPath(self.allocator, parent, 0o700);
-        }
-        const addr = try std.Io.net.UnixAddress.init(self.socket_path);
-        // Refuse to steal the socket of a live daemon.
-        if (addr.connect(io)) |s| {
-            s.close(io);
-            return error.AlreadyRunning;
-        } else |_| {}
-        std.Io.Dir.cwd().deleteFile(io, self.socket_path) catch {};
-
-        self.server = try addr.listen(io, .{});
+        self.server = try listenSocket(io, self.socket_path);
         self.owns_socket = true;
         self.listen_fd.store(self.server.?.socket.handle, .release);
         chmodPath(self.allocator, self.socket_path, 0o600);
@@ -540,7 +532,7 @@ pub const DaemonServer = struct {
             self.clients_mutex.lockUncancelable(rt.io);
             conn.workspace = ws;
             self.clients_mutex.unlock(rt.io);
-            return self.reply(conn, null, "workspace.selected", "{\"session_trace\":true}");
+            return self.reply(conn, null, "workspace.selected", "{\"session_trace\":true,\"long_tasks_result\":true}");
         }
         if (eql(u8, cmd, "session.create")) {
             const title = frames.getStringField(p, "title") orelse "New PTC Session";
@@ -574,7 +566,10 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "session.list")) {
             const scope: SessionManager.ListScope = if (eql(u8, frames.getStringField(p, "scope") orelse "", "all")) .all else .workspace;
-            const json = try rt.sessions.listJson(conn.workspace, self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
+            const json = if (eql(u8, frames.getStringField(p, "view") orelse "", "manager"))
+                try rt.sessions.managementJson(conn.workspace)
+            else
+                try rt.sessions.listJson(conn.workspace, self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
             defer self.allocator.free(json);
             return self.reply(conn, null, "session.list_result", json);
         }
@@ -612,6 +607,34 @@ pub const DaemonServer = struct {
         }
 
         // Everything below acts on the connection's session.
+        if (long_tasks.handles(cmd)) {
+            const session = self.targetSession(conn);
+            const id = frames.getStringField(p, "request_id");
+            self.handleTaskRequest(conn, session, cmd, p, id) catch |err| {
+                const sid = if (session) |s| s.id else null;
+                if (id) |request_id| {
+                    const message = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ cmd, @errorName(err) });
+                    defer self.allocator.free(message);
+                    const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .request_id = request_id, .@"error" = message }, .{});
+                    defer self.allocator.free(json);
+                    return self.reply(conn, sid, "long_tasks.result", json);
+                }
+                self.replyError(conn, sid, "{s}: {s}", .{ cmd, @errorName(err) });
+            };
+            return;
+        }
+        if (eql(u8, cmd, "session.rename") and p.contains("session_id")) {
+            const id = frames.getStringField(p, "session_id") orelse return error.MissingSessionId;
+            const target = rt.sessions.get(id) orelse return error.UnknownSession;
+            if (target.parent != null or target.workspace != conn.workspace) return error.UnknownSession;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const title = try @import("../session/actions.zig").rename(target, p);
+            self.emitSnapshot(target);
+            const payload = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .session_id = id, .title = title }, .{});
+            self.reply(conn, null, "session.renamed", payload);
+            return;
+        }
         const s = self.targetSession(conn) orelse return error.NoSession;
 
         const session_actions = @import("../session/actions.zig");
@@ -640,11 +663,6 @@ pub const DaemonServer = struct {
             const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .depth = s.maxDepth() }, .{});
             defer self.allocator.free(json);
             return self.reply(conn, s.id, "rlm.depth_result", json);
-        }
-        if (eql(u8, cmd, "long_tasks.get")) return self.sendLongTasks(conn, s);
-        if (long_tasks.handles(cmd)) {
-            long_tasks.command(s, cmd, p) catch |err| self.replyError(conn, s.id, "{s}: {s}", .{ cmd, @errorName(err) });
-            return;
         }
         const steering = @import("../agent/steering.zig");
         if (eql(u8, cmd, "prompt.queue") or eql(u8, cmd, "prompt.steer")) {
@@ -712,6 +730,17 @@ pub const DaemonServer = struct {
         }
         if (eql(u8, cmd, "session.undo") or eql(u8, cmd, "session.redo")) {
             const root = s.root();
+            const turn_id: ?u64 = if (eql(u8, cmd, "session.undo") and p.contains("turn_id")) target_id: {
+                const id = frames.getIntField(p, "turn_id") orelse
+                    return self.replyError(conn, s.id, "turn_id must be a positive integer", .{});
+                if (id <= 0) return self.replyError(conn, s.id, "turn_id must be a positive integer", .{});
+                const target: u64 = @intCast(id);
+                root.file_mutex.lockUncancelable(rt.io);
+                const found = root.journal.turnOnPath(target) != null;
+                root.file_mutex.unlock(rt.io);
+                if (!found) return self.replyError(conn, s.id, "Turn {d} is not on the active path", .{target});
+                break :target_id target;
+            } else null;
             if (rt.scheduler.hasActive(root)) {
                 if (!(frames.getBoolField(p, "kill_bg") orelse false))
                     return self.replyError(conn, s.id, "Background tasks are still running; stop them first (or retry with kill_bg).", .{});
@@ -725,9 +754,9 @@ pub const DaemonServer = struct {
                 };
                 return;
             }
-            const turn_id: ?u64 = if (frames.getIntField(p, "turn_id")) |t| (if (t > 0) @as(u64, @intCast(t)) else null) else null;
             const restore_files = frames.getBoolField(p, "restore_files") orelse true;
-            rt.tasks.spawn(rewind.undoThread, .{ root, turn_id, restore_files }) catch |err| {
+            const include_unattributed = frames.getBoolField(p, "include_unattributed") orelse false;
+            rt.tasks.spawn(rewind.undoThread, .{ root, turn_id, restore_files, include_unattributed }) catch |err| {
                 root.end();
                 return err;
             };
@@ -1028,7 +1057,8 @@ pub const DaemonServer = struct {
             self.enqueueReplay(conn, s);
         }
         self.sendSnapshot(conn, s);
-        self.sendLongTasks(conn, s);
+        self.handleTaskRequest(conn, s, "long_tasks.get", .empty, null) catch |err|
+            self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
         s.forEachPendingApproval(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.approval);
         if (self.buildSkillsStateJson(s, null)) |j| {
             defer self.allocator.free(j);
@@ -1056,13 +1086,20 @@ pub const DaemonServer = struct {
         }
     }
 
-    fn sendLongTasks(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+    fn handleTaskRequest(self: *DaemonServer, conn: *ClientConn, session: ?*Session, cmd: []const u8, p: std.json.ObjectMap, id: ?[]const u8) !void {
+        const s = session orelse return error.NoSession;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
         s.long_tasks.mutex.lockUncancelable(s.rt.io);
         defer s.long_tasks.mutex.unlock(s.rt.io);
-        const json = long_tasks.snapshotLocked(s) catch |err|
-            return self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
-        defer self.allocator.free(json);
-        self.reply(conn, s.id, "long_tasks.state", json);
+        const state = try long_tasks.commandLocked(s, a, cmd, p);
+        if (id) |request_id| {
+            const json = try std.json.Stringify.valueAlloc(a, .{ .request_id = request_id, .state = state }, .{});
+            self.reply(conn, s.id, "long_tasks.result", json);
+        } else if (std.mem.eql(u8, cmd, "long_tasks.get")) {
+            self.reply(conn, s.id, "long_tasks.state", try std.json.Stringify.valueAlloc(a, state, .{}));
+        }
     }
 
     const ReplyCtx = struct {
@@ -1122,8 +1159,127 @@ fn writeFrame(w: *std.Io.Writer, line: []const u8) bool {
     return true;
 }
 
+fn socketExists(io: std.Io, path: []const u8) !bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (stat.kind != .unix_domain_socket) return error.SocketPathIsNotSocket;
+    return true;
+}
+
+fn listenSocket(io: std.Io, path: []const u8) !std.Io.net.Server {
+    const addr = try std.Io.net.UnixAddress.init(path);
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |parent|
+        _ = try cwd.createDirPathStatus(io, parent, .fromMode(0o700));
+    if (try socketExists(io, path)) {
+        if (addr.connect(io)) |stream| {
+            stream.close(io);
+            return error.AlreadyRunning;
+        } else |err| switch (err) {
+            error.ConnectionRefused => try cwd.deleteFile(io, path),
+            error.FileNotFound => {},
+            else => return err,
+        }
+    }
+    return addr.listen(io, .{});
+}
+
 fn chmodPath(allocator: Allocator, path: []const u8, mode: std.posix.mode_t) void {
     const z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(z);
     _ = std.c.chmod(z, mode);
+}
+
+test "socket startup preserves files, links and existing directory permissions" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const path = try std.fs.path.join(a, &.{ parent, "daemon.sock" });
+    defer a.free(path);
+    try tmp.dir.setPermissions(io, .fromMode(0o750));
+    try tmp.dir.writeFile(io, .{ .sub_path = "daemon.sock", .data = "keep" });
+    try std.testing.expectError(error.SocketPathIsNotSocket, listenSocket(io, path));
+    const data = try tmp.dir.readFileAlloc(io, "daemon.sock", a, .limited(32));
+    defer a.free(data);
+    try std.testing.expectEqualStrings("keep", data);
+    try tmp.dir.deleteFile(io, "daemon.sock");
+    try tmp.dir.symLink(io, "missing", "daemon.sock", .{});
+    try std.testing.expectError(error.SocketPathIsNotSocket, listenSocket(io, path));
+    try std.testing.expectEqual(.sym_link, (try tmp.dir.statFile(io, "daemon.sock", .{ .follow_symlinks = false })).kind);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o750), (try tmp.dir.stat(io)).permissions.toMode() & 0o777);
+}
+
+test "socket startup creates a private directory and recovers only a refused listener" {
+    const io = std.testing.io;
+    var buf: [96]u8 = undefined;
+    const parent = try std.fmt.bufPrint(&buf, "/tmp/pylon-sock-{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, parent) catch {};
+    const path = try std.fs.path.join(std.testing.allocator, &.{ parent, "daemon.sock" });
+    defer std.testing.allocator.free(path);
+    var first = try listenSocket(io, path);
+    {
+        defer first.deinit(io);
+        try std.testing.expectError(error.AlreadyRunning, listenSocket(io, path));
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), (try std.Io.Dir.cwd().statFile(io, parent, .{})).permissions.toMode() & 0o777);
+    }
+    var second = try listenSocket(io, path);
+    second.deinit(io);
+}
+
+test "reattach writes queued frames before the replay boundary and later frames after it" {
+    const a = std.testing.allocator;
+    var rt: Runtime = undefined;
+    rt.io = std.testing.io;
+    var server: DaemonServer = undefined;
+    server.rt = &rt;
+    server.allocator = a;
+    var conn: ClientConn = .{ .server = &server, .stream = undefined, .id = 1, .workspace = undefined };
+    var session: Session = undefined;
+    session.rt = &rt;
+    session.allocator = a;
+    session.file_mutex = .init;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(rt.io, .{ .sub_path = "session.jsonl", .data =
+        \\{"type":"session","id":"s","created_at_ms":1,"workspace":"/ws","parent_id":null,"rlm_depth":0}
+        \\{"type":"event","id":1,"parent_id":null,"ts_ms":2,"event":"llm.text_done","payload":{}}
+        \\
+    });
+    const path = try tmp.dir.realPathFileAlloc(rt.io, "session.jsonl", a);
+    defer a.free(path);
+    session.id = try a.dupe(u8, "s");
+    defer a.free(session.id);
+    session.journal = try @import("../session/journal.zig").Journal.init(a, rt.io, path);
+    defer session.journal.deinit();
+    var loaded = try session.journal.load();
+    defer loaded.meta.deinit(a);
+    defer loaded.header.deinit(a);
+    var job: ReplayJob = .{
+        .session = &session,
+        .cursor = try session.beginReplayLocked(),
+        .attached = try a.dupe(u8, "session.attached"),
+    };
+    defer a.free(job.attached);
+    defer job.cursor.deinit(a);
+    defer {
+        for (conn.queue.items) |line| a.free(line);
+        conn.queue.deinit(a);
+    }
+    const event = try frames.formatEnvelope(a, "llm.text_done", "s", 1, "{}");
+    defer a.free(event);
+    conn.enqueue(event);
+    conn.enqueue("command reply");
+    conn.installReplay(&job);
+    conn.enqueue("new live frame");
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try std.testing.expect(conn.writeBatch(&output.writer, conn.queue.items, conn.replay));
+    const expected = try std.fmt.allocPrint(a, "{s}\ncommand reply\nsession.attached\n{s}\nnew live frame\n", .{ event, event });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, output.written());
 }

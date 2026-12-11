@@ -14,6 +14,8 @@ pub const IndexEntry = struct {
     turn_count: u64,
     created_at_ms: i64,
     updated_at_ms: i64,
+    /// Byte length of the append-only journal when this row was captured.
+    journal_size: ?u64 = null,
 
     pub fn deinit(self: *IndexEntry, a: Allocator) void {
         a.free(self.id);
@@ -39,6 +41,7 @@ pub const IndexEntry = struct {
             .turn_count = self.turn_count,
             .created_at_ms = self.created_at_ms,
             .updated_at_ms = self.updated_at_ms,
+            .journal_size = self.journal_size,
         };
     }
 };
@@ -165,6 +168,7 @@ pub const SessionStore = struct {
                 .turn_count = @intCast(@max(frames.getIntField(o, "turn_count") orelse 0, 0)),
                 .created_at_ms = frames.getIntField(o, "created_at_ms") orelse 0,
                 .updated_at_ms = frames.getIntField(o, "updated_at_ms") orelse 0,
+                .journal_size = if (frames.getIntField(o, "journal_size")) |size| std.math.cast(u64, size) else null,
             };
             self.index.append(a, e) catch |err| {
                 e.deinit(a);
@@ -202,7 +206,7 @@ pub const SessionStore = struct {
     }
 
     /// Reconciles `index.json` against `sessions/*.jsonl`: drops missing files
-    /// and scans session files created before the index was last flushed.
+    /// and rescans new or advanced journals, including legacy rows without sizes.
     fn reconcileIndex(self: *SessionStore) !void {
         const a = self.allocator;
         var changed = false;
@@ -211,11 +215,25 @@ pub const SessionStore = struct {
         while (i < self.index.items.len) {
             const path = try self.rootFile(self.index.items[i].id);
             defer a.free(path);
-            if (!fileExists(self.io, path)) {
-                var removed = self.index.swapRemove(i);
-                removed.deinit(a);
+            const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => {
+                    var removed = self.index.swapRemove(i);
+                    removed.deinit(a);
+                    changed = true;
+                    continue;
+                },
+                else => return err,
+            };
+            const old = &self.index.items[i];
+            if (old.journal_size != stat.size) {
+                const fresh = scanEntry(a, self.io, path) catch |err| {
+                    std.log.warn("cannot refresh {s}: {s}", .{ path, @errorName(err) });
+                    i += 1;
+                    continue;
+                };
+                old.deinit(a);
+                old.* = fresh;
                 changed = true;
-                continue;
             }
             i += 1;
         }
@@ -320,7 +338,11 @@ pub fn indexEntryJson(a: Allocator, e: *const IndexEntry, attached: ?bool) ![]u8
     try o.int("turn_count", @intCast(e.turn_count));
     try o.int("created_at_ms", e.created_at_ms);
     try o.int("updated_at_ms", e.updated_at_ms);
-    if (attached) |b| try o.boolean("attached", b);
+    if (attached) |b| {
+        try o.boolean("attached", b);
+    } else if (e.journal_size) |size| {
+        try o.int("journal_size", @intCast(size));
+    }
     return o.finish();
 }
 
@@ -332,6 +354,7 @@ fn scanEntry(a: Allocator, io: std.Io, path: []const u8) !IndexEntry {
     defer loaded.header.deinit(a);
     defer loaded.meta.deinit(a);
     const m = &loaded.meta;
+    const size = (try std.Io.Dir.cwd().statFile(io, path, .{})).size;
     const id = try a.dupe(u8, loaded.header.id);
     errdefer a.free(id);
     const title = try a.dupe(u8, m.title orelse "");
@@ -344,6 +367,7 @@ fn scanEntry(a: Allocator, io: std.Io, path: []const u8) !IndexEntry {
         .workspace = ws,
         .first_prompt = try a.dupe(u8, m.first_prompt orelse ""),
         .mode = m.mode orelse .ask,
+        .journal_size = size,
         .turn_count = j.turnCount(),
         .created_at_ms = loaded.header.created_at_ms,
         .updated_at_ms = @max(m.updated_at_ms, loaded.header.created_at_ms),

@@ -168,6 +168,35 @@ describe("CLI entry", () => {
     expect(bad.out).toBe("")
   }, limit)
 
+  test("RPC EOF drains a synchronous vars.request that takes longer than five seconds", async () => {
+    const socketPath = join(root, "slow-vars.sock")
+    const commands: string[] = []
+    const snapshot = { type: "vars.snapshot", seq: 0, session_id: "fixture", payload: { vars: [] } }
+    const server = createServer(socket => {
+      createInterface({ input: socket }).on("line", line => {
+        const { type, payload } = JSON.parse(line)
+        commands.push(type)
+        if (type === "workspace.select") socket.write('{"type":"workspace.selected","seq":0,"payload":{}}\n')
+        if (type === "rpc.flush") {
+          // Both commands are on the socket, but the daemon is still handling vars.request.
+          setTimeout(() => {
+            if (socket.destroyed) return
+            socket.write(JSON.stringify(snapshot) + "\n")
+            socket.write(JSON.stringify({ type: "rpc.flushed", seq: 0, payload }) + "\n")
+          }, 5500)
+        }
+      })
+    })
+    await new Promise<void>(resolve => server.listen(socketPath, resolve))
+    try {
+      const run = await cli(["--daemon-socket", socketPath, "rpc"], '{"type":"vars.request"}\n')
+      expect(commands).toEqual(["workspace.select", "vars.request", "rpc.flush"])
+      expect(run).toEqual({ code: 0, err: "", out: JSON.stringify(snapshot) + "\n" })
+    } finally {
+      server.close()
+    }
+  }, limit)
+
   test("RPC reports daemon disconnect even when the controller keeps stdin open", async () => {
     const socketPath = join(root, "disconnect.sock")
     const server = createServer(socket => {

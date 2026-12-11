@@ -2,6 +2,7 @@
 //! rows are display data. The scheduler never starts workers for these rows.
 const std = @import("std");
 const journal = @import("../session/journal.zig");
+const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("../session/session.zig").Session;
 const frames = @import("../protocol/frames.zig");
 const Allocator = std.mem.Allocator;
@@ -25,6 +26,7 @@ pub const TreeNode = struct {
     duration: []const u8,
     tokens: []const u8,
     model: ?[]const u8 = null,
+    updated_at_ms: ?i64 = null,
     logs: ?[]const []const u8 = null,
 };
 
@@ -162,9 +164,9 @@ fn readIndex(j: *journal.Journal) !journal.Loaded {
 
 const Selection = enum { all, legacy };
 
-fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Selection, rows: *std.ArrayList(Row)) !void {
-    const io = root.rt.io;
-    const path = try std.fmt.allocPrint(a, "{s}/session-artifacts/{s}/rlm", .{ root.rt.store.home_dir, parent });
+fn descendants(rt: *Runtime, a: Allocator, parent: []const u8, selection: Selection, rows: *std.ArrayList(Row)) !void {
+    const io = rt.io;
+    const path = try std.fmt.allocPrint(a, "{s}/session-artifacts/{s}/rlm", .{ rt.store.home_dir, parent });
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
@@ -175,9 +177,9 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Sele
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".jsonl")) continue;
         const id = entry.name[0 .. entry.name.len - ".jsonl".len];
         if (!frames.isValidSessionId(id)) continue;
-        const file = try root.rt.store.childFile(parent, id);
-        defer root.allocator.free(file);
-        var j = try journal.Journal.init(root.allocator, io, file);
+        const file = try rt.store.childFile(parent, id);
+        defer rt.allocator.free(file);
+        var j = try journal.Journal.init(rt.allocator, io, file);
         defer j.deinit();
         var loaded = readIndex(&j) catch |err| switch (err) {
             error.MissingHeader => {
@@ -186,19 +188,19 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Sele
             },
             else => return err,
         };
-        defer loaded.header.deinit(root.allocator);
-        defer loaded.meta.deinit(root.allocator);
+        defer loaded.header.deinit(rt.allocator);
+        defer loaded.meta.deinit(rt.allocator);
         if (!eq(u8, loaded.header.id, id) or !eq(u8, loaded.header.parent_id orelse "", parent)) {
             std.log.warn("skipping child journal with mismatched header: {s}", .{file});
             continue;
         }
-        var set = try j.pathSet(root.allocator);
-        defer set.deinit(root.allocator);
-        var scan = Scan{ .a = root.allocator };
+        var set = try j.pathSet(rt.allocator);
+        defer set.deinit(rt.allocator);
+        var scan = Scan{ .a = rt.allocator };
         defer scan.deinit();
         try j.forEachIn(&set, &scan, Scan.visit);
         if (scan.err) |err| return err;
-        try descendants(root, a, id, selection, rows);
+        try descendants(rt, a, id, selection, rows);
         if (selection == .legacy and scan.state != null) continue;
         const tokens = loaded.meta.input_tokens + loaded.meta.output_tokens;
         const ms = @max(0, loaded.meta.updated_at_ms - loaded.header.created_at_ms);
@@ -219,6 +221,8 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Sele
             node.status = "killed";
             node.result = "Daemon stopped before the task finished.";
         }
+        if (node.model) |model| node.model = try a.dupe(u8, model);
+        if (node.updated_at_ms == null) node.updated_at_ms = @max(loaded.header.created_at_ms, loaded.meta.updated_at_ms);
         node.result = resultPreview(node.result);
         // Retain only the final row in the caller's arena. Discard intermediate
         // answers, lifecycle records and older log lines as the scan advances.
@@ -233,9 +237,9 @@ fn descendants(root: *Session, a: Allocator, parent: []const u8, selection: Sele
 }
 
 /// The caller owns the arena for this reconstruction.
-pub fn loadNodes(root: *Session, arena: Allocator) ![]TreeNode {
+pub fn loadNodes(rt: *Runtime, root_id: []const u8, arena: Allocator) ![]TreeNode {
     var rows: std.ArrayList(Row) = .empty;
-    try descendants(root, arena, root.id, .all, &rows);
+    try descendants(rt, arena, root_id, .all, &rows);
     std.mem.sort(Row, rows.items, {}, Row.less);
     const nodes = try arena.alloc(TreeNode, rows.items.len);
     for (rows.items, nodes) |row, *out| out.* = row.node;
@@ -246,7 +250,7 @@ pub fn loadNodes(root: *Session, arena: Allocator) ![]TreeNode {
 /// the inspector row. All returned JSON, including activity lines, belongs to allocator.
 pub fn legacyNodes(root: *Session, allocator: std.mem.Allocator) ![]std.json.Value {
     var rows: std.ArrayList(Row) = .empty;
-    try descendants(root, allocator, root.id, .legacy, &rows);
+    try descendants(root.rt, allocator, root.id, .legacy, &rows);
     std.mem.sort(Row, rows.items, {}, Row.less);
     const nodes = try allocator.alloc(std.json.Value, rows.items.len);
     for (rows.items, nodes) |row, *node| {

@@ -21,6 +21,7 @@ _PACKAGE_PARENT = _THIS_DIR.parent
 if str(_PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_PARENT))
 
+from ptc_worker.rewind import observe_writes
 from ptc_worker.rpc import McpToolError, RpcTransport
 from ptc_worker.sdk.edit import EditSDK
 from ptc_worker.sdk.fs import FsSDK
@@ -113,29 +114,26 @@ class BoundedStreamCapture:
     def write(self, data: str) -> int:
         if not data:
             return 0
-        encoded = data.encode("utf-8", errors="replace")
-        if self._kept_bytes < MAX_OVERFLOW_BYTES:
-            self._chunks.append(data)
-            self._kept_bytes += len(encoded)
+        keep = MAX_OVERFLOW_BYTES - self._kept_bytes
         remaining = self._cap_bytes - self._emitted_bytes
+        # Each character needs at least one byte. Encoding one extra character
+        # lets us detect truncation without copying an arbitrarily large write.
+        encoded = data[:max(keep, remaining) + 1].encode("utf-8", errors="replace")
+        if keep > 0:
+            self._chunks.append(encoded[:keep].decode("utf-8", errors="ignore"))
+            self._kept_bytes += min(keep, len(encoded))
         if remaining > 0:
             to_send = encoded[:remaining].decode("utf-8", errors="ignore")
             if to_send:
                 self._streamed.append(to_send)
                 self._rpc.send({"type": "stream", "id": self._exec_id, "stream": self._stream_name, "chunk": to_send})
-            self._emitted_bytes += len(encoded)
-            if self._emitted_bytes > self._cap_bytes and not self.truncated:
-                self.truncated = True
-                self._rpc.send(
-                    {
-                        "type": "stream",
-                        "id": self._exec_id,
-                        "stream": self._stream_name,
-                        "chunk": "\n...[output truncated at 16KB; full text saved in _last_overflow_output]...\n",
-                    }
-                )
-        else:
+            self._emitted_bytes += min(remaining, len(encoded))
+        if len(encoded) > remaining and not self.truncated:
             self.truncated = True
+            self._rpc.send({
+                "type": "stream", "id": self._exec_id, "stream": self._stream_name,
+                "chunk": "\n...[output truncated at 16KB; up to 2 MiB per stream saved in _last_overflow_output]...\n",
+            })
         return len(data)
 
     def flush(self) -> None:
@@ -257,7 +255,10 @@ class PtcRuntime:
                     n = len(val)
                     size = f"{n / 1024:.1f}KB" if n >= 1024 else f"{n}B"
                 elif isinstance(val, (list, tuple, dict, set, frozenset, range)):
-                    size = f"{len(val)} items"
+                    try:
+                        size = f"{len(val)} items"
+                    except OverflowError:  # A range can have more than sys.maxsize items.
+                        size = f">{sys.maxsize} items"
                 else:
                     size = ""
             elif inspect.isfunction(val) or inspect.isclass(val):
@@ -323,7 +324,8 @@ class PtcRuntime:
                 self._executing = True
                 if cancelled_early:
                     raise KeyboardInterrupt
-                self._loop.run_until_complete(task)
+                with observe_writes(self.workspace, self.rpc.send):
+                    self._loop.run_until_complete(task)
             except KeyboardInterrupt:
                 # Raised either inside the user's code (task already finished)
                 # or while the loop was waiting (task still pending).

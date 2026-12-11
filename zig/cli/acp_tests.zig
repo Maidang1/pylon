@@ -65,7 +65,7 @@ pub fn exercise(comptime Bridge: type, comptime Session: type) !void {
     try bridge.receive(try core.stringify(a, .{ .jsonrpc = "2.0", .method = "session/cancel", .params = .{ .sessionId = "one" } }));
     try std.testing.expectEqualStrings("stream.interrupt", core.text((try one[1].next(0)).?, "type"));
     try bridge.event(&first, try wire.value(bridge.scratch.allocator(), .{ .type = "turn.finished", .session_id = "one", .seq = 3, .payload = .{ .outcome = "interrupted" } }));
-    try std.testing.expect(first.prompt_id != null); // Only idle completes prompt.
+    try std.testing.expect(first.prompt_id != null); // Wait for the daemon to release the turn.
     try bridge.event(&first, try wire.value(bridge.scratch.allocator(), .{ .type = "daemon.status", .session_id = "one", .seq = 4, .payload = .{ .state = "idle" } }));
     try std.testing.expect(first.prompt_id == null and second.prompt_id != null);
     try std.testing.expectEqual(@as(usize, 0), first.active.queryCapacity());
@@ -80,6 +80,26 @@ pub fn exercise(comptime Bridge: type, comptime Session: type) !void {
     try std.testing.expectEqualStrings("stream.interrupt", core.text((try two[1].next(0)).?, "type"));
     try std.testing.expect(second.connection == null and second.id == null and second.prompt_id == null);
     try std.testing.expect(core.field(output.getLast(), "result") == .object);
+
+    // A queued prompt can take the slot without an intervening idle event.
+    const submit = try core.stringify(a, .{ .jsonrpc = "2.0", .id = 29, .method = "session/prompt", .params = .{ .sessionId = "one", .prompt = .{.{ .type = "text", .text = "first turn" }} } });
+    try bridge.receive(submit);
+    _ = try one[1].next(0);
+    try bridge.event(&first, try wire.value(a, .{ .type = "turn.finished", .session_id = "one", .payload = .{ .outcome = "completed" } }));
+    try bridge.event(&first, try wire.value(a, .{ .type = "daemon.status", .session_id = "one", .payload = .{ .state = "running" } }));
+    try std.testing.expectEqual(@as(i64, 29), core.integer(output.getLast(), "id"));
+    try std.testing.expectEqualStrings("end_turn", core.text(core.field(output.getLast(), "result"), "stopReason"));
+    const completed_count = output.items.len;
+    try bridge.event(&first, try wire.value(a, .{ .type = "llm.text_delta", .session_id = "one", .payload = .{ .delta = "queued" } }));
+    try bridge.event(&first, try wire.value(a, .{ .type = "approval.request", .session_id = "one", .payload = .{ .call_id = "queued-edit", .kind = "write" } }));
+    try bridge.receive(try core.stringify(a, .{ .jsonrpc = "2.0", .method = "session/cancel", .params = .{ .sessionId = "one" } }));
+    try std.testing.expectEqual(completed_count, output.items.len);
+    try bridge.receive(submit);
+    try std.testing.expectEqual(@as(i64, -32600), core.integer(core.field(output.getLast(), "error"), "code"));
+    try std.testing.expect(try one[1].next(0) == null);
+    try bridge.event(&first, try wire.value(a, .{ .type = "turn.finished", .session_id = "one", .payload = .{ .outcome = "failed" } }));
+    try bridge.event(&first, try wire.value(a, .{ .type = "daemon.status", .session_id = "one", .payload = .{ .state = "idle" } }));
+    try std.testing.expectEqual(completed_count + 1, output.items.len);
 
     // An error response to a permission request is an explicit daemon reject.
     try bridge.receive(try core.stringify(a, .{ .jsonrpc = "2.0", .id = 31, .method = "session/prompt", .params = .{ .sessionId = "one", .prompt = .{.{ .type = "text", .text = "another" }} } }));
@@ -188,6 +208,30 @@ pub fn latest(comptime Bridge: type, comptime Session: type) !void {
     try std.testing.expectEqual(@as(usize, 2), output.items.len);
     try std.testing.expectEqualStrings("user_message_chunk", core.text(core.field(core.field(output.items[0], "params"), "update"), "sessionUpdate"));
     try std.testing.expect(core.field(output.items[1], "result") == .object);
+
+    const load_latest = try core.stringify(a, .{ .jsonrpc = "2.0", .id = "alias", .method = "session/load", .params = .{ .cwd = "/tmp", .sessionId = "latest", .mcpServers = .{} } });
+    const load_actual = try core.stringify(a, .{ .jsonrpc = "2.0", .id = "actual", .method = "session/load", .params = .{ .cwd = "/tmp", .sessionId = "real-id", .mcpServers = .{} } });
+    const resolved = try wire.value(a, .{ .type = "session.list_result", .seq = 0, .payload = .{ .sessions = .{.{ .id = "real-id" }} } });
+    try bridge.receive(load_actual);
+    try std.testing.expectEqual(@as(i64, -32600), core.integer(core.field(output.getLast(), "error"), "code"));
+    // Resolving an alias must respect both ready sessions and pending explicit loads.
+    for (0..2) |i| {
+        if (i == 1) {
+            try bridge.receive("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/close\",\"params\":{\"sessionId\":\"real-id\"}}");
+            bridge.sweepClosed();
+            try bridge.receive(load_actual);
+        }
+        const owner = bridge.sessions.items[0];
+        try bridge.receive(load_latest);
+        const alias = bridge.sessions.items[1];
+        alias.phase = .latest;
+        try bridge.event(alias, resolved);
+        try std.testing.expectEqualStrings("alias", core.text(output.getLast(), "id"));
+        try std.testing.expectEqual(@as(i64, -32600), core.integer(core.field(output.getLast(), "error"), "code"));
+        bridge.sweepClosed();
+        try std.testing.expectEqual(@as(usize, 1), bridge.sessions.items.len);
+        try std.testing.expect(bridge.sessions.items[0] == owner);
+    }
 }
 
 pub fn disconnect_and_close(comptime Bridge: type, comptime Session: type) !void {

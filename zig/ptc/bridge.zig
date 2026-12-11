@@ -951,6 +951,13 @@ pub const PtcBridge = struct {
             self.state_mutex.unlock(self.io);
         } else if (std.mem.eql(u8, msg_type, "stream")) {
             self.session.emit("ptc.stdout_delta", line, false);
+        } else if (std.mem.eql(u8, msg_type, "workspace_write")) {
+            const path = frames.getStringField(obj, "path") orelse return;
+            const before = frames.getStringField(obj, "before") orelse return;
+            const after = frames.getStringField(obj, "after") orelse return;
+            if (before.len == 40 and after.len == 40) {
+                @import("../session/rewind.zig").recordWrite(self.session, path, before[0..40].*, after[0..40].*);
+            }
         } else if (std.mem.eql(u8, msg_type, "vars_snapshot")) {
             self.completePending(&self.pending_vars, id, line);
         } else if (std.mem.eql(u8, msg_type, "exec_result")) {

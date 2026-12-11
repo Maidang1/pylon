@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
 
 from ptc_worker.rpc import HostCallError, McpToolError, RpcTransport
-from ptc_worker.runtime import MAX_STREAM_BYTES, PtcRuntime
+from ptc_worker.runtime import MAX_OVERFLOW_BYTES, MAX_STREAM_BYTES, PtcRuntime
 
 
 class MemoryStream:
@@ -51,6 +52,35 @@ class TestPtcRuntime(unittest.TestCase):
         self.assertIn("items", names)
         self.assertIn("total", names)
         self.assertEqual(names["items"]["size"], "4 items")
+
+    def test_range_larger_than_sys_maxsize_keeps_kernel_live(self):
+        rt, _ = self.make_runtime()
+        res = rt.execute_turn("range", "span = range(10**20)")
+        self.assertTrue(res["ok"])
+        self.assertIn(str(sys.maxsize), res["vars"][0]["size"])
+        self.assertEqual(rt.execute_turn("next", "span[-1]")["stdout"], str(10**20 - 1) + "\n")
+
+    def test_single_large_unicode_write_respects_overflow_cap(self):
+        rt, _ = self.make_runtime()
+        result = rt.execute_turn("large", "print('猫' * 1000000)")
+        self.assertTrue(result["truncated"])
+        kept = rt.namespace["_last_overflow_output"]
+        self.assertEqual(kept, "猫" * (MAX_OVERFLOW_BYTES // 3))
+
+    def test_async_cancellation_reaches_host(self):
+        rt, out = self.make_runtime()
+
+        async def cancel_call():
+            task = asyncio.create_task(rt.rpc.host_call_async("rlm.wait", {"id": "child"}))
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        rt._loop.run_until_complete(cancel_call())
+        start, cancel = out.messages
+        self.assertEqual(cancel, {"type": "host_cancel", "id": start["id"]})
+        self.assertFalse(rt.rpc._pending)
 
     def test_top_level_await(self) -> None:
         rt, out = self.make_runtime()

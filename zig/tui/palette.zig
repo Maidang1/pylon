@@ -7,7 +7,7 @@ const builtin_commands = [_]Option{
     .{ .cmd = "/models", .desc = "Browse and select a model" },
     .{ .cmd = "/vars", .desc = "Toggle Python 3.12 persistent namespace inspector" },
     .{ .cmd = "/tasks", .desc = "Toggle Background Tasks & Subagents panel (Ctrl+B)" },
-    .{ .cmd = "/sessions", .desc = "List pylond sessions (attach / create)" },
+    .{ .cmd = "/sessions", .desc = "Manage workspace sessions (← from an empty prompt)" },
     .{ .cmd = "/skills", .desc = "Inspect & toggle discovered Skills (auto/manual/model/off)" },
     .{ .cmd = "/mcp", .desc = "Inspect & manage MCP servers, tools, and trust" },
     .{ .cmd = "/hooks", .desc = "Inspect discovered lifecycle hooks" },

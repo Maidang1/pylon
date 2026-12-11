@@ -5,6 +5,7 @@ const DaemonServer = @import("daemon/server.zig").DaemonServer;
 const sandbox = @import("sandbox/sandbox.zig");
 
 comptime {
+    _ = @import("daemon/server.zig");
     _ = @import("runtime.zig");
     _ = @import("protocol/frames.zig");
     _ = @import("util/tasks.zig");
