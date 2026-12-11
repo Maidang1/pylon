@@ -566,8 +566,8 @@ function Body() {
       <PostSection chapter={ch(9)} index={9}>
         <p>
           pylon 也有一个替你点头的审查模型：auto 模式（
-          <a href={`${PYLON}zig/agent/reviewer.zig`} target="_blank" rel="noreferrer">
-            <code>zig/agent/reviewer.zig</code>
+          <a href={`${PYLON}zig/engine/agent/reviewer.zig`} target="_blank" rel="noreferrer">
+            <code>zig/engine/agent/reviewer.zig</code>
           </a>
           ，设计见<a href="#tech/blog/permissions">权限那篇文章</a>）。读完这份源码之后，我们按 Guardian 的思路改了它。改之前，auto 关掉沙箱，每个 Python cell
           运行前先审一遍源码；改之后，两边的结构基本对齐：

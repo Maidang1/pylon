@@ -2,10 +2,10 @@
 
 ## Project Context
 `pylon` is a local single-user PTC-first coding agent prototype:
-- TUI client: Zig 0.17.1 with the native OpenTUI module (`zig/tui/`)
-- CLI launcher, headless commands, ACP, RPC and trace viewer: Zig (`zig/cli/`, entrypoint `zig/cli_main.zig`); installed commands do not require Bun
+- TUI client: Zig 0.17.1 with the native OpenTUI module (`zig/clients/tui/`)
+- CLI launcher, headless commands, ACP, RPC and trace viewer: Zig (`zig/clients/{cli,acp,trace}/`, entrypoint `zig/cli_main.zig`); installed commands do not require Bun
 - TypeScript remains only in development tests/build tooling and the separate documentation site
-- Daemon: Zig 0.17.1 (`zig/`)
+- Daemon: Zig 0.17.1 (`zig/daemon/`) hosts the engine (`zig/engine/`); shared protocol and I/O live under `zig/core/`
 - Execution kernel: Python 3.12 async REPL (`python/ptc_worker/`)
 
 ## Core Engineering Rule: 不要过度防御 (Do Not Over-Defend)

@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
     });
     const assets_path = b.option([]const u8, "embedded-assets", "Generated release runtime manifest");
     cli_mod.addImport("embedded_assets", b.createModule(.{
-        .root_source_file = if (assets_path) |path| .{ .cwd_relative = path } else b.path("cli/embedded_assets.zig"),
+        .root_source_file = if (assets_path) |path| .{ .cwd_relative = path } else b.path("clients/cli/embedded_assets.zig"),
     }));
     const cli_exe = b.addExecutable(.{ .name = "pylon-agent", .root_module = cli_mod });
     const install_cli = b.addInstallArtifact(cli_exe, .{});

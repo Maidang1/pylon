@@ -277,9 +277,9 @@ footer { color: var(--muted); font-size: 13px; }
     <summary><h3>A · 写一个 Skill</h3><span class="tag">零代码 · harness/harness.zig 自动发现</span></summary>
     <div class="recipe-body">
       <ul class="check" data-recipe="skill">
-        <li><input type="checkbox" id="skill-1"><label for="skill-1">在工作区创建 <code>.pylon/skills/&lt;name&gt;/SKILL.md</code>，第一行必须是 <code># 标题</code>，下面写操作说明。<span class="f">discoverSkills · zig/harness/harness.zig:111</span></label></li>
-        <li><input type="checkbox" id="skill-2"><label for="skill-2">每次模型调用时，技能的名称与描述会追加到 system prompt 的 “Skills” 小节，正文不注入。<span class="f">buildInstructions · zig/harness/harness.zig:189</span></label></li>
-        <li><input type="checkbox" id="skill-3"><label for="skill-3">模型在需要时执行 <code>harness.load_skill("name")</code> 读取全文。<span class="f">harness.load_skill · zig/ptc/tools.zig:113</span></label></li>
+        <li><input type="checkbox" id="skill-1"><label for="skill-1">在工作区创建 <code>.pylon/skills/&lt;name&gt;/SKILL.md</code>，第一行必须是 <code># 标题</code>，下面写操作说明。<span class="f">discoverSkills · zig/engine/extensibility/harness/harness.zig:111</span></label></li>
+        <li><input type="checkbox" id="skill-2"><label for="skill-2">每次模型调用时，技能的名称与描述会追加到 system prompt 的 “Skills” 小节，正文不注入。<span class="f">buildInstructions · zig/engine/extensibility/harness/harness.zig:189</span></label></li>
+        <li><input type="checkbox" id="skill-3"><label for="skill-3">模型在需要时执行 <code>harness.load_skill("name")</code> 读取全文。<span class="f">harness.load_skill · zig/engine/kernel/tools.zig:113</span></label></li>
         <li><input type="checkbox" id="skill-4"><label for="skill-4">项目级约定写进工作区根目录的 <code>AGENTS.md</code>；用户级偏好写进 <code>~/.pylon/memory.md</code>。两者都会全文注入。</label></li>
         <li><input type="checkbox" id="skill-5"><label for="skill-5">也可以在会话里跑 <code>/refine</code>，让模型根据这次对话提出 Skill / Memory 提案，确认后落盘。</label></li>
       </ul>
@@ -292,10 +292,10 @@ footer { color: var(--muted); font-size: 13px; }
       <ul class="check" data-recipe="sdk">
         <li><input type="checkbox" id="sdk-1"><label for="sdk-1"><b class="layer-py">Python</b> 新建 <code>python/ptc_worker/sdk/web.py</code>，同步调用用 <code>host_call_sync</code>，耗时且可并发的用 <code>async</code> + <code>host_call_async</code>（参考 rlm）。<span class="f">python/ptc_worker/rpc.py:109 · :126</span></label></li>
         <li><input type="checkbox" id="sdk-2"><label for="sdk-2"><b class="layer-py">Python</b> 在 <code>PtcRuntime.__init__</code> 的 <code>namespace</code> 里注册 <code>"web": WebSDK(rpc)</code>，并把 <code>"web"</code> 加进 <code>_reserved_keys</code>，否则会出现在 /vars 面板里。<span class="f">python/ptc_worker/runtime.py:118 · :132</span></label></li>
-        <li><input type="checkbox" id="sdk-3"><label for="sdk-3"><b class="layer-zig">Zig</b> 在 <code>run()</code> 的分发链里加一行 <code>if (eql(u8, tool, "web.fetch")) return webFetch(c);</code><span class="f">zig/ptc/tools.zig:96</span></label></li>
-        <li><input type="checkbox" id="sdk-4"><label for="sdk-4"><b class="layer-zig">Zig</b> 实现 <code>fn webFetch(c: Ctx) !Outcome</code>：用 <code>c.need / c.str / c.int / c.flag</code> 取参数，有副作用就先 <code>c.gate(...)</code>，长操作要尊重 <code>c.token</code> 以便 Esc 中断，返回 <code>.{ .ok = json }</code> 或 <code>fail(c, ...)</code>。<span class="f">Ctx · zig/ptc/tools.zig:29 · 模板 shRun · :380</span></label></li>
-        <li><input type="checkbox" id="sdk-5"><label for="sdk-5"><b class="layer-zig">权限</b> 选一个现有 <code>Effect</code>（read / write / exec）；都不合适就按配方 C 新增。涉及路径的参数一律经 <code>c.resolve()</code> 做 workspace jail。<span class="f">zig/policy/policy.zig:7 · resolvePath :109</span></label></li>
-        <li><input type="checkbox" id="sdk-6"><label for="sdk-6"><b class="layer-zig">提示词</b> 在 <code>BASE_INSTRUCTIONS</code> 加一行签名与返回值说明；同步更新 <code>python_repl</code> 工具描述里的模块列表。模型只知道这里写了的东西。<span class="f">zig/harness/harness.zig:54 · zig/llm/responses.zig:7</span></label></li>
+        <li><input type="checkbox" id="sdk-3"><label for="sdk-3"><b class="layer-zig">Zig</b> 在 <code>run()</code> 的分发链里加一行 <code>if (eql(u8, tool, "web.fetch")) return webFetch(c);</code><span class="f">zig/engine/kernel/tools.zig:96</span></label></li>
+        <li><input type="checkbox" id="sdk-4"><label for="sdk-4"><b class="layer-zig">Zig</b> 实现 <code>fn webFetch(c: Ctx) !Outcome</code>：用 <code>c.need / c.str / c.int / c.flag</code> 取参数，有副作用就先 <code>c.gate(...)</code>，长操作要尊重 <code>c.token</code> 以便 Esc 中断，返回 <code>.{ .ok = json }</code> 或 <code>fail(c, ...)</code>。<span class="f">Ctx · zig/engine/kernel/tools.zig:29 · 模板 shRun · :380</span></label></li>
+        <li><input type="checkbox" id="sdk-5"><label for="sdk-5"><b class="layer-zig">权限</b> 选一个现有 <code>Effect</code>（read / write / exec）；都不合适就按配方 C 新增。涉及路径的参数一律经 <code>c.resolve()</code> 做 workspace jail。<span class="f">zig/engine/policy/policy.zig:7 · resolvePath :109</span></label></li>
+        <li><input type="checkbox" id="sdk-6"><label for="sdk-6"><b class="layer-zig">提示词</b> 在 <code>BASE_INSTRUCTIONS</code> 加一行签名与返回值说明；同步更新 <code>python_repl</code> 工具描述里的模块列表。模型只知道这里写了的东西。<span class="f">zig/engine/extensibility/harness/harness.zig:54 · zig/engine/llm/responses.zig:7</span></label></li>
         <li><input type="checkbox" id="sdk-7"><label for="sdk-7"><b class="layer-ts">TUI</b> 如果会触发审批：把新的 kind 加进 <code>PendingApproval.kind</code>，并确认 <code>DiffApprovalModal</code> 的展示分支（命令型 vs diff 型）合适。<span class="f">src/client/protocol.ts:60 · src/components/DiffApprovalModal.tsx:15</span></label></li>
         <li><input type="checkbox" id="sdk-8"><label for="sdk-8"><b>测试</b> Zig 单测放 tools.zig 末尾；Python 侧在 <code>python/tests/test_runtime.py</code>；端到端在 <code>tests/e2e_daemon.test.ts</code> 用 mock Responses API 让模型“调用”新函数。<span class="f">bun run test:zig · test:py · bun test</span></label></li>
         <li><input type="checkbox" id="sdk-9"><label for="sdk-9"><b>文档</b> 更新 <code>docs/DESIGN.md</code> 第 1 节的 SDK 列表和第 6 节的权限表。</label></li>
@@ -319,7 +319,7 @@ footer { color: var(--muted); font-size: 13px; }
         )</pre>
         </div>
         <div>
-          <span class="cap">zig/ptc/tools.zig</span>
+          <span class="cap">zig/engine/kernel/tools.zig</span>
 <pre><span class="c">// run(): 分发链里加一行</span>
 <span class="k">if</span> (eql(u8, tool, <span class="c">"web.fetch"</span>)) <span class="k">return</span> webFetch(c);
 
@@ -355,10 +355,10 @@ footer { color: var(--muted); font-size: 13px; }
     <summary><h3>C · 新增权限类别（Effect）</h3><span class="tag">policy/policy.zig</span></summary>
     <div class="recipe-body">
       <ul class="check" data-recipe="effect">
-        <li><input type="checkbox" id="eff-1"><label for="eff-1">在 <code>Effect</code> 枚举里加一项，比如 <code>net</code>。<span class="f">zig/policy/policy.zig:7</span></label></li>
-        <li><input type="checkbox" id="eff-2"><label for="eff-2">在 <code>check()</code> 的 switch 里为 ask / auto_edit / plan 三种模式各定一个结论（allow / ask / deny）。Zig 的穷尽 switch 会在漏掉时编译失败。<span class="f">zig/policy/policy.zig:54</span></label></li>
-        <li><input type="checkbox" id="eff-3"><label for="eff-3">在 <code>remember()</code> 里定义用户选 “always” 时放宽到什么范围（现有规则：写文件放宽到整个 workspace，命令只放行完全相同的字符串）。<span class="f">zig/policy/policy.zig:78</span></label></li>
-        <li><input type="checkbox" id="eff-4"><label for="eff-4">审批请求的 JSON 只带 kind / path / diff / command，TUI 用 kind 区分展示方式；新增 kind 要在 <code>DiffApprovalModal</code> 里有对应分支。<span class="f">requestApproval · zig/session/session.zig:419</span></label></li>
+        <li><input type="checkbox" id="eff-1"><label for="eff-1">在 <code>Effect</code> 枚举里加一项，比如 <code>net</code>。<span class="f">zig/engine/policy/policy.zig:7</span></label></li>
+        <li><input type="checkbox" id="eff-2"><label for="eff-2">在 <code>check()</code> 的 switch 里为 ask / auto_edit / plan 三种模式各定一个结论（allow / ask / deny）。Zig 的穷尽 switch 会在漏掉时编译失败。<span class="f">zig/engine/policy/policy.zig:54</span></label></li>
+        <li><input type="checkbox" id="eff-3"><label for="eff-3">在 <code>remember()</code> 里定义用户选 “always” 时放宽到什么范围（现有规则：写文件放宽到整个 workspace，命令只放行完全相同的字符串）。<span class="f">zig/engine/policy/policy.zig:78</span></label></li>
+        <li><input type="checkbox" id="eff-4"><label for="eff-4">审批请求的 JSON 只带 kind / path / diff / command，TUI 用 kind 区分展示方式；新增 kind 要在 <code>DiffApprovalModal</code> 里有对应分支。<span class="f">requestApproval · zig/engine/session/session.zig:419</span></label></li>
         <li><input type="checkbox" id="eff-5"><label for="eff-5">在 policy.zig 末尾补单测，并更新 DESIGN.md 第 6 节的权限表。</label></li>
       </ul>
     </div>
@@ -368,10 +368,10 @@ footer { color: var(--muted); font-size: 13px; }
     <summary><h3>D · 新增后台任务类型</h3><span class="tag">rlm/scheduler.zig</span></summary>
     <div class="recipe-body">
       <ul class="check" data-recipe="task">
-        <li><input type="checkbox" id="task-1"><label for="task-1">在 <code>TaskKind</code> 加一项（现有 subagent、shell）。<span class="f">zig/rlm/scheduler.zig:29</span></label></li>
-        <li><input type="checkbox" id="task-2"><label for="task-2">参照 <code>spawnShell</code> 写启动函数：<code>newTask</code> → <code>register</code> → <code>rt.tasks.spawn(...)</code>，线程必须由 <code>TaskGroup</code> 追踪，关机时才能被 join。<span class="f">spawnShell · zig/rlm/scheduler.zig:230 · TaskGroup.spawn · zig/util/tasks.zig:18</span></label></li>
-        <li><input type="checkbox" id="task-3"><label for="task-3">在 <code>killTask</code> / <code>killAll</code> 里处理新类型的终止，<code>statusJson</code> 输出状态。<span class="f">zig/rlm/scheduler.zig:309 · :333 · :346</span></label></li>
-        <li><input type="checkbox" id="task-4"><label for="task-4">状态变化通过 <code>notify()</code> 发 <code>bg.task_update</code> / <code>bg.task_done</code>，<code>BackgroundTasksPanel</code> 无需改动即可列出（kind 字段是自由字符串）。<span class="f">zig/rlm/scheduler.zig:85 · src/client/protocol.ts:33</span></label></li>
+        <li><input type="checkbox" id="task-1"><label for="task-1">在 <code>TaskKind</code> 加一项（现有 subagent、shell）。<span class="f">zig/engine/agent/rlm/scheduler.zig:29</span></label></li>
+        <li><input type="checkbox" id="task-2"><label for="task-2">参照 <code>spawnShell</code> 写启动函数：<code>newTask</code> → <code>register</code> → <code>rt.tasks.spawn(...)</code>，线程必须由 <code>TaskGroup</code> 追踪，关机时才能被 join。<span class="f">spawnShell · zig/engine/agent/rlm/scheduler.zig:230 · TaskGroup.spawn · zig/core/tasks.zig:18</span></label></li>
+        <li><input type="checkbox" id="task-3"><label for="task-3">在 <code>killTask</code> / <code>killAll</code> 里处理新类型的终止，<code>statusJson</code> 输出状态。<span class="f">zig/engine/agent/rlm/scheduler.zig:309 · :333 · :346</span></label></li>
+        <li><input type="checkbox" id="task-4"><label for="task-4">状态变化通过 <code>notify()</code> 发 <code>bg.task_update</code> / <code>bg.task_done</code>，<code>BackgroundTasksPanel</code> 无需改动即可列出（kind 字段是自由字符串）。<span class="f">zig/engine/agent/rlm/scheduler.zig:85 · src/client/protocol.ts:33</span></label></li>
         <li><input type="checkbox" id="task-5"><label for="task-5">按配方 B 暴露一个 SDK 入口（如 <code>sh.bg</code> 之于 shell）。</label></li>
       </ul>
     </div>
@@ -383,7 +383,7 @@ footer { color: var(--muted); font-size: 13px; }
       <ul class="check" data-recipe="cmd">
         <li><input type="checkbox" id="cmd-1"><label for="cmd-1"><b class="layer-ts">TS</b> 在 <code>protocol.ts</code> 定义载荷类型，在 <code>DaemonClient</code> 加一个方法调用 <code>this.send("x.y", payload)</code>。<span class="f">src/client/daemon-client.ts:225</span></label></li>
         <li><input type="checkbox" id="cmd-2"><label for="cmd-2"><b class="layer-zig">Zig</b> 在 <code>DaemonServer.dispatch()</code> 加分支。除 <code>session.*</code> / <code>config.*</code> 外命令作用于该连接 attach 的会话；耗时操作用 <code>s.tryBegin()</code> 占住会话，再 <code>rt.tasks.spawn</code> 开线程，结束时 <code>s.end()</code>。<span class="f">zig/daemon/server.zig:352 · session.zig:366</span></label></li>
-        <li><input type="checkbox" id="cmd-3"><label for="cmd-3"><b class="layer-zig">Zig</b> 结果用 <code>s.emit(type, json, persist)</code> 发出：<code>persist=true</code> 写入 events.jsonl，重新 attach 时会回放；流式增量和审批类用 <code>false</code>。只回给请求方的直接回复用 <code>self.reply(...)</code>（seq 为 0）。<span class="f">zig/session/session.zig:198</span></label></li>
+        <li><input type="checkbox" id="cmd-3"><label for="cmd-3"><b class="layer-zig">Zig</b> 结果用 <code>s.emit(type, json, persist)</code> 发出：<code>persist=true</code> 写入 events.jsonl，重新 attach 时会回放；流式增量和审批类用 <code>false</code>。只回给请求方的直接回复用 <code>self.reply(...)</code>（seq 为 0）。<span class="f">zig/engine/session/session.zig:198</span></label></li>
         <li><input type="checkbox" id="cmd-4"><label for="cmd-4"><b class="layer-ts">TS</b> 在 <code>handleDaemonEvent</code> 的 switch 加 case 更新状态。<span class="f">src/index.tsx:133</span></label></li>
         <li><input type="checkbox" id="cmd-5"><label for="cmd-5"><b class="layer-ts">TS</b> 需要斜杠命令就加进 <code>SLASH_COMMANDS</code> 并在 <code>runSlashCommand</code> 里处理。<span class="f">src/index.tsx:42 · :589</span></label></li>
         <li><input type="checkbox" id="cmd-6"><label for="cmd-6"><b>测试</b> e2e 里直接走 socket 发命令断言事件；UI 布局变化补 <code>tests/ui_layout.test.tsx</code>。</label></li>
@@ -525,59 +525,59 @@ const NODES = [
     desc: "单实例检查、accept 连接；每个连接一个 reader 线程和一个 writer 线程，发送走有界队列（64MB 上限）。dispatch 把命令路由到会话；publishHook 把会话事件广播给订阅的客户端。",
     api: ["dispatch(cmd, payload) · server.zig:352", "attach() · :498", "publishHook · :177", "reply / replyError · :196"],
     ext: "新的 TUI 命令在 dispatch 里加分支（配方 E）。" },
-  { id: "frames", layer: "zig", x: C3, y: RA, w: W, title: "protocol/frames.zig", sub: "NDJSON 信封 · JSON 构建", file: "zig/protocol/frames.zig", lines: 230,
+  { id: "frames", layer: "zig", x: C3, y: RA, w: W, title: "protocol/frames.zig", sub: "NDJSON 信封 · JSON 构建", file: "zig/core/protocol/frames.zig", lines: 230,
     desc: "信封格式化、轻量 JSON 构建器、字段读取工具、session id 校验、PermissionMode / ApprovalDecision 枚举。",
     api: ["formatEnvelope · frames.zig:64", "JsonObject.str/int/boolean/raw/finish · :88", "getStringField / getIntField / getBoolField · :158"],
     ext: "写 host tool 返回值时用 JsonObject 拼 JSON。" },
-  { id: "store", layer: "zig", x: C1, y: RB, w: W, title: "session/store.zig", sub: "会话文件读写 · 回放", file: "zig/session/store.zig", lines: 369,
+  { id: "store", layer: "zig", x: C1, y: RB, w: W, title: "session/store.zig", sub: "会话文件读写 · 回放", file: "zig/engine/session/store.zig", lines: 369,
     desc: "会话目录读写：meta.json、追加 events.jsonl / history.jsonl、流式逐行回放、原子重写（compact / clear）。atomicWriteFile 也被 host tool 写文件复用。",
     api: ["append(id, log, line) · store.zig:141", "forEachLine · :157", "loadLines · :192"],
     ext: "需要持久化新的会话级数据时在这里加 Log 类型。" },
-  { id: "session", layer: "zig", x: C2, y: RB, w: W, title: "session/session.zig", sub: "history · 内核 · 审批 · 事件", file: "zig/session/session.zig", lines: 557,
+  { id: "session", layer: "zig", x: C2, y: RB, w: W, title: "session/session.zig", sub: "history · 内核 · 审批 · 事件", file: "zig/engine/session/session.zig", lines: 557,
     desc: "一个会话的全部状态：模型 history、专属 Python 内核、取消令牌、事件 seq、审批队列（子 Agent 用根会话的）、refine 提案。同一时刻只允许一个 turn / compact / refine。",
     api: ["emit(type, json, persist) · session.zig:198", "requestApproval(req) · :419", "tryBegin / end · :366 / :379", "interrupt() · :403", "appendHistory · :264"],
     ext: "新能力需要审批时通过 c.gate → requestApproval；推送 UI 用 emit。" },
-  { id: "manager", layer: "zig", x: C3, y: RB, w: W, title: "session/manager.zig", sub: "加载 · 创建 · 子会话", file: "zig/session/manager.zig", lines: 213,
+  { id: "manager", layer: "zig", x: C3, y: RB, w: W, title: "session/manager.zig", sub: "加载 · 创建 · 子会话", file: "zig/engine/session/manager.zig", lines: 213,
     desc: "会话表：按 id 取会话（必要时从磁盘加载）、创建根会话与子会话、解析 \"latest\"、级联中断。",
     api: ["get(id) · manager.zig:51", "create · :73", "createChild(parent, title) · :89", "latest() · :111", "interruptChildren · :156"],
     ext: "很少需要改。" },
-  { id: "harness", layer: "zig", x: C1, y: RC, w: W, title: "harness/harness.zig", sub: "拼提示词 · Skills", file: "zig/harness/harness.zig", lines: 301,
+  { id: "harness", layer: "zig", x: C1, y: RC, w: W, title: "harness/harness.zig", sub: "拼提示词 · Skills", file: "zig/engine/extensibility/harness/harness.zig", lines: 301,
     desc: "拼 system prompt（BASE 指南 + RLM 段 + AGENTS.md + memory + skills 索引），发现与加载 Skills，生成与应用 /refine 提案。",
     api: ["BASE_INSTRUCTIONS · harness.zig:54", "buildInstructions(allow_rlm) · :189", "discoverSkills · :111", "makeProposal / applyProposal · :221 / :246"],
     ext: "每个新 SDK 函数都要在 BASE_INSTRUCTIONS 写一行，模型才知道它存在。" },
-  { id: "loop", layer: "zig", x: C2, y: RC, w: W, title: "agent/loop.zig", sub: "主循环 · 压缩 · refine", file: "zig/agent/loop.zig", lines: 644,
+  { id: "loop", layer: "zig", x: C2, y: RC, w: W, title: "agent/loop.zig", sub: "主循环 · 压缩 · refine", file: "zig/engine/agent/loop.zig", lines: 644,
     desc: "turn 主循环：写 history → 调 LLM → 记录所有 function_call → 逐个在内核执行 → 写回 output，直到模型结束工具调用、用户中断或请求失败。也负责自动 / 手动 compact、/refine、用户 shell。",
     api: ["runTurnBody · loop.zig:232", "modelStep · :281", "executeCall（只认 python_repl）· :368", "compactHistory · :482", "refineThread · :529"],
     ext: "改变循环策略（步数、压缩阈值、多工具）才需要动这里。" },
-  { id: "llm", layer: "zig", x: C3, y: RC, w: W, title: "llm/responses.zig", sub: "流式客户端 + sse.zig", file: "zig/llm/responses.zig · sse.zig", lines: 550,
+  { id: "llm", layer: "zig", x: C3, y: RC, w: W, title: "llm/responses.zig", sub: "流式客户端 + sse.zig", file: "zig/engine/llm/responses.zig · sse.zig", lines: 550,
     desc: "OpenAI Responses API 流式客户端：store:false、parallel_tool_calls:true，按 call_id 收集并行调用，统计 usage，可被取消令牌打断。",
     api: ["PTC_TOOL_SCHEMA_JSON · responses.zig:7", "stream(…, hooks, cancel) · :128", "FunctionCall / TurnResult · :28 / :41"],
     ext: "python_repl 的工具描述里列着 SDK 模块名，新增模块时同步。" },
-  { id: "policy", layer: "zig", x: C1, y: RD, w: W, title: "policy/policy.zig", sub: "权限判定 · 路径越狱检查", file: "zig/policy/policy.zig", lines: 175,
+  { id: "policy", layer: "zig", x: C1, y: RD, w: W, title: "policy/policy.zig", sub: "权限判定 · 路径越狱检查", file: "zig/engine/policy/policy.zig", lines: 175,
     desc: "按 effect × 是否在 workspace 内 × 模式（ask / auto_edit / plan）给出 allow / ask / deny；记住 “always”；路径先词法解析再对最深已存在祖先 realpath，防符号链接逃逸。",
     api: ["Effect { read, write, exec } · policy.zig:7", "check(effect, inside, cmd) · :54", "remember · :78", "resolvePath · :109"],
     ext: "新的副作用类别在这里加 Effect（配方 C）。" },
-  { id: "tools", layer: "zig", x: C2, y: RD, w: W, title: "ptc/tools.zig", sub: "Host tool 实现 · 分发", file: "zig/ptc/tools.zig", lines: 483,
+  { id: "tools", layer: "zig", x: C2, y: RD, w: W, title: "ptc/tools.zig", sub: "Host tool 实现 · 分发", file: "zig/engine/kernel/tools.zig", lines: 483,
     desc: "所有 SDK 函数在宿主侧的实现。dispatch 按 tool 名字符串分发；Ctx 封装参数读取、路径解析、权限门、取消令牌。",
     api: ["Ctx（need / str / int / flag / resolve / gate）· tools.zig:29", "dispatch · :84", "run（分发链）· :96", "模板：fsExists :193 · shRun :380 · rlmSpawn :428"],
     ext: "加能力的主战场：在 run() 加一行分发，再写一个 fn xxx(c: Ctx) !Outcome（配方 B）。" },
-  { id: "bridge", layer: "zig", x: C3, y: RD, w: W, title: "ptc/bridge.zig", sub: "内核进程管理 · RPC", file: "zig/ptc/bridge.zig", lines: 537,
+  { id: "bridge", layer: "zig", x: C3, y: RD, w: W, title: "ptc/bridge.zig", sub: "内核进程管理 · RPC", file: "zig/engine/kernel/bridge.zig", lines: 537,
     desc: "每会话一个 Python 子进程（独立进程组，惰性启动、崩溃自动重启）。下发 exec，接收 stream / exec_result；收到 host_call 时开线程调 tools.dispatch，结果以 host_result 回传；中断时发 SIGINT 并取消进行中的 host call。",
     api: ["ensureStarted · bridge.zig:80", "exec(code) · :208", "handleLine · :406", "hostCallThread → tools.dispatch · :485", "MAX_HOST_CALLS = 16 · :9"],
     ext: "加 SDK 函数不需要改这里。" },
-  { id: "diff", layer: "zig", x: C1, y: RE, w: W, title: "ptc/diff.zig", sub: "生成 unified diff", file: "zig/ptc/diff.zig", lines: 75,
+  { id: "diff", layer: "zig", x: C1, y: RE, w: W, title: "ptc/diff.zig", sub: "生成 unified diff", file: "zig/core/diff.zig", lines: 75,
     desc: "为写文件审批与 refine 提案生成 unified diff。",
     api: ["unifiedDiff(path, old, new) · diff.zig:20"],
     ext: "写类能力审批时调用它，让用户看到真实变更。" },
-  { id: "shell", layer: "zig", x: C2, y: RE, w: W, title: "ptc/shell.zig", sub: "进程组 · 超时 · 输出上限", file: "zig/ptc/shell.zig", lines: 216,
+  { id: "shell", layer: "zig", x: C2, y: RE, w: W, title: "ptc/shell.zig", sub: "进程组 · 超时 · 输出上限", file: "zig/core/process.zig", lines: 216,
     desc: "可取消的命令执行：独立进程组、超时后整组 kill、输出截断、流式回调。CancelToken 是整个宿主侧的中断原语。",
     api: ["CancelToken · shell.zig:7", "run(opts) · :74", "killGroup · :31"],
     ext: "需要起外部进程的新能力直接用 shell.run 并传入 c.token。" },
-  { id: "scheduler", layer: "zig", x: C3, y: RE, w: W, title: "rlm/scheduler.zig", sub: "子 Agent · 后台 shell", file: "zig/rlm/scheduler.zig", lines: 455,
+  { id: "scheduler", layer: "zig", x: C3, y: RE, w: W, title: "rlm/scheduler.zig", sub: "子 Agent · 后台 shell", file: "zig/engine/agent/rlm/scheduler.zig", lines: 455,
     desc: "管理后台任务：子 Agent（子会话跑完整 loop，最多 4 个并行）与后台 shell（日志写到 bg-N.log）。负责 gather / wait / kill 与 rlm.tree_update、bg.* 事件。",
     api: ["TaskKind { subagent, shell } · scheduler.zig:29", "spawnSubagent · :135", "gather · :184", "spawnShell · :230", "killTask · :309"],
     ext: "新的后台执行形态在这里加 TaskKind（配方 D）。" },
-  { id: "runtime", layer: "zig", x: C1, y: 566, w: C3 + W - C1, h: 44, title: "runtime.zig · util/tasks.zig · main.zig", sub: "", file: "zig/runtime.zig · zig/util/tasks.zig · zig/main.zig", lines: 395,
+  { id: "runtime", layer: "zig", x: C1, y: 566, w: C3 + W - C1, h: 44, title: "runtime.zig · util/tasks.zig · main.zig", sub: "", file: "zig/engine/runtime.zig · zig/core/tasks.zig · zig/main.zig", lines: 395,
     desc: "进程级地基：Runtime 持有配置、路径、SessionManager、Harness、Scheduler、TaskGroup；所有线程经 TaskGroup.spawn 创建以便关机时 join。main 处理参数、信号与有序关机。",
     api: ["Runtime · runtime.zig:42", "TaskGroup.spawn · tasks.zig:18", "关机顺序：停 accept → 断客户端 → 中断会话 → kill 后台 → 停内核 → join"],
     ext: "新子系统挂到 Runtime 上；新线程务必用 rt.tasks.spawn。" },

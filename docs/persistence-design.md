@@ -417,9 +417,9 @@ SDK 文件工具直接记录写入前后的内容。Python 内核在同一个单
 
 | 阶段 | 内容 | 主要改动 | 验证 |
 |---|---|---|---|
-| **P1 会话文件** | 树形 JSONL、合并 events 与 history、`session_info` / `usage`、惰性创建、尾行修复、`index.json` 与查询、`/clear` 改为新建会话 | `zig/session/store.zig`、`session.zig`、`manager.zig`、`zig/agent/loop.zig`（上下文拼装、压缩改为追加）、`zig/daemon/server.zig`、`src/index.tsx`、`src/components/SessionsModal.tsx`、`docs/DESIGN.md` | 上下文与 UI 重放正确；尾行截断；seq 尾读正确；压缩后重启上下文正确；查询过滤；`/clear` 后旧会话可重新附着 |
-| **P2 内核快照与 revive** | prime 式逐变量快照、脏标记、异步快照与停止前补拍、`GuardedUnpickler`、revive 与告知 | `python/ptc_worker/runtime.py`、`rpc.py`、`zig/ptc/bridge.zig`、`zig/agent/loop.zig`、`src/index.tsx` | 不可序列化变量只跳过自己；上限生效；REPL 里定义的函数与类能恢复；恢复不清空用户文件；`SIGKILL` 与 daemon 重启后变量仍可用 |
-| **P3 撤销与重做** | `turn` entry、每轮内核快照的硬链接、shadow git、`undo` / `redo`、`pending.json`、`/undo` `/redo` `/rewind`、保留与清理 | 新增 `zig/session/shadow_git.zig`；`session.zig`、`zig/ptc/tools.zig`（`files.uncovered`）、`server.zig`、`src/client/protocol.ts`、新增 `src/components/RewindModal.tsx` | 跨压缩撤销拿回原上下文；`sh.run` 与 Python `open()` 改的文件能恢复；新建文件被删除；7.3 示例表逐行成立；提交后崩溃能前滚；多会话共享 workspace 互不误伤；git 缺失时降级与提示 |
+| **P1 会话文件** | 树形 JSONL、合并 events 与 history、`session_info` / `usage`、惰性创建、尾行修复、`index.json` 与查询、`/clear` 改为新建会话 | `zig/engine/session/store.zig`、`session.zig`、`manager.zig`、`zig/engine/agent/loop.zig`（上下文拼装、压缩改为追加）、`zig/daemon/server.zig`、`src/index.tsx`、`src/components/SessionsModal.tsx`、`docs/DESIGN.md` | 上下文与 UI 重放正确；尾行截断；seq 尾读正确；压缩后重启上下文正确；查询过滤；`/clear` 后旧会话可重新附着 |
+| **P2 内核快照与 revive** | prime 式逐变量快照、脏标记、异步快照与停止前补拍、`GuardedUnpickler`、revive 与告知 | `python/ptc_worker/runtime.py`、`rpc.py`、`zig/engine/kernel/bridge.zig`、`zig/engine/agent/loop.zig`、`src/index.tsx` | 不可序列化变量只跳过自己；上限生效；REPL 里定义的函数与类能恢复；恢复不清空用户文件；`SIGKILL` 与 daemon 重启后变量仍可用 |
+| **P3 撤销与重做** | `turn` entry、每轮内核快照的硬链接、shadow git、`undo` / `redo`、`pending.json`、`/undo` `/redo` `/rewind`、保留与清理 | 新增 `zig/engine/session/shadow_git.zig`；`session.zig`、`zig/engine/kernel/tools.zig`（`files.uncovered`）、`server.zig`、`src/client/protocol.ts`、新增 `src/components/RewindModal.tsx` | 跨压缩撤销拿回原上下文；`sh.run` 与 Python `open()` 改的文件能恢复；新建文件被删除；7.3 示例表逐行成立；提交后崩溃能前滚；多会话共享 workspace 互不误伤；git 缺失时降级与提示 |
 
 P3 不拆成"先对话后文件"两步发布：只回退对话不回退文件，会让模型的认知与磁盘状态不一致，违背不变量 2。
 

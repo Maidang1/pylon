@@ -39,7 +39,7 @@ MCP 完全没有。
 * 插件 / 市场、企业托管配置（managed settings）。
 * Skill frontmatter 中的 `allowed-tools`、`hooks`、`model`：pylon 只有 `python_repl` 一个工具，权限边界由沙箱与权限门决定，不按 Skill 放宽（字段可以写，解析时忽略，`/skills` 面板标注"已忽略"）。
 * 子目录嵌套发现（monorepo 中 `packages/x/.claude/skills`）。
-* MCP 的 OAuth 授权流程、`sampling`、`elicitation`（客户端不声明这些 capability）；远程服务器先只支持静态 header 鉴权。
+* `sampling`、`elicitation`（客户端不声明这些 capability）。用户配置的 HTTP MCP 服务已支持浏览器 OAuth 和静态 header 鉴权，详见 README 的 Local workflows。
 * 旧版 HTTP+SSE 传输（2024-11-05 规范）；只做 stdio 与 Streamable HTTP。
 * 文件监听：Skill 目录在每次构建 instructions 时重新扫描（现在就是这样，成本可以忽略）。
 
@@ -332,7 +332,7 @@ stdio 服务器是 daemon 在沙箱外启动的任意命令。克隆一个带 `.
 
 ### 4.3 连接生命周期
 
-新增 `zig/mcp/`：
+新增 `zig/engine/mcp/`：
 
 | 文件 | 职责 |
 |---|---|
@@ -488,16 +488,16 @@ a, b = await asyncio.gather(mcp.github.get_issue(number=1), mcp.github.get_issue
 
 | 位置 | 改动 |
 |---|---|
-| `zig/harness/skills.zig`（新） | 多来源发现、frontmatter 子集解析、可见性合并、渲染、索引生成；从 `harness.zig` 拆出 |
-| `zig/harness/harness.zig` | `buildInstructions` 接收根会话的可见性覆盖与 MCP 索引；`/refine` 校验 frontmatter |
-| `zig/mcp/*.zig`（新） | 见 4.3 |
-| `zig/runtime.zig` | `Workspace` 增加 `mcp: McpRegistry`；读取 `~/.pylon/config.json` 的 `skills`、`mcpServers`、`mcp_trust`；关机顺序加入 MCP |
-| `zig/policy/policy.zig` | `Effect.mcp`、`Query.read_only` / `always_allowed` / `skill_root`；会话级 `allowed_mcp_tools` |
-| `zig/agent/reviewer.zig` | `mcp.call` action |
-| `zig/agent/loop.zig` | 本 step 结束后注入 Skill 正文；`skill.invoke` turn；压缩后重新注入 |
-| `zig/session/session.zig` | `skill_visibility` 会话元数据 |
-| `zig/session/rewind.zig` | 撤销说明中列出 MCP 副作用 |
-| `zig/ptc/tools.zig` | `skills.*`、`mcp.*` host tool |
+| `zig/engine/extensibility/harness/skills.zig`（新） | 多来源发现、frontmatter 子集解析、可见性合并、渲染、索引生成；从 `harness.zig` 拆出 |
+| `zig/engine/extensibility/harness/harness.zig` | `buildInstructions` 接收根会话的可见性覆盖与 MCP 索引；`/refine` 校验 frontmatter |
+| `zig/engine/mcp/*.zig`（新） | 见 4.3 |
+| `zig/engine/runtime.zig` | `Workspace` 增加 `mcp: McpRegistry`；读取 `~/.pylon/config.json` 的 `skills`、`mcpServers`、`mcp_trust`；关机顺序加入 MCP |
+| `zig/engine/policy/policy.zig` | `Effect.mcp`、`Query.read_only` / `always_allowed` / `skill_root`；会话级 `allowed_mcp_tools` |
+| `zig/engine/agent/reviewer.zig` | `mcp.call` action |
+| `zig/engine/agent/loop.zig` | 本 step 结束后注入 Skill 正文；`skill.invoke` turn；压缩后重新注入 |
+| `zig/engine/session/session.zig` | `skill_visibility` 会话元数据 |
+| `zig/engine/session/rewind.zig` | 撤销说明中列出 MCP 副作用 |
+| `zig/engine/kernel/tools.zig` | `skills.*`、`mcp.*` host tool |
 | `zig/daemon/server.zig` | 5.1 中的命令 |
 | `python/ptc_worker/sdk/skills.py`、`mcp.py`（新） | SDK；`runtime.py` 预导入并加入快照排除列表 |
 | `src/components/SkillsPanel.tsx`、`McpPanel.tsx`（新） | 面板 |
@@ -553,7 +553,7 @@ a, b = await asyncio.gather(mcp.github.get_issue(number=1), mcp.github.get_issue
 | 一 | Skills：多来源、frontmatter、四种可见性与四层设置、`skills.invoke` 注入、用户 `/name` 调用、压缩重新注入、`/skills` 面板；`/refine` 适配 |
 | 二 | MCP：stdio 传输、工具索引与 `mcp` SDK、结果映射、权限与审查模型、项目服务器信任、中断 / 超时、`/mcp` 面板 |
 | 三 | Streamable HTTP 传输与静态 header；`context: fork`；Skill 的 `` !`command` `` 预处理；MCP resources（`mcp.read(server, uri)`）与 prompts（作为 `/mcp__server__prompt` slash 命令） |
-| 四（按需） | OAuth；`elicitation` 映射到 TUI 表单；`sampling` |
+| 四（按需） | `elicitation` 映射到 TUI 表单；`sampling` |
 
 ---
 

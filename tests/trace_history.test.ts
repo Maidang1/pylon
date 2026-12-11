@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url"
 // that public buildTrace seam, including exact fixture parity, without loading
 // any production TypeScript (the installed CLI is entirely native).
 test("native trace history: fixture parity, branches, context and problem classification", async () => {
-  const root = fileURLToPath(new URL("../", import.meta.url))
-  const child = Bun.spawn(["zig", "test", "zig/cli/trace_history.zig"], {
+  const root = fileURLToPath(new URL("../zig/", import.meta.url))
+  const child = Bun.spawn(["zig", "build", "test-cli", "-Dcli-only=true"], {
     cwd: root,
     stdout: "pipe",
     stderr: "pipe",

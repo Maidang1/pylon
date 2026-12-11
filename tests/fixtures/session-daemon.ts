@@ -15,10 +15,13 @@ function sessionDaemon() {
   const mock = Bun.serve({
     port: 0,
     async fetch(req) {
-      const { input } = await req.json() as { input: Array<{ role: string; content: string }> }
+      const { input, tools } = await req.json() as { input: Array<{ role: string; content: string }>; tools?: Array<{ name: string }> }
       modelInputs.push(input)
+      const text = tools?.some(t => t.name === "review_search")
+        ? JSON.stringify({ summary: "Reviewed patch", findings: [{ priority: "P2", path: "change", line: 1, message: "Example finding" }] })
+        : `answer: ${input.at(-1)?.content}`
       const events = [
-        { type: "response.output_text.delta", delta: `answer: ${input.at(-1)?.content}` },
+        { type: "response.output_text.delta", delta: text },
         { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 2 } } },
       ]
       return new Response(events.map(ev => `data: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } })

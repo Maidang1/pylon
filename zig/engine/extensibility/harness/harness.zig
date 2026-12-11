@@ -1,0 +1,447 @@
+const std = @import("std");
+const frames = @import("../../../core/protocol/frames.zig");
+const diff = @import("../../../core/diff.zig");
+const atomicWriteFile = @import("../../../core/fs.zig").atomicWriteFile;
+const sandbox = @import("../../policy/sandbox/sandbox.zig");
+const context = @import("context.zig");
+pub const skills = @import("skills.zig");
+pub const agents = @import("agents.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const ProposalKind = enum {
+    skill,
+    prompt,
+    subagent,
+    memory,
+
+    pub fn toString(self: ProposalKind) []const u8 {
+        return switch (self) {
+            .skill => "Skill",
+            .memory => "Memory",
+            .prompt => "Prompt",
+            .subagent => "Subagent",
+        };
+    }
+};
+
+/// A harness change suggested by /refine. The target path is always derived
+/// by the daemon (never taken from a client).
+pub const RefineProposal = struct {
+    id: []u8,
+    kind: ProposalKind,
+    /// Absolute path the content is written to.
+    target: []u8,
+    reason: []u8,
+    diff: []u8,
+    new_content: []u8,
+    before: ?[]u8,
+
+    pub fn deinit(self: *RefineProposal, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.target);
+        allocator.free(self.reason);
+        allocator.free(self.diff);
+        allocator.free(self.new_content);
+        if (self.before) |old| allocator.free(old);
+        self.* = undefined;
+    }
+};
+
+const BASE_INSTRUCTIONS =
+    \\You are pylon, a PTC-first coding agent working in the user's workspace.
+    \\Use `python_repl`, a persistent async Python 3.12 REPL, for local workspace actions. When the hosted web_search tool is available, use it to look up current external facts and cite the sources.
+    \\Variables persist between calls, so keep intermediate results in variables instead of re-reading files.
+    \\Preloaded host SDK (all paths are relative to the workspace root):
+    \\- fs.read(path, start_line=None, end_line=None) -> str; fs.list(path='.') -> list[str]; fs.exists(path) -> bool; fs.write(path, content)
+    \\- edit.replace(path, old, new, replace_all=False) (old must match exactly once unless replace_all); edit.create(path, content)
+    \\- search.glob(pattern) -> list[str] (supports **); search.rg(query, path='.') -> list[{'match': str}] (capped at 50/file, 200 total; appends {'truncated': True, ...} if truncated)
+    \\- sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None) -> {'exit_code','stdout','stderr','timed_out'}; sh.bg(cmd, cwd=None, name=None, escalate=False, justification=None) -> {'id'}; sh.bg_status(id)
+    \\- skills.list() -> list[{'name','description','source','entrypoint'}]; await skills.invoke(name, args=None); skills.run(name, *args, timeout=120) runs a personal run.py through sh.run if entrypoint is present
+    \\- mcp.servers(); mcp.tools(server); mcp.describe(server, tool); mcp.search(query); await mcp.call(server, tool, arguments=None) (or await mcp.<server>.<tool>(**kwargs))
+    \\- harness.read_memory() -> str; harness.search_history(query, role=None, limit=10) -> list[{'entry_id','role','kind','snippet'}]; before working in a subdirectory, read its additional instructions with harness.instructions_for(directory)
+    \\
+;
+
+const RLM_MESSAGING =
+    \\- await rlm.agents() lists message targets with id, session_id and relationship (parent/sibling/child).
+    \\- await rlm.send(target, message) accepts a child/sibling task id or "parent". Subagents run queued messages in order as follow-up turns in the same conversation, with fresh Python locals. Use wait/collect on your child for its latest result.
+    \\- Messages to a root go to its inbox. await rlm.inbox() reads and drains them in arrival order with sender_session_id and message.
+    \\
+;
+
+const RLM_INSTRUCTIONS =
+    \\- rlm.factory.validate(path) checks a local machine.toml. await rlm.factory.run(path, params={...}) runs its agent DAG and returns status and child handles. In a factory child use await rlm.factory.inputs() and await rlm.factory.emit(port=value).
+    \\- await rlm.gather([task, ...]) runs subagents in parallel and returns [{'name','ok','result',...}]
+    \\- await rlm.spawn(task, name=None, background=True, agent=None, model=None) -> {'id'}; await rlm.wait(id) -> result
+    \\- await rlm.collect(task_ids=None, timeout_ms=0) snapshots direct children; a positive timeout waits up to that many milliseconds for all selected tasks.
+    \\- await rlm.messages(task_id=None, role=None, start=-10, limit=10) reads current-branch history from this session or a direct child. Match tool results to calls by call_id.
+    \\
+;
+
+const TAIL_INSTRUCTIONS =
+    \\A rejected or blocked action raises HostCallError carrying the reason — adapt instead of retrying blindly.
+    \\Print what you need to see: only stdout/stderr and the trailing expression value are returned to you.
+    \\When the task is done, answer the user directly without calling the tool.
+;
+
+/// Tells the model what the permission mode and sandbox let it do, so it
+/// neither fights the sandbox nor assumes protection that is not there.
+fn writeModeInstructions(w: *std.Io.Writer, mode: frames.PermissionMode, profile: sandbox.Profile) !void {
+    try w.print("\n## Permission mode: {s}\n", .{mode.toString()});
+    switch (profile) {
+        .workspace_write, .read_only => {
+            try w.writeAll(
+                \\Your Python code and sh.run/sh.bg commands run inside an OS sandbox: no network, the filesystem is read-only except /tmp
+            );
+            if (profile == .workspace_write)
+                try w.writeAll(" and the workspace (its .git directory stays read-only).\n")
+            else
+                try w.writeAll(" (the workspace itself is read-only).\n");
+        },
+        .none => if (sandbox.Profile.forMode(mode) != .none and mode != .auto) try w.writeAll(
+            \\No OS sandbox is available on this machine, so every python_repl cell is shown to the user for approval before it runs.
+            \\
+        ),
+    }
+    switch (mode) {
+        .plan => try w.writeAll(
+            \\Plan mode is read-only: investigate, then present a concrete plan. The user can run /plan implement to start an execution session with the plan. File edits are blocked and running anything outside the sandbox is not possible.
+            \\
+        ),
+        .ask, .auto_edit => {
+            try w.writeAll(if (mode == .ask)
+                "Make file changes with edit.replace / edit.create / fs.write so the user reviews each diff before it is applied.\n"
+            else
+                "Make file changes with edit.replace / edit.create / fs.write; workspace edits are applied without asking, edits outside the workspace ask the user.\n");
+            if (profile != .none) try w.writeAll(
+                \\When a command fails because of the sandbox (no network, read-only path such as .git or files outside the workspace), rerun that one command with sh.run(cmd, escalate=True, justification="<why, for the user>"); the user approves it and it runs outside the sandbox. Do not ask in chat first, and do not escalate commands that work inside the sandbox.
+                \\
+            );
+        },
+        .auto => try w.writeAll(if (profile != .none)
+            \\Make file changes with edit.replace / edit.create / fs.write; workspace edits are applied without asking.
+            \\When a command fails because of the sandbox (no network, read-only path such as .git or files outside the workspace), rerun that one command with sh.run(cmd, escalate=True, justification="<why>"). A safety reviewer approves or blocks it, and edits outside the workspace, in the user's place; a block raises the reason. Do not escalate commands that work inside the sandbox, stay within what the user asked for, and never try to get around a block.
+            \\
+        else
+            \\Auto mode: no OS sandbox is available on this machine. A safety reviewer reads every python_repl cell before it runs and may block it; a blocked cell returns the reason. Keep cells focused, stay within what the user asked for, and never try to get around a block.
+            \\
+        ),
+        .full_access => try w.writeAll(
+            \\Full access: there is no sandbox and nothing asks for approval. Stay within the task; anything destructive or outside the workspace is your responsibility.
+            \\
+        ),
+    }
+}
+
+pub const InstructionsResult = struct {
+    text: []u8,
+    mode_section: []u8,
+    skills_index: []u8,
+    agents_index: []u8,
+    mcp_index: []u8,
+    diagnostics: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *InstructionsResult, a: Allocator) void {
+        a.free(self.text);
+        a.free(self.mode_section);
+        a.free(self.skills_index);
+        a.free(self.agents_index);
+        a.free(self.mcp_index);
+        for (self.diagnostics.items) |d| a.free(d);
+        self.diagnostics.deinit(a);
+        self.* = undefined;
+    }
+};
+
+pub const SkillCounts = struct {
+    model_visible: usize,
+    total: usize,
+};
+
+pub fn readPrior(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+pub const HarnessManager = struct {
+    allocator: Allocator,
+    io: std.Io,
+    workspace: []u8,
+    home_dir: []u8,
+    claude_home: ?[]u8,
+
+    pub fn init(allocator: Allocator, io: std.Io, workspace: []const u8, home_dir: []const u8, claude_home: ?[]const u8) !HarnessManager {
+        const ws = try allocator.dupe(u8, workspace);
+        errdefer allocator.free(ws);
+        const hm = try allocator.dupe(u8, home_dir);
+        errdefer allocator.free(hm);
+        const ch = if (claude_home) |c| try allocator.dupe(u8, c) else null;
+        return .{ .allocator = allocator, .io = io, .workspace = ws, .home_dir = hm, .claude_home = ch };
+    }
+
+    pub fn deinit(self: *HarnessManager) void {
+        self.allocator.free(self.workspace);
+        self.allocator.free(self.home_dir);
+        if (self.claude_home) |c| self.allocator.free(c);
+        self.* = undefined;
+    }
+
+    pub fn skillsRoot(self: *HarnessManager) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills", .{self.workspace});
+    }
+
+    pub fn skillPath(self: *HarnessManager, name: []const u8) ![]u8 {
+        if (!skills.isValidSkillName(name)) return error.InvalidSkillName;
+        return std.fmt.allocPrint(self.allocator, "{s}/.pylon/skills/{s}/SKILL.md", .{ self.workspace, name });
+    }
+
+    pub fn memoryPath(self: *HarnessManager) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/memory.md", .{self.home_dir});
+    }
+
+    pub fn discoverSkills(self: *HarnessManager, session_rules: []const skills.VisibilityRule) !skills.DiscoveryResult {
+        return skills.discover(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home, session_rules);
+    }
+
+    pub fn discoverAgents(self: *HarnessManager) !agents.DiscoveryResult {
+        return agents.discover(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home);
+    }
+
+    pub fn skillsCounts(self: *HarnessManager, session_rules: []const skills.VisibilityRule) SkillCounts {
+        var disc = self.discoverSkills(session_rules) catch return .{ .model_visible = 0, .total = 0 };
+        defer disc.deinit(self.allocator);
+        var total: usize = 0;
+        for (disc.skills.items) |sk| {
+            if (sk.shadowed_by == null) total += 1;
+        }
+        return .{ .model_visible = disc.modelVisibleCount(), .total = total };
+    }
+
+    pub fn isInsideSkillDir(self: *HarnessManager, real_path: []const u8) bool {
+        return skills.isInsideDiscoveredSkillDir(self.allocator, self.io, self.workspace, self.home_dir, self.claude_home, real_path);
+    }
+
+    pub fn instructionsFor(self: *HarnessManager, directory: []const u8) ![]u8 {
+        return context.forDirectory(self.allocator, self.io, self.workspace, directory);
+    }
+
+    pub fn readMemory(self: *HarnessManager) ![]u8 {
+        const path = try self.memoryPath();
+        defer self.allocator.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(128 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => self.allocator.dupe(u8, ""),
+            else => err,
+        };
+    }
+
+    /// System prompt for one model call: base SDK guide + AGENTS.md + memory +
+    /// the skill index + MCP index.
+    pub fn buildInstructions(
+        self: *HarnessManager,
+        allow_rlm: bool,
+        mode: frames.PermissionMode,
+        profile: sandbox.Profile,
+        session_rules: []const skills.VisibilityRule,
+        mcp_index: []const u8,
+        extra_note: ?[]const u8,
+    ) !InstructionsResult {
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer aw.deinit();
+        const w = &aw.writer;
+        try w.writeAll(BASE_INSTRUCTIONS);
+        try w.writeAll(RLM_MESSAGING);
+        if (allow_rlm) try w.writeAll(RLM_INSTRUCTIONS) else try w.writeAll("- Maximum subagent depth reached. You can still message your parent or siblings.\n");
+        try w.writeAll(TAIL_INSTRUCTIONS);
+        var mode_aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer mode_aw.deinit();
+        try writeModeInstructions(&mode_aw.writer, mode, profile);
+        const mode_section = try mode_aw.toOwnedSlice();
+        errdefer self.allocator.free(mode_section);
+        try w.writeAll(mode_section);
+        try w.print("\nWorkspace root: {s}\n", .{self.workspace});
+        if (extra_note) |note| {
+            if (note.len > 0) try w.print("{s}\n", .{note});
+        }
+
+        var diags: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (diags.items) |d| self.allocator.free(d);
+            diags.deinit(self.allocator);
+        }
+
+        var disc = self.discoverSkills(session_rules) catch skills.DiscoveryResult{};
+        defer disc.deinit(self.allocator);
+        std.mem.swap(std.ArrayList([]u8), &diags, &disc.diagnostics);
+
+        try context.write(self.allocator, self.io, w, &diags, self.home_dir, self.workspace);
+        const memory = self.readMemory() catch try self.allocator.dupe(u8, "");
+        defer self.allocator.free(memory);
+        if (std.mem.trim(u8, memory, " \r\n\t").len > 0) {
+            try w.print("\n## User memory\n{s}\n", .{memory});
+        }
+
+        var idx_res = try skills.formatPromptIndex(self.allocator, &disc);
+        defer idx_res.deinit(self.allocator);
+        const skills_index = try self.allocator.dupe(u8, idx_res.text);
+        errdefer self.allocator.free(skills_index);
+        if (skills_index.len > 0) {
+            try w.writeByte('\n');
+            try w.writeAll(skills_index);
+        }
+
+        var agents_disc = self.discoverAgents() catch agents.DiscoveryResult{};
+        defer agents_disc.deinit(self.allocator);
+        for (agents_disc.diagnostics.items) |d| {
+            try diags.append(self.allocator, try self.allocator.dupe(u8, d));
+        }
+        const agents_index = try agents.formatPromptIndex(self.allocator, &agents_disc);
+        errdefer self.allocator.free(agents_index);
+        if (agents_index.len > 0) {
+            try w.writeByte('\n');
+            try w.writeAll(agents_index);
+        }
+
+        const mcp_index_copy = try self.allocator.dupe(u8, mcp_index);
+        errdefer self.allocator.free(mcp_index_copy);
+        if (mcp_index_copy.len > 0) {
+            try w.writeByte('\n');
+            try w.writeAll(mcp_index_copy);
+        }
+        return .{
+            .text = try aw.toOwnedSlice(),
+            .mode_section = mode_section,
+            .skills_index = skills_index,
+            .agents_index = agents_index,
+            .mcp_index = mcp_index_copy,
+            .diagnostics = diags,
+        };
+    }
+
+    /// Validates a skill proposal's frontmatter (returns null when valid, or an owned reason).
+    pub fn validateSkillProposal(self: *HarnessManager, name: []const u8, content: []const u8) !?[]u8 {
+        if (!skills.isValidSkillName(name)) {
+            return try self.allocator.dupe(u8, "invalid skill name (must match [a-z0-9-]{1,64})");
+        }
+        var parsed = skills.parseSkillDocument(self.allocator, name, content, .{ .require_frontmatter = true });
+        defer parsed.deinit(self.allocator);
+        switch (parsed) {
+            .ok => return null,
+            .err => |msg| return try self.allocator.dupe(u8, msg),
+        }
+    }
+
+    /// Turns a model-suggested change into a proposal with a daemon-chosen
+    /// target path and a diff against the current file.
+    pub fn makeProposal(self: *HarnessManager, id: []const u8, kind: ProposalKind, name: []const u8, reason: []const u8, content: []const u8) !RefineProposal {
+        if (kind == .skill or kind == .subagent) {
+            if (try self.validateSkillProposal(name, content)) |err_reason| {
+                self.allocator.free(err_reason);
+                return error.InvalidSkillFrontmatter;
+            }
+        }
+        const target = switch (kind) {
+            .skill, .subagent => try self.skillPath(name),
+            .prompt => if (skills.isValidSkillName(name)) try std.fmt.allocPrint(self.allocator, "{s}/.pylon/prompts/{s}.md", .{ self.workspace, name }) else return error.InvalidSkillName,
+            .memory => try self.memoryPath(),
+        };
+        errdefer self.allocator.free(target);
+        try self.checkTarget(kind, target);
+        const current = try readPrior(self.allocator, self.io, target);
+        errdefer if (current) |old| self.allocator.free(old);
+        const display = if (std.mem.startsWith(u8, target, self.workspace)) std.mem.trimStart(u8, target[self.workspace.len..], "/") else target;
+        const d = try diff.unifiedDiff(self.allocator, display, current orelse "", content);
+        errdefer self.allocator.free(d);
+        const id_dup = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_dup);
+        const reason_dup = try self.allocator.dupe(u8, reason);
+        errdefer self.allocator.free(reason_dup);
+        return .{
+            .id = id_dup,
+            .kind = kind,
+            .target = target,
+            .reason = reason_dup,
+            .diff = d,
+            .new_content = try self.allocator.dupe(u8, content),
+            .before = current,
+        };
+    }
+
+    pub fn checkTarget(self: *HarnessManager, kind: ProposalKind, target: []const u8) !void {
+        var path = try @import("../../policy/policy.zig").resolvePath(self.allocator, self.io, if (kind == .memory) self.home_dir else self.workspace, target);
+        defer path.deinit(self.allocator);
+        if (!path.inside or path.protected_git) return error.InvalidRefinementTarget;
+    }
+
+    pub fn applyProposal(self: *HarnessManager, p: *const RefineProposal) !void {
+        try self.checkTarget(p.kind, p.target);
+        const current = try readPrior(self.allocator, self.io, p.target);
+        defer if (current) |old| self.allocator.free(old);
+        if ((current == null) != (p.before == null) or !std.mem.eql(u8, current orelse "", p.before orelse "")) return error.TargetChanged;
+        const permissions: std.Io.File.Permissions = if (current != null) (try std.Io.Dir.cwd().statFile(self.io, p.target, .{})).permissions else .fromMode(0o600);
+        try atomicWriteFile(self.allocator, self.io, p.target, p.new_content, permissions);
+    }
+
+    pub fn proposalsToJson(self: *HarnessManager, proposals: []const RefineProposal) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer aw.deinit();
+        try aw.writer.writeAll("{\"proposals\":[");
+        for (proposals, 0..) |p, idx| {
+            if (idx > 0) try aw.writer.writeByte(',');
+            var o = try frames.JsonObject.init(self.allocator);
+            defer o.deinit();
+            try o.str("id", p.id);
+            try o.str("kind", p.kind.toString());
+            try o.str("target", p.target);
+            try o.str("reason", p.reason);
+            try o.str("diff", p.diff);
+            try o.str("new_content", p.new_content);
+            const obj = try o.finish();
+            defer self.allocator.free(obj);
+            try aw.writer.writeAll(obj);
+        }
+        try aw.writer.writeAll("]}");
+        return aw.toOwnedSlice();
+    }
+};
+
+test "HarnessManager applies a skill proposal with frontmatter and injects it into instructions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var ws_buf: [128]u8 = undefined;
+    var hm_buf: [128]u8 = undefined;
+    const ts = std.Io.Clock.real.now(io).toNanoseconds();
+    const tmp_ws = try std.fmt.bufPrint(&ws_buf, "/tmp/pylon_ws_{d}", .{ts});
+    const tmp_hm = try std.fmt.bufPrint(&hm_buf, "/tmp/pylon_hm_{d}", .{ts});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_ws) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_hm) catch {};
+
+    var hm = try HarnessManager.init(alloc, io, tmp_ws, tmp_hm, null);
+    defer hm.deinit();
+
+    // Missing frontmatter is rejected for /refine proposals
+    try std.testing.expectError(error.InvalidSkillFrontmatter, hm.makeProposal("ref-0", .skill, "zig-tips", "observed", "# Zig tips\nUse zig build test.\n"));
+
+    const content =
+        \\---
+        \\name: zig-tips
+        \\description: Use zig build test when verifying Zig code.
+        \\---
+        \\# Zig tips
+        \\Run `zig build test`.
+        \\
+    ;
+    var p = try hm.makeProposal("ref-1", .skill, "zig-tips", "observed", content);
+    defer p.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, p.diff, "+name: zig-tips") != null);
+    try hm.applyProposal(&p);
+    const counts = hm.skillsCounts(&.{});
+    try std.testing.expectEqual(@as(usize, 3), counts.model_visible);
+    try std.testing.expectEqual(@as(usize, 3), counts.total);
+
+    var instr = try hm.buildInstructions(true, .ask, .workspace_write, &.{}, "", null);
+    defer instr.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, instr.text, "- zig-tips: Use zig build test when verifying Zig code.") != null);
+}

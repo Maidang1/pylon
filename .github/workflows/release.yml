@@ -101,7 +101,7 @@ jobs:
       - name: Test native embedded extraction
         run: >-
           zig test --dep embedded_assets
-          -Mroot=zig/cli/embedded.zig
+          -Mroot=zig/clients/cli/embedded.zig
           -Membedded_assets=node_modules/.cache/pylon-build/embedded-assets.generated.zig
 
       - name: Test native TUI with a PTY and Unix socket peer

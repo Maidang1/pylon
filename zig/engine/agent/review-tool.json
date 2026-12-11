@@ -1,0 +1,19 @@
+[
+  {
+    "type": "function",
+    "name": "review_search",
+    "description": "Find literal text and surrounding lines in the reviewed source tree.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

@@ -49,11 +49,11 @@ type Way = "tools" | "pylon"
 
 const TOOL_CALLS = [
   ["grep(\"TODO\", \"zig\")", "37 条匹配结果"],
-  ["read(\"zig/agent/loop.zig\")", "整个文件"],
-  ["read(\"zig/ptc/bridge.zig\")", "整个文件"],
-  ["read(\"zig/ptc/tools.zig\")", "整个文件"],
-  ["read(\"zig/session/rewind.zig\")", "整个文件"],
-  ["read(\"zig/rlm/scheduler.zig\")", "整个文件"],
+  ["read(\"zig/engine/agent/loop.zig\")", "整个文件"],
+  ["read(\"zig/engine/kernel/bridge.zig\")", "整个文件"],
+  ["read(\"zig/engine/kernel/tools.zig\")", "整个文件"],
+  ["read(\"zig/engine/session/rewind.zig\")", "整个文件"],
+  ["read(\"zig/engine/agent/rlm/scheduler.zig\")", "整个文件"],
   ["…再读 8 个文件", "每个都是整个文件"],
   ["汇总", "模型自己数"],
 ] as const

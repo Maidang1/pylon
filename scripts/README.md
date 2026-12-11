@@ -11,7 +11,7 @@ These scripts are development tools. Installed Pylon commands run as native Zig 
 3. Copy payloads beside a generated Zig `embedded_assets` manifest under `node_modules/.cache/pylon-build`.
 4. Compile `zig/cli_main.zig` with `zig build cli -Dembedded-assets=<manifest>` into a separate build prefix and copy the standalone executable to the output path.
 
-`--skip-zig` reuses the existing daemon/TUI payloads, but still compiles the CLI to embed the requested version and current payloads. `--optimize debug` is useful for packaging tests. The build embeds Git history for the TUI changelog. Release extraction is implemented in `zig/cli/embedded.zig`; no TypeScript source or JavaScript engine is bundled.
+`--skip-zig` reuses the existing daemon/TUI payloads, but still compiles the CLI to embed the requested version and current payloads. `--optimize debug` is useful for packaging tests. The build embeds Git history for the TUI changelog. Release extraction is implemented in `zig/clients/cli/embedded.zig`; no TypeScript source or JavaScript engine is bundled.
 
 ## Local development
 

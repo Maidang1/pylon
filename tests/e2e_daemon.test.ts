@@ -64,6 +64,7 @@ function respond(body: any): Response {
   const input: Item[] = body.input ?? []
   requests.push({ model: String(body.model ?? ""), instructions: String(body.instructions ?? ""), input, tools: Array.isArray(body.tools) })
   const last = input[input.length - 1] ?? {}
+  if (body.tools?.[0]?.name === "review_search") return sse(textEvents(JSON.stringify({ summary: "Reviewed", findings: [] })))
   if (!Array.isArray(body.tools)) {
     if (String(body.instructions).includes("Answer the user's side question")) {
       if (last.content === "side HTTP failure") return new Response("side quota exceeded", { status: 429 })
@@ -199,12 +200,12 @@ describe("pylond agent daemon E2E", () => {
   let daemonProc: ReturnType<typeof Bun.spawn> | null = null
   let mock: ReturnType<typeof Bun.serve> | null = null
 
-  function newClient(onEvent?: (ev: DaemonEnvelope) => void): DaemonClient {
-    return new DaemonClient({ socketPath: sockPath, homeDir, workspace: workspaceDir, autoSpawn: false, onEvent })
+  function newClient(onEvent?: (ev: DaemonEnvelope) => void, workspace = workspaceDir): DaemonClient {
+    return new DaemonClient({ socketPath: sockPath, homeDir, workspace, autoSpawn: false, onEvent })
   }
 
-  async function freshSession(id: string, onEvent?: (ev: DaemonEnvelope) => void): Promise<DaemonClient> {
-    const c = newClient(onEvent)
+  async function freshSession(id: string, onEvent?: (ev: DaemonEnvelope) => void, workspace = workspaceDir): Promise<DaemonClient> {
+    const c = newClient(onEvent, workspace)
     await c.connect()
     const snap = c.waitForEvent((e) => e.type === "session.snapshot" && e.session_id === id)
     c.createSession(`E2E ${id}`, id)
@@ -293,7 +294,9 @@ describe("pylond agent daemon E2E", () => {
   }, T)
 
   test("assembled instructions, side question, patch review and focused compaction use the daemon", async () => {
-    const c = await freshSession("sess-inspect")
+    const workspace = mkdtempSync(join(tmpRoot, "review-"))
+    writeFileSync(join(workspace, "AGENTS.md"), "E2E-AGENTS-MARKER")
+    const c = await freshSession("sess-inspect", undefined, workspace)
     try {
       const instructions = c.waitForEvent(e => e.type === "prompt.instructions")
       c.send("prompt.inspect")
@@ -302,16 +305,19 @@ describe("pylond agent daemon E2E", () => {
       c.submitPrompt("ordinary turn")
       await promptDone
       const before = requests.length
+      const git = Bun.spawnSync(["git", "init", "-q"], { cwd: workspace })
+      expect(git.exitCode).toBe(0)
       for (const [cmd, text] of [["consult.ask", "ephemeral question"], ["review.run", "isolated patch"]] as const) {
-        const answer = c.waitForEvent(e => e.type === "consult.answer")
+        const answer = c.waitForEvent(e => e.type === (cmd === "review.run" ? "review.result" : "consult.answer"))
         const idle = cmd === "review.run" ? waitIdle(c) : undefined
-        c.send(cmd, { text })
+        c.send(cmd, cmd === "review.run" ? { target: "uncommitted", focus: text } : { text })
         await Promise.all([answer, idle])
       }
       expect(requests[before]!.input.at(-1)?.content).toEqual("ephemeral question")
       expect(requests[before]!.input[0]?.content).toEqual("ordinary turn")
-      expect(requests[before + 1]!.input).toEqual([{ role: "user", content: "isolated patch" }])
-      expect(requests[before + 1]!.tools).toBe(false)
+      expect(requests[before + 1]!.input).toHaveLength(1)
+      expect(requests[before + 1]!.input[0]?.content).toContain("isolated patch\n\nUntracked files")
+      expect(requests[before + 1]!.tools).toBe(true)
       const compact = waitIdle(c)
       c.send("compact.run", { focus: "retain paths" })
       await compact
@@ -574,7 +580,7 @@ describe("pylond agent daemon E2E", () => {
     const bDir = join(tmpRoot, "second-project")
     mkdirSync(bDir)
     writeFileSync(join(bDir, "sample.txt"), "only in the second project")
-    const b = new DaemonClient({ workspace: bDir, socketPath: sockPath })
+    const b = newClient(undefined, bDir)
     try {
       await b.connect()
       const snapshot = b.waitForEvent((e) => e.type === "session.snapshot")
@@ -1067,6 +1073,7 @@ print([p["relationship"] for p in peers])`
     expect(replayed[0]).toBe("session.attached")
     expect(replayed).toContain("ptc.exec_end")
     expect(replayed).not.toContain("approval.request")
+    expect(replayed).toContain("approval.resolved")
     r.close()
     c.close()
   }, T)
@@ -2446,9 +2453,11 @@ esac
         client.submitPrompt(
           'RUN: r = await mcp.mock.read_item(id="abc")\ntry:\n    await mcp.mock.fail_tool(message="bad-in")\nexcept McpToolError as e:\n    err_txt = str(e)\nprint("RO:", r["id"], "ERR:", err_txt)',
         )
-        await roStart
-        expect((await roEnd).payload.read_only).toBe(true)
-        const roRes = await execRo
+        const [start, end, roRes] = await Promise.all([roStart, roEnd, execRo])
+        expect(end.payload.read_only).toBe(true)
+        expect(roRes.payload.id).toBeString()
+        expect(start.payload.exec_id).toBe(roRes.payload.id)
+        expect(end.payload.exec_id).toBe(roRes.payload.id)
         await idle1
         expect(String(roRes.payload.stdout)).toContain("RO: abc ERR: bad-in")
 

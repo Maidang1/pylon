@@ -80,12 +80,12 @@ function Body() {
         <p>我们在 <code>pylon</code> 里同时做了两件事：</p>
         <ol className="numbered">
           <li>
-            <strong>压缩窗口冻结</strong>（<code>zig/harness/harness.zig</code>、<code>zig/session/session.zig</code>）：第一次请求组装出{" "}
+            <strong>压缩窗口冻结</strong>（<code>zig/engine/extensibility/harness/harness.zig</code>、<code>zig/engine/session/session.zig</code>）：第一次请求组装出{" "}
             <code>instructions</code> 后，把整段前缀连同四块动态段落（权限模式、Skills 索引、Agents 索引、MCP 索引）一起冻结到当前压缩窗口结束。窗口中途发生任何变动，只在当轮作为一条{" "}
             <code>developer</code> 增量通知追加在历史末尾，绝不修改前缀。等触发压缩、撤销/重做或重开会话时再统一解冻重建。
           </li>
           <li>
-            <strong>显式缓存断点与命中率落盘</strong>（<code>zig/llm/anthropic.zig</code>、<code>zig/llm/responses.zig</code>）：Anthropic{" "}
+            <strong>显式缓存断点与命中率落盘</strong>（<code>zig/engine/llm/anthropic.zig</code>、<code>zig/engine/llm/responses.zig</code>）：Anthropic{" "}
             Messages 请求把非空 <code>system</code>、<code>python_repl</code> 工具定义以及最后一条消息里最后一个可缓存块（跳过{" "}
             <code>thinking</code> / <code>redacted_thinking</code>）打上 <code>cache_control: ephemeral</code>；Responses API 解析{" "}
             <code>input_tokens_details.cached_tokens</code>，两者统一计入 <code>cache_read_tokens</code> 并持久化到 session journal。
@@ -109,7 +109,7 @@ function Body() {
           <ModelAsymmetry />
         </Figure>
         <p>
-          <code>pylon</code> 不需要单独维护一套复杂的路由策略表，只需要把原本断掉的链路接通（<code>zig/runtime.zig</code>、<code>zig/rlm/scheduler.zig</code>、<code>zig/ptc/tools.zig</code>）：
+          <code>pylon</code> 不需要单独维护一套复杂的路由策略表，只需要把原本断掉的链路接通（<code>zig/engine/runtime.zig</code>、<code>zig/engine/agent/rlm/scheduler.zig</code>、<code>zig/engine/kernel/tools.zig</code>）：
         </p>
         <Code>{`# 1. 在 TUI 里全局设置子任务与后台压缩的默认模型
 /subagent-model claude-haiku-4-5   # 恢复继承主模型：/subagent-model inherit
@@ -138,7 +138,7 @@ await rlm.spawn("扫描 zig/ 下所有锁的获取顺序", model="claude-haiku-4
         </Figure>
         <p>
           好在 <code>pylon</code> 的树形会话文件（<code>.jsonl</code>）本来就是只追加不改写的：压缩只是在分支上追加一个{" "}
-          <code>compaction</code> 节点，早期的原文一直躺在文件里。所以我们在 <code>zig/session/messages.zig</code> 和{" "}
+          <code>compaction</code> 节点，早期的原文一直躺在文件里。所以我们在 <code>zig/engine/session/messages.zig</code> 和{" "}
           <code>python/ptc_worker/sdk/harness.py</code> 补上了两步：
         </p>
         <ul className="bullets">
@@ -169,7 +169,7 @@ await rlm.spawn("扫描 zig/ 下所有锁的获取顺序", model="claude-haiku-4
         </Figure>
         <p>
           现在 <code>loop.zig</code> 改成保留<strong>前 2/3 + 后 1/3</strong>（按 UTF-8 字符边界上下对齐），中间直接提示模型下一步怎么拿到完整文本——<code>python_repl</code> 里读{" "}
-          <code>_last_overflow_output</code>，shell 输出用 <code>head/tail/rg</code> 重跑；超过 16KB 的子 Agent 返回值（<code>zig/rlm/scheduler.zig</code>）也采用同样的头尾预览，并提示调用{" "}
+          <code>_last_overflow_output</code>，shell 输出用 <code>head/tail/rg</code> 重跑；超过 16KB 的子 Agent 返回值（<code>zig/engine/agent/rlm/scheduler.zig</code>）也采用同样的头尾预览，并提示调用{" "}
           <code>rlm.messages(task_id=...)</code> 拉取完整记录。
         </p>
         <p>
@@ -237,8 +237,8 @@ export const efficiencyPost: Post = {
   meta: (
     <>
       对照资料：MiniMax Code Technical Report（<code>@minimax/code 0.8.0</code>，2026-12） · 对应源码：
-      <code>zig/llm/anthropic.zig</code> · <code>zig/session/session.zig</code> · <code>zig/rlm/scheduler.zig</code> ·{" "}
-      <code>zig/session/messages.zig</code>
+      <code>zig/engine/llm/anthropic.zig</code> · <code>zig/engine/session/session.zig</code> · <code>zig/engine/agent/rlm/scheduler.zig</code> ·{" "}
+      <code>zig/engine/session/messages.zig</code>
     </>
   ),
   Body,

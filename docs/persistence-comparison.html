@@ -495,7 +495,7 @@ footer { color: var(--muted); font-size: 13px; }
     <table>
       <thead><tr><th>能力</th><th>pylon 现状</th><th>缺口</th><th>补法（参考对象）</th></tr></thead>
       <tbody>
-        <tr><td class="dim">日志真相源</td><td><code>events.jsonl</code> + <code>history.jsonl</code> 双日志，<code>zig/session/store.zig</code>，追加 + 原子重写</td><td><span class="cost zero">已有</span></td><td>—</td></tr>
+        <tr><td class="dim">日志真相源</td><td><code>events.jsonl</code> + <code>history.jsonl</code> 双日志，<code>zig/engine/session/store.zig</code>，追加 + 原子重写</td><td><span class="cost zero">已有</span></td><td>—</td></tr>
         <tr><td class="dim">跨会话索引</td><td><code>lastSeq</code> 全文件扫描（store.zig:219）；<code>session.list</code> 遍历所有 <code>meta.json</code></td><td><span class="cost part">会话多后变慢</span></td><td>可重建索引：SQLite 或单个 <code>index.json</code>（参考 Codex）</td></tr>
         <tr><td class="dim">回退 / rewind</td><td>无。compact / clear 是整体重写</td><td><span class="cost high">缺失</span></td><td>turn 锚点 + 重写到前缀 + 归档后缀（已有原子重写可复用）或 checkpoint 分支（参考 Claude Code）；注意 PTC 独有的内核变量错位必须一并处理</td></tr>
         <tr><td class="dim">内核快照</td><td>DESIGN.md 明言：daemon 重启 / 内核崩溃后变量丢失</td><td><span class="cost high">缺失</span></td><td><code>rpc.py</code> 加 <code>snapshot</code> / <code>restore</code> 下行帧（dill 落盘，协议隔离已同源）+ <code>bridge.zig</code> 在崩溃重启前调用（参考 Prime Agent，约几十行）</td></tr>
@@ -526,7 +526,7 @@ footer { color: var(--muted); font-size: 13px; }
 </section>
 
 <footer>
-  <p>依据：Codex 与 Claude Code 按公开文档、磁盘布局（<code>~/.codex/sessions/</code>、<code>~/.claude/projects/</code>）与可观察行为整理；Prime Agent 按源码 PrimeIntellect-ai/prime-agent v0.10.5（commit 32f83ed）与 <code>prime-agent-runtime/src/rlm/repl.md</code>、<code>pa-core/src/kernel/protocol.rs</code>。图中帧字段与文件行内容为示意。pylon 对照基于本仓库 <code>zig/session/store.zig</code>、<code>zig/session/session.zig</code>、<code>python/ptc_worker/rpc.py</code> 与 <code>docs/DESIGN.md</code>。</p>
+  <p>依据：Codex 与 Claude Code 按公开文档、磁盘布局（<code>~/.codex/sessions/</code>、<code>~/.claude/projects/</code>）与可观察行为整理；Prime Agent 按源码 PrimeIntellect-ai/prime-agent v0.10.5（commit 32f83ed）与 <code>prime-agent-runtime/src/rlm/repl.md</code>、<code>pa-core/src/kernel/protocol.rs</code>。图中帧字段与文件行内容为示意。pylon 对照基于本仓库 <code>zig/engine/session/store.zig</code>、<code>zig/engine/session/session.zig</code>、<code>python/ptc_worker/rpc.py</code> 与 <code>docs/DESIGN.md</code>。</p>
 </footer>
 </div>
 </html>

@@ -56,5 +56,5 @@ work.budget = .{ .token_ceiling = g.token_baseline.? +| (g.max_tokens - g.tokens
       <p>若周五到期时 daemon 已关闭，周一重新运行时，记录里仍只有一个过期的 next_at_ms。会话空闲后领取一次，tick 清空 next_at_ms，把状态写成 running。成功结束时 <code>nextRecurrence(now)</code> 从实际结束时间算下一次，所以不会补发停机期间的每一次提示。如果重启时读到的是 running，恢复逻辑会将它暂停，避免重复派发那条已经开始过的提示。</p>
     </> },
   ],
-  files: ["zig/agent/long_tasks.zig", "zig/agent/loop.zig", "zig/agent/quality_gate.zig", "zig/agent/cron.zig", "tests/long_tasks.test.ts"],
+  files: ["zig/engine/agent/long_tasks.zig", "zig/engine/agent/loop.zig", "zig/engine/agent/quality_gate.zig", "zig/engine/agent/cron.zig", "tests/long_tasks.test.ts"],
 }

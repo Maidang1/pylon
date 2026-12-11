@@ -71,5 +71,5 @@ if (!std.mem.eql(u8, current orelse return error.TargetChanged, rev.after)) retu
       <p>例如批准时将 A 改为 B，后来用户把文件改成 C。目标内容与 after 不同，返回 TargetChanged，C 仍在。若内容仍是 B，而且 before 保存了 A，就原子写回 A；若 before 为空，说明当时新建了文件，回滚会删除它。最后记录 restored，历史面板可以据此显示修订已恢复。</p>
     </> },
   ],
-  files: ["src/client/manage-package.ts", "src/client/manage-mcp.ts", "zig/harness/context.zig", "zig/harness/skills.zig", "zig/harness/revisions.zig", "src/client/workspace-tools.ts", "tests/manage-cli.test.ts"],
+  files: ["src/client/manage-package.ts", "src/client/manage-mcp.ts", "zig/engine/extensibility/harness/context.zig", "zig/engine/extensibility/harness/skills.zig", "zig/engine/extensibility/harness/revisions.zig", "src/client/workspace-tools.ts", "tests/manage-cli.test.ts"],
 }

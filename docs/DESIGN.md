@@ -19,39 +19,32 @@
 
 ```text
 zig/
-├── main.zig                 # 入口：参数、信号（TERM/INT/HUP 优雅退出）、有序关机
-├── runtime.zig              # 进程级共享状态：配置(0600 落盘)、TaskGroup、各子系统
-├── util/tasks.zig           # TaskGroup：所有工作线程受追踪，关机时全部 join
-├── protocol/frames.zig      # NDJSON 信封、JsonObject 构建器、session id 校验
-├── daemon/server.zig        # Unix socket、单实例检查、每连接有界发送队列 + writer 线程、命令路由
-├── session/
-│   ├── session.zig          # Session：history / 内核 / 取消令牌 / seq / 审批队列 / 事件发布
-│   ├── manager.zig          # 加载 / 创建 / 子会话 / "latest" 解析 / 级联中断
-│   ├── store.zig            # 目录布局、sessions/index.json
-│   ├── journal.zig          # 树形会话文件：解析、路径、追加、尾行修复
-│   ├── rewind.zig           # turn、撤销 / 重做、pending.json 前滚
-│   └── shadow_git.zig       # 工作区文件快照（独立 bare 仓库）
-├── agent/loop.zig           # Agent loop、自动/手动 compact、/refine
-├── llm/
-│   ├── responses.zig        # Responses API 流式客户端（按 call_id 收集并行调用、usage、可中断）
-│   └── sse.zig
-├── policy/policy.zig        # 权限判定 + workspace 路径解析（含符号链接）
-├── ptc/
-│   ├── bridge.zig           # Python 内核进程管理与 RPC（崩溃重启、SIGINT 中断、host call 线程上限）
-│   ├── tools.zig            # Host tool 实现（全部经过权限门）
-│   ├── shell.zig            # 进程组 + 超时 + 输出上限 + 可取消的命令执行
-│   └── diff.zig             # 带上下文的 unified diff
-├── rlm/scheduler.zig        # 子 Agent 与后台 shell 任务
-├── mcp/                     # MCP 客户端（JSON-RPC 2.0、stdio、Streamable HTTP、工作区注册表）
-└── harness/
-    ├── harness.zig          # AGENTS.md / Memory / refine 提案（frontmatter 校验）
-    └── skills.zig           # 多来源 Skill 发现、frontmatter 解析、可见性合并、渲染与 8KB 索引
-python/ptc_worker/           # 常驻 Python 内核（runtime.py、rpc.py、sdk/{fs,edit,search,sh,rlm,harness,skills,mcp}.py）
-zig/tui/                     # pylon-tui，负责终端生命周期、输入编辑、时间线与交互面板
-zig/cli/                     # 原生非交互 CLI、ACP、RPC、管理命令与 trace viewer
-zig/cli_main.zig             # pylon-agent 入口，交互模式直接替换进程为 pylon-tui
-zig/client{,_paths}.zig      # CLI NDJSON 连接和 CLI/TUI 共享 daemon 生命周期
+├── core/
+│   ├── protocol/            # NDJSON 命令、事件和版本兼容
+│   ├── git.zig              # 工作区 patch 和审查取证
+│   ├── process.zig          # 子进程组、输入输出、取消、超时
+│   └── tasks.zig            # 工作线程的生命周期
+├── engine/
+│   ├── runtime.zig          # 工作区、配置和共享服务
+│   ├── session/             # 树形日志、上下文、审批、轮次、快照与撤销
+│   ├── agent/               # 轮次循环、审查、压缩、长任务与 RLM
+│   ├── llm/                 # Responses API 与 Anthropic Messages
+│   ├── kernel/              # Python 内核生命周期和宿主工具
+│   ├── mcp/                 # 配置、信任、stdio/HTTP 客户端、OAuth 与工具目录
+│   ├── policy/              # 权限判断和操作系统沙箱
+│   └── extensibility/       # Harness、Skills、Hooks、插件和离线管理
+├── daemon/                  # 进程锁、信号、socket、订阅和 RPC 分发
+├── clients/
+│   ├── tui/                 # state/、components/ 和 renderer/
+│   ├── cli/                 # 命令解析、headless 与原始 RPC
+│   ├── acp/                 # 编辑器协议
+│   ├── trace/               # 分支日志投影与只读 viewer
+│   └── shared/              # 客户端连接与 daemon 路径
+└── {main,cli_main,tui_main}.zig
+python/ptc_worker/           # 常驻 Python REPL、SDK 与宿主 RPC
 ```
+
+会话回放、工具调用和版本协商的约定见[架构演进设计](architecture-evolution.md)。
 
 ---
 

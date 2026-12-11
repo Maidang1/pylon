@@ -246,7 +246,7 @@ function Transcript() {
             auto 模式特有的 review。
           </p>
         </Guest>
-        <Insert title="zig/policy/policy.zig，判定逻辑几乎就是全部">
+        <Insert title="zig/engine/policy/policy.zig，判定逻辑几乎就是全部">
           <Code>{`if (mode == .full_access) return .allow;
 switch (q.effect) {
     .read  => return if (q.inside or mode == .auto) .allow else .ask,
@@ -591,13 +591,13 @@ export const ep02: Episode = {
   chapters: CHAPTERS,
   sources: [
     "docs/DESIGN.md §6",
-    "zig/policy/policy.zig",
-    "zig/sandbox/sandbox.zig",
-    "zig/agent/reviewer.zig",
-    "zig/session/session.zig（requestApproval、reviewAction）",
-    "zig/ptc/tools.zig（planShell、writeFile）",
-    "zig/ptc/bridge.zig（applyProfile）",
-    "zig/harness/harness.zig（writeModeInstructions）",
+    "zig/engine/policy/policy.zig",
+    "zig/engine/policy/sandbox/sandbox.zig",
+    "zig/engine/agent/reviewer.zig",
+    "zig/engine/session/session.zig（requestApproval、reviewAction）",
+    "zig/engine/kernel/tools.zig（planShell、writeFile）",
+    "zig/engine/kernel/bridge.zig（applyProfile）",
+    "zig/engine/extensibility/harness/harness.zig（writeModeInstructions）",
     "src/components/DiffApprovalModal.tsx",
   ],
   Transcript,

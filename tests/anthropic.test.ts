@@ -219,3 +219,36 @@ test("/provider switches the running dispatcher, persisted settings, model catal
       })
   } finally { mock.stop(true) }
 }, 20_000)
+
+test("Messages web search continues a hosted tool pause and reports sources with a schema-constrained answer", async () => {
+  const bodies: Data[] = []
+  const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    bodies.push(await request.json() as Data)
+    if (bodies.length === 1) return sse([start,
+      ...block(0, { type: "server_tool_use", id: "hosted", name: "web_search", input: {} },
+        { type: "input_json_delta", partial_json: '{"query":"recent changes"}' }),
+      ...end("pause_turn", 1)])
+    return sse([start, ...block(0, { type: "text", text: "" },
+      { type: "text_delta", text: '{"ok":true}' },
+      { type: "citations_delta", citation: { type: "web_search_result_location", url: "https://example.org/changes", title: "Changes" } }),
+      ...end("end_turn", 4)])
+  } })
+  try {
+    await withDaemon({ provider: "anthropic", model: "mock" }, {
+      ANTHROPIC_BASE_URL: mock.url.origin, ANTHROPIC_API_KEY: "mock",
+    }, async (client, events) => {
+      const done = idle(client)
+      const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false }
+      client.send("prompt.submit", { text: "Look up current documentation", web_search: true, output_schema: schema })
+      await done
+      expect(events.filter(e => e.type === "error")).toEqual([])
+      expect(bodies).toHaveLength(2)
+      expect(bodies[1]!.messages.at(-1)).toMatchObject({ role: "assistant", content: [
+        { type: "server_tool_use", name: "web_search", input: { query: "recent changes" } },
+      ] })
+      expect(bodies[1]!.output_config.format.schema).toEqual(schema)
+      expect(events.filter(e => e.type === "search.activity").map(e => e.payload.text)).toEqual(["recent changes", "https://example.org/changes"])
+      expect(events.findLast(e => e.type === "llm.text_done")?.payload.text).toBe('{"ok":true}')
+    })
+  } finally { mock.stop(true) }
+}, 15_000)

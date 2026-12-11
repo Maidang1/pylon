@@ -74,5 +74,5 @@ inputs = { paths = "locate.paths" }`}</Example>
       <p>CLI 在 stdin 和 stderr 都连接终端时逐项询问审批，可以输入 <code>y</code> 单次放行。重定向其中任意一路后，待审批操作会被拒绝。</p>
     </> },
   ],
-  files: ["python/ptc_worker/sdk/factory_machine.py", "python/ptc_worker/sdk/factory.py", "zig/rlm/scheduler.zig", "tests/factory_cli.test.ts", "tests/e2e_daemon.test.ts"],
+  files: ["python/ptc_worker/sdk/factory_machine.py", "python/ptc_worker/sdk/factory.py", "zig/engine/agent/rlm/scheduler.zig", "tests/factory_cli.test.ts", "tests/e2e_daemon.test.ts"],
 }

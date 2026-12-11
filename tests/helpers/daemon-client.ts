@@ -1,13 +1,12 @@
 // Test-only Unix-socket driver for the native daemon. No packaged runtime extraction.
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs"
-import { homedir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, resolve } from "node:path"
 import type { ApprovalDecision, DaemonEnvelope, PermissionMode, SkillVisibility, SkillVisibilityScope } from "./protocol"
 
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "disconnected"
 
 export interface DaemonClientOptions {
-  socketPath?: string
+  socketPath: string
   homeDir?: string
   workspace?: string
   daemonBin?: string
@@ -40,17 +39,16 @@ export class DaemonClient {
   private onStateChange?: (state: ConnectionState) => void
   private waiters = new Set<{ receive: (ev: DaemonEnvelope) => void; disconnect: () => void }>()
 
-  constructor(opts: DaemonClientOptions = {}) {
-    const home = opts.homeDir ?? process.env.PYLON_HOME ?? join(homedir(), ".pylon")
-    this.homeDir = home
-    this.socketPath = opts.socketPath ?? process.env.PYLON_SOCK ?? join(home, "pylond.sock")
+  constructor(opts: DaemonClientOptions) {
+    this.socketPath = opts.socketPath
+    this.homeDir = opts.homeDir ?? dirname(opts.socketPath)
     this.workspace = resolve(opts.workspace ?? process.cwd())
     this.daemonBin =
       opts.daemonBin ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
     this.pythonScript =
       opts.pythonScript ?? resolve(import.meta.dir, "../../python/ptc_worker/runtime.py")
     this.restartStale = opts.restartStale ?? true
-    this.autoSpawn = opts.autoSpawn ?? true
+    this.autoSpawn = opts.autoSpawn ?? false
     this.selectWorkspace = this.autoSpawn || opts.workspace !== undefined
     this.onEvent = opts.onEvent
     this.onStateChange = opts.onStateChange

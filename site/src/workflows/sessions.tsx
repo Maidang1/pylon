@@ -51,5 +51,5 @@ last = node.id;`}</Example>
       <p><code>/export</code> 默认写出独立 HTML。要迁移可续聊的模型记录和工具结果，用 <code>/export review.jsonl</code>，再用 <code>/import review.jsonl</code> 建立新会话。Markdown 导入导出保留可读文本。<code>/share gist</code> 则调用本机已登录的 gh 上传 Markdown，任何持链接者都可阅读。</p>
     </> },
   ],
-  files: ["zig/session/actions.zig", "zig/session/tree.zig", "zig/session/archive.zig", "zig/agent/steering.zig", "zig/agent/consult.zig", "src/client/workspace-tools.ts", "tests/session_tree.test.ts"],
+  files: ["zig/engine/session/actions.zig", "zig/engine/session/tree.zig", "zig/engine/session/archive.zig", "zig/engine/agent/steering.zig", "zig/engine/agent/consult.zig", "src/client/workspace-tools.ts", "tests/session_tree.test.ts"],
 }

@@ -356,14 +356,14 @@ const MODULES = [
     cc: { s: "CLAUDE.md 分层 + 按需", how: "CLAUDE.md 分层：企业托管 → ~/.claude/CLAUDE.md → 项目根 → CLAUDE.local.md。子目录的 CLAUDE.md 在读到相关文件时加载，支持 @path 导入，/init 自动生成。", why: "层级对应“谁有权定规则”：组织、个人、团队、个人本地。子目录按需加载，避免大仓库一次塞满上下文。", src: "官方文档；理由为推断" },
     cx: { s: "AGENTS.md 根→cwd + 预算", how: "先向上找项目根（默认 marker 是 .git），再从项目根到 cwd 逐级拼接 AGENTS.md，不越过项目根；AGENTS.override.md 优先；总量受 project_doc_max_bytes 限制；未受信任的项目不加载。", why: "agents_md.rs 模块注释写明了这个算法：越近的目录越具体，排在越后面。字节预算和信任检查防止超大或恶意仓库的指令进入上下文。", src: "core/src/agents_md.rs 模块注释" },
     pa: { s: "静态层 + 动态尾", how: "system prompt 分层：缓存稳定的静态层（core、usage、opinionated、按模型的 TOML 规则）加一个动态尾（AGENTS.md / CLAUDE.md、skills 清单、MCP、环境、会话角色）。harness digest 单独作为 [harness-digest] user 消息。", why: "AGENTS.md 把这个结构列为不可变契约：静态层逐字节不变才能命中 prompt cache，会变的内容集中到尾部和单独消息里，harness 变化不会打破前缀缓存。", src: "AGENTS.md Surface contract" },
-    py: { s: "每次整体重拼", how: "BASE 指南 + RLM 段 + AGENTS.md + memory.md + skills 索引，每次模型调用重新拼一遍。", why: "实现直观。但 memory 或 skills 一变，instructions 就变，前缀缓存随之失效。", src: "zig/harness/harness.zig buildInstructions" },
+    py: { s: "每次整体重拼", how: "BASE 指南 + RLM 段 + AGENTS.md + memory.md + skills 索引，每次模型调用重新拼一遍。", why: "实现直观。但 memory 或 skills 一变，instructions 就变，前缀缓存随之失效。", src: "zig/engine/extensibility/harness/harness.zig buildInstructions" },
     hint: "按 Prime 的方式把易变部分挪到尾部或单独的消息里，能明显提高缓存命中率。" },
 
   { id: "skills", name: "Skills", q: "可复用的工作方法怎么交给模型，又不撑爆上下文。",
     cc: { s: "SKILL.md 渐进披露", how: "SKILL.md 的 name 和 description 常驻上下文，正文与附带脚本在调用时才加载。模型通过 Skill 工具调用，用户也可以 /name 调用；插件可以打包分发。", why: "渐进披露：描述足够让模型判断什么时候用，正文只在需要时占用上下文；附带脚本让 skill 不只是文字。", src: "官方文档 · 本会话可见的 skills 列表" },
     cx: { s: "SKILL.md + 内置 system skills", how: "SKILL.md。内置的 system skills 编译进二进制，启动时按指纹安装到 CODEX_HOME/skills/.system；插件可携带 skills；TUI 里可以用 $ 提及。", why: "skills crate 注释：写入带指纹的标记文件，指纹不变就跳过安装，避免每次启动都重写。内置 skill 随版本更新，与用户 skill 互不覆盖。", src: "codex-rs/skills/src/lib.rs 注释" },
     pa: { s: "可执行 Python skill", how: "两类 skill。可执行 skill 是 Python 模块，预导入内核，可以直接 await 调用，也可以当同名 shell 命令用；Markdown skill 只是文档。仓库里的 skill 不会自动执行代码。harness 里还能登记 skill 描述。", why: "内置提示词：除 bash、rlm、mcp 外，程序化工具本身都是可执行 skill，工具和 skill 是同一种东西。仓库 skill 不执行代码，是 README 明确划出的安全边界。", src: "core.md Skills · README" },
-    py: { s: "SKILL.md + load_skill", how: ".pylon/skills/<name>/SKILL.md，只把名称与描述放进 system prompt，模型需要时调用 harness.load_skill 读全文。", why: "与 Claude Code 相同的渐进披露思路，零代码扩展。", src: "zig/harness/harness.zig" },
+    py: { s: "SKILL.md + load_skill", how: ".pylon/skills/<name>/SKILL.md，只把名称与描述放进 system prompt，模型需要时调用 harness.load_skill 读全文。", why: "与 Claude Code 相同的渐进披露思路，零代码扩展。", src: "zig/engine/extensibility/harness/harness.zig" },
     hint: "在 PTC 架构里，Prime 的“可执行 skill = 预导入的模块”比纯文档 skill 更自然：skill 可以直接提供函数。" },
 
   { id: "memory", name: "记忆与自我改进", q: "跨会话学到的东西存在哪，由谁来写。",

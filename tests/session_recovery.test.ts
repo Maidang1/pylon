@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { withSessionDaemon } from "./fixtures/session-daemon"
@@ -44,5 +45,32 @@ test("a restarted daemon reconciles an advanced journal and reloads inherited mo
     expect(list.payload.sessions[0]).toMatchObject({ id: "inherited", title: "After", turn_count: 1, mode: "plan" })
     expect((await snapshot("session.attach", { session_id: "inherited" })).payload.mode).toBe("plan")
     expect(JSON.parse(readFileSync(index, "utf8")).sessions.find((s: {id: string}) => s.id === "inherited").title).toBe("After")
+  })
+}, 30_000)
+
+test("empty and nonempty review results are durable and preserve redo across restart", async () => {
+  await withSessionDaemon(async ({ ws, snapshot, prompt, undo, request, restart }) => {
+    execFileSync("git", ["init", "-q"], { cwd: ws })
+    const session_id = "review-redo"
+    await snapshot("session.create", { session_id })
+    await prompt("remember this turn")
+    await undo()
+    expect((await request("review.run", { target: "uncommitted" }, "review.result")).payload.findings).toEqual([])
+    const turns = () => request("turn.list", {}, "turn.list_result")
+    expect((await turns()).payload.redo_available).toBe(true)
+    writeFileSync(join(ws, "change"), "review this\n")
+    // Receiving the durable result precedes the final idle status by one frame.
+    while ((await snapshot("session.inspect")).payload.busy) await Bun.sleep(10)
+    const reviewed = await request("review.run", { target: "uncommitted" }, "review.result")
+    expect(reviewed.payload.findings).toHaveLength(1)
+    expect((await turns()).payload.redo_available).toBe(true)
+    await restart()
+    const trace = await request("session.trace", { session_id }, "session.trace_result")
+    const results = trace.payload.entries.filter((row: { event?: string }) => row.event === "review.result")
+    expect(results.map((row: { payload: { findings: unknown[] } }) => row.payload.findings)).toEqual([[], reviewed.payload.findings])
+    await snapshot("session.attach", { session_id })
+    expect((await turns()).payload.redo_available).toBe(true)
+    await request("session.redo", {}, "session.restore_result")
+    expect((await turns()).payload.items).toHaveLength(1)
   })
 }, 30_000)

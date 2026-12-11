@@ -22,7 +22,7 @@ if str(_PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(_PACKAGE_PARENT))
 
 from ptc_worker.rewind import observe_writes
-from ptc_worker.rpc import McpToolError, RpcTransport
+from ptc_worker.rpc import McpToolError, RpcTransport, cell_origin
 from ptc_worker.sdk.edit import EditSDK
 from ptc_worker.sdk.fs import FsSDK
 from ptc_worker.sdk.harness import HarnessSDK
@@ -278,7 +278,8 @@ class PtcRuntime:
             variables = []
         self.rpc.send({"type": "vars_snapshot", "id": req_id, "vars": variables})
 
-    async def _eval_code(self, code: str, stdout_cap: BoundedStreamCapture) -> None:
+    async def _eval_code(self, code: str, stdout_cap: BoundedStreamCapture, origin: tuple[str, int | None]) -> None:
+        cell_origin.set(origin)
         tree = ast.parse(code, "<ptc>", "exec")
         last_expr = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -300,7 +301,7 @@ class PtcRuntime:
                 self.namespace["_"] = value
                 stdout_cap.write(_value_repr.repr(value) + "\n")
 
-    def execute_turn(self, req_id: str, code: str) -> dict[str, Any]:
+    def execute_turn(self, req_id: str, code: str, tool_span_id: int | None = None) -> dict[str, Any]:
         self._turn_count += 1
         start = time.monotonic()
         stdout_cap = BoundedStreamCapture(self.rpc, "stdout", req_id)
@@ -317,7 +318,7 @@ class PtcRuntime:
             self._interrupt_raised = False
             cancelled_early = self._cancelled_exec_ids.pop(req_id, False) is None
 
-        task = self._loop.create_task(self._eval_code(code, stdout_cap))
+        task = self._loop.create_task(self._eval_code(code, stdout_cap, (req_id, tool_span_id)))
         try:
             try:
                 # Set inside the try so a SIGINT right after it is handled below.
@@ -412,7 +413,7 @@ class PtcRuntime:
                 if msg_type == "shutdown":
                     break
                 if msg_type == "exec":
-                    res = self.execute_turn(req_id, str(msg.get("code", "")))
+                    res = self.execute_turn(req_id, str(msg.get("code", "")), msg.get("tool_span_id"))
                     self.rpc.send(res)
                 elif msg_type == "snapshot_state":
                     # Runs on the command thread, so it is ordered with execs.

@@ -903,16 +903,16 @@
   ];
 
   const FILE_OPTIONS = [
-    { cmd: "zig/tui/terminal.zig", desc: "1569 lines · 终端主画布与状态栏渲染" },
-    { cmd: "zig/tui/theme.zig", desc: "112 lines · Codex Charcoal / Paper 色阶" },
-    { cmd: "zig/tui/terminal_markdown.zig", desc: "251 lines · 流式 Markdown 与表格折行" },
-    { cmd: "zig/tui/panel_ui.zig", desc: "574 lines · 弹窗、审批 Diff 与子代理树" },
-    { cmd: "zig/tui/palette.zig", desc: "75 lines · 内置 Slash 命令列表" },
+    { cmd: "zig/clients/tui/terminal.zig", desc: "1569 lines · 终端主画布与状态栏渲染" },
+    { cmd: "zig/clients/tui/theme.zig", desc: "112 lines · Codex Charcoal / Paper 色阶" },
+    { cmd: "zig/clients/tui/terminal_markdown.zig", desc: "251 lines · 流式 Markdown 与表格折行" },
+    { cmd: "zig/clients/tui/panel_ui.zig", desc: "574 lines · 弹窗、审批 Diff 与子代理树" },
+    { cmd: "zig/clients/tui/palette.zig", desc: "75 lines · 内置 Slash 命令列表" },
   ];
 
   const VARS_DATA = [
     { name: "df", type: "DataFrame", size: "12.4 KB", preview: "shape=(184, 6) cols=[file, kind, rows, ...]" },
-    { name: "diffs", type: "list[str]", size: "4.1 KB", preview: "['zig/tui/terminal.zig', 'zig/tui/theme.zig']" },
+    { name: "diffs", type: "list[str]", size: "4.1 KB", preview: "['zig/clients/tui/terminal.zig', 'zig/clients/tui/theme.zig']" },
     { name: "summary", type: "dict", size: "680 B", preview: "{'palette': 'codex-charcoal', 'borders': 0}" },
   ];
 
@@ -936,7 +936,7 @@
   ];
 
   const TASKS_DATA = [
-    { id: "bg-1", glyph: "●", color: "var(--accent)", name: "audit-renderer", status: "running", kind: "rlm", elapsed: "14.2s", cmd: "Inspect zig/tui/terminal.zig layout invariants", summary: "Analyzing composer bounds and hit-target coordinates." },
+    { id: "bg-1", glyph: "●", color: "var(--accent)", name: "audit-renderer", status: "running", kind: "rlm", elapsed: "14.2s", cmd: "Inspect zig/clients/tui/terminal.zig layout invariants", summary: "Analyzing composer bounds and hit-target coordinates." },
     { id: "bg-2", glyph: "●", color: "var(--accent)", name: "zig-test-watch", status: "running", kind: "sh.bg", elapsed: "38.7s", cmd: "bun run test:zig", summary: "Running native Zig unit test suite in background shell." },
     { id: "bg-3", glyph: "✓", color: "var(--green)", name: "scan-codex-tokens", status: "done", kind: "rlm", elapsed: "5.1s", cmd: "Calibrate Codex Charcoal tonal elevation surfaces", summary: "Verified #26262a canvas and #3b3b41 elevated card contrast." },
     { id: "bg-4", glyph: "✗", color: "var(--red)", name: "mcp-probe", status: "failed", kind: "sh.bg", elapsed: "1.3s", cmd: "curl -sSf http://127.0.0.1:3845/health", summary: "Exit code 7: connection refused on localhost:3845." },
@@ -1104,15 +1104,15 @@
     const thoughtHtml = state.thoughtOpen
       ? `<div class="entry-thought clickable" data-action="toggle-thought">
           <div class="entry-thought-hdr bold">• Thinking <span class="fg-dim" style="font-weight:400;">(ctrl+t)</span></div>
-          <div class="entry-thought-body">先核查 zig/tui/terminal.zig 的绘制链路和色彩表，再按 Codex 的无边框色调层次（#26262a / #3b3b41 / #72a8e8）同步实现。</div>
+          <div class="entry-thought-body">先核查 zig/clients/tui/terminal.zig 的绘制链路和色彩表，再按 Codex 的无边框色调层次（#26262a / #3b3b41 / #72a8e8）同步实现。</div>
         </div>`
       : `<div class="entry-thought clickable" data-action="toggle-thought">
-          <div class="entry-thought-hdr">• Thought · 先核查 zig/tui/terminal.zig 的绘制链路和色彩表… (ctrl+t)</div>
+          <div class="entry-thought-hdr">• Thought · 先核查 zig/clients/tui/terminal.zig 的绘制链路和色彩表… (ctrl+t)</div>
         </div>`;
 
     const ptcSteps = [
-      { id: "s1", summary: 'fs.read("zig/tui/terminal.zig", lines=1..120)', ms: "18ms", err: false, code: 'src = fs.read("zig/tui/terminal.zig", start=1, end=120)\ncolors = [l for l in src.splitlines() if "rgbColor" in l]', out: "30 color tokens verified in theme.zig" },
-      { id: "s2", summary: 'search.grep("drawBox", path="zig/tui")', ms: "42ms", err: false, code: 'hits = search.grep("drawBox", path="zig/tui")', out: "confirmed: fillBufferRect matte cards ready" },
+      { id: "s1", summary: 'fs.read("zig/clients/tui/terminal.zig", lines=1..120)', ms: "18ms", err: false, code: 'src = fs.read("zig/clients/tui/terminal.zig", start=1, end=120)\ncolors = [l for l in src.splitlines() if "rgbColor" in l]', out: "30 color tokens verified in theme.zig" },
+      { id: "s2", summary: 'search.grep("drawBox", path="zig/clients/tui")', ms: "42ms", err: false, code: 'hits = search.grep("drawBox", path="zig/clients/tui")', out: "confirmed: fillBufferRect matte cards ready" },
       { id: "s3", summary: 'verify_contrast(sel="#72a8e8")', ms: state.working ? "running" : "12ms", err: !state.working, code: '# 校验天蓝选中条与深色前景对比度\nassert contrast("#12141a", "#72a8e8") >= 7.0', out: state.working ? "sampling #26262a...\nmeasuring #3b3b41 surface..." : "", errText: state.working ? "" : "AssertionError: legacy border_dim box draws add unnecessary chrome" },
     ];
 
@@ -1298,7 +1298,7 @@
 
     let promptContent = "";
     if (isSlash) promptContent = `<span class="fg-bright">/m</span><span class="cursor-block"></span>`;
-    else if (isFile) promptContent = `<span class="fg-bright">对比 </span><span class="c-accent">@zig/tui/</span><span class="cursor-block"></span>`;
+    else if (isFile) promptContent = `<span class="fg-bright">对比 </span><span class="c-accent">@zig/clients/tui/</span><span class="cursor-block"></span>`;
     else if (isShell) promptContent = `<span class="fg-bright">bun run test:zig</span><span class="cursor-block"></span>`;
     else promptContent = `<span class="fg-muted">Ask Pylon to do anything</span>`;
 
@@ -1351,7 +1351,7 @@
           <div class="codex-card">
             <div class="codex-card-pad">
               <div class="codex-card-title">
-                <span>Approval · edit.replace zig/tui/theme.zig [1/1]</span>
+                <span>Approval · edit.replace zig/clients/tui/theme.zig [1/1]</span>
                 <span class="c-amber" style="font-weight:400;">PROTECTED (.git)</span>
               </div>
               <div style="display:flex;justify-content:space-between;gap:1ch;">
@@ -1620,7 +1620,7 @@
         <div class="codex-card">
           <div class="codex-card-pad"><div class="codex-card-title"><span>Continual Harness Proposals</span></div></div>
           <div class="card-row selected">
-            <div class="row-left"><span class="row-glyph">›</span><span class="row-main">zig/tui/theme.zig</span><span class="row-sub">Adopt Codex Charcoal tonal surfaces</span></div>
+            <div class="row-left"><span class="row-glyph">›</span><span class="row-main">zig/clients/tui/theme.zig</span><span class="row-sub">Adopt Codex Charcoal tonal surfaces</span></div>
           </div>
           <div class="card-detail-block"><span class="diff-line-ctx">@@ -47,2 +47,2 @@</span><span class="diff-line-del">-    .bg = ot.rgbColor(20, 21, 26, 255),</span><span class="diff-line-add">+    .bg = ot.rgbColor(38, 38, 42, 255),</span></div>
         </div>

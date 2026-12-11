@@ -1,18 +1,13 @@
+const wire = @import("../core/protocol/wire.zig");
 const std = @import("std");
-const long_tasks = @import("../agent/long_tasks.zig");
-const frames = @import("../protocol/frames.zig");
-const loop = @import("../agent/loop.zig");
-const skills_mod = @import("../harness/skills.zig");
-const hooks_mod = @import("../hooks/hooks.zig");
-const plugins_mod = @import("../plugins/plugins.zig");
-const Runtime = @import("../runtime.zig").Runtime;
-const SkillConfigScope = Runtime.SkillConfigScope;
-const McpConfigSource = Runtime.McpConfigSource;
-const Session = @import("../session/session.zig").Session;
-const SessionManager = @import("../session/manager.zig").SessionManager;
-const rewind = @import("../session/rewind.zig");
+const schedulerFor = @import("../engine/agent/rlm/runtime_scheduler.zig").forRuntime;
+const long_tasks = @import("../engine/agent/long_tasks.zig");
+const frames = @import("../core/protocol/frames.zig");
+const skills_mod = @import("../engine/extensibility/harness/skills.zig");
+const Runtime = @import("../engine/runtime.zig").Runtime;
+const Session = @import("../engine/session/session.zig").Session;
 
-const models = @import("../llm/models.zig");
+const models = @import("../engine/llm/models.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,7 +16,7 @@ const Allocator = std.mem.Allocator;
 /// queued at all: it streams from the session file in `REPLAY_BATCH_BYTES`
 /// chunks (see `ClientConn.streamReplay`), so this bound never caps how much
 /// history a client can receive.
-const MAX_QUEUE_BYTES = 64 * 1024 * 1024;
+pub const MAX_QUEUE_BYTES = 64 * 1024 * 1024;
 
 /// Bytes of session history the writer reads per batch. This bounds both the
 /// memory held during the read and how long the session file lock is held.
@@ -43,7 +38,7 @@ const ReplayJob = struct {
     }
 };
 
-const ClientConn = struct {
+pub const ClientConn = struct {
     server: *DaemonServer,
     id: u64,
     stream: std.Io.net.Stream,
@@ -61,15 +56,15 @@ const ClientConn = struct {
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
-    consult: @import("../agent/consult.zig").Chat = .{},
-    workspace: *@import("../runtime.zig").Workspace,
+    consult: @import("../engine/agent/consult.zig").Chat = .{},
+    workspace: *@import("../engine/runtime.zig").Workspace,
 
     fn io(self: *ClientConn) std.Io {
         return self.server.rt.io;
     }
 
     /// Queues a line for the writer thread. Never blocks on the socket.
-    fn enqueue(self: *ClientConn, line: []const u8) void {
+    pub fn enqueue(self: *ClientConn, line: []const u8) void {
         const a = self.server.allocator;
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
@@ -313,7 +308,7 @@ pub const DaemonServer = struct {
         }
     }
 
-    fn broadcastAll(self: *DaemonServer, msg_type: []const u8, payload: []const u8) void {
+    pub fn broadcastAll(self: *DaemonServer, msg_type: []const u8, payload: []const u8) void {
         const frame = frames.formatEnvelope(self.allocator, msg_type, null, 0, payload) catch return;
         defer self.allocator.free(frame);
         self.clients_mutex.lockUncancelable(self.rt.io);
@@ -322,13 +317,13 @@ pub const DaemonServer = struct {
     }
 
     /// Direct reply to one client; seq 0 marks frames outside a session stream.
-    fn reply(self: *DaemonServer, conn: *ClientConn, session_id: ?[]const u8, msg_type: []const u8, payload: []const u8) void {
+    pub fn reply(self: *DaemonServer, conn: *ClientConn, session_id: ?[]const u8, msg_type: []const u8, payload: []const u8) void {
         const frame = frames.formatEnvelope(self.allocator, msg_type, session_id, 0, payload) catch return;
         defer self.allocator.free(frame);
         conn.enqueue(frame);
     }
 
-    fn replyError(self: *DaemonServer, conn: *ClientConn, session_id: ?[]const u8, comptime fmt: []const u8, args: anytype) void {
+    pub fn replyError(self: *DaemonServer, conn: *ClientConn, session_id: ?[]const u8, comptime fmt: []const u8, args: anytype) void {
         const msg = std.fmt.allocPrint(self.allocator, fmt, args) catch return;
         defer self.allocator.free(msg);
         var o = frames.JsonObject.init(self.allocator) catch return;
@@ -390,7 +385,7 @@ pub const DaemonServer = struct {
     fn writePidFile(self: *DaemonServer) void {
         var pbuf: [32]u8 = undefined;
         const pid_str = std.fmt.bufPrint(&pbuf, "{d}\n", .{std.c.getpid()}) catch return;
-        @import("../session/store.zig").atomicWriteFile(self.allocator, self.rt.io, self.pid_path, pid_str, .fromMode(0o600)) catch {};
+        @import("../core/fs.zig").atomicWriteFile(self.allocator, self.rt.io, self.pid_path, pid_str, .fromMode(0o600)) catch {};
     }
 
     fn removeClient(self: *DaemonServer, conn: *ClientConn) void {
@@ -440,14 +435,14 @@ pub const DaemonServer = struct {
 
     // ------------------------------------------------------------ commands
 
-    fn attachedSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
+    pub fn attachedSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
         self.clients_mutex.lockUncancelable(self.rt.io);
         defer self.clients_mutex.unlock(self.rt.io);
         return conn.attached;
     }
 
     /// Session a command applies to: the connection's, else "latest".
-    fn targetSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
+    pub fn targetSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
         if (self.attachedSession(conn)) |s| return s;
         const s = self.rt.sessions.latest(conn.workspace) catch return null;
         self.attach(conn, s);
@@ -460,38 +455,60 @@ pub const DaemonServer = struct {
             return;
         };
         defer parsed.deinit();
-        if (parsed.value != .object) return;
-        const obj = parsed.value.object;
-        const cmd = frames.getStringField(obj, "type") orelse return;
-        const payload = frames.getObjectField(obj, "payload") orelse obj;
-        self.dispatch(conn, cmd, payload) catch |err| {
+        const header = wire.CommandHeader.parse(parsed.value) catch |err|
+            return self.replyError(conn, null, "Invalid command: {s}", .{@errorName(err)});
+        const cmd = header.name;
+        const payload = header.payload;
+        const tag = std.meta.stringToEnum(wire.Command, cmd) orelse return self.replyError(conn, null, "Unknown command: {s}", .{cmd});
+        const command = wire.decodeCommand(parsed.arena.allocator(), tag, payload) catch |err| {
+            self.invalidPayload(conn, tag, payload, err);
+            return;
+        };
+        self.dispatch(conn, command, payload) catch |err| {
             self.replyError(conn, null, "{s} failed: {s}", .{ cmd, @errorName(err) });
         };
     }
 
-    const ModelResult = struct {
-        request_id: []const u8,
-        models: []const []const u8 = &.{},
-        reasoning_levels: models.LevelsByModel = .{},
-        @"error": ?[]const u8 = null,
-    };
+    fn invalidPayload(self: *DaemonServer, conn: *ClientConn, tag: wire.Command, raw: std.json.ObjectMap, err: anyerror) void {
+        const why = switch (tag) {
+            .@"session.undo" => "turn_id must be a positive integer; restore flags must be booleans",
+            .@"session.tree", .@"session.fork" => "ExpectedTurnId or single-line title",
+            .@"review.run" => "Invalid review target. " ++ wire.ReviewRequest.usage,
+            else => @errorName(err),
+        };
+        if (tag == .@"config.models.list") return self.replyModels(conn.id, .{ .request_id = frames.getStringField(raw, "request_id") orelse "", .@"error" = why });
+        if (long_tasks.handles(@tagName(tag))) {
+            if (frames.getStringField(raw, "request_id")) |id| {
+                const session = self.attachedSession(conn);
+                return self.replyTyped(conn, if (session) |s| s.id else null, .{ .@"long_tasks.result" = .{ .request_id = id, .@"error" = why } });
+            }
+        }
+        const attached = self.attachedSession(conn);
+        self.replyError(conn, if (attached) |s| s.id else null, "{s} failed: {s}", .{ @tagName(tag), why });
+    }
 
-    fn replyModels(self: *DaemonServer, client_id: u64, result: ModelResult) void {
-        const json = std.json.Stringify.valueAlloc(self.allocator, result, .{ .emit_null_optional_fields = false }) catch return;
-        defer self.allocator.free(json);
+    pub fn replyTyped(self: *DaemonServer, conn: *ClientConn, sid: ?[]const u8, event: wire.EventPayload) void {
+        const bytes = wire.encodeEvent(self.allocator, sid, 0, event) catch return;
+        defer self.allocator.free(bytes);
+        conn.enqueue(bytes);
+    }
+
+    pub fn replyModels(self: *DaemonServer, client_id: u64, result: @FieldType(wire.EventPayload, "config.models.result")) void {
+        const frame = wire.encodeEvent(self.allocator, null, 0, .{ .@"config.models.result" = result }) catch return;
+        defer self.allocator.free(frame);
         self.clients_mutex.lockUncancelable(self.rt.io);
         defer self.clients_mutex.unlock(self.rt.io);
         for (self.clients.items) |client| {
-            if (client.id == client_id) return self.reply(client, null, "config.models.result", json);
+            if (client.id == client_id) return client.enqueue(frame);
         }
     }
 
-    fn startModelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, payload: std.json.ObjectMap) !void {
+    pub fn startModelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, payload: @import("../core/protocol/commands.zig").Models) !void {
         var snap = try self.rt.llmSnapshot();
         defer snap.deinit(self.rt.allocator);
-        const provider = (try Runtime.parseProvider(payload)) orelse snap.provider;
+        const provider = if (payload.provider) |name| std.meta.stringToEnum(@TypeOf(snap.provider), name) orelse return error.InvalidProvider else snap.provider;
         const config = snap.forProvider(provider, self.rt.environ_map);
-        const endpoint = models.Endpoint.select(config, frames.getStringField(payload, "base_url"), frames.getStringField(payload, "api_key"));
+        const endpoint = models.Endpoint.select(config, payload.base_url, payload.api_key);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
@@ -509,501 +526,18 @@ pub const DaemonServer = struct {
         self.replyModels(client_id, .{ .request_id = request_id, .models = catalog.ids, .reasoning_levels = catalog.levels });
     }
 
-    fn dispatch(self: *DaemonServer, conn: *ClientConn, cmd: []const u8, p: std.json.ObjectMap) !void {
-        const eql = std.mem.eql;
-        const rt = self.rt;
-
-        // A stdio client reaching EOF can drain earlier synchronous replies
-        // without waiting for a running turn or resolving interactive requests.
-        if (eql(u8, cmd, "rpc.flush")) {
-            const id = frames.getStringField(p, "request_id") orelse return error.MissingRequestId;
-            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .request_id = id }, .{});
-            defer self.allocator.free(json);
-            return self.reply(conn, null, "rpc.flushed", json);
+    fn dispatch(self: *DaemonServer, conn: *ClientConn, command: wire.CommandPayload, raw: std.json.ObjectMap) !void {
+        switch (command) {
+            inline .@"rpc.flush", .@"workspace.select", .@"config.models.list", .@"config.get", .@"config.set" => |p, tag| try @import("dispatch_connection.zig").handle(self, conn, tag, p),
+            inline .@"session.create", .@"session.attach", .@"session.trace", .@"session.list", .@"session.archive", .@"session.unarchive", .@"session.info", .@"session.fork", .@"session.tree", .@"session.rename", .@"session.export", .@"session.import", .@"session.copy", .@"session.transcript", .@"session.paths", .@"session.inspect", .@"turn.list", .@"session.undo", .@"session.redo" => |p, tag| try @import("dispatch_sessions.zig").handle(self, conn, tag, p, raw),
+            inline .@"goal.set", .@"goal.resume", .@"goal.pause", .@"goal.complete", .@"goal.clear", .@"schedule.add", .@"schedule.pause", .@"schedule.remove", .@"schedule.resume", .@"loop.add", .@"long_tasks.get" => |p, tag| try @import("dispatch_long_tasks.zig").handle(self, conn, tag, p, raw),
+            inline .@"plan.implement", .@"rlm.depth", .@"prompt.queue", .@"prompt.steer", .@"prompt.stop", .@"prompt.submit", .@"shell.exec", .@"stream.interrupt", .@"approval.resolve", .@"mode.set", .@"vars.request", .@"bg.list", .@"bg.kill", .@"compact.run", .@"prompt.inspect" => |p, tag| try @import("dispatch_turns.zig").handle(self, conn, tag, p, raw),
+            inline .@"consult.ask", .@"consult.clear", .@"consult.cancel", .@"review.run" => |p, tag| try @import("dispatch_consult.zig").handle(self, conn, tag, p),
+            inline .@"refine.run", .@"refine.history", .@"refine.rollback", .@"refine.apply", .@"skills.list", .@"skills.set_visibility", .@"skill.invoke", .@"mcp.list", .@"mcp.set_enabled", .@"mcp.reconnect", .@"mcp.trust", .@"hooks.list", .@"plugins.list", .@"plugins.set_enabled", .@"workspace.reload" => |p, tag| try @import("dispatch_extensions.zig").handle(self, conn, tag, p),
         }
-        if (eql(u8, cmd, "workspace.select")) {
-            if (self.attachedSession(conn) != null) return error.AlreadyAttached;
-            const path = frames.getStringField(p, "path") orelse return error.MissingPath;
-            if (!std.fs.path.isAbsolute(path)) return error.InvalidWorkspace;
-            var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
-            dir.close(rt.io);
-            const ws = try rt.workspace(path);
-            // publishWorkspaceHook reads `workspace` from other threads.
-            self.clients_mutex.lockUncancelable(rt.io);
-            conn.workspace = ws;
-            self.clients_mutex.unlock(rt.io);
-            return self.reply(conn, null, "workspace.selected", "{\"session_trace\":true,\"long_tasks_result\":true}");
-        }
-        if (eql(u8, cmd, "session.create")) {
-            const title = frames.getStringField(p, "title") orelse "New PTC Session";
-            const mode = if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
-            const s = rt.sessions.createRoot(conn.workspace, frames.getStringField(p, "session_id"), title, mode, frames.getBoolField(p, "factory_cli") orelse false) catch |err| switch (err) {
-                error.InvalidSessionId => return self.replyError(conn, null, "Invalid session id (use letters, digits, '-' or '_')", .{}),
-                error.SessionExists => return self.replyError(conn, null, "Session already exists", .{}),
-                else => return err,
-            };
-            return self.attach(conn, s);
-        }
-        if (eql(u8, cmd, "session.attach")) {
-            const req = frames.getStringField(p, "session_id") orelse "latest";
-            const s = if (eql(u8, req, "latest")) try rt.sessions.latest(conn.workspace) else rt.sessions.get(req) orelse
-                return self.replyError(conn, null, "Unknown session: {s}", .{req});
-            return self.attach(conn, s);
-        }
-        if (eql(u8, cmd, "session.trace")) {
-            const id = frames.getStringField(p, "session_id") orelse return error.MissingSessionId;
-            const too_large = "Session trace exceeds the 64 MiB reply limit.";
-            const json = rt.sessions.traceJson(conn.workspace, id, MAX_QUEUE_BYTES) catch |err| switch (err) {
-                error.TraceTooLarge => return self.replyError(conn, id, too_large, .{}),
-                error.UnknownSession => return self.replyError(conn, null, "Unknown session: {s}", .{id}),
-                else => return err,
-            };
-            defer self.allocator.free(json);
-            const frame = try frames.formatEnvelope(self.allocator, "session.trace_result", id, 0, json);
-            defer self.allocator.free(frame);
-            if (frame.len > MAX_QUEUE_BYTES) return self.replyError(conn, id, too_large, .{});
-            return conn.enqueue(frame);
-        }
-        if (eql(u8, cmd, "session.list")) {
-            const scope: SessionManager.ListScope = if (eql(u8, frames.getStringField(p, "scope") orelse "", "all")) .all else .workspace;
-            const json = if (eql(u8, frames.getStringField(p, "view") orelse "", "manager"))
-                try rt.sessions.managementJson(conn.workspace)
-            else
-                try rt.sessions.listJson(conn.workspace, self.attachedSession(conn), frames.getStringField(p, "query") orelse "", scope);
-            defer self.allocator.free(json);
-            return self.reply(conn, null, "session.list_result", json);
-        }
-        if (eql(u8, cmd, "config.models.list")) {
-            const request_id = frames.getStringField(p, "request_id") orelse "";
-            self.startModelLookup(conn.id, request_id, p) catch |err| {
-                self.replyModels(conn.id, .{ .request_id = request_id, .@"error" = if (err == error.InvalidProvider) "Invalid model provider." else "Could not start model lookup." });
-            };
-            return;
-        }
-        if (eql(u8, cmd, "config.get")) {
-            const json = try rt.configSnapshotJson();
-            defer self.allocator.free(json);
-            return self.reply(conn, null, "config.snapshot", json);
-        }
-        if (eql(u8, cmd, "config.set")) {
-            const effort = try Runtime.parseReasoningEffort(p);
-            for ([_][]const u8{ "base_url", "api_key", "model", "subagent_model" }) |field| {
-                if (p.get(field)) |value| {
-                    if (value != .string) return self.replyError(conn, null, "{s} must be a string", .{field});
-                }
-            }
-            try rt.updateProviderConfig(
-                frames.getStringField(p, "base_url"),
-                frames.getStringField(p, "api_key"),
-                frames.getStringField(p, "model"),
-                frames.getStringField(p, "subagent_model"),
-                effort,
-                try Runtime.parseTier(p),
-                try Runtime.parseProvider(p),
-            );
-            const json = try rt.configSnapshotJson();
-            defer self.allocator.free(json);
-            return self.broadcastAll("config.snapshot", json);
-        }
-
-        // Everything below acts on the connection's session.
-        if (long_tasks.handles(cmd)) {
-            const session = self.targetSession(conn);
-            const id = frames.getStringField(p, "request_id");
-            self.handleTaskRequest(conn, session, cmd, p, id) catch |err| {
-                const sid = if (session) |s| s.id else null;
-                if (id) |request_id| {
-                    const message = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ cmd, @errorName(err) });
-                    defer self.allocator.free(message);
-                    const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .request_id = request_id, .@"error" = message }, .{});
-                    defer self.allocator.free(json);
-                    return self.reply(conn, sid, "long_tasks.result", json);
-                }
-                self.replyError(conn, sid, "{s}: {s}", .{ cmd, @errorName(err) });
-            };
-            return;
-        }
-        if (eql(u8, cmd, "session.rename") and p.contains("session_id")) {
-            const id = frames.getStringField(p, "session_id") orelse return error.MissingSessionId;
-            const target = rt.sessions.get(id) orelse return error.UnknownSession;
-            if (target.parent != null or target.workspace != conn.workspace) return error.UnknownSession;
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            const title = try @import("../session/actions.zig").rename(target, p);
-            self.emitSnapshot(target);
-            const payload = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .session_id = id, .title = title }, .{});
-            self.reply(conn, null, "session.renamed", payload);
-            return;
-        }
-        const s = self.targetSession(conn) orelse return error.NoSession;
-
-        const session_actions = @import("../session/actions.zig");
-        if (session_actions.parse(cmd)) |action| {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            switch (try session_actions.run(arena.allocator(), s, action, p)) {
-                .attach => |copy| {
-                    self.attach(conn, copy);
-                    const note = try std.fmt.allocPrint(arena.allocator(), "Opened an independent session with a fresh Python kernel in the same workspace. Return with /resume {s}.", .{s.id});
-                    const payload = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .text = note }, .{});
-                    self.reply(conn, copy.id, "system.notice", payload);
-                },
-                .reply => |r| {
-                    if (action == .rename) self.emitSnapshot(s);
-                    self.reply(conn, s.id, r.event, r.payload);
-                },
-            }
-            return;
-        }
-
-        if (eql(u8, cmd, "rlm.depth")) {
-            if (p.contains("depth")) {
-                try s.setMaxDepth(frames.getIntField(p, "depth") orelse return error.ExpectedDepth);
-            }
-            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .depth = s.maxDepth() }, .{});
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "rlm.depth_result", json);
-        }
-        const steering = @import("../agent/steering.zig");
-        if (eql(u8, cmd, "prompt.queue") or eql(u8, cmd, "prompt.steer")) {
-            const text = frames.getStringField(p, "text") orelse return error.MissingText;
-            const delivery = try steering.receive(s, text, eql(u8, cmd, "prompt.steer"));
-            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .delivery = @tagName(delivery) }, .{});
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "prompt.received", json);
-        }
-        if (eql(u8, cmd, "prompt.stop")) {
-            const json = try std.json.Stringify.valueAlloc(self.allocator, try steering.stop(s), .{});
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "prompt.stopped", json);
-        }
-        if (eql(u8, cmd, "prompt.submit")) {
-            const text = frames.getStringField(p, "text") orelse return error.MissingText;
-            const trimmed = std.mem.trim(u8, text, " \r\n\t");
-            const direct_python = !(frames.getBoolField(p, "literal") orelse false) and trimmed.len > 1 and trimmed[0] == '!' and p.get("images") == null;
-            if (!s.tryBeginPrompt(!direct_python)) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
-            errdefer s.end();
-            const images = p.get("images");
-            const image_item = if (images) |v| try loop.imageMessageItem(self.allocator, text, v) else null;
-            errdefer if (image_item) |item| self.allocator.free(item);
-            const owned = if (images) |v|
-                try std.fmt.allocPrint(self.allocator, "[Images: {d}] {s}", .{ v.array.items.len, text })
-            else
-                try self.allocator.dupe(u8, text);
-            errdefer self.allocator.free(owned);
-            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item, frames.getBoolField(p, "literal") orelse false });
-            return self.reply(conn, s.id, "turn.accepted", "{}");
-        }
-        if (eql(u8, cmd, "shell.exec")) {
-            const command = frames.getStringField(p, "command") orelse return error.MissingCommand;
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
-            const owned = self.allocator.dupe(u8, command) catch |err| {
-                s.end();
-                return err;
-            };
-            rt.tasks.spawn(loop.runShellThread, .{ s, owned }) catch |err| {
-                self.allocator.free(owned);
-                s.end();
-                return err;
-            };
-            return self.reply(conn, s.id, "turn.accepted", "{}");
-        }
-        if (eql(u8, cmd, "stream.interrupt")) return long_tasks.interrupt(s);
-        if (eql(u8, cmd, "approval.resolve")) {
-            const call_id = frames.getStringField(p, "call_id") orelse return error.MissingCallId;
-            const dec = frames.ApprovalDecision.fromString(frames.getStringField(p, "decision") orelse "") orelse return error.InvalidDecision;
-            if (!s.resolveApproval(call_id, dec, frames.getStringField(p, "feedback")))
-                self.replyError(conn, s.id, "No pending approval {s}", .{call_id});
-            return;
-        }
-        if (eql(u8, cmd, "mode.set")) {
-            const mode = frames.PermissionMode.fromString(frames.getStringField(p, "mode") orelse "") orelse return error.InvalidMode;
-            const root = s.root();
-            root.setMode(mode);
-            root.emitMessage("mode.changed", "mode", mode.toString(), true);
-            return;
-        }
-        if (eql(u8, cmd, "turn.list")) {
-            const json = try rewind.turnsJson(s.root());
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "turn.list_result", json);
-        }
-        if (eql(u8, cmd, "session.undo") or eql(u8, cmd, "session.redo")) {
-            const root = s.root();
-            const turn_id: ?u64 = if (eql(u8, cmd, "session.undo") and p.contains("turn_id")) target_id: {
-                const id = frames.getIntField(p, "turn_id") orelse
-                    return self.replyError(conn, s.id, "turn_id must be a positive integer", .{});
-                if (id <= 0) return self.replyError(conn, s.id, "turn_id must be a positive integer", .{});
-                const target: u64 = @intCast(id);
-                root.file_mutex.lockUncancelable(rt.io);
-                const found = root.journal.turnOnPath(target) != null;
-                root.file_mutex.unlock(rt.io);
-                if (!found) return self.replyError(conn, s.id, "Turn {d} is not on the active path", .{target});
-                break :target_id target;
-            } else null;
-            if (rt.scheduler.hasActive(root)) {
-                if (!(frames.getBoolField(p, "kill_bg") orelse false))
-                    return self.replyError(conn, s.id, "Background tasks are still running; stop them first (or retry with kill_bg).", .{});
-                rt.scheduler.killTree(root);
-            }
-            if (!root.tryBegin()) return self.replyError(conn, s.id, "Cannot undo or redo while a turn is running; interrupt first.", .{});
-            if (eql(u8, cmd, "session.redo")) {
-                rt.tasks.spawn(rewind.redoThread, .{root}) catch |err| {
-                    root.end();
-                    return err;
-                };
-                return;
-            }
-            const restore_files = frames.getBoolField(p, "restore_files") orelse true;
-            const include_unattributed = frames.getBoolField(p, "include_unattributed") orelse false;
-            rt.tasks.spawn(rewind.undoThread, .{ root, turn_id, restore_files, include_unattributed }) catch |err| {
-                root.end();
-                return err;
-            };
-            return;
-        }
-        if (eql(u8, cmd, "vars.request")) {
-            const json = try s.kernel.inspectVars();
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "vars.snapshot", json);
-        }
-        if (eql(u8, cmd, "bg.list")) {
-            const json = try rt.scheduler.tasksJson(s.root());
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "bg.task_update", json);
-        }
-        if (eql(u8, cmd, "bg.kill")) {
-            const id = frames.getStringField(p, "task_id") orelse return error.MissingTaskId;
-            if (!rt.scheduler.killTask(s.root(), id)) self.replyError(conn, s.id, "No running task {s}", .{id});
-            return;
-        }
-        if (eql(u8, cmd, "compact.run")) {
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "Cannot compact while a turn is running.", .{});
-            errdefer s.end();
-            const focus = try self.allocator.dupe(u8, frames.getStringField(p, "focus") orelse "");
-            errdefer self.allocator.free(focus);
-            try rt.tasks.spawn(loop.compactThread, .{ s, focus });
-            return;
-        }
-        if (eql(u8, cmd, "session.paths")) {
-            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .journal = s.journal.path, .artifacts = s.artifact_dir }, .{});
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "session.paths_result", json);
-        }
-        if (eql(u8, cmd, "session.inspect")) return self.sendSnapshot(conn, s);
-        if (eql(u8, cmd, "prompt.inspect")) {
-            if (try s.frozenInstructionsDup()) |frozen| {
-                defer self.allocator.free(frozen);
-                const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .text = frozen }, .{});
-                defer self.allocator.free(json);
-                return self.reply(conn, s.id, "prompt.instructions", json);
-            }
-            var result = try loop.instructions(s);
-            defer result.deinit(self.allocator);
-            const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .text = result.text }, .{});
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "prompt.instructions", json);
-        }
-        if (eql(u8, cmd, "consult.ask")) {
-            const text = frames.getStringField(p, "text") orelse "";
-            conn.consult.ask(s, text, conn, replyConsult) catch |err| replyConsult(conn, s.id, "consult.error", switch (err) {
-                error.EmptyQuestion => "Provide a side question.",
-                error.ConsultationAlreadyRunning => "A side question is running. Wait for it or use /btw cancel.",
-                else => @errorName(err),
-            });
-            return;
-        }
-        if (eql(u8, cmd, "consult.clear")) {
-            conn.consult.clear(rt.io, self.allocator);
-            return replyConsult(conn, s.id, "consult.cleared", "Side conversation cleared.");
-        }
-        if (eql(u8, cmd, "consult.cancel")) {
-            if (conn.consult.cancel(rt.io)) return replyConsult(conn, s.id, "consult.cancelled", "Side question cancelled.");
-            return replyConsult(conn, s.id, "consult.error", "No side question is running.");
-        }
-        if (eql(u8, cmd, "review.run")) {
-            const input = frames.getStringField(p, "text") orelse return error.MissingText;
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running.", .{});
-            errdefer s.end();
-            const owned = try self.allocator.dupe(u8, input);
-            errdefer self.allocator.free(owned);
-            try rt.tasks.spawn(loop.reviewThread, .{ s, owned });
-            return;
-        }
-        if (eql(u8, cmd, "refine.run")) {
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "Cannot refine while a turn is running.", .{});
-            rt.tasks.spawn(loop.refineThread, .{s}) catch |err| {
-                s.end();
-                return err;
-            };
-            return;
-        }
-        if (eql(u8, cmd, "refine.history") or eql(u8, cmd, "refine.rollback")) {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const revisions = @import("../harness/revisions.zig");
-            if (eql(u8, cmd, "refine.rollback")) {
-                const target = try revisions.rollback(a, s, frames.getStringField(p, "id") orelse return error.MissingRevisionId);
-                const state = try self.buildSkillsStateJson(s, target);
-                defer self.allocator.free(state);
-                rt.publishWorkspace(s.workspace.path, "skills.state", state);
-                self.emitSnapshot(s);
-            }
-            return self.reply(conn, s.id, "refine.revisions", try revisions.list(a, s));
-        }
-        if (eql(u8, cmd, "refine.apply")) {
-            const id = frames.getStringField(p, "id") orelse return error.MissingProposalId;
-            var prop = s.takeProposal(id) orelse return self.replyError(conn, s.id, "Unknown or already applied proposal {s}", .{id});
-            defer prop.deinit(self.allocator);
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            try @import("../harness/revisions.zig").apply(arena.allocator(), s, &prop);
-            const json = try self.buildSkillsStateJson(s, prop.target);
-            defer self.allocator.free(json);
-            rt.publishWorkspace(s.workspace.path, "skills.state", json);
-            self.emitSnapshot(s);
-            return;
-        }
-        if (eql(u8, cmd, "skills.list")) {
-            const json = try self.buildSkillsStateJson(s, null);
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "skills.state", json);
-        }
-        if (eql(u8, cmd, "skills.set_visibility")) {
-            const name = frames.getStringField(p, "name") orelse return error.MissingSkillName;
-            if (name.len == 0) return error.InvalidSkillName;
-            const vis_str = frames.getStringField(p, "visibility") orelse return error.MissingVisibility;
-            const vis = skills_mod.Visibility.fromString(vis_str) orelse return error.InvalidVisibility;
-            const scope_str = frames.getStringField(p, "scope") orelse "session";
-            if (eql(u8, scope_str, "session")) {
-                try s.setSkillVisibility(name, vis);
-                const json = try self.buildSkillsStateJson(s, null);
-                defer self.allocator.free(json);
-                s.emit("skills.state", json, false);
-                self.emitSnapshot(s);
-                return;
-            }
-            const cfg_scope: SkillConfigScope = if (eql(u8, scope_str, "project"))
-                .project
-            else if (eql(u8, scope_str, "user"))
-                .user
-            else
-                return error.InvalidScope;
-            try rt.setSkillVisibilityConfig(cfg_scope, s.workspace.path, name, vis.toString());
-            const json = try self.buildSkillsStateJson(s, null);
-            defer self.allocator.free(json);
-            rt.publishWorkspace(s.workspace.path, "skills.state", json);
-            self.emitSnapshot(s);
-            return;
-        }
-        if (eql(u8, cmd, "skill.invoke")) {
-            const name = frames.getStringField(p, "name") orelse return error.MissingSkillName;
-            if (name.len == 0) return error.InvalidSkillName;
-            const args = frames.getStringField(p, "args") orelse "";
-            if (!s.tryBegin()) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
-            const payload = self.allocator.create(loop.SkillInvokePayload) catch |err| {
-                s.end();
-                return err;
-            };
-            const name_dup = self.allocator.dupe(u8, name) catch |err| {
-                self.allocator.destroy(payload);
-                s.end();
-                return err;
-            };
-            const args_dup = self.allocator.dupe(u8, args) catch |err| {
-                self.allocator.free(name_dup);
-                self.allocator.destroy(payload);
-                s.end();
-                return err;
-            };
-            payload.* = .{ .name = name_dup, .args = args_dup };
-            rt.tasks.spawn(loop.runSkillThread, .{ s, payload }) catch |err| {
-                payload.deinit(self.allocator);
-                self.allocator.destroy(payload);
-                s.end();
-                return err;
-            };
-            return self.reply(conn, s.id, "turn.accepted", "{}");
-        }
-        if (eql(u8, cmd, "mcp.list")) {
-            const json = try s.workspace.mcp.stateJson(self.allocator);
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "mcp.state", json);
-        }
-        if (eql(u8, cmd, "mcp.set_enabled")) {
-            const server = frames.getStringField(p, "server") orelse return error.MissingServer;
-            const enabled = frames.getBoolField(p, "enabled") orelse return error.MissingEnabled;
-            const src = try s.workspace.mcp.setEnabled(server, enabled);
-            const cfg_src: McpConfigSource = if (src == .user) .user else .project;
-            try rt.setMcpServerEnabledConfig(cfg_src, s.workspace.path, server, enabled);
-            self.emitSnapshot(s);
-            return;
-        }
-        if (eql(u8, cmd, "mcp.reconnect")) {
-            const server = frames.getStringField(p, "server") orelse return error.MissingServer;
-            try s.workspace.mcp.reconnect(server);
-            return;
-        }
-        if (eql(u8, cmd, "mcp.trust")) {
-            const server = frames.getStringField(p, "server") orelse return error.MissingServer;
-            const dec = frames.getStringField(p, "decision") orelse return error.MissingDecision;
-            const allow = if (eql(u8, dec, "allow")) true else if (eql(u8, dec, "reject")) false else return error.InvalidDecision;
-            if (try s.workspace.mcp.resolveTrust(server, allow)) |*details| {
-                var d = details.*;
-                defer d.deinit(self.allocator);
-                try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.url);
-                s.workspace.mcp.connectTrusted(server);
-            }
-            self.emitSnapshot(s);
-            return;
-        }
-        if (eql(u8, cmd, "hooks.list")) {
-            const json = try hooks_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir, rt.claude_home);
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "hooks.state", json);
-        }
-        if (eql(u8, cmd, "plugins.list")) {
-            const json = try plugins_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir);
-            defer self.allocator.free(json);
-            return self.reply(conn, s.id, "plugins.state", json);
-        }
-        if (eql(u8, cmd, "plugins.set_enabled")) {
-            const name = frames.getStringField(p, "name") orelse return error.MissingPluginName;
-            if (name.len == 0) return error.InvalidPluginName;
-            const enabled = frames.getBoolField(p, "enabled") orelse return error.MissingEnabled;
-            const scope_opt: ?plugins_mod.Scope = if (frames.getStringField(p, "scope")) |sc|
-                (plugins_mod.Scope.fromString(sc) orelse return error.InvalidScope)
-            else
-                null;
-            _ = plugins_mod.setEnabled(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir, name, scope_opt, enabled) catch |err| switch (err) {
-                error.PluginNotFound => return self.replyError(conn, s.id, "Plugin '{s}' is not installed.", .{name}),
-                else => return err,
-            };
-            s.workspace.mcp.reload() catch {};
-            const sk_json = try self.buildSkillsStateJson(s, null);
-            defer self.allocator.free(sk_json);
-            rt.publishWorkspace(s.workspace.path, "skills.state", sk_json);
-            self.emitSnapshot(s);
-            const plug_json = try plugins_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir);
-            defer self.allocator.free(plug_json);
-            return self.reply(conn, s.id, "plugins.state", plug_json);
-        }
-        if (eql(u8, cmd, "workspace.reload")) {
-            s.workspace.mcp.reload() catch {};
-            const sk_json = try self.buildSkillsStateJson(s, null);
-            defer self.allocator.free(sk_json);
-            rt.publishWorkspace(s.workspace.path, "skills.state", sk_json);
-            self.emitSnapshot(s);
-            return self.reply(conn, s.id, "workspace.reloaded", "{\"ok\":true}");
-        }
-        return self.replyError(conn, s.id, "Unknown command: {s}", .{cmd});
     }
 
-    /// Subscribes `conn` to `s` and replays its history. Subscribing and
-    /// replaying happen under the session's event lock, so the client sees
-    /// every event exactly once and in seq order.
-    fn replyConsult(ctx: *anyopaque, sid: []const u8, kind: []const u8, text: []const u8) void {
+    pub fn replyConsult(ctx: *anyopaque, sid: []const u8, kind: []const u8, text: []const u8) void {
         const conn: *ClientConn = @ptrCast(@alignCast(ctx));
         const server = conn.server;
         const json = std.json.Stringify.valueAlloc(server.allocator, .{ .text = text }, .{}) catch return;
@@ -1012,7 +546,7 @@ pub const DaemonServer = struct {
     }
 
     /// Hands the session history to the connection writer as one ordered job.
-    /// Must be called with `s.file_mutex` held: every event published after
+    /// Must be called with `s.event_log.mutex` held: every event published after
     /// this point is queued behind the job, so replay and live frames never
     /// interleave, and no frame is lost or delivered twice.
     fn enqueueReplay(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
@@ -1043,12 +577,12 @@ pub const DaemonServer = struct {
         conn.installReplay(job);
     }
 
-    fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+    pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
         if (self.attachedSession(conn) != s) conn.consult.clear(self.rt.io, self.allocator);
         const io = self.rt.io;
         {
-            s.file_mutex.lockUncancelable(io);
-            defer s.file_mutex.unlock(io);
+            s.event_log.mutex.lockUncancelable(io);
+            defer s.event_log.mutex.unlock(io);
             self.clients_mutex.lockUncancelable(io);
             conn.attached = s;
             conn.workspace = s.workspace;
@@ -1075,9 +609,9 @@ pub const DaemonServer = struct {
             self.replyError(conn, s.id, "Cannot read MCP state: {s}", .{@errorName(err)});
         }
         s.workspace.mcp.forEachPendingTrust(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.mcpTrust);
-        self.rt.scheduler.sendTree(s.root(), ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.tree) catch |err|
+        schedulerFor(self.rt).sendTree(s.root(), ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.tree) catch |err|
             self.replyError(conn, s.id, "Cannot read subagent history: {s}", .{@errorName(err)});
-        if (self.rt.scheduler.tasksJson(s.root())) |j| {
+        if (schedulerFor(self.rt).tasksJson(s.root())) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "bg.task_update", j);
         } else |err| {
@@ -1086,7 +620,7 @@ pub const DaemonServer = struct {
         }
     }
 
-    fn handleTaskRequest(self: *DaemonServer, conn: *ClientConn, session: ?*Session, cmd: []const u8, p: std.json.ObjectMap, id: ?[]const u8) !void {
+    pub fn handleTaskRequest(self: *DaemonServer, conn: *ClientConn, session: ?*Session, cmd: []const u8, p: std.json.ObjectMap, id: ?[]const u8) !void {
         const s = session orelse return error.NoSession;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -1117,7 +651,7 @@ pub const DaemonServer = struct {
         }
     };
 
-    fn sendSnapshot(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+    pub fn sendSnapshot(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
         const json = s.snapshotJson() catch |err| {
             std.log.warn("cannot build session snapshot for {s}: {s}", .{ s.id, @errorName(err) });
             self.replyError(conn, s.id, "Cannot build session snapshot: {s}", .{@errorName(err)});
@@ -1127,16 +661,16 @@ pub const DaemonServer = struct {
         self.reply(conn, s.id, "session.snapshot", json);
     }
 
-    fn emitSnapshot(self: *DaemonServer, s: *Session) void {
+    pub fn emitSnapshot(self: *DaemonServer, s: *Session) void {
         const json = s.snapshotJson() catch |err| {
             std.log.warn("cannot emit session snapshot for {s}: {s}", .{ s.id, @errorName(err) });
             return;
         };
         defer self.allocator.free(json);
-        s.emit("session.snapshot", json, false);
+        s.emitJson(.@"session.snapshot", json, false);
     }
 
-    fn buildSkillsStateJson(self: *DaemonServer, s: *Session, applied: ?[]const u8) ![]u8 {
+    pub fn buildSkillsStateJson(self: *DaemonServer, s: *Session, applied: ?[]const u8) ![]u8 {
         const a = self.allocator;
         const vis_rules = try s.copySkillVisibility(a);
         defer {
@@ -1242,7 +776,7 @@ test "reattach writes queued frames before the replay boundary and later frames 
     var session: Session = undefined;
     session.rt = &rt;
     session.allocator = a;
-    session.file_mutex = .init;
+    session.event_log.mutex = .init;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(rt.io, .{ .sub_path = "session.jsonl", .data =
@@ -1254,9 +788,9 @@ test "reattach writes queued frames before the replay boundary and later frames 
     defer a.free(path);
     session.id = try a.dupe(u8, "s");
     defer a.free(session.id);
-    session.journal = try @import("../session/journal.zig").Journal.init(a, rt.io, path);
-    defer session.journal.deinit();
-    var loaded = try session.journal.load();
+    session.event_log.journal = try @import("../engine/session/journal.zig").Journal.init(a, rt.io, path);
+    defer session.event_log.journal.deinit();
+    var loaded = try session.event_log.journal.load();
     defer loaded.meta.deinit(a);
     defer loaded.header.deinit(a);
     var job: ReplayJob = .{
@@ -1282,4 +816,42 @@ test "reattach writes queued frames before the replay boundary and later frames 
     const expected = try std.fmt.allocPrint(a, "{s}\ncommand reply\nsession.attached\n{s}\nnew live frame\n", .{ event, event });
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "dispatch accepts legacy and versioned commands on one connection" {
+    const a = std.testing.allocator;
+    var rt: Runtime = undefined;
+    rt.io = std.testing.io;
+    var server: DaemonServer = undefined;
+    server.rt = &rt;
+    server.allocator = a;
+    server.clients_mutex = .init;
+    var conn: ClientConn = .{ .server = &server, .id = 1, .workspace = undefined, .stream = undefined };
+    defer {
+        for (conn.queue.items) |line| a.free(line);
+        conn.queue.deinit(a);
+    }
+    server.handleClientFrame(&conn, "{\"type\":\"rpc.flush\",\"request_id\":\"legacy\",\"extra\":[]}");
+    server.handleClientFrame(&conn, "{\"version\":2,\"type\":\"rpc.flush\",\"payload\":{}}");
+    server.handleClientFrame(&conn, "{\"version\":1,\"type\":\"future.command\",\"payload\":{}}");
+    server.handleClientFrame(&conn, "{\"version\":1,\"type\":\"schedule.pause\",\"payload\":{\"id\":false,\"request_id\":\"job\"}}");
+    server.handleClientFrame(&conn, "{\"version\":1,\"type\":\"rpc.flush\",\"payload\":{\"request_id\":\"later\",\"future\":{\"nested\":true}}}");
+    try std.testing.expectEqual(5, conn.queue.items.len);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var replies: [5]wire.EventPayload = undefined;
+    for (conn.queue.items, &replies) |line, *reply| {
+        const raw = try std.json.parseFromSliceLeaky(std.json.Value, scratch, line, .{});
+        try std.testing.expectEqual(wire.version, raw.object.get("version").?.integer);
+        const frame = try wire.decodeEventFrame(scratch, raw);
+        try std.testing.expectEqual(0, frame.seq);
+        reply.* = frame.event.?;
+    }
+    try std.testing.expectEqualStrings("legacy", replies[0].@"rpc.flushed".request_id);
+    try std.testing.expect(std.mem.indexOf(u8, replies[1].@"error".message, "UnsupportedProtocolVersion") != null);
+    try std.testing.expect(std.mem.indexOf(u8, replies[2].@"error".message, "future.command") != null);
+    try std.testing.expectEqualStrings("job", replies[3].@"long_tasks.result".request_id);
+    try std.testing.expect(replies[3].@"long_tasks.result".@"error" != null);
+    try std.testing.expectEqualStrings("later", replies[4].@"rpc.flushed".request_id);
 }

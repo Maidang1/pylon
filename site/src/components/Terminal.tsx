@@ -55,7 +55,7 @@ const ROWS: Row[] = [
     wait: 160,
   },
   { node: " ", wait: 0 },
-  { node: <span className="t-box">┌ 修改文件  zig/agent/loop.zig</span>, wait: 600 },
+  { node: <span className="t-box">┌ 修改文件  zig/engine/agent/loop.zig</span>, wait: 600 },
   {
     node: (
       <>
@@ -81,7 +81,7 @@ const OPTIONS = ["允许", "本会话总是允许", "拒绝并说明原因"]
 const AFTER: Row[] = [
   { node: <span className="t-box">└ v 分栏 · Esc 拒绝</span>, wait: 0 },
   { node: " ", wait: 0 },
-  { node: <span className="t-add">✓ 已写入 zig/agent/loop.zig</span>, wait: 900 },
+  { node: <span className="t-add">✓ 已写入 zig/engine/agent/loop.zig</span>, wait: 900 },
   { node: <span>0</span>, wait: 700 },
 ]
 

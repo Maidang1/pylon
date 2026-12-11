@@ -62,5 +62,5 @@ select='gte(t,selected_n*3)'`}</Example>
       <p>启动时只有交互 TTY 且显式开启上报才安装探测处理器。终端回应支持的状态集合后，publish 还会核对 OpenTUI 的 program_status 能力；收到不支持的状态时尝试 idle。相同状态不会重复写出。断开或重新附加时清理旧会话的状态，后续事件按 session_id 过滤。</p>
     </> },
   ],
-  files: ["zig/llm/responses.zig", "zig/llm/anthropic.zig", "src/client/media-attachments.ts", "src/components/StatusBar.tsx", "src/client/terminal-status.ts", "tests/anthropic.test.ts", "tests/terminal_status.test.ts"],
+  files: ["zig/engine/llm/responses.zig", "zig/engine/llm/anthropic.zig", "src/client/media-attachments.ts", "src/components/StatusBar.tsx", "src/client/terminal-status.ts", "tests/anthropic.test.ts", "tests/terminal_status.test.ts"],
 }

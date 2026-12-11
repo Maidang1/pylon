@@ -559,25 +559,25 @@ footer { color: var(--muted); font-size: 13px; }
         <tr>
           <td class="dim">Phase 1 · 索引与元数据</td>
           <td>补全 <code>last_seq</code> / <code>turn_count</code> / <code>tokens</code>；新增根会话 <code>index.json</code> 缓存与自愈重建。</td>
-          <td><code>zig/session/store.zig</code>、<code>session.zig</code>、<code>manager.zig</code></td>
+          <td><code>zig/engine/session/store.zig</code>、<code>session.zig</code>、<code>manager.zig</code></td>
           <td><code>bun run test:zig</code>（v1→v2 兼容、索引损坏自动重建）</td>
         </tr>
         <tr>
           <td class="dim">Phase 2 · 内核 Revive</td>
           <td>Python 按变量容错快照（<code>dill</code> 优先，<code>pickle</code> + <code>importlib</code> 兜底）；崩溃 / 重启自动 <code>restore_state</code>。</td>
-          <td><code>python/ptc_worker/runtime.py</code>、<code>zig/ptc/bridge.zig</code>、<code>loop.zig</code>、<code>src/index.tsx</code></td>
+          <td><code>python/ptc_worker/runtime.py</code>、<code>zig/engine/kernel/bridge.zig</code>、<code>loop.zig</code>、<code>src/index.tsx</code></td>
           <td><code>bun run test:py</code> + <code>bun test</code>（<code>SIGKILL</code> 与 daemon 重启变量存活）</td>
         </tr>
         <tr>
           <td class="dim">Phase 3 · 对话与内核 Rewind</td>
           <td>实现 Turn Checkpoint、<code>pre_history.jsonl</code>（Copy-on-Rewrite）、<code>redo/</code> 栈、<code>/rewind</code> &amp; <code>/redo</code> UI。</td>
-          <td>新增 <code>zig/session/checkpoint.zig</code>、<code>RewindModal.tsx</code>；改 <code>server.zig</code>、<code>loop.zig</code></td>
+          <td>新增 <code>zig/engine/session/checkpoint.zig</code>、<code>RewindModal.tsx</code>；改 <code>server.zig</code>、<code>loop.zig</code></td>
           <td><code>bun run test:zig</code> + <code>bun run typecheck</code> + <code>bun test</code>（跨 compact 回退）</td>
         </tr>
         <tr>
           <td class="dim">Phase 4 · 文件回退与冲突保护</td>
           <td>SDK 写前存入 <code>blobs/&lt;sha256&gt;</code>；外部修改检测（<code>conflicts</code>）与 <code>force</code> 覆盖、Blob GC。</td>
-          <td><code>zig/ptc/tools.zig</code>、<code>zig/session/checkpoint.zig</code>、<code>RewindModal.tsx</code></td>
+          <td><code>zig/engine/kernel/tools.zig</code>、<code>zig/engine/session/checkpoint.zig</code>、<code>RewindModal.tsx</code></td>
           <td><code>bun run test:zig</code> + <code>bun test</code>（新建删除、权限还原、冲突保护、GC）</td>
         </tr>
       </tbody>

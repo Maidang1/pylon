@@ -65,7 +65,7 @@ test("unknown or extra flags are rejected before npm, restart or any other daemo
   expect(existsSync(home)).toBe(false)
 })
 
-// Release comparison edge cases are covered natively in zig/cli/host.zig.
+// Release comparison edge cases are covered natively in zig/clients/cli/host.zig.
 
 test("status diagnoses stopped, invalid and recycled PID states without touching files", async () => {
   const stopped = await cli("daemon", "status", "--json")

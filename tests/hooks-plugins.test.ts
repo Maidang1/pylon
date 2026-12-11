@@ -579,12 +579,15 @@ exit 0
 
     const preRw = await runTurn('RUN:print(sh.run("echo REWRITE_CMD")["stdout"].strip())')
     expect(preRw.outcome).toBe("completed")
+    expect(preRw.events.find(e => e.type === "host.call" && e.payload.tool === "sh.run")?.payload).toMatchObject({ summary: "echo REWRITTEN_OK", requested_summary: "echo REWRITE_CMD", input_rewritten: true })
     expect(preRw.events.some((e) => e.type === "llm.text_done" && String(e.payload.text).includes("REWRITTEN_OK"))).toBe(true)
+    expect(requests.at(-1)!.input).toContainEqual({ role: "developer", content: "PRE_REWRITTEN" })
 
     // 4. PostToolUse after fs.write modifies file on disk & notifies model
     const postWrite = await runTurn('RUN:fs.write("edited.txt", "RAW\\n"); print("WROTE")')
     expect(postWrite.outcome).toBe("completed")
     expect(readFileSync(join(wsDir, "edited.txt"), "utf8")).toBe("RAW\nFORMATTED\n")
+    expect(requests.at(-1)!.input).toContainEqual({ role: "developer", content: "POST_FORMATTED_FILE" })
 
     // 5. SubagentStop triggers retry on child subagent
     currentMode = "subagent_stop"
@@ -601,6 +604,55 @@ exit 0
 
     // Clean up workspace hooks before next test
     rmSync(join(wsDir, ".pylon", "settings.json"), { force: true })
+  }, T)
+
+  test("direct python_repl hooks block a cell, run its replacement and pass both hooks' context to the next model step", async () => {
+    const settings = join(wsDir, ".pylon", "settings.json")
+    const hookLog = join(wsDir, "cell-hooks.jsonl")
+    const hook = { matcher: "python_repl", command: `python3 "${join(import.meta.dir, "fixtures/python-repl-hook.py")}"` }
+    mkdirSync(join(wsDir, ".pylon"), { recursive: true })
+    writeFileSync(settings, JSON.stringify({ hooks: { PreToolUse: [hook], PostToolUse: [hook] } }))
+    try {
+      await freshClient("Direct cell hooks")
+      const blockedCode = 'open("blocked.txt", "w").close()'
+      const blocked = await runTurn("RUN:" + blockedCode)
+      expect(blocked.outcome).toBe("completed")
+      const skipped = blocked.events.find(e => e.type === "tool.skipped")?.payload
+      const reason = "Blocked by PreToolUse hook: cell blocked before execution"
+      expect(skipped).toMatchObject({ tool: "python_repl", reason: "hook_blocked", code: blockedCode, detail: reason })
+      expect(blocked.events.some(e => e.type === "ptc.exec_start")).toBe(false)
+      expect(existsSync(join(wsDir, "blocked.txt"))).toBe(false)
+      expect(requests.at(-1)!.input).toContainEqual({ type: "function_call_output", call_id: skipped!.call_id, output: reason })
+
+      const requested = 'open("original.txt", "w").close()'
+      const replacement = 'print("replacement ran")'
+      const rewritten = await runTurn("RUN:" + requested)
+      expect(rewritten.outcome).toBe("completed")
+      expect(rewritten.events.filter(e => e.type === "ptc.exec_start").map(e => e.payload.code)).toEqual([replacement])
+      expect(existsSync(join(wsDir, "original.txt"))).toBe(false)
+      const step = requests.at(-1)!.input
+      const call = step.findLast(i => i.type === "function_call")!
+      expect(call.name).toBe("python_repl")
+      expect(JSON.parse(call.arguments)).toEqual({ code: requested })
+      const outputIndex = step.findIndex(i => i.type === "function_call_output" && i.call_id === call.call_id)
+      expect(outputIndex).toBeGreaterThanOrEqual(0)
+      const output = step[outputIndex]!.output
+      expect(output).toContain("stdout:\nreplacement ran\n")
+      expect(step.slice(outputIndex + 1).filter(i => i.role === "developer").map(i => i.content)).toEqual([
+        "context from cell pre-hook", "context from cell post-hook",
+      ])
+
+      const inputs = readFileSync(hookLog, "utf8").trimEnd().split("\n").map(line => JSON.parse(line))
+      expect(inputs.map(i => [i.hook_event_name, i.tool_name, i.tool_input.code])).toEqual([
+        ["PreToolUse", "python_repl", blockedCode],
+        ["PreToolUse", "python_repl", requested],
+        ["PostToolUse", "python_repl", replacement],
+      ])
+      expect(inputs[2].tool_response).toEqual({ ok: true, output })
+    } finally {
+      rmSync(settings, { force: true })
+      rmSync(hookLog, { force: true })
+    }
   }, T)
 
   test("full plugin lifecycle: skills, commands, subagents, hooks, MCP, and live enable/disable", async () => {

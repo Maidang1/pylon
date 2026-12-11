@@ -6,12 +6,17 @@ import json
 import sys
 import threading
 import uuid
+from contextvars import ContextVar
 from typing import Any, Callable, Optional
 
 # Sync host calls wake up this often so a pending KeyboardInterrupt (from the
 # daemon's SIGINT) is delivered promptly even on platforms where lock waits are
 # not interrupted by signals.
 _WAIT_SLICE_S = 0.2
+
+# Each asyncio task inherits the execution that created it, even if it resumes
+# while a later cell is running. Calls outside a cell have no recorded origin.
+cell_origin: ContextVar[tuple[str, int | None] | None] = ContextVar("cell_origin", default=None)
 
 
 class HostCallError(RuntimeError):
@@ -109,7 +114,13 @@ class RpcTransport:
         fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
         with self._pending_lock:
             self._pending[req_id] = fut
-        self.send({"type": "host_call", "id": req_id, "tool": tool, "args": args})
+        frame: dict[str, Any] = {"type": "host_call", "id": req_id, "tool": tool, "args": args}
+        if (origin := cell_origin.get()) is not None:
+            exec_id, tool_span_id = origin
+            frame["exec_id"] = exec_id
+            if tool_span_id is not None:
+                frame["tool_span_id"] = tool_span_id
+        self.send(frame)
         return req_id, fut
 
     def cancel_host_call(self, req_id: str) -> None:

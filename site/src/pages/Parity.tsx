@@ -33,7 +33,7 @@ const features: Feature[] = [
     entry: "/fork [--turn ID] [标题] · /clone · /tree [ID]",
     reason: "调试失败时，需要回到旧回答尝试另一种修法，同时保留手工改过的文件。复制选中路径可以复用原 journal 的回放逻辑。原地切换分支还要协调已连接客户端、内核和未保存的文件修改。",
     scope: "要重答第 12 回合，用 /fork --turn 12。要接着第 12 回合的回答工作，用 /tree 12。撤销后的历史回合也可选。两者都创建新会话，使用新内核和当前工作区文件。Prime 的树还支持在原会话内切换活动分支。",
-    file: "zig/session/tree.zig", reference: prime + "crates/pa-daemon/src/session_tree.rs",
+    file: "zig/engine/session/tree.zig", reference: prime + "crates/pa-daemon/src/session_tree.rs",
   },
   {
     name: "本地迁移、复制与分享", status: "部分支持", change: "本次新增",
@@ -41,16 +41,16 @@ const features: Feature[] = [
     entry: "/export [路径] · /import 路径 · /copy [all] · /share gist · session export/import/fork/rename",
     reason: "交接给同事时可发免安装的 HTML。换机器继续工作则需要结构化工具记录。Pylon 和 Prime 的回合 ID、工具事件及内核状态模型不同，跨格式导入需要明确迁移这些字段。",
     scope: "默认导出独立 HTML。Pylon JSONL 保留可续聊的模型记录和工具调用，Markdown 保留可读文本。/copy 取最近完整回答。显式 /share gist 使用本机已登录的 gh 上传 Markdown。持链接者可以阅读。Prime JSONL 仍需要格式转换。",
-    file: "zig/session/archive.zig", reference: slashRegistry,
+    file: "zig/engine/session/archive.zig", reference: slashRegistry,
   },
   {
     name: "工作树、旁问与审查", status: "部分支持", change: "本次新增",
     related: [["Claude Code 的 --worktree", claudeCli], ["Codex 的 /diff 与 /review", codexCommands]],
     delta: "新增工作树入口、旁问和变更审查。",
-    entry: "--worktree 名称 · /diff · /review [重点] · /btw 问题（别名 /side）",
+    entry: "--worktree 名称 · /diff · /review [--base BRANCH 或 --commit REV] [重点] · /btw 问题（别名 /side）",
     reason: "两种解法同时改文件时需要独立工作树。主回合运行中，可以在 TUI 输入 /btw 追问细节。主回合等待审批时，daemon 仍可接收客户端发来的 consult.ask，但 TUI 的审批弹窗会隐藏普通输入框。提交前的审查只需读取实际差异，模型无需修改工作区。",
-    scope: "工作树隔离文件修改。会话 fork 只复制对话。Pylon 将工作区变更交给一次无工具模型审查。Codex 的审查任务另建审查对话，处理结构化发现。旁问也禁用工具，答案只返回发起请求的客户端。同一连接、同一主会话内，追问会带上之前成功的旁问问答。/btw cancel 只取消在途旁问，保留已有问答。/btw clear 同时取消在途旁问并清空历史。重连或切换主会话会清空旁问历史。旁问不写入主 journal，与主回合的审批和取消相互独立。",
-    file: "src/client/workspace-tools.ts", reference: codexReview,
+    scope: "工作树隔离文件修改。会话 fork 只复制对话。Pylon 支持审查工作区、分支和指定提交。评审可只读检索对应版本的调用方，并返回带优先级、路径和行号的问题。Codex 的审查任务另建审查对话，处理结构化发现。旁问也禁用工具，答案只返回发起请求的客户端。同一连接、同一主会话内，追问会带上之前成功的旁问问答。/btw cancel 只取消在途旁问，保留已有问答。/btw clear 同时取消在途旁问并清空历史。重连或切换主会话会清空旁问历史。旁问不写入主 journal，与主回合的审批和取消相互独立。",
+    file: "zig/clients/tui/workspace.zig", reference: codexReview,
   },
   {
     name: "忙碌时投递与中断", status: "部分支持", change: "本次新增",
@@ -58,7 +58,7 @@ const features: Feature[] = [
     entry: "/steer · /queue · send ID --steer/--follow-up · stop ID",
     reason: "长工具调用期间，用户可能想纠正方向，也可能只想排好下一项任务。分开投递时机可以避免拆散工具请求与结果。持久邮箱还需确认投递、去重以及重启后是否继续执行旧指令。",
     scope: "steer 在模型步骤的边界注入，保留函数调用和返回的配对。不能在本轮接收时进入后续队列。follow-up 按先后开启新回合，stop 清空待处理输入并中断。队列在内存中，缺 Prime 的 --from 发送者身份。",
-    file: "zig/agent/steering.zig", reference: prime + "crates/pa-tui/src/session_ui/queue.rs",
+    file: "zig/engine/agent/steering.zig", reference: prime + "crates/pa-tui/src/session_ui/queue.rs",
   },
   {
     name: "目标预算与完成检查", status: "部分支持", change: "本次新增",
@@ -67,7 +67,7 @@ const features: Feature[] = [
     entry: "/goal --turns 4 --tokens 20000 --seconds 600 --max-gate 3 --gate-timeout 30 修复测试 --gate bun test",
     reason: "长修复任务需要用真实测试判定何时停止。运行者可指定一个项目测试脚本，多个检查也可以由该脚本统一组织。独立多 gate 还需记录各自的结果、重试预算和恢复顺序。",
     scope: "--goal OBJECTIVE [--goal-token-budget N] 可直接启动目标并打开新会话 TUI。模型报告完成后，daemon 在当前工作区按权限模式执行用户指定的命令。非零退出可触发继续，超时和尝试耗尽会记录原因。Pylon 的 gate 超时以秒计，尝试数含第一次。Prime 可重复传多个 gate，也可另限续跑次数。",
-    file: "zig/agent/quality_gate.zig", reference: cliRegistry,
+    file: "zig/engine/agent/quality_gate.zig", reference: cliRegistry,
   },
   {
     name: "定时任务与心跳", status: "部分支持", change: "本次新增",
@@ -75,7 +75,7 @@ const features: Feature[] = [
     entry: "/loop 5m 检查构建 · /schedule cron 0 9 * * 1-5 检查构建 · /schedule pause ID · /schedule resume ID",
     reason: "每天复查构建时，应由 daemon 记住下次执行时间。忙碌会话先完成当前回合。自动插话会改变正在进行的工作，需要额外规定定时消息与手动 steer 的优先级。全局心跳面板还需要跨会话索引。",
     scope: "支持一次性、固定间隔和五段 UTC cron。调度状态按会话持久化。/heartbeat 可建立周期任务。Prime 的全局心跳选择器、忙时 steer 和 follow-up 的投递选择是独立能力。",
-    file: "zig/agent/cron.zig", reference: prime + "crates/pa-core/src/cron/store/heartbeat.rs",
+    file: "zig/engine/agent/cron.zig", reference: prime + "crates/pa-core/src/cron/store/heartbeat.rs",
   },
   {
     name: "父子任务与递归深度", status: "部分支持", change: "本次扩展",
@@ -83,7 +83,7 @@ const features: Feature[] = [
     entry: "rlm.agents/send/inbox/collect · /rlm-max-depth [0–8]",
     reason: "父任务需要把失败样例发回给原子任务，或限制一次探索的递归范围。根会话共享深度能约束整棵树。长期全局代理地址簿则要求持久身份和离线消息生命周期。",
     scope: "父子任务可以通信并继续已有会话。根会话的深度上限写入 journal，后代立即读取。家族收件箱和子任务队列属于运行中的 daemon。尚无跨重启邮箱或 --global 深度设置。",
-    file: "zig/rlm/scheduler.zig", reference: prime + "skills/agent-message/SKILL.md",
+    file: "zig/engine/agent/rlm/scheduler.zig", reference: prime + "skills/agent-message/SKILL.md",
   },
   {
     name: "模型协议、费用与速率", status: "部分支持", change: "本次扩展",
@@ -91,7 +91,7 @@ const features: Feature[] = [
     entry: "/provider responses|anthropic · /config · /models · /effort · /tier · /fast · /logout",
     reason: "已有 Anthropic 账号的开发者可以直接使用其原生工具和图片协议。继续扩展到订阅登录或云平台，需要分别维护令牌续期、身份范围和每个协议的流式事件转换。",
     scope: "模型目录只复用同一 provider、同一端点的密钥。Messages 的 /tier auto 使用服务默认，/tier default 请求 standard_only。选择 Anthropic 后，命令面板只显示这两档。/logout 清除当前配置的 key。订阅 OAuth、更多厂商协议及按账户计价仍有缺口。",
-    file: "zig/llm/anthropic.zig", reference: prime + "crates/pa-ai/src/providers/anthropic/mod.rs",
+    file: "zig/engine/llm/anthropic.zig", reference: prime + "crates/pa-ai/src/providers/anthropic/mod.rs",
   },
   {
     name: "上下文、压缩与本地记录", status: "部分支持", change: "本次扩展",
@@ -133,7 +133,7 @@ const features: Feature[] = [
     entry: "AGENTS.override.md · CLAUDE.md · .pylon/rules · .claude/commands · package install <本地路径> [--local]",
     reason: "共享仓库可以复用已有 Claude 指令，也可以为项目单独安装技能和提示模板。同一个本地包可以在项目里先更新，个人工具继续使用原版本。远程包源仍需解决来源校验和版本锁定，外部主题仍缺加载入口。",
     scope: "个人和项目目录决定指令来源，带路径选择器的规则会列出适用范围。package 的 install、remove、list、update 四个子命令均支持 [--local]。包源限本地文件系统路径。默认管理 PYLON_HOME，加 --local 则管理当前 cwd/.pylon。两处分别保存安装记录，更新和卸载只影响选中的一处。只有个人技能的 run.py 可通过 skills.run 调用。项目技能可被发现，其 run.py 不提供该入口。",
-    file: "zig/harness/context.zig", reference: "https://code.claude.com/docs/en/memory",
+    file: "zig/engine/extensibility/harness/context.zig", reference: "https://code.claude.com/docs/en/memory",
   },
   {
     name: "Refine 提案与文件修订", status: "已支持", change: "本次扩展",
@@ -141,7 +141,7 @@ const features: Feature[] = [
     entry: "/refine · /refine history · /refine rollback ID",
     reason: "把重复修复经验写入规则后，若新规则干扰了其他任务，应能只撤销那一次修改。保存批准前后的文件内容并核对当前版本，可以保留之后的手工编辑。",
     scope: "技能、个人记忆、提示模板和 fork 子代理可以生成待批准的变更。历史按会话列出修订。回滚核对文件仍与批准后的内容相同，再恢复旧内容或移除当时新建的文件。/rewind 另用于回合恢复。",
-    file: "zig/harness/revisions.zig", reference: prime + "skills/refine/SKILL.md",
+    file: "zig/engine/extensibility/harness/revisions.zig", reference: prime + "skills/refine/SKILL.md",
   },
   {
     name: "MCP、技能和服务目录", status: "部分支持", change: "本次扩展",
@@ -157,7 +157,7 @@ const features: Feature[] = [
     entry: "python_repl · fs · edit · search · sh · /vars · /tasks",
     reason: "检查大日志时只需把少量结果送回模型，其余对象可留在内核。工具调用统一进入本机 daemon，也便于在工作区修改前向同一用户请求确认。",
     scope: "对象可留在 Python 内核中供后续回合检查。工作区写入、shell 与 MCP 有权限处理。子任务结果和可访问的对话能通过 Python SDK 读取。",
-    file: "zig/ptc/tools.zig", reference: prime + "skills/agent-observe/SKILL.md",
+    file: "zig/engine/kernel/tools.zig", reference: prime + "skills/agent-observe/SKILL.md",
   },
   {
     name: "终端输入和个性化", status: "部分支持", change: "本次扩展",
@@ -199,17 +199,17 @@ const skills: Skill[] = [
   ["agent-observe", "部分支持", "rlm.agents/messages/collect 提供可访问的代理、消息与结果。", "python/ptc_worker/sdk/rlm.py"],
   ["attach-image", "部分支持", "TUI /attach <本地图片> 将图片加入草稿。", "src/client/media-attachments.ts"],
   ["attach-video", "部分支持", "/attach-video 转为图片帧，缺原生视频输入。", "src/client/media-attachments.ts"],
-  ["compact", "已支持", "/compact [重点] 与自动压缩共用会话上下文。", "zig/agent/loop.zig"],
+  ["compact", "已支持", "/compact [重点] 与自动压缩共用会话上下文。", "zig/engine/agent/loop.zig"],
   ["edit", "部分支持", "本机 edit SDK、预览及权限检查，API 与 Prime 内核有差异。", "python/ptc_worker/sdk/edit.py"],
   ["factory", "部分支持", "父 Python 单元用 rlm.factory.validate 校验本地 agent DAG，用 await rlm.factory.run 前台执行。子任务可用 rlm.factory.inputs() 读取绑定值，用 rlm.factory.emit() 提交输出。", "python/ptc_worker/sdk/factory.py"],
-  ["goal", "部分支持", "目标持久化、暂停、恢复、预算及单个完成检查。", "zig/agent/long_tasks.zig"],
+  ["goal", "部分支持", "目标持久化、暂停、恢复、预算及单个完成检查。", "zig/engine/agent/long_tasks.zig"],
   ["mcp", "已支持", "服务器列表、工具发现及调用接入会话权限。", "python/ptc_worker/sdk/mcp.py"],
-  ["prime-intellect", "未提供", "缺 Prime 账户、云资源与对应的 SDK 集成。", "zig/ptc/tools.zig"],
-  ["refine", "已支持", "提案、逐项批准、历史与修订回滚。", "zig/harness/revisions.zig"],
+  ["prime-intellect", "未提供", "缺 Prime 账户、云资源与对应的 SDK 集成。", "zig/engine/kernel/tools.zig"],
+  ["refine", "已支持", "提案、逐项批准、历史与修订回滚。", "zig/engine/extensibility/harness/revisions.zig"],
   ["rlm-heartbeat", "部分支持", "周期调度已有。交付模式和全局管理仍有差异。", "src/client/task-commands.ts"],
-  ["rlm-review-evidence", "已支持", "内置 review-evidence Markdown 技能指导记录检查范围和证据。", "zig/harness/bundled/review-evidence/SKILL.md"],
-  ["skill-creator", "已支持", "内置 skill-creator 提供 Pylon 技能编写说明。", "zig/harness/bundled/skill-creator/SKILL.md"],
-  ["websearch", "未提供", "没有内置托管搜索。用户可自行配置提供搜索工具的 MCP 服务器。", "zig/mcp/registry.zig"],
+  ["rlm-review-evidence", "已支持", "内置 review-evidence Markdown 技能指导记录检查范围和证据。", "zig/engine/extensibility/harness/bundled/review-evidence/SKILL.md"],
+  ["skill-creator", "已支持", "内置 skill-creator 提供 Pylon 技能编写说明。", "zig/engine/extensibility/harness/bundled/skill-creator/SKILL.md"],
+  ["websearch", "未提供", "没有内置托管搜索。用户可自行配置提供搜索工具的 MCP 服务器。", "zig/engine/mcp/registry.zig"],
 ]
 
 const registries: Array<[string, readonly CommandRow[], string]> = [

@@ -53,6 +53,29 @@ test("trace reads every branch of an unindexed journal in append order without a
   })
 })
 
+test("approval decisions survive restart and trace keeps the originating command", async () => {
+  await withSessionDaemon(async ({ snapshot, request, restart, replay }) => {
+    const session_id = "approvals"
+    await snapshot("session.create", { session_id })
+    const decisions = []
+    for (const decision of ["allow", "reject"]) {
+      const command = "echo " + decision
+      const req = await request("prompt.submit", { text: `!sh.run("${command}", escalate=True)` }, "approval.request")
+      const call_id = req.payload.call_id
+      await request("approval.resolve", { call_id, decision }, "daemon.status")
+      decisions.push({ session_id, call_id, kind: "sh.run", command, ...(req.payload.path ? { path: req.payload.path } : {}), decision, source: "user" })
+    }
+    await restart()
+    const trace = await request("session.trace", { session_id }, "session.trace_result")
+    expect(trace.payload.entries.filter((row: { event?: string }) => row.event?.startsWith("approval."))
+      .map((row: { event: string; payload: unknown }) => [row.event, row.payload])).toEqual(
+      decisions.map(payload => ["approval.resolved", payload]))
+    await snapshot("session.attach", { session_id })
+    expect(replay.filter(ev => ev.type === "approval.resolved").map(ev => ev.payload)).toEqual(decisions)
+    expect(replay.some(ev => ev.type === "approval.request")).toBe(false)
+  })
+}, 30_000)
+
 test("focused compaction persists the history sizes and the summary request's usage", async () => {
   await withSessionDaemon(async ({ snapshot, prompt, request, restart, modelInputs, replay }) => {
     const session_id = "compacted"
