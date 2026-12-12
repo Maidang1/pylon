@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { gzipSync } from "node:zlib"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { DaemonClient } from "./helpers/daemon-client"
@@ -252,3 +253,48 @@ test("Messages web search continues a hosted tool pause and reports sources with
     })
   } finally { mock.stop(true) }
 }, 15_000)
+
+test("shared model transport decodes compressed SSE and compressed HTTP errors", async () => {
+  const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const { input } = await req.json() as Data
+    const headers = { "content-encoding": "gzip", "content-type": "text/event-stream" }
+    if (input.at(-1).content === "error") return new Response(gzipSync("compressed rejection"), { headers, status: 400 })
+    const stream = sse([{ type: "response.output_text.delta", delta: "compressed answer" }, { type: "response.completed", response: {} }])
+    return new Response(gzipSync(await stream.text()), { headers })
+  } })
+  try {
+    await withDaemon({ provider: "responses", base_url: mock.url.origin + "/v1", model: "mock", api_key: "test" }, {}, async (client, events) => {
+      const done = idle(client)
+      client.submitPrompt("hello")
+      await done
+      expect(events.find(e => e.type === "llm.text_done")?.payload.text).toBe("compressed answer")
+      const failed = client.waitForEvent(e => e.type === "error")
+      client.submitPrompt("error")
+      expect((await failed).payload.message).toContain("compressed rejection")
+    })
+  } finally {
+    mock.stop(true)
+  }
+}, 20_000)
+
+test("interrupting an open Messages stream finishes as interrupted without a transport error", async () => {
+  const bytes = await sse([start, ...block(0, { type: "text", text: "" }, { type: "text_delta", text: "partial" })]).arrayBuffer()
+  const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    await req.text()
+    return new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(bytes)) } }),
+      { headers: { "content-type": "text/event-stream" } })
+  } })
+  try {
+    await withDaemon({ provider: "anthropic", base_url: mock.url.origin + "/v1", model: "mock", api_key: "test" }, {}, async (client, events) => {
+      const started = client.waitForEvent(e => e.type === "llm.text_delta")
+      client.submitPrompt("stop this")
+      await started
+      const done = client.waitForEvent(e => e.type === "turn.finished")
+      client.interruptStream()
+      expect((await done).payload.outcome).toBe("interrupted")
+      expect(events.filter(e => e.type === "error")).toEqual([])
+    })
+  } finally {
+    mock.stop(true)
+  }
+}, 20_000)

@@ -276,3 +276,57 @@ test("shutdown during a reload finishes even if the HTTP server holds its sessio
     })
   } finally { release.resolve() }
 }, 12_000)
+
+function pausedStdio(timeout_ms: number) {
+  return (home: string) => {
+    const server = join(home, "paused.py")
+    writeFileSync(server, `
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    result = {
+        "initialize": {"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}},
+        "tools/list": {"tools":[{"name":"ping","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":True}}]},
+        "tools/call": {"content":[{"type":"text","text":"pong"}]},
+    }[method]
+    print(json.dumps({"id":request["id"], "jsonrpc":"2.0", "result":result}), flush=True)
+    if method == "tools/list":
+        time.sleep(10)
+`)
+    return { command: "python3", args: [server], timeout_ms }
+  }
+}
+
+test("stdio timeout includes writing a request larger than the pipe buffer", async () => {
+  await withDaemon(pausedStdio(1000), async ({ client }) => {
+    const done = client.waitForEvent(e => e.type === "mcp.call_end", 5000)
+    client.submitPrompt('!await mcp.call("local", "ping", {"key": "x" * 512000})')
+    const { payload } = await done
+    expect(payload.ok).toBe(false)
+    expect(payload.error).toContain("timed out")
+    expect(payload.duration_ms).toBeLessThan(3000)
+  })
+}, 15_000)
+
+test("a blocked stdio write releases the call on interrupt or server removal", async () => {
+  for (const action of ["interrupt", "remove"]) {
+    await withDaemon(pausedStdio(30_000), async ({ client, removeServer }) => {
+      const started = client.waitForEvent(e => e.type === "mcp.call_start")
+      const done = client.waitForEvent(e => e.type === "mcp.call_end", 5000)
+      client.submitPrompt('!await mcp.call("local", "ping", {"key": "x" * 512000})')
+      await started
+      await Bun.sleep(100)
+      if (action === "interrupt") client.interruptStream()
+      else {
+        removeServer()
+        const reloaded = client.waitForEvent(e => e.type === "workspace.reloaded", 5000)
+        client.send("workspace.reload")
+        await reloaded
+      }
+      expect((await done).payload.ok).toBe(false)
+    })
+  }
+}, 20_000)

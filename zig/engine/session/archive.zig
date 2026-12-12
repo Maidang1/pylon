@@ -131,8 +131,10 @@ pub fn openCopy(a: Allocator, source: *Session, doc: Document, title: []const u8
                 first = frames.getStringField(payload, "text");
             // Imported tool events must not populate a new kernel's variable
             // drawer or collide with its new shell / Python execution ids.
-            if (frames.getStringField(payload, "id")) |old| {
-                try payload.put(a, "id", .{ .string = try std.fmt.allocPrint(a, "{s}/{s}", .{ id, old }) });
+            for ([_][]const u8{ "id", "exec_id" }) |key| {
+                if (frames.getStringField(payload, key)) |old| {
+                    try payload.put(a, key, .{ .string = try std.fmt.allocPrint(a, "{s}/{s}", .{ id, old }) });
+                }
             }
             _ = payload.orderedRemove("vars");
             try j.entry(.event, .{ .event = ev.name, .payload = Value{ .object = payload } });

@@ -248,7 +248,7 @@ pub const ShadowGit = struct {
             "GIT_COMMITTER_NAME=pylon",
             "GIT_COMMITTER_EMAIL=pylon@localhost",
             "git",
-            "--literal-pathspecs",
+            if (std.mem.eql(u8, args[0], "add")) "--no-literal-pathspecs" else "--literal-pathspecs",
             "-c",
             "core.autocrlf=false",
             "-c",
@@ -297,9 +297,8 @@ pub const ShadowGit = struct {
     pub fn captureTree(self: *ShadowGit, session_id: []const u8) !?[]u8 {
         if (!self.ensureReady(session_id)) return null;
         const a = self.allocator;
-        self.excludeLargePending(session_id);
         {
-            var add = try self.git(session_id, &.{ "add", "-A" }, 1024 * 1024);
+            var add = try self.stageWorkspace(session_id);
             defer add.deinit(a);
             if (add.exit_code != 0) {
                 std.log.warn("shadow git add failed: {s}", .{std.mem.trim(u8, add.stderr, " \r\n\t")});
@@ -442,6 +441,44 @@ pub const ShadowGit = struct {
         return try self.mergeTransition(session_id, end, current, target);
     }
 
+    /// The merge only sees the shadow trees. Check paths omitted by Git
+    /// before committing a rewind and before touching any live files.
+    pub fn checkRestore(self: *ShadowGit, session_id: []const u8, target: []const u8, current: []const u8) !void {
+        var diff = try self.git(session_id, &.{ "diff", "--name-status", "--no-renames", "-z", current, target }, 64 * 1024 * 1024);
+        defer diff.deinit(self.allocator);
+        if (diff.exit_code != 0 or diff.truncated) return error.GitFailed;
+        try self.checkRestorePaths(session_id, diff.stdout);
+    }
+
+    fn checkRestorePaths(self: *ShadowGit, session_id: []const u8, changes: []const u8) !void {
+        var it = std.mem.tokenizeScalar(u8, changes, 0);
+        while (it.next()) |status| {
+            const path = it.next() orelse return error.GitFailed;
+            if (status[0] == 'A') {
+                var parent = std.fs.path.dirname(path);
+                while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                    const ancestor = (try self.pathStat(dir)) orelse continue;
+                    if (ancestor.kind == .directory) break;
+                    // Only an indexed file being deleted may give way to a directory.
+                    var tracked = try self.git(session_id, &.{ "ls-files", "--error-unmatch", "--", dir }, 1024);
+                    defer tracked.deinit(self.allocator);
+                    if (tracked.exit_code != 0) return error.WorkspaceEditConflict;
+                    break;
+                }
+            }
+            const st = (try self.pathStat(path)) orelse continue;
+            if (st.kind == .file and st.size > self.max_file_bytes) return error.WorkspaceEditConflict;
+            if (status[0] != 'A') continue;
+            if (st.kind != .directory) return error.WorkspaceEditConflict;
+            // A directory replaced by a file may contain tracked deletions.
+            // Also include ignored files in the untracked check.
+            var others = try self.git(session_id, &.{ "ls-files", "--others", "-z", "--", path }, 1024);
+            defer others.deinit(self.allocator);
+            if (others.exit_code != 0) return error.GitFailed;
+            if (others.stdout.len != 0) return error.WorkspaceEditConflict;
+        }
+    }
+
     /// Makes the workspace match `target` for every path that differs between
     /// `current` and `target`; other paths are left alone (§8.3).
     pub fn restore(self: *ShadowGit, session_id: []const u8, target: []const u8, current: []const u8) !Restored {
@@ -452,8 +489,9 @@ pub const ShadowGit = struct {
 
         var diff = try self.git(session_id, &.{ "diff", "--name-status", "--no-renames", "-z", current, target }, 64 * 1024 * 1024);
         defer diff.deinit(a);
-        if (diff.exit_code != 0) return error.GitFailed;
+        if (diff.exit_code != 0 or diff.truncated) return error.GitFailed;
 
+        try self.checkRestorePaths(session_id, diff.stdout);
         var checkout: std.ArrayList([]const u8) = .empty;
         defer checkout.deinit(a);
         var it = std.mem.splitScalar(u8, diff.stdout, 0);
@@ -561,30 +599,33 @@ pub const ShadowGit = struct {
         if (gc.exit_code != 0) std.log.warn("shadow git gc failed: {s}", .{std.mem.trim(u8, gc.stderr, " \r\n\t")});
     }
 
-    fn excludeLargePending(self: *ShadowGit, session_id: []const u8) void {
+    fn stageWorkspace(self: *ShadowGit, session_id: []const u8) !shell.RunResult {
         const a = self.allocator;
-        var listing = self.git(session_id, &.{ "ls-files", "--others", "--modified", "--exclude-standard", "-z" }, 16 * 1024 * 1024) catch return;
+        var listing = try self.git(session_id, &.{ "ls-files", "--others", "--modified", "--exclude-standard", "-z" }, 64 * 1024 * 1024);
         defer listing.deinit(a);
-        if (listing.exit_code != 0) return;
+        if (listing.exit_code != 0 or listing.truncated) return error.GitFailed;
 
-        var large: std.ArrayList([]const u8) = .empty;
-        defer large.deinit(a);
-        const ws_trim = std.mem.trimEnd(u8, self.workspace, "/");
-        var it = std.mem.splitScalar(u8, listing.stdout, 0);
+        // Ignore rules do not apply to tracked files. Exclude oversized paths
+        // from this add only, retaining their old index entry, not a deletion.
+        var specs: std.Io.Writer.Allocating = .init(a);
+        defer specs.deinit();
+        var it = std.mem.tokenizeScalar(u8, listing.stdout, 0);
         while (it.next()) |rel| {
-            if (rel.len == 0) continue;
-            const full = std.fmt.allocPrint(a, "{s}/{s}", .{ ws_trim, rel }) catch continue;
-            defer a.free(full);
-            const st = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch continue;
-            if (st.size > self.max_file_bytes) large.append(a, rel) catch {};
+            const st = (try self.pathStat(rel)) orelse continue;
+            if (st.kind == .file and st.size > self.max_file_bytes)
+                try specs.writer.print(":(exclude,literal){s}\x00", .{rel});
         }
-        if (large.items.len > 0) {
-            self.appendExcludes(large.items) catch |err| {
-                std.log.warn("failed to update shadow git excludes: {s}", .{@errorName(err)});
-                return;
-            };
-            std.log.warn("shadow git excluded {d} oversized file(s) (> {d} bytes)", .{ large.items.len, self.max_file_bytes });
-        }
+        if (specs.written().len == 0) return self.git(session_id, &.{ "add", "-A" }, 1024 * 1024);
+        return self.gitInput(session_id, &.{ "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul" }, 1024 * 1024, specs.written());
+    }
+
+    fn pathStat(self: *ShadowGit, rel: []const u8) !?std.Io.Dir.Stat {
+        const full = try std.fs.path.join(self.allocator, &.{ self.workspace, rel });
+        defer self.allocator.free(full);
+        return std.Io.Dir.cwd().statFile(self.io, full, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => return err,
+        };
     }
 
     fn appendExcludes(self: *ShadowGit, rels: []const []const u8) !void {
@@ -714,6 +755,26 @@ test "ShadowGit refuses oversized workspace persistently across restarts and exc
     const ex = try std.Io.Dir.cwd().readFileAlloc(io, exclude_path, a, .limited(4096));
     defer a.free(ex);
     try std.testing.expect(std.mem.indexOf(u8, ex, "/big.bin\n") != null);
+
+    const tracked = try std.fs.path.join(a, &.{ ws, "f0.txt" });
+    defer a.free(tracked);
+    try fs.atomicWriteFile(a, io, tracked, big_buf, .fromMode(0o644));
+    const other = try std.fs.path.join(a, &.{ ws, "f1.txt" });
+    defer a.free(other);
+    try fs.atomicWriteFile(a, io, other, "updated", .fromMode(0o644));
+    const tree = (try sg3.captureTree("s1")).?;
+    defer a.free(tree);
+    const changed = try sg3.gitOut("s1", &.{ "diff", "--name-only", c, tree });
+    defer a.free(changed);
+    try std.testing.expectEqualStrings("f1.txt", changed);
+    try fs.atomicWriteFile(a, io, tracked, "small again", .fromMode(0o644));
+    const shrunk = (try sg3.captureTree("s1")).?;
+    defer a.free(shrunk);
+    const paths = try sg3.gitOut("s1", &.{ "diff", "--name-only", tree, shrunk });
+    defer a.free(paths);
+    try std.testing.expectEqualStrings("f0.txt", paths);
+    try fs.atomicWriteFile(a, io, tracked, big_buf, .fromMode(0o644));
+    try std.testing.expectError(error.WorkspaceEditConflict, sg3.restore("s1", c, shrunk));
 }
 
 test "ShadowGit pruneRefs drops unkept refs and leaves their commits unreachable" {

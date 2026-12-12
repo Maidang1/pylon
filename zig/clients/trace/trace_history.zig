@@ -563,3 +563,20 @@ test "MCP calls and rewritten host commands appear under their originating cell"
     try std.testing.expect(j.is(host, "requestedSummary", "echo old"));
     try std.testing.expect(j.is(host, "summary", "echo new"));
 }
+
+test "reading overflow after two truncations only consumes the second" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const steps = try parseTestJson(a,
+        \\[
+        \\{"turn":1,"id":2,"kind":"python","truncated":true,"fields":[{"label":"Code","text":"first()"}]},
+        \\{"turn":1,"id":3,"kind":"python","truncated":true,"fields":[{"label":"Code","text":"second()"}]},
+        \\{"turn":1,"id":4,"kind":"python","fields":[{"label":"Code","text":"print(_last_overflow_output)"}]}
+        \\]
+    );
+    const issues = j.items(try problems.findProblems(a, steps.array.items));
+    try std.testing.expectEqual(1, issues.len);
+    try std.testing.expect(j.is(issues[0], "rule", "truncated_unread"));
+    try std.testing.expectEqual(2, j.int(j.get(issues[0], "stepId")));
+}

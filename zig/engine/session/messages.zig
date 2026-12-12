@@ -11,7 +11,26 @@ const Row = struct {
     call_id: ?[]const u8 = null,
 };
 
-fn message(id: u64, kind: journal.Kind, obj: std.json.ObjectMap) ?Row {
+fn contentText(item: std.json.ObjectMap, buf: *std.Io.Writer.Allocating) !?[]const u8 {
+    const content = item.get("content") orelse return null;
+    if (content == .string) return content.string;
+    if (content != .array) return null;
+    for (content.array.items) |block| {
+        if (block != .object) continue;
+        const kind = field(block.object, "type") orelse continue;
+        const text = if (std.mem.eql(u8, kind, "input_image"))
+            "[image]"
+        else if (std.mem.eql(u8, kind, "input_text"))
+            field(block.object, "text") orelse continue
+        else
+            continue;
+        if (buf.written().len != 0) try buf.writer.writeByte('\n');
+        try buf.writer.writeAll(text);
+    }
+    return if (buf.written().len > 0) buf.written() else null;
+}
+
+fn message(id: u64, kind: journal.Kind, obj: std.json.ObjectMap, buf: *std.Io.Writer.Allocating) !?Row {
     switch (kind) {
         .item => {
             const value = obj.get("item") orelse return null;
@@ -21,7 +40,7 @@ fn message(id: u64, kind: journal.Kind, obj: std.json.ObjectMap) ?Row {
                 .entry_id = id,
                 .role = std.meta.stringToEnum(Role, role) orelse return null,
                 .kind = "message",
-                .text = field(item, "content") orelse return null,
+                .text = try contentText(item, buf) orelse return null,
             };
             const t = field(item, "type") orelse return null;
             const is_call = std.mem.eql(u8, t, "function_call");
@@ -51,7 +70,12 @@ const Scan = struct {
 
     fn each(scan: *Scan, id: u64, kind: journal.Kind, obj: std.json.ObjectMap) void {
         if (scan.failed or scan.remaining == 0) return;
-        var row = message(id, kind, obj) orelse return;
+        var buf: std.Io.Writer.Allocating = .init(scan.allocator);
+        defer buf.deinit();
+        var row = (message(id, kind, obj, &buf) catch {
+            scan.failed = true;
+            return;
+        }) orelse return;
         if (scan.role != null and scan.role.? != row.role) return;
         scan.seen += 1;
         if (scan.output) |out| {
@@ -147,7 +171,12 @@ const SearchScan = struct {
 
     fn each(scan: *SearchScan, id: u64, kind: journal.Kind, obj: std.json.ObjectMap) void {
         if (scan.failed or scan.remaining <= 0) return;
-        const row = message(id, kind, obj) orelse return;
+        var buf: std.Io.Writer.Allocating = .init(scan.allocator);
+        defer buf.deinit();
+        const row = (message(id, kind, obj, &buf) catch {
+            scan.failed = true;
+            return;
+        }) orelse return;
         if (scan.role != null and scan.role.? != row.role) return;
         var formatted_call: ?[]u8 = null;
         defer if (formatted_call) |text| scan.allocator.free(text);
@@ -293,4 +322,34 @@ test "history snippet can end at the last byte of a long message" {
     const snippet = try formatSnippet(std.testing.allocator, &text, 400);
     defer std.testing.allocator.free(snippet);
     try std.testing.expect(std.mem.endsWith(u8, snippet, "猫"));
+}
+
+test "multimodal messages retain captions and image placeholders without image data" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "session.jsonl" });
+    defer a.free(path);
+    var j = try journal.Journal.init(a, io, path);
+    defer j.deinit();
+    try j.appendLine(
+        \\{"type":"session","id":"test","workspace":"/tmp"}
+    );
+    try j.appendLine(
+        \\{"type":"item","id":1,"item":{"role":"user","content":[{"type":"input_text","text":"caption"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}}
+    );
+    var loaded = try j.load();
+    defer loaded.meta.deinit(a);
+    defer loaded.header.deinit(a);
+    const page = try read(&j, "user", -1, 1);
+    defer a.free(page);
+    const hits = try search(&j, "caption", "user", 5);
+    defer a.free(hits);
+    for ([_][]const u8{ page, hits }) |result| {
+        try std.testing.expect(std.mem.indexOf(u8, result, "caption\\n[image]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result, "base64") == null);
+    }
 }

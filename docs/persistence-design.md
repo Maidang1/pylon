@@ -247,7 +247,7 @@ dill 反序列化等价于执行代码。`~/.pylon` 与会话目录 `0700`，快
 `pending.json` 记录正在进行的撤销或重做。加载会话时若它存在：
 
 * leaf 不是 `pending.entry`（第 3 步之前崩溃）→ 什么都没提交，删除 `pending.json`；
-* leaf 是 `pending.entry`（提交之后、恢复完成之前崩溃）→ 重新执行恢复步骤，再删除。文件按目标 commit checkout、内核快照整份覆盖，重复执行结果不变。
+* leaf 是 `pending.entry` 时，先捕获当前工作区，把原定的文件变更合并到当前树。已恢复的路径保持原样，未完成的路径继续恢复。若离线编辑发生冲突或恢复失败，保留 `pending.json` 并通知用户和模型。解决冲突后，可在新回合开始前重启 daemon 并重新打开会话以重试。内核快照按已提交的会话位置恢复。
 
 ### 7.5 保留与清理
 
@@ -305,10 +305,10 @@ SDK 文件工具直接记录写入前后的内容。Python 内核在同一个单
 |---|---|
 | 未安装 git | daemon 启动时探测 `git --version`。缺失时文件快照关闭（`files = null`），TUI 显示一次性提示"安装 git 以启用文件撤销"；撤销仍会恢复对话和内核，并在结果里说明文件未恢复 |
 | 首次快照规模过大 | 首次快照前用 `git ls-files --others --exclude-standard -z` 统计未忽略的文件数与体积；超过阈值（默认 20,000 个文件或 1GB）时对该 workspace 关闭文件快照并提示用户补 `.gitignore` |
-| 单个大文件 | 超过 `MAX_SNAPSHOT_FILE_BYTES = 50MB` 的文件写入 `<shadow>.git/info/exclude`，并在结果里提示 |
+| 单个大文件 | 首次扫描时超过 50 MiB 的文件写入影子仓库的 `info/exclude`。后续新增或变大的超限文件跳过本次暂存，已跟踪文件保留上一次的索引版本。恢复操作若会覆盖或删除磁盘上的超限文件，会在写回前停止 |
 | 嵌套 git 仓库 / submodule | git 只会记录 gitlink，不记录其内容；在文档与提示中说明 |
 | ref 清理与 GC | 每个 turn 开始时按 7.5 删除本会话不再保留的 ref；删掉过 ref 时跑 `git gc --auto --prune=1.hour.ago`：松散对象攒够才真正打包、后台运行，不阻塞 turn。绝不 `--prune=now`，防止删掉其他会话刚写入、尚未建 ref 的对象；并发由 git 自己的 `gc.pid` 锁保证同时只跑一个 gc |
-| 用户的 `.gitignore` 忽略了被 agent 修改的文件 | 不跟踪；如实告知是已知限制 |
+| 用户的 `.gitignore` 忽略了被 agent 修改的文件 | 若恢复将新增同名路径，而磁盘已有未纳入快照的文件，恢复会在写回前停止 |
 
 ---
 

@@ -8,6 +8,7 @@ const Runtime = @import("../../runtime.zig").Runtime;
 const Session = @import("../../session/session.zig").Session;
 
 const Allocator = std.mem.Allocator;
+const Agents = @import("../../extensibility/harness/agents.zig").DiscoveryResult;
 
 const MAX_PARALLEL_SUBAGENTS = 4;
 const RESULT_TAIL_BYTES = 4 * 1024;
@@ -42,6 +43,7 @@ pub const Task = struct {
     cmd: []u8,
     background: bool,
     status: TaskStatus = .queued,
+    slot_held: bool = false,
     // collect waits on this word across repeated runs of the same task.
     terminal: std.atomic.Value(u32) = .init(0),
     followups: std.ArrayList([]u8) = .empty,
@@ -375,7 +377,18 @@ pub const RlmScheduler = struct {
         return self.spawnWithAgent(owner, task_desc, name_opt, background, factory_context, null, null);
     }
 
-    pub fn spawnWithAgent(
+    /// Batch callers share one discovery result. Explicit model overrides
+    /// the definition, followed by the configured subagent default.
+    pub fn spawnNamed(self: *RlmScheduler, owner: *Session, task: []const u8, name: ?[]const u8, background: bool, context: ?std.json.Value, agent: ?[]const u8, model: ?[]const u8, discovery: *?Agents) ![]u8 {
+        const agent_name = agent orelse return self.spawnWithAgent(owner, task, name, background, context, null, model);
+        if (discovery.* == null) discovery.* = try owner.workspace.harness.discoverAgents();
+        const def = discovery.*.?.findActive(agent_name) orelse return error.UnknownSubagent;
+        const note = try def.formatChildNote(self.rt.allocator);
+        defer self.rt.allocator.free(note);
+        return self.spawnWithAgent(owner, task, name orelse agent_name, background, context, note, model orelse def.model);
+    }
+
+    fn spawnWithAgent(
         self: *RlmScheduler,
         owner: *Session,
         task_desc: []const u8,
@@ -451,11 +464,12 @@ pub const RlmScheduler = struct {
             return self.complete(t, .killed, "cancelled before start");
         }
         self.running_subagents += 1;
+        t.slot_held = true;
         t.status = .running;
         // Claim the session before publishing running so a kill cannot be lost
         // to tryBegin's cancellation reset. Keep the claim across queued turns.
         if (!child.tryBegin()) {
-            self.running_subagents -= 1;
+            self.releaseSlotLocked(t);
             return self.completeLocked(t, .failed, "child session already running");
         }
         self.unlock();
@@ -497,7 +511,7 @@ pub const RlmScheduler = struct {
                 }
             }
             child.end();
-            self.running_subagents -= 1;
+            self.releaseSlotLocked(t);
             const text = child.lastTextDup() catch null;
             defer if (text) |v| a.free(v);
             const status: TaskStatus = if (child.isCancelled() or t.owner.isCancelled()) .killed else switch (outcome) {
@@ -546,7 +560,7 @@ pub const RlmScheduler = struct {
             for (ids.items) |id| a.free(id);
             ids.deinit(a);
         }
-        var agents_disc: ?@import("../../extensibility/harness/agents.zig").DiscoveryResult = null;
+        var agents_disc: ?Agents = null;
         defer if (agents_disc) |*d| d.deinit(a);
 
         for (items) |item| {
@@ -560,17 +574,9 @@ pub const RlmScheduler = struct {
                 },
                 else => return error.InvalidTask,
             };
-            var extra_note: ?[]u8 = null;
-            defer if (extra_note) |n| a.free(n);
-            var agent_model: ?[]u8 = null;
-            defer if (agent_model) |m| a.free(m);
-            if (agent_opt) |ag_name| {
-                if (agents_disc == null) agents_disc = try owner.workspace.harness.discoverAgents();
-                const ag = agents_disc.?.findActive(ag_name) orelse return error.UnknownSubagent;
-                extra_note = try ag.formatChildNote(a);
-                if (ag.model) |m| agent_model = try a.dupe(u8, m);
-            }
-            try ids.append(a, try self.spawnWithAgent(owner, desc, name orelse agent_opt, false, null, extra_note, model_opt orelse agent_model));
+            const id = try self.spawnNamed(owner, desc, name, false, null, agent_opt, model_opt, &agents_disc);
+            errdefer a.free(id);
+            try ids.append(a, id);
         }
 
         var aw: std.Io.Writer.Allocating = .init(a);
@@ -586,12 +592,45 @@ pub const RlmScheduler = struct {
         return aw.toOwnedSlice();
     }
 
+    fn releaseSlotLocked(self: *RlmScheduler, t: *Task) void {
+        if (!t.slot_held) return;
+        t.slot_held = false;
+        self.running_subagents -= 1;
+        self.cond.broadcast(self.rt.io);
+    }
+
+    // A parent blocked in gather/wait must leave room for queued descendants.
+    // Concurrent waits from the same Python kernel share one execution slot.
+    fn yieldSlotLocked(self: *RlmScheduler, owner: *Session) ?*Task {
+        if (owner.parent == null) return null;
+        for (self.tasks.items) |t| {
+            if (t.child == owner and t.status == .running) {
+                self.releaseSlotLocked(t);
+                return t;
+            }
+        }
+        return null;
+    }
+
+    fn resumeSlotLocked(self: *RlmScheduler, t: *Task) void {
+        while (!t.slot_held and t.status == .running and !t.child.?.isCancelled()) {
+            if (self.running_subagents < MAX_PARALLEL_SUBAGENTS) {
+                self.running_subagents += 1;
+                t.slot_held = true;
+                return;
+            }
+            self.cond.waitUncancelable(self.rt.io, &self.mutex);
+        }
+    }
+
     /// Blocks until a task finishes (or the caller is interrupted) and
     /// returns its result JSON.
     pub fn wait(self: *RlmScheduler, owner: *Session, id: []const u8) ![]u8 {
         self.lock();
         defer self.unlock();
         const t = self.findLocked(owner.root(), id) orelse return error.UnknownTask;
+        const parent = if (t.status.active() and t.kind == .subagent) self.yieldSlotLocked(owner) else null;
+        defer if (parent) |p| self.resumeSlotLocked(p);
         while (t.status.active()) {
             if (owner.isCancelled()) return error.Interrupted;
             self.cond.waitUncancelable(self.rt.io, &self.mutex);

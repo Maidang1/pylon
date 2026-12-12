@@ -68,6 +68,7 @@ const Session = struct {
     review: enum { none, active, cancelling } = .none,
     generation: usize = 0,
     busy: bool = false,
+    sent_text: bool = false,
     outcome: ?[]const u8 = null,
     failure: []const u8 = "",
     attempts: usize = 0,
@@ -76,6 +77,7 @@ const Session = struct {
 
     fn clearActive(self: *Session) void {
         self.prompt_id = null;
+        self.sent_text = false;
         self.review = .none;
         self.outcome = null;
         self.failure = "";
@@ -450,7 +452,12 @@ const Bridge = struct {
             if (eq(kind, "turn.finished")) s.outcome = try s.active.allocator().dupe(u8, text(p, "outcome"));
             if (eq(kind, "error")) s.failure = try s.active.allocator().dupe(u8, text(p, "message"));
             if (eq(kind, "approval.request")) try self.askPermission(s, p);
-            if (try wire.update(self.scratch.allocator(), ev, false)) |u| try self.notify(s.id.?, u);
+            const done = eq(kind, "llm.text_done");
+            if (try wire.update(self.scratch.allocator(), ev, done and !s.sent_text)) |u| {
+                try self.notify(s.id.?, u);
+                if (eq(kind, "llm.text_delta") and text(p, "delta").len > 0) s.sent_text = true;
+            }
+            if (done) s.sent_text = false;
         }
         if ((direct and eq(kind, "error")) or (status and (eq(state, "idle") or eq(state, "running")) and s.outcome != null)) {
             const request_id = s.prompt_id.?;

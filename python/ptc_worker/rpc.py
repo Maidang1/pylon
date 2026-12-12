@@ -104,23 +104,32 @@ class RpcTransport:
                 fut.set_exception(HostCallError(reason))
 
     def send(self, payload: dict[str, Any]) -> None:
-        encoded = json.dumps(payload, ensure_ascii=False)
+        self._send_encoded(json.dumps(payload, ensure_ascii=False))
+
+    def _send_encoded(self, encoded: str) -> None:
         with self._write_lock:
             self._out.write(encoded + "\n")
             self._out.flush()
 
     def submit_host_call(self, tool: str, args: dict[str, Any]) -> tuple[str, concurrent.futures.Future[Any]]:
         req_id = f"hc_{uuid.uuid4().hex[:12]}"
-        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
-        with self._pending_lock:
-            self._pending[req_id] = fut
         frame: dict[str, Any] = {"type": "host_call", "id": req_id, "tool": tool, "args": args}
         if (origin := cell_origin.get()) is not None:
             exec_id, tool_span_id = origin
             frame["exec_id"] = exec_id
             if tool_span_id is not None:
                 frame["tool_span_id"] = tool_span_id
-        self.send(frame)
+        # Reject non-JSON arguments before creating a request the host cannot decode.
+        encoded = json.dumps(frame, ensure_ascii=False, allow_nan=False)
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        with self._pending_lock:
+            self._pending[req_id] = fut
+        try:
+            self._send_encoded(encoded)
+        except BaseException:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise
         return req_id, fut
 
     def cancel_host_call(self, req_id: str) -> None:

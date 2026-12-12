@@ -6,6 +6,8 @@ import { withSessionDaemon } from "./fixtures/session-daemon"
 const start = "trace.span_start"
 const end = "trace.span_end"
 type Payload = {
+  id?: string
+  exec_id?: string
   span_id: number
   parent_span_id?: number
   call_id?: string
@@ -39,7 +41,7 @@ test("live and restarted traces retain the originating cell for late Python and 
     },
   })
   try {
-    await withSessionDaemon(async ({ home, restart, snapshot, request, replay }) => {
+    await withSessionDaemon(async ({ home, ws, restart, snapshot, request, replay }) => {
       const path = join(home, "config.json")
       const cfg = JSON.parse(readFileSync(path, "utf8"))
       cfg.base_url = `http://127.0.0.1:${model.port}/v1`
@@ -81,6 +83,21 @@ test("live and restarted traces retain the originating cell for late Python and 
       for (const [i, entry] of entries.entries()) expect(entry.parent_id).toBe(entries[i - 1]?.id ?? null)
       await snapshot("session.attach", { session_id })
       expect(replay.filter(ev => ev.type === start || ev.type === end)).toEqual(frames)
+      for (const path of [null, "mcp.jsonl", "legacy.jsonl"]) {
+        if (path === "mcp.jsonl") await request("session.export", { path }, "session.exported")
+        if (path === "legacy.jsonl") {
+          const [header, ...lines] = readFileSync(join(ws, "mcp.jsonl"), "utf8").split("\n")
+          const { format, title } = JSON.parse(header!)
+          writeFileSync(join(ws, path), [JSON.stringify({ format, title, version: 1 }), ...lines].join("\n"))
+        }
+        const copy = path ? await snapshot("session.import", { path }) : await snapshot("session.fork")
+        const result = await request("session.trace", { session_id: copy.session_id }, "session.trace_result")
+        const rows = result.payload.entries as Entry[]
+        const parents = rows.filter(e => e.event === "ptc.exec_start")
+        expect(parents[1]!.payload.id).toStartWith(copy.session_id + "/")
+        expect(rows.find(e => e.event === "mcp.call_start")!.payload.exec_id).toBe(parents[1]!.payload.id)
+        expect(rows.find(e => e.event === "mcp.call_end")!.payload.exec_id).toBe(parents[1]!.payload.id)
+      }
     })
   } finally {
     model.stop(true)

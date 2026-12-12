@@ -78,7 +78,7 @@ pub const PtcBridge = struct {
     snapshot_pending: bool = false,
     snapshot_disabled: bool = false,
     snapshot_disabled_notified: bool = false,
-    revive_failures: u8 = 0,
+    revive_failures: std.atomic.Value(u8) = .init(0),
     current_exec: ?[]u8 = null,
     child_output: std.ArrayList(u8) = .empty,
     child_output_dropped: bool = false,
@@ -173,7 +173,6 @@ pub const PtcBridge = struct {
         const out = child.stdout.?;
         const err_file = child.stderr.?;
         rt.tasks.spawn(stdoutLoop, .{ self, out }) catch |e| {
-            process.killGroup(pid);
             self.readerExited(true);
             self.readerExited(false);
             self.reapLocked();
@@ -219,7 +218,6 @@ pub const PtcBridge = struct {
         }
         self.state_mutex.unlock(self.io);
         if (wait_err) |err| {
-            process.killGroup(pid);
             self.reapLocked();
             return err;
         }
@@ -229,7 +227,6 @@ pub const PtcBridge = struct {
         var revived: ?[]u8 = null;
         if (self.session.parent == null) {
             revived = self.revive() catch |err| {
-                process.killGroup(pid);
                 self.reapLocked();
                 return err;
             };
@@ -280,9 +277,10 @@ pub const PtcBridge = struct {
         const path = try s.kernelFile(a, null, "dill");
         defer a.free(path);
         if (!fileExists(self.io, path)) return null;
-        if (self.revive_failures >= MAX_REVIVE_FAILURES) {
-            if (self.revive_failures == MAX_REVIVE_FAILURES) {
-                self.revive_failures += 1;
+        const failures = self.revive_failures.load(.monotonic);
+        if (failures >= MAX_REVIVE_FAILURES) {
+            if (failures == MAX_REVIVE_FAILURES) {
+                _ = self.revive_failures.fetchAdd(1, .monotonic);
                 s.queueNotice("[pylon] The Python kernel snapshot crashed the kernel twice while being restored, so it was abandoned: the kernel started empty and earlier variables are gone.");
             }
             return null;
@@ -302,7 +300,7 @@ pub const PtcBridge = struct {
         const req = try o.finish();
         defer a.free(req);
         const line = self.request(&self.pending_state, id, req, SNAPSHOT_TIMEOUT_MS) orelse {
-            self.revive_failures += 1;
+            _ = self.revive_failures.fetchAdd(1, .monotonic);
             return error.ReviveFailed;
         };
         var parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch {
@@ -333,7 +331,7 @@ pub const PtcBridge = struct {
             a.free(line);
             return null;
         }
-        self.revive_failures = 0;
+        self.revive_failures.store(0, .monotonic);
         return line;
     }
 
@@ -404,8 +402,9 @@ pub const PtcBridge = struct {
     /// Caller holds start_mutex.
     fn reapLocked(self: *PtcBridge) void {
         self.state_mutex.lockUncancelable(self.io);
+        // A surviving subprocess can keep stderr open after the worker exits.
+        process.killGroup(self.pid);
         while (self.readers_running > 0) self.state_cond.waitUncancelable(self.io, &self.state_mutex);
-        const pid = self.pid;
         self.pid = 0;
         self.state_mutex.unlock(self.io);
 
@@ -416,8 +415,6 @@ pub const PtcBridge = struct {
             _ = ch.wait(self.io) catch {};
             self.child = null;
         }
-        // Reap leftovers the user's code may have spawned in the kernel's group.
-        process.killGroup(pid);
     }
 
     pub fn stop(self: *PtcBridge) void {
@@ -443,6 +440,7 @@ pub const PtcBridge = struct {
             self.dirty = false;
             self.state_mutex.unlock(self.io);
         }
+        if (!flush_snapshot) self.revive_failures.store(0, .monotonic);
         if (self.child == null) return;
         self.sendRawLine("{\"type\":\"shutdown\",\"id\":\"shutdown\"}") catch {};
         const deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{ .clock = .awake, .raw = .fromMilliseconds(SHUTDOWN_GRACE_MS) });
@@ -450,11 +448,9 @@ pub const PtcBridge = struct {
         while (self.alive and deadline.durationFromNow(self.io).raw.nanoseconds > 0) {
             self.waitForStateChange(deadline);
         }
-        const pid = self.pid;
         for (self.inflight.items) |c| c.token.cancel();
         self.state_cond.broadcast(self.io);
         self.state_mutex.unlock(self.io);
-        process.killGroup(pid);
         self.reapLocked();
     }
 
@@ -624,6 +620,7 @@ pub const PtcBridge = struct {
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
         self.dirty = false;
+        self.revive_failures.store(0, .monotonic);
     }
 
     /// Bind the request to the running worker while holding state_mutex.
@@ -1214,7 +1211,7 @@ test "PTC timed waits handle replies, late replies, EOF and shutdown through wor
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "worker.py", .data =
-        \\import json, pathlib, sys, time
+        \\import json, pathlib, subprocess, sys, time
         \\print('{"type":"ready"}')
         \\for line in sys.stdin:
         \\    req = json.loads(line)
@@ -1224,7 +1221,18 @@ test "PTC timed waits handle replies, late replies, EOF and shutdown through wor
         \\        pathlib.Path("stopped").touch()
         \\        break
         \\    if req["type"] == "exit":
+        \\        subprocess.Popen(["sleep", "10"], stdout=subprocess.DEVNULL)
         \\        break
+        \\    if req["type"] == "restore_state":
+        \\        if pathlib.Path(req["path"]).read_text() == "broken":
+        \\            break
+        \\        pathlib.Path("revived").touch()
+        \\        print(json.dumps({"type":"restore_result","id":req["id"],"ok":True}))
+        \\        continue
+        \\    if req["id"].startswith("snap-"):
+        \\        pathlib.Path(req["path"]).write_text("fresh")
+        \\        print(json.dumps({"type":"snapshot_result","id":req["id"],"ok":True}))
+        \\        continue
         \\    if req["id"] == "late":
         \\        for _ in range(20):
         \\            print('{"type":"ready"}')
@@ -1262,6 +1270,19 @@ test "PTC timed waits handle replies, late replies, EOF and shutdown through wor
     try std.testing.expectEqual(0, bridge.pending_state.items.len);
 
     try bridge.ensureStarted();
+    try std.testing.expect(exit.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 5_000);
+    bridge.stop();
+    const path = try session.kernelFile(a, null, "dill");
+    defer a.free(path);
+    try std.Io.Dir.cwd().createDirPath(io, session.artifact_dir);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "broken" });
+    for (0..MAX_REVIVE_FAILURES) |_| try std.testing.expectError(error.ReviveFailed, bridge.ensureStarted());
+    try bridge.ensureStarted();
+    try bridge.snapshotNow();
+    bridge.stop();
+    try bridge.ensureStarted();
+    try tmp.dir.access(io, "revived", .{});
+    try tmp.dir.deleteFile(io, "stopped");
     try tmp.dir.writeFile(io, .{ .sub_path = "stall", .data = "" });
     const stalled = std.Io.Clock.awake.now(io);
     bridge.stopDiscard();

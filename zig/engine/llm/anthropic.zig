@@ -243,7 +243,12 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
     var paused = false;
     while (true) {
         if (cancel.isSet()) return error.Cancelled;
-        const event = try sse.next() orelse return .{ .failed = try allocator.dupe(u8, "Anthropic stream ended before message_stop.") };
+        const next = sse.next() catch |err| {
+            if (cancel.isSet()) return error.Cancelled;
+            return err;
+        };
+        if (cancel.isSet()) return error.Cancelled;
+        const event = next orelse return .{ .failed = try allocator.dupe(u8, "Anthropic stream ended before message_stop.") };
         var parsed = try std.json.parseFromSlice(Value, allocator, event.data, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidStreamEvent;

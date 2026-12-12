@@ -166,11 +166,7 @@ pub const HttpTransport = struct {
     }
 
     fn exchange(self: *HttpTransport, method: std.http.Method, payload: []const u8, timeout_ms: u64, token: ?*process.CancelToken, cb: ?MessageCallback, sent: ?*bool, credentials: enum { refresh, existing }) !PostOutcome {
-        const budget: oauth.Budget = .{
-            .deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms)),
-            .token = token,
-            .closed = if (method == .DELETE) null else self.closed,
-        };
+        const budget = oauth.Budget.init(self.io, timeout_ms, token, if (method == .DELETE) null else self.closed);
         const a = self.allocator;
         const sid = self.getSessionIdDup();
         defer if (sid) |id| a.free(id);

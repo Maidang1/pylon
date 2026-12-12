@@ -383,6 +383,10 @@ pub const McpClient = struct {
         }
     }
 
+    fn budget(self: *McpClient, ms: u64, token: ?*process.CancelToken) @import("budget.zig").Budget {
+        return .init(self.io, ms, token, &self.closed);
+    }
+
     fn sendRpc(
         self: *McpClient,
         method: []const u8,
@@ -400,11 +404,9 @@ pub const McpClient = struct {
         if (self.closed.load(.acquire)) return error.ClientClosed;
 
         if (self.stdio) |st| {
-            st.sendLine(req) catch |err| {
-                self.pending.remove(id);
-                return err;
-            };
-            return self.pending.wait(id, timeout_ms, cancel_token) catch |err| {
+            const limit = self.budget(timeout_ms, cancel_token);
+            try st.sendLine(req, limit);
+            return self.pending.wait(id, try limit.remaining(self.io), cancel_token) catch |err| {
                 if (err == error.Cancelled or err == error.TimedOut) {
                     self.sendCancelledNotification(id, if (err == error.Cancelled) "user interrupted" else "timed out");
                 }
@@ -438,7 +440,7 @@ pub const McpClient = struct {
     fn sendNotification(self: *McpClient, method: []const u8, params_json: ?[]const u8) !void {
         const msg = try jsonrpc.buildNotification(self.allocator, method, params_json);
         defer self.allocator.free(msg);
-        if (self.stdio) |st| return st.sendLine(msg);
+        if (self.stdio) |st| return st.sendLine(msg, self.budget(HANDSHAKE_TIMEOUT_MS, null));
         if (self.http) |http| {
             _ = try http.post(msg, HANDSHAKE_TIMEOUT_MS, null, .{ .ctx = self, .on_message = onHttpMessage }, null);
         }
@@ -454,7 +456,8 @@ pub const McpClient = struct {
         const msg = jsonrpc.buildNotification(self.allocator, "notifications/cancelled", params) catch return;
         defer self.allocator.free(msg);
         if (self.stdio) |st| {
-            st.sendLine(msg) catch {};
+            // The caller has already timed out or cancelled. Bound this best-effort write.
+            st.sendLine(msg, self.budget(25, null)) catch {};
         } else if (self.http) |http| {
             http.postBestEffort(msg, CANCEL_NOTIFY_TIMEOUT_MS, .{ .ctx = self, .on_message = onHttpMessage });
         }
@@ -534,7 +537,7 @@ pub const McpClient = struct {
         const line = reply catch return;
         defer a.free(line);
         if (self.stdio) |st| {
-            st.sendLine(line) catch {};
+            st.sendLine(line, self.budget(CANCEL_NOTIFY_TIMEOUT_MS, null)) catch {};
         } else if (self.http) |http| {
             http.postBestEffort(line, CANCEL_NOTIFY_TIMEOUT_MS, .{ .ctx = self, .on_message = onHttpMessage });
         }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { withSessionDaemon } from "./fixtures/session-daemon"
 
@@ -77,6 +77,53 @@ test("native and SDK writes survive restart as attributed paths, and redo confli
     expect(full.payload.files.deleted).toContain("editor-new")
   })
 }, 35_000)
+
+test("full undo refuses to overwrite a newly ignored file before deleting anything", async () => {
+  await withSessionDaemon(async ({ snapshot, request, ws, replay }) => {
+    await snapshot("session.create", { session_id: "ignored" })
+    const file = join(ws, "local.config")
+    writeFileSync(file, "before")
+    await request("shell.exec", { command: "rm local.config; echo local.config > .gitignore" }, "shell.exec_start")
+    await until(() => replay.at(-1)?.payload.state === "idle")
+    writeFileSync(file, "editor")
+    const error = await request("session.undo", { include_unattributed: true }, "error")
+    expect(error.payload.message).toContain("Undo stopped")
+    expect(readFileSync(file, "utf8")).toBe("editor")
+    expect(existsSync(join(ws, ".gitignore"))).toBe(true)
+  })
+}, 30_000)
+
+test("pending undo preserves offline edits and can finish a partially applied restore on retry", async () => {
+  await withSessionDaemon(async ({ snapshot, request, home, restart, ws, replay }) => {
+    const session_id = "recover-undo"
+    await snapshot("session.create", { session_id })
+    const file = join(ws, "note")
+    const other = join(ws, "other")
+    writeFileSync(file, "before")
+    writeFileSync(other, "before")
+    await request("shell.exec", { command: "printf agent > note; printf agent > other" }, "shell.exec_start")
+    await until(() => replay.at(-1)?.payload.state === "idle")
+    const undo = await request("session.undo", { include_unattributed: true }, "session.restore_result")
+    await until(() => replay.at(-1)?.payload.state === "idle")
+    const artifacts = join(home, "session-artifacts", session_id)
+    mkdirSync(artifacts, { recursive: true })
+    const pending = join(artifacts, "pending.json")
+    writeFileSync(pending, JSON.stringify({ entry: undo.payload.entry_id, op: "undo" }))
+    writeFileSync(file, "offline edit")
+    writeFileSync(other, "agent")
+    await restart("SIGKILL")
+    await snapshot("session.attach", { session_id })
+    await until(() => replay.some(e => e.type === "system.notice" && String(e.payload.text).includes("File recovery stopped")))
+    expect(readFileSync(file, "utf8")).toBe("offline edit")
+    expect(readFileSync(other, "utf8")).toBe("agent")
+    expect(existsSync(pending)).toBe(true)
+    writeFileSync(file, "before")
+    await restart("SIGKILL")
+    await snapshot("session.attach", { session_id })
+    expect(readFileSync(other, "utf8")).toBe("before")
+    expect(existsSync(pending)).toBe(false)
+  })
+}, 30_000)
 
 async function until(check: () => boolean | undefined) {
   const deadline = Date.now() + 10_000

@@ -161,8 +161,10 @@ pub fn findProblems(a: Allocator, steps: []const Value) !Value {
                 }
             }
             if (j.yes(j.get(step, "truncated"))) {
-                const read = outer: for (list[index + 1 ..]) |later| {
+                const read = j.is(step, "kind", "python") and outer: for (list[index + 1 ..]) |later| {
+                    if (!j.is(later, "kind", "python")) continue;
                     for (j.items(j.get(later, "fields"))) |field| if (j.is(field, "label", "Code") and std.mem.find(u8, j.str(field, "text"), "_last_overflow_output") != null) break :outer true;
+                    if (j.yes(j.get(later, "truncated"))) break :outer false;
                 } else false;
                 if (!read) try flag(a, &problems, "truncated_unread", "low", step, "Output was truncated and the rest was never read", null);
             }

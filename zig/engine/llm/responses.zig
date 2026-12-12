@@ -209,7 +209,10 @@ pub fn stream(
     var redirect_buf: [4096]u8 = undefined;
     var resp = request.receiveHead(&redirect_buf) catch |err| return mapCancel(cancel, err);
     var transfer_buf: [16 * 1024]u8 = undefined;
-    const body_reader = resp.reader(&transfer_buf);
+    const decompress_buf = try allocator.alloc(u8, resp.head.content_encoding.minBufferCapacity());
+    defer allocator.free(decompress_buf);
+    var decompress: std.http.Decompress = undefined;
+    const body_reader = resp.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
     if (resp.head.status != .ok) {
         const status = @backingInt(resp.head.status);
@@ -228,6 +231,7 @@ pub fn stream(
     while (true) {
         if (cancel.isSet()) return error.Cancelled;
         const maybe_ev = sse.next() catch |err| return mapCancel(cancel, err);
+        if (cancel.isSet()) return error.Cancelled;
         const ev = maybe_ev orelse break;
         if (std.mem.eql(u8, ev.data, "[DONE]")) {
             collector.finished = true;

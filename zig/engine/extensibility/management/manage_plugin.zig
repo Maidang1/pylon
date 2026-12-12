@@ -302,6 +302,11 @@ fn resolvePluginSource(
     }
 }
 
+fn restoreBackup(ctx: *core.Context, backup: []const u8, dest: []const u8) !void {
+    cwd.rename(backup, cwd, dest, ctx.io) catch |err|
+        return store.fail(ctx, "Plugin rollback failed ({s}). Previous plugin retained at {s}.", .{ @errorName(err), backup });
+}
+
 fn installOne(
     ctx: *core.Context,
     base: []const u8,
@@ -350,21 +355,8 @@ fn installOne(
     const tmp_new = try store.join(ctx, &.{ installed_root, try std.fmt.allocPrint(a, ".new-{s}-{s}", .{ val.name, try core.uuid(ctx) }) });
     defer cwd.deleteTree(ctx.io, tmp_new) catch {};
     const tmp_old = try store.join(ctx, &.{ installed_root, try std.fmt.allocPrint(a, ".old-{s}-{s}", .{ val.name, try core.uuid(ctx) }) });
-    defer cwd.deleteTree(ctx.io, tmp_old) catch {};
-
     try snap.copy(ctx, resolved.dir, tmp_new, project_ws);
-
-    var had_dest = false;
-    if (try store.stat(ctx, dest, false) != null) {
-        try cwd.rename(dest, cwd, tmp_old, ctx.io);
-        had_dest = true;
-    }
-    cwd.rename(tmp_new, cwd, dest, ctx.io) catch |err| {
-        if (had_dest) cwd.rename(tmp_old, cwd, dest, ctx.io) catch {};
-        return err;
-    };
-
-    var manifest = try plugins.parsePluginManifest(a, ctx.io, dest);
+    var manifest = try plugins.parsePluginManifest(a, ctx.io, tmp_new);
     defer manifest.deinit(a);
     const now_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
     const mkt_val = explicit_mkt orelse resolved.marketplace;
@@ -383,15 +375,22 @@ fn installOne(
     } else {
         try entries.append(a, rec);
     }
-    writeRegistry(ctx, reg_path, entries.items) catch |err| {
-        if (had_dest) {
-            cwd.deleteTree(ctx.io, dest) catch {};
-            cwd.rename(tmp_old, cwd, dest, ctx.io) catch {};
-        } else {
-            cwd.deleteTree(ctx.io, dest) catch {};
-        }
+    const had_dest = try store.stat(ctx, dest, false) != null;
+    if (had_dest) try cwd.rename(dest, cwd, tmp_old, ctx.io);
+    cwd.rename(tmp_new, cwd, dest, ctx.io) catch |err| {
+        if (had_dest) try restoreBackup(ctx, tmp_old, dest);
         return err;
     };
+    writeRegistry(ctx, reg_path, entries.items) catch |err| {
+        cwd.rename(dest, cwd, tmp_new, ctx.io) catch |rollback| {
+            if (had_dest) return store.fail(ctx, "Registry update failed ({s}). Cannot remove replacement ({s}). Previous plugin retained at {s}.", .{ @errorName(err), @errorName(rollback), tmp_old });
+            return store.fail(ctx, "Registry update failed ({s}). Cannot remove unregistered plugin at {s} ({s}).", .{ @errorName(err), dest, @errorName(rollback) });
+        };
+        if (had_dest) try restoreBackup(ctx, tmp_old, dest);
+        return err;
+    };
+    if (had_dest) cwd.deleteTree(ctx.io, tmp_old) catch |err|
+        std.log.warn("Cannot remove old plugin at {s}: {s}", .{ tmp_old, @errorName(err) });
 
     const verb = if (update_name != null) "Updated" else "Installed";
     return std.fmt.allocPrint(
@@ -853,4 +852,29 @@ test "plugin name and git shorthand checks" {
     try std.testing.expect(!isGithubShorthand("https://github.com/a/b.git"));
     try std.testing.expect(isGitUrl("https://github.com/a/b.git"));
     try std.testing.expect(isGitUrl("git@github.com:a/b.git"));
+}
+
+test "failed plugin rollback retains the previous installation and reports its location" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var ctx: core.Context = .{ .allocator = a, .io = io, .env = &env, .paths = .{ .home = root, .workspace = root }, .mute_errors = true };
+    const backup = try store.join(&ctx, &.{ root, ".old-example" });
+    const dest = try store.join(&ctx, &.{ root, "example" });
+    try cwd.createDirPath(io, backup);
+    try cwd.createDirPath(io, dest);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".old-example/previous", .data = "previous" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "example/occupied", .data = "occupied" });
+    try std.testing.expectError(error.CommandFailed, restoreBackup(&ctx, backup, dest));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.last_error.?, backup) != null);
+    try tmp.dir.access(io, ".old-example/previous", .{});
+    try tmp.dir.deleteTree(io, "example");
+    try restoreBackup(&ctx, backup, dest);
+    try tmp.dir.access(io, "example/previous", .{});
 }

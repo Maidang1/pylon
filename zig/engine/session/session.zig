@@ -63,6 +63,7 @@ pub const Session = struct {
 
     /// `session-artifacts/<id>`: kernel snapshots and pending.json.
     artifact_dir: []u8,
+    recovery_notice: ?[]const u8 = null,
     long_tasks: @import("task_control.zig").Control = .{},
     /// Last shadow git commit written for this session (turn owner only).
     git_last: LastCommit = .{},

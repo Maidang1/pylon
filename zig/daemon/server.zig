@@ -580,9 +580,12 @@ pub const DaemonServer = struct {
     pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
         if (self.attachedSession(conn) != s) conn.consult.clear(self.rt.io, self.allocator);
         const io = self.rt.io;
+        var recovery_notice: ?[]const u8 = null;
         {
             s.event_log.mutex.lockUncancelable(io);
             defer s.event_log.mutex.unlock(io);
+            recovery_notice = s.recovery_notice;
+            s.recovery_notice = null;
             self.clients_mutex.lockUncancelable(io);
             conn.attached = s;
             conn.workspace = s.workspace;
@@ -591,6 +594,7 @@ pub const DaemonServer = struct {
             self.enqueueReplay(conn, s);
         }
         self.sendSnapshot(conn, s);
+        if (recovery_notice) |notice| self.replyTyped(conn, s.id, .{ .@"system.notice" = .{ .text = notice } });
         self.handleTaskRequest(conn, s, "long_tasks.get", .empty, null) catch |err|
             self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
         s.forEachPendingApproval(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.approval);

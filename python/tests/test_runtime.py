@@ -42,6 +42,19 @@ class TestPtcRuntime(unittest.TestCase):
         self.addCleanup(rt._loop.close)
         return rt, out
 
+    def test_invalid_host_call_never_leaves_a_pending_request(self) -> None:
+        out = io.StringIO()
+        rpc = RpcTransport(proto_in=io.StringIO(), proto_out=out)
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                rpc.submit_host_call("mcp.call", {"arguments": {"value": value}})
+        self.assertEqual(out.getvalue(), "")
+        self.assertFalse(rpc._pending)
+        out.close()
+        with self.assertRaises(ValueError):
+            rpc.submit_host_call("fs.exists", {"path": "file"})
+        self.assertFalse(rpc._pending)
+
     def test_persistent_variables_and_inspect_vars(self) -> None:
         rt, _ = self.make_runtime()
         res1 = rt.execute_turn("t1", "items = [1, 2, 3]\ntotal = sum(items)")

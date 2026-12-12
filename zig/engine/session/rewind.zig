@@ -147,13 +147,19 @@ pub fn turnsJson(s: *Session) ![]u8 {
 /// `turn_id` null undoes the newest turn on the path.
 pub fn undoThread(s: *Session, turn_id: ?u64, restore_files: bool, include_unattributed: bool) void {
     defer s.end();
-    undo(s, turn_id, restore_files, include_unattributed) catch |err| s.emitError("Undo failed: {s}", .{@errorName(err)});
+    undo(s, turn_id, restore_files, include_unattributed) catch |err| switch (err) {
+        error.WorkspaceEditConflict => s.emitError("Undo stopped: a file changed after the agent turn. Keep your edit and use /rewind with file restore off, or resolve the change first.", .{}),
+        else => s.emitError("Undo failed: {s}", .{@errorName(err)}),
+    };
 }
 
 /// Thread entry for `session.redo`; the caller holds `s.tryBegin()`.
 pub fn redoThread(s: *Session) void {
     defer s.end();
-    redo(s) catch |err| s.emitError("Redo failed: {s}", .{@errorName(err)});
+    redo(s) catch |err| switch (err) {
+        error.WorkspaceEditConflict => s.emitEvent(.{ .@"error" = .{ .message = journal_mod.redo_conflict_message } }, false),
+        else => s.emitError("Redo failed: {s}", .{@errorName(err)}),
+    };
 }
 
 const TurnInfo = struct {
@@ -210,10 +216,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool, include_unattributed: b
         var current = try a.dupe(u8, files_from.?);
         defer a.free(current);
         for (turns) |id| {
-            const tree = s.workspace.shadow.reverseTurn(s.id, id, current, include_unattributed) catch |err| switch (err) {
-                error.WorkspaceEditConflict => return s.emitError("Undo stopped: a file changed after the agent turn. Keep your edit and use /rewind with file restore off, or resolve the change first.", .{}),
-                else => return err,
-            } orelse break;
+            const tree = try s.workspace.shadow.reverseTurn(s.id, id, current, include_unattributed) orelse break;
             a.free(current);
             current = tree;
             if (id == target.id) {
@@ -222,6 +225,7 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool, include_unattributed: b
             }
         }
     }
+    if (files_to) |to| try s.workspace.shadow.checkRestore(s.id, to, files_from.?);
     if (kernel_saved) _ = linkKernelState(s, u);
 
     // 2. Intent, then the entry that commits the undo.
@@ -315,12 +319,10 @@ fn redo(s: *Session) !void {
     if (restore_files and turn_files != null and undo_files != null) {
         if (try s.workspace.shadow.captureTree(s.id)) |current| {
             files_from = current;
-            files_to = s.workspace.shadow.mergeTransition(s.id, turn_files.?, current, undo_files.?) catch |err| switch (err) {
-                error.WorkspaceEditConflict => return s.emitEvent(.{ .@"error" = .{ .message = journal_mod.redo_conflict_message } }, false),
-                else => return err,
-            };
+            files_to = try s.workspace.shadow.mergeTransition(s.id, turn_files.?, current, undo_files.?);
         }
     }
+    if (files_to) |to| try s.workspace.shadow.checkRestore(s.id, to, files_from.?);
     try writePending(s.allocator, s.rt.io, s.artifact_dir, r, "redo", .{ .from = files_from, .to = files_to });
     const undo_has_kernel = hasKernelSnapshot(s, undo_id);
     const kernel_note = if (undo_has_kernel)
@@ -563,7 +565,8 @@ pub fn recoverPending(s: *Session) void {
     defer a.free(path);
     const raw = std.Io.Dir.cwd().readFileAlloc(s.rt.io, path, a, .limited(4096)) catch return;
     defer a.free(raw);
-    defer deletePending(s);
+    var keep_pending = false;
+    defer if (!keep_pending) deletePending(s);
     var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
@@ -573,25 +576,45 @@ pub fn recoverPending(s: *Session) void {
     const n = s.event_log.journal.get(leaf) orelse return;
     const pending = pendingFiles(parsed.value.object);
     std.log.info("finishing interrupted {s} of {s}", .{ @tagName(n.kind), s.id });
-    var res: Applied = switch (n.kind) {
-        .undo => blk: {
-            const t = s.event_log.journal.get(n.target) orelse return;
-            break :blk apply(s, n.files_to orelse t.sha, n.sha, n.flag, if (t.flag) t.id else null);
-        },
-        .redo => blk: {
-            const u = s.event_log.journal.get(n.target) orelse return;
-            const t = s.event_log.journal.get(u.target) orelse return;
-            // The entry only knows the pre-merge transition, which would drop
-            // edits made after the undo; finish with the merge that was written
-            // next to the intent instead.
-            if (pending.to != null and pending.from != null) {
-                break :blk apply(s, pending.to, pending.from, u.flag, u.id);
-            }
-            break :blk apply(s, u.sha, u.files_to orelse t.sha, u.flag, u.id);
-        },
+    const undo_entry = switch (n.kind) {
+        .undo => n,
+        .redo => s.event_log.journal.get(n.target) orelse return,
         else => return,
     };
-    res.deinit(a);
+    const turn = s.event_log.journal.get(undo_entry.target) orelse return;
+    const before = undo_entry.files_to orelse turn.sha;
+    const files: PendingFiles = if (n.kind == .undo)
+        .{ .from = n.sha, .to = before }
+    else if (pending.to != null and pending.from != null)
+        pending
+    else
+        .{ .from = before, .to = undo_entry.sha };
+
+    if (undo_entry.flag) recoverFiles(s, files) catch |err| {
+        keep_pending = true;
+        std.log.warn("interrupted restore for {s}: {s}", .{ s.id, @errorName(err) });
+        const notice = if (err == error.WorkspaceEditConflict)
+            "File recovery stopped because the workspace changed. Your edits were kept. Resolve the conflict and reopen the session after restarting the daemon to retry before another turn."
+        else
+            "File recovery failed. Workspace files may not match the conversation. The pending restore was kept for retry.";
+        s.recovery_notice = notice;
+        s.queueNotice(notice);
+    };
+    _ = setKernelState(s, if (n.kind == .redo) undo_entry.id else if (turn.flag) turn.id else null);
+}
+
+fn recoverFiles(s: *Session, files: PendingFiles) !void {
+    const shadow = &s.workspace.shadow;
+    const from = files.from orelse return error.MissingSnapshot;
+    const to = files.to orelse return error.MissingSnapshot;
+    const live = (try shadow.captureTree(s.id)) orelse return error.SnapshotsDisabled;
+    defer s.allocator.free(live);
+    // Already-applied changes merge cleanly. Divergent edits made while
+    // the daemon was down must never be overwritten by replay.
+    const merged = try shadow.mergeTransition(s.id, from, live, to);
+    defer s.allocator.free(merged);
+    var result = try shadow.restore(s.id, merged, live);
+    result.deinit(s.allocator);
 }
 
 // --------------------------------------------------------- kernel files

@@ -71,6 +71,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
                 if (line.len == 0) continue;
                 defer _ = scratch.reset(.free_all);
                 const frame = parse(scratch.allocator(), line) catch |err| return ctx.fail(switch (err) {
+                    error.UnsupportedProtocolVersion => "Unsupported RPC protocol version",
                     error.InvalidCommand => "Invalid RPC command: expected {type, payload?: object}",
                     error.OutOfMemory => return err,
                     else => "Invalid RPC input: expected one JSON command per line",
@@ -108,6 +109,7 @@ fn connectionError(ctx: *Ctx, err: anyerror) anyerror {
 fn parse(a: std.mem.Allocator, line: []const u8) !Value {
     const frame = try std.json.parseFromSliceLeaky(Value, a, line, .{ .allocate = .alloc_always, .duplicate_field_behavior = .use_last });
     if (core.text(frame, "type").len == 0) return error.InvalidCommand;
+    try @import("../../core/protocol/wire.zig").checkVersion(frame.object);
     if (frame.object.get("payload")) |p| if (p != .object) return error.InvalidCommand;
     return frame;
 }
@@ -125,6 +127,9 @@ test "RPC accepts native top-level fields and rejects malformed commands" {
     try std.testing.expectEqualStrings("RPC", core.text(payload(wrapped), "title"));
     const empty_payload = try parse(a, "{\"type\":\"session.list\",\"query\":\"ignored\",\"payload\":{}}");
     try std.testing.expectEqual(@as(usize, 0), payload(empty_payload).object.count());
+    _ = try parse(a, "{\"version\":1,\"type\":\"session.list\"}");
+    try std.testing.expectError(error.UnsupportedProtocolVersion, parse(a, "{\"version\":2,\"type\":\"session.create\"}"));
+    try std.testing.expectError(error.UnsupportedProtocolVersion, parse(a, "{\"version\":\"1\",\"type\":\"session.create\",\"payload\":{}}"));
     const duplicate = try parse(a, "{\"type\":null,\"type\":\"session.list\",\"payload\":null,\"payload\":{}}");
     try std.testing.expectEqualStrings("session.list", core.text(duplicate, "type"));
     for ([_][]const u8{ "null", "[]", "{}", "false", "1", "\"string\"", "{\"type\":\"\"}", "{\"type\":1}", "{\"type\":false}", "{\"type\":{}}", "{\"type\":\"x\",\"payload\":null}", "{\"type\":\"x\",\"payload\":[]}", "{\"type\":\"x\",\"payload\":false}", "{\"type\":\"x\",\"payload\":1}", "{\"type\":\"x\",\"payload\":\"string\"}" }) |line| {

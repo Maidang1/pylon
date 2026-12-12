@@ -660,6 +660,18 @@ raise ValueError("after spawn")`)
     c.close()
   }, T)
 
+  test("all four parent slots can wait for nested gather without starving the leaves", async () => {
+    const c = await freshSession("sess-nested-capacity")
+    try {
+      const tasks = Array.from({ length: 4 }, (_, i) => 'RUN: await rlm.gather(["SUBTASK: leaf' + i + '"])')
+      const result = await execOnce(c, "await rlm.gather(" + JSON.stringify(tasks) + ")")
+      expect(result.payload.ok).toBe(true)
+      for (let i = 0; i < tasks.length; i++) expect(result.payload.stdout).toContain("child-result: SUBTASK: leaf" + i)
+    } finally {
+      c.close()
+    }
+  }, T)
+
   test("the root receives a nested subagent's activity once, with its own session ID", async () => {
     const events: DaemonEnvelope[] = []
     const root = "sess-rlm-nested"

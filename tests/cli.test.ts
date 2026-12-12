@@ -55,7 +55,9 @@ describe("CLI entry", () => {
         }
         if (prompt === "fail") return new Response('{"error":{"message":"CLI fixture rejection"}}', { status: 401 })
         const delta = input.at(-1)?.type === "function_call_output" ? "final answer" : `reply=${prompt} history=${input.length}`
-        const events: unknown[] = [{ type: "response.output_text.delta", delta }]
+        const events: unknown[] = prompt === "only-final"
+          ? [{ type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "final only" }] } }]
+          : [{ type: "response.output_text.delta", delta }]
         if (prompt === "use-tool" || prompt === "hold-tool-step" || prompt === "rpc-edit") {
           const item = { type: "function_call", id: "fc_1", call_id: "call_1", name: "python_repl", arguments: "" }
           events.push({ type: "response.output_item.added", item })
@@ -166,6 +168,11 @@ describe("CLI entry", () => {
     expect(bad.code).toBe(1)
     expect(bad.err).toContain("Invalid RPC input")
     expect(bad.out).toBe("")
+    const unsupported = await cli(["rpc"], '{"version":2,"type":"session.create","payload":{"session_id":"rpc-v2"}}\n')
+    expect(unsupported.code).toBe(1)
+    expect(unsupported.err).toContain("Unsupported RPC protocol version")
+    expect(unsupported.out).toBe("")
+    expect(existsSync(join(root, "home", "sessions", "rpc-v2.jsonl"))).toBe(false)
   }, limit)
 
   test("RPC EOF drains a synchronous vars.request that takes longer than five seconds", async () => {
@@ -241,7 +248,10 @@ describe("CLI entry", () => {
         const { sessionId } = await agent.request("session/new", { cwd: workspace, mcpServers: [] })
         const prompt = async (text: string) => agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] })
         expect((await prompt("!literal")).stopReason).toBe("end_turn")
-        expect(output.join("")).toContain("reply=!literal history=1")
+        expect(output.join("")).toBe("reply=!literal history=1")
+        output.length = 0
+        expect((await prompt("only-final")).stopReason).toBe("end_turn")
+        expect(output).toEqual(["final only"])
         expect((await prompt("use-tool")).stopReason).toBe("end_turn")
         expect(updates).toContain("tool_call")
         expect(updates).toContain("tool_call_update")

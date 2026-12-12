@@ -1,22 +1,19 @@
 # 模型列表与思考强度
 
-## 背景
+用户行为见 [PRODUCT.md](PRODUCT.md)。
 
-用户行为见 [PRODUCT.md](PRODUCT.md)。基线版本为 `232dbc7d93bbacecb932cf0d9403aa9b8572bc58`。
+## 连接与查询
 
-原配置面板把模型作为文本输入。daemon 的 `config.set` 接收地址、密钥、模型，随后广播配置快照。Responses 请求构造函数接收模型字符串。[原配置面板](https://github.com/Maidang1/pylon/blob/232dbc7d93bbacecb932cf0d9403aa9b8572bc58/src/components/ConfigModal.tsx#L83-L95) · [配置命令](https://github.com/Maidang1/pylon/blob/232dbc7d93bbacecb932cf0d9403aa9b8572bc58/zig/daemon/server.zig#L409-L419) · [请求构造](https://github.com/Maidang1/pylon/blob/232dbc7d93bbacecb932cf0d9403aa9b8572bc58/zig/llm/responses.zig#L210-L229)
+`/config` 保存连接信息。`/models` 打开或按 Ctrl+R 时，[面板状态](../../zig/clients/tui/state/state_panels.zig) 通过 `config.models.list` 发送新的 `request_id` 和当前供应商。面板只接受当前查询的 `config.models.result`，关闭后丢弃迟到的结果。TUI 查询使用已保存的连接，不发送配置草稿。
 
-## 实现
+[模型查询](../../zig/engine/llm/models.zig) 通过 curl 请求 `<base_url>/models`，超时为 10 秒，输出上限为 4 MiB。请求头通过标准输入传给 curl，禁用 curlrc 和重定向。daemon 还支持其他客户端显式提交查询地址与密钥，仅在供应商与规范化地址均匹配时复用保存的密钥。
 
-- TUI 打开面板时发送 `config.models.list`，携带 `request_id`。首次查询由 daemon 读取保存的连接信息。编辑连接字段使旧请求失效，按 Ctrl+R 时才传入草稿地址和密钥。面板用模型 ID 维护选择，从而保留当前列表以外的配置值。键盘交互见 `src/components/ConfigModal.tsx:41`，结果匹配见 `src/index.tsx:643`。
-- daemon 在后台任务中向 `<base_url>/models` 发送 GET，从响应 `data[].id` 读取列表。结束时按连接 ID 向请求方发送 `config.models.result`，字段为 `request_id`、`models` 和可选 `error`。连接关闭后丢弃结果。见 `zig/daemon/server.zig:377` 和 `zig/llm/models.zig:16`。
-- 查询使用系统 curl 提供总超时，限制为 10 秒、4 MiB。密钥随标准输入传给 curl，禁用跳转和 curlrc。草稿密钥优先，只有地址一致才复用保存的密钥，比较时忽略末尾的斜线。错误映射为固定文本，避免显示供应商响应中的凭据。见 `zig/llm/models.zig:7`、`zig/llm/models.zig:25` 和 `zig/llm/models.zig:58`。
-- `config.set` 同时保存模型和 `reasoning_effort`，更新持久化文件成功后才发布内存配置。`default` 交给供应商处理，省略整个 `reasoning` 字段。其他档位写入 `reasoning.effort`。列表协议只读取模型 ID，具体模型支持的强度由供应商决定。见 `zig/runtime.zig:274`、`zig/llm/responses.zig:219` 和 `zig/llm/models.zig:50`。
+## 选择与保存
+
+[模型面板](../../zig/clients/tui/panel_ui.zig) 把已保存的模型放在首行，跳过目录中的同名项。搜索会同时过滤当前模型和目录，精确匹配不到时可以提交自定义 ID。左右键切换强度，优先使用供应商返回的选项。回车通过 `config.set` 一起保存模型和 `reasoning_effort`。`default` 交给供应商处理。
 
 ## 验证
 
-| 产品行为 | 检查 |
-|---|---|
-| 1、2 | OpenTUI 键盘测试通过命令和补全打开面板、预览凭据、处理乱序响应并选择第二个模型。见 `tests/ui_layout.test.tsx:318`。 |
-| 2、3 | 隔离的 HTTP 服务验证已保存和草稿鉴权、切换地址和拒绝跳转。面板测试覆盖失败状态。见 `tests/e2e_daemon.test.ts:773`、`tests/ui_layout.test.tsx:318`。 |
-| 4 | Zig 测试覆盖每个档位的 JSON 编码和配置重载。端到端测试检查保存后实际发出的两次 Responses 请求。见 `zig/llm/responses.zig:409`、`zig/runtime.zig:480`和 `tests/e2e_daemon.test.ts:773`。 |
+- [原生终端测试](../../tests/native-tui.test.ts) 覆盖列表异步到达、筛选、自定义 ID 和仅调整强度。
+- [面板状态测试](../../zig/clients/tui/state/state_panels.zig) 覆盖乱序响应、空目录、失败和关闭后重开。
+- [daemon 端到端测试](../../tests/e2e_daemon.test.ts) 和 [Messages 测试](../../tests/anthropic.test.ts) 覆盖鉴权、供应商切换及下一次实际提交的模型请求。

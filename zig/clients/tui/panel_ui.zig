@@ -215,16 +215,16 @@ pub const Panels = struct {
     fn modelChoices(p: *const Panels, s: *State, a: Allocator) !ModelChoices {
         const query = std.mem.trim(u8, p.draft.items, " ");
         var choices: ModelChoices = .{};
-        var include_current = s.model.len > 0;
+        // Keep row zero stable when the catalog arrives or is refreshed.
+        if (s.model.len > 0) {
+            choices.total += 1;
+            if (std.ascii.findIgnoreCase(s.model, query) != null) try choices.ids.append(a, s.model);
+        }
         for (s.panels.rows(.models)) |row| {
             if (row != .string or row.string.len == 0) continue;
-            if (eq(row.string, s.model)) include_current = false;
+            if (eq(row.string, s.model)) continue;
             choices.total += 1;
             if (std.ascii.findIgnoreCase(row.string, query) != null) try choices.ids.append(a, row.string);
-        }
-        if (include_current) {
-            choices.total += 1;
-            if (std.ascii.findIgnoreCase(s.model, query) != null) try choices.ids.insert(a, 0, s.model);
         }
         choices.custom = query.len != 0 and for (choices.ids.items) |id| {
             if (eq(id, query)) break false;

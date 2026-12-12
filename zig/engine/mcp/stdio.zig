@@ -89,6 +89,13 @@ pub const StdioTransport = struct {
         self.child = child_owned;
         self.pgid = pid;
         self.readers_running = 2;
+        const fd = self.stdin_file.?.handle;
+        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+        const nonblock = @as(c_int, 1 << @bitOffsetOf(std.posix.O, "NONBLOCK"));
+        if (flags < 0 or std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock) < 0) {
+            self.abortSpawn(pid, 2);
+            return error.NonblockingPipeFailed;
+        }
         tasks.spawn(stdoutLoop, .{ self, out_f }) catch |err| {
             self.abortSpawn(pid, 2);
             return err;
@@ -115,15 +122,38 @@ pub const StdioTransport = struct {
         // spawn owns the allocation until it returns successfully.
     }
 
-    pub fn sendLine(self: *StdioTransport, json_line: []const u8) !void {
-        self.write_mutex.lockUncancelable(self.io);
+    pub fn sendLine(self: *StdioTransport, json_line: []const u8, budget: @import("budget.zig").Budget) !void {
+        while (!self.write_mutex.tryLock()) {
+            const ms = try budget.remaining(self.io);
+            try self.io.sleep(.fromMilliseconds(@intCast(@min(ms, 10))), .awake);
+        }
         defer self.write_mutex.unlock(self.io);
         const f = self.stdin_file orelse return error.NotRunning;
-        var buf: [4096]u8 = undefined;
-        var fw = f.writer(self.io, &buf);
-        try fw.interface.writeAll(json_line);
-        try fw.interface.writeByte('\n');
-        try fw.interface.flush();
+        var sent: usize = 0;
+        // An incomplete NDJSON line cannot be followed by another request.
+        errdefer if (sent != 0) {
+            self.stdin_file = null;
+            f.close(self.io);
+            _ = self.signalChildGroup(.KILL);
+        };
+        while (sent <= json_line.len) {
+            const ms = try budget.remaining(self.io);
+            const bytes: []const u8 = if (sent == json_line.len) "\n" else json_line[sent..];
+            const n = std.c.write(f.handle, bytes.ptr, bytes.len);
+            if (n > 0) {
+                sent += @intCast(n);
+                continue;
+            }
+            switch (std.c.errno(n)) {
+                .INTR => continue,
+                .AGAIN => {
+                    var pfd = [_]std.c.pollfd{.{ .fd = f.handle, .events = std.c.POLL.OUT, .revents = 0 }};
+                    const ready = std.c.poll(&pfd, 1, @intCast(@min(ms, 25)));
+                    if (ready < 0 and std.c.errno(ready) != .INTR) return error.WriteFailed;
+                },
+                else => return error.WriteFailed,
+            }
+        }
     }
 
     pub fn stderrTailDup(self: *StdioTransport) ![]u8 {
