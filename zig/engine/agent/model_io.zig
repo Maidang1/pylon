@@ -27,11 +27,23 @@ pub fn functionCallItem(a: Allocator, call: llm.FunctionCall) ![]u8 {
 }
 
 pub fn functionOutputItem(a: Allocator, call_id: []const u8, output: []const u8) ![]u8 {
+    return toolOutput(a, call_id, output, null);
+}
+
+pub fn toolOutput(a: Allocator, call_id: []const u8, output: []const u8, images: ?[]const u8) ![]u8 {
     var o = try frames.JsonObject.init(a);
     defer o.deinit();
     try o.str("type", "function_call_output");
     try o.str("call_id", call_id);
-    try o.str("output", output);
+    if (images) |blocks| {
+        var list: std.Io.Writer.Allocating = .init(a);
+        defer list.deinit();
+        try list.writer.writeByte('[');
+        try std.json.Stringify.value(.{ .type = "input_text", .text = output }, .{}, &list.writer);
+        try list.writer.writeAll(blocks);
+        try list.writer.writeByte(']');
+        try o.raw("output", list.written());
+    } else try o.str("output", output);
     return o.finish();
 }
 

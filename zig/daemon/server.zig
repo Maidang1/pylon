@@ -6,6 +6,7 @@ const frames = @import("../core/protocol/frames.zig");
 const skills_mod = @import("../engine/extensibility/harness/skills.zig");
 const Runtime = @import("../engine/runtime.zig").Runtime;
 const Session = @import("../engine/session/session.zig").Session;
+const Questions = @import("../engine/session/session.zig").Questions;
 
 const models = @import("../engine/llm/models.zig");
 
@@ -56,6 +57,8 @@ pub const ClientConn = struct {
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
+    /// Non-interactive observers must not keep a question waiting after the TUI leaves.
+    questions: bool = true,
     consult: @import("../engine/agent/consult.zig").Chat = .{},
     workspace: *@import("../engine/runtime.zig").Workspace,
 
@@ -345,8 +348,11 @@ pub const DaemonServer = struct {
         self.writePidFile();
 
         const default_workspace = try self.rt.workspace(self.rt.paths.workspace);
-        try long_tasks.restore(self.rt);
-        try self.rt.tasks.spawn(long_tasks.drive, .{self.rt});
+        // A private exec shares settings, never the persistent scheduler or its jobs.
+        if (self.rt.paths.temporary_state == null) {
+            try long_tasks.restore(self.rt);
+            try self.rt.tasks.spawn(long_tasks.drive, .{self.rt});
+        }
         while (!self.stopping.load(.acquire)) {
             var pfd = [_]std.posix.pollfd{.{
                 .fd = self.server.?.socket.handle,
@@ -389,6 +395,9 @@ pub const DaemonServer = struct {
     }
 
     fn removeClient(self: *DaemonServer, conn: *ClientConn) void {
+        if (conn.questions) {
+            if (conn.attached) |s| Questions.detach(s);
+        }
         self.clients_mutex.lockUncancelable(self.rt.io);
         defer self.clients_mutex.unlock(self.rt.io);
         for (self.clients.items, 0..) |c, idx| {
@@ -531,7 +540,7 @@ pub const DaemonServer = struct {
             inline .@"rpc.flush", .@"workspace.select", .@"config.models.list", .@"config.get", .@"config.set" => |p, tag| try @import("dispatch_connection.zig").handle(self, conn, tag, p),
             inline .@"session.create", .@"session.attach", .@"session.trace", .@"session.list", .@"session.archive", .@"session.unarchive", .@"session.info", .@"session.fork", .@"session.tree", .@"session.rename", .@"session.export", .@"session.import", .@"session.copy", .@"session.transcript", .@"session.paths", .@"session.inspect", .@"turn.list", .@"session.undo", .@"session.redo" => |p, tag| try @import("dispatch_sessions.zig").handle(self, conn, tag, p, raw),
             inline .@"goal.set", .@"goal.resume", .@"goal.pause", .@"goal.complete", .@"goal.clear", .@"schedule.add", .@"schedule.pause", .@"schedule.remove", .@"schedule.resume", .@"loop.add", .@"long_tasks.get" => |p, tag| try @import("dispatch_long_tasks.zig").handle(self, conn, tag, p, raw),
-            inline .@"plan.implement", .@"rlm.depth", .@"prompt.queue", .@"prompt.steer", .@"prompt.stop", .@"prompt.submit", .@"shell.exec", .@"stream.interrupt", .@"approval.resolve", .@"mode.set", .@"vars.request", .@"bg.list", .@"bg.kill", .@"compact.run", .@"prompt.inspect" => |p, tag| try @import("dispatch_turns.zig").handle(self, conn, tag, p, raw),
+            inline .@"plan.implement", .@"rlm.depth", .@"prompt.queue", .@"prompt.steer", .@"prompt.stop", .@"prompt.submit", .@"shell.exec", .@"stream.interrupt", .@"question.resolve", .@"approval.resolve", .@"mode.set", .@"vars.request", .@"bg.list", .@"bg.kill", .@"compact.run", .@"prompt.inspect" => |p, tag| try @import("dispatch_turns.zig").handle(self, conn, tag, p, raw),
             inline .@"consult.ask", .@"consult.clear", .@"consult.cancel", .@"review.run" => |p, tag| try @import("dispatch_consult.zig").handle(self, conn, tag, p),
             inline .@"refine.run", .@"refine.history", .@"refine.rollback", .@"refine.apply", .@"skills.list", .@"skills.set_visibility", .@"skill.invoke", .@"mcp.list", .@"mcp.set_enabled", .@"mcp.reconnect", .@"mcp.trust", .@"hooks.list", .@"plugins.list", .@"plugins.set_enabled", .@"workspace.reload" => |p, tag| try @import("dispatch_extensions.zig").handle(self, conn, tag, p),
         }
@@ -578,7 +587,14 @@ pub const DaemonServer = struct {
     }
 
     pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
-        if (self.attachedSession(conn) != s) conn.consult.clear(self.rt.io, self.allocator);
+        const previous = self.attachedSession(conn);
+        if (previous != s) {
+            conn.consult.clear(self.rt.io, self.allocator);
+            if (conn.questions) {
+                if (previous) |old| Questions.detach(old);
+                Questions.attach(s);
+            }
+        }
         const io = self.rt.io;
         var recovery_notice: ?[]const u8 = null;
         {
@@ -597,6 +613,7 @@ pub const DaemonServer = struct {
         if (recovery_notice) |notice| self.replyTyped(conn, s.id, .{ .@"system.notice" = .{ .text = notice } });
         self.handleTaskRequest(conn, s, "long_tasks.get", .empty, null) catch |err|
             self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
+        if (conn.questions) Questions.replay(s, ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.question);
         s.forEachPendingApproval(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.approval);
         if (self.buildSkillsStateJson(s, null)) |j| {
             defer self.allocator.free(j);
@@ -647,6 +664,10 @@ pub const DaemonServer = struct {
         fn tree(c: ReplyCtx, json: []const u8) void {
             c.server.reply(c.conn, c.sid, "rlm.tree_update", json);
         }
+        fn question(c: ReplyCtx, json: []const u8) void {
+            c.server.reply(c.conn, c.sid, "question.request", json);
+        }
+
         fn approval(c: ReplyCtx, json: []const u8) void {
             c.server.reply(c.conn, c.sid, "approval.request", json);
         }
@@ -728,6 +749,10 @@ fn chmodPath(allocator: Allocator, path: []const u8, mode: std.posix.mode_t) voi
     const z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(z);
     _ = std.c.chmod(z, mode);
+}
+
+test {
+    _ = Questions;
 }
 
 test "socket startup preserves files, links and existing directory permissions" {

@@ -136,22 +136,22 @@ pub const Panels = struct {
         p.secret.deinit(p.alloc);
     }
     pub fn visible(s: *State) bool {
-        return s.panels.approval() != null or s.panels.trust() != null or s.panel != .none;
+        return s.panels.hasDecision() or s.panel != .none;
     }
 
     pub fn selectRow(p: *Panels, s: *State, row: usize) void {
-        const regular = s.panels.approval() == null and s.panels.trust() == null;
+        const regular = !s.panels.hasDecision();
         if (regular and (s.panel == .skills or s.panel == .mcp)) p.expanded = row != p.index or !p.expanded;
         if (regular and s.panel == .config) p.field = row else p.index = row;
         if (regular and s.panel == .models) p.effort = null;
         p.detail_scroll = 0;
     }
     pub fn scroll(p: *Panels, s: *State, a: Allocator, up: bool) !void {
-        if (s.panel == .sessions and s.panels.approval() == null and s.panels.trust() == null) {
+        if (s.panel == .sessions and !s.panels.hasDecision()) {
             if (!p.browser.editing) try p.browser.key(s, .{ .name = if (up) "up" else "down" }, a);
             return;
         }
-        if (s.panel == .models and s.panels.approval() == null and s.panels.trust() == null) {
+        if (s.panel == .models and !s.panels.hasDecision()) {
             const choices = try p.modelChoices(s, a);
             const last = choices.ids.items.len -| 1;
             const index = @min(p.index, last);
@@ -163,7 +163,7 @@ pub const Panels = struct {
     }
 
     pub fn sync(p: *Panels, s: *State) !void {
-        const id = if (s.panels.approval()) |v| text(v, "call_id") else if (s.panels.trust()) |v| text(v, "server") else "";
+        const id = if (s.panels.question()) |v| text(v, "call_id") else if (s.panels.approval()) |v| text(v, "call_id") else if (s.panels.trust()) |v| text(v, "server") else "";
         if (p.generation == s.attachment_generation and p.active == s.panel and eq(p.interrupt_id, id)) return;
         if (s.panel != p.active or p.generation != s.attachment_generation) p.browser.deinit(p.alloc);
         const owned = try p.alloc.dupe(u8, id);
@@ -186,6 +186,7 @@ pub const Panels = struct {
     }
 
     fn editField(p: *Panels, s: *State) ?*std.ArrayList(u8) {
+        if (s.panels.question() != null) return &p.draft;
         if (s.panels.approval() != null) return if (p.reject) &p.draft else null;
         if (s.panels.trust() != null) return null;
         if (s.panel == .config) return switch (p.field) {
@@ -197,13 +198,17 @@ pub const Panels = struct {
         return null;
     }
     pub fn paste(p: *Panels, s: *State, bytes: []const u8) !void {
-        if (s.panel == .sessions and s.panels.approval() == null and s.panels.trust() == null) return p.browser.paste(p.alloc, bytes);
+        if (s.panel == .sessions and !s.panels.hasDecision()) return p.browser.paste(p.alloc, bytes);
+        if (s.panels.question()) |item| {
+            try p.sync(s);
+            p.index = j.items(j.get(item, "options")).len;
+        }
         const field = p.editField(s) orelse return;
         const before = field.items.len;
         for (bytes) |c| {
             if (c >= ' ' and c != 127) try field.append(p.alloc, c);
         }
-        if (field.items.len != before and s.panel == .models and s.panels.approval() == null) p.selectRow(s, 0);
+        if (field.items.len != before and s.panel == .models and !s.panels.hasDecision()) p.selectRow(s, 0);
     }
 
     const ModelChoices = struct {
@@ -255,6 +260,24 @@ pub const Panels = struct {
 
     pub fn render(p: *Panels, s: *State, a: Allocator, width: usize, ctx: *ot.Context) !?Modal {
         try p.sync(s);
+        if (s.panels.question()) |item| {
+            const options = j.items(j.get(item, "options"));
+            const rows = try a.alloc([]const u8, options.len + 1);
+            for (options, 0..) |opt, i| rows[i] = opt.string;
+            rows[options.len] = if (p.draft.items.len == 0 and p.index != options.len)
+                "自定义回答…"
+            else
+                try a.print("回答  {s}▏", .{p.draft.items});
+            return .{
+                .tone = .purple,
+                .title = try a.print("Question [1/{d}]", .{s.panels.questions.items.len}),
+                .details = text(item, "question"),
+                .scroll = &p.detail_scroll,
+                .rows = rows,
+                .selected = @min(p.index, options.len),
+                .hint = if (s.panels.question_sent) "等待确认…" else if (options.len == 0) "输入回答 · Enter 发送 · Esc 取消" else "↑/↓ 选择或直接输入 · Enter 发送 · Esc 取消",
+            };
+        }
         if (s.panels.approval()) |item| {
             const patch = text(item, "diff");
             const kind = text(item, "kind");
@@ -447,9 +470,9 @@ pub const Panels = struct {
 
     pub fn key(p: *Panels, s: *State, k: Key, a: Allocator) !void {
         try p.sync(s);
-        if (s.panel == .sessions and s.panels.approval() == null and s.panels.trust() == null) return p.browser.key(s, k, a);
+        if (s.panel == .sessions and !s.panels.hasDecision()) return p.browser.key(s, k, a);
         if (!k.plain()) {
-            if (k.ctrl and !k.meta and !k.super and k.is("r") and s.panel == .models and s.panels.approval() == null and s.panels.trust() == null) try api.refreshModels(s);
+            if (k.ctrl and !k.meta and !k.super and k.is("r") and s.panel == .models and !s.panels.hasDecision()) try api.refreshModels(s);
             return;
         }
         if (k.is("pageup") or k.is("pagedown")) {
@@ -463,7 +486,7 @@ pub const Panels = struct {
                     var n = field.items.len - 1;
                     while (n > 0 and field.items[n] & 0xc0 == 0x80) n -= 1;
                     field.shrinkRetainingCapacity(n);
-                    if (s.panel == .models and s.panels.approval() == null) p.selectRow(s, 0);
+                    if (s.panel == .models and !s.panels.hasDecision()) p.selectRow(s, 0);
                 }
                 return;
             }
@@ -471,6 +494,17 @@ pub const Panels = struct {
                 try p.paste(s, k.text);
                 return;
             }
+        }
+        if (s.panels.question()) |item| {
+            const options = j.items(j.get(item, "options"));
+            if (k.is("escape")) {
+                try api.resolveQuestion(s, null);
+            } else if (k.is("up") or k.is("down") or k.is("tab")) {
+                p.selectRow(s, rotate(p.index, options.len + 1, k.is("up") or k.shift));
+            } else if (enter) {
+                try api.resolveQuestion(s, if (p.index < options.len) options[p.index].string else p.draft.items);
+            }
+            return;
         }
         if (s.panels.approval()) |item| {
             if (p.reject) {
@@ -588,3 +622,54 @@ pub const Panels = struct {
         }
     }
 };
+
+test "questions select an option, edit free text and cancel without resolving approvals" {
+    const a = std.testing.allocator;
+    var s = State.init(a);
+    defer s.deinit();
+    var p = Panels.init(a);
+    defer p.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine(
+        \\{"type":"session.attached","payload":{"session_id":"s"}}
+    );
+    const first =
+        \\{"type":"question.request","session_id":"s","payload":{"call_id":"q1","question":"Color?","options":["red","blue"]}}
+    ;
+    _ = try s.applyLine(first);
+    _ = try s.applyLine(first);
+    _ = try s.applyLine(
+        \\{"type":"question.request","session_id":"s","payload":{"call_id":"q2","question":"Name?","options":["default"]}}
+    );
+    try std.testing.expectEqual(2, s.panels.questions.items.len);
+    try p.key(&s, .{ .name = "down" }, a);
+    try p.key(&s, .{ .name = "enter" }, a);
+    try p.key(&s, .{ .name = "enter" }, a);
+    try std.testing.expectEqual(1, std.mem.count(u8, s.outbound.items, "question.resolve"));
+    try std.testing.expect(std.mem.indexOf(u8, s.outbound.items, "\"answer\":\"blue\"") != null);
+    _ = try s.applyLine(
+        \\{"type":"question.resolved","session_id":"s","payload":{"call_id":"q1"}}
+    );
+    _ = try s.applyLine(
+        \\{"type":"approval.request","session_id":"s","payload":{"call_id":"a"}}
+    );
+    try p.key(&s, .{ .name = "y", .text = "y" }, a);
+    try p.paste(&s, "文一");
+    try p.key(&s, .{ .name = "backspace" }, a);
+    try p.key(&s, .{ .name = "enter" }, a);
+    try std.testing.expect(std.mem.indexOf(u8, s.outbound.items, "\"answer\":\"y文\"") != null);
+    _ = try s.applyLine(
+        \\{"type":"question.resolved","session_id":"s","payload":{"call_id":"q2"}}
+    );
+    _ = try s.applyLine(
+        \\{"type":"question.request","session_id":"s","payload":{"call_id":"q3","question":"Anything?","options":[]}}
+    );
+    try p.key(&s, .{ .name = "enter" }, a);
+    try std.testing.expectEqual(2, std.mem.count(u8, s.outbound.items, "question.resolve"));
+    try p.key(&s, .{ .name = "escape" }, a);
+    try std.testing.expectEqual(3, std.mem.count(u8, s.outbound.items, "question.resolve"));
+    try std.testing.expectEqual(2, std.mem.count(u8, s.outbound.items, "\"answer\""));
+    try std.testing.expectEqual(0, std.mem.count(u8, s.outbound.items, "approval.resolve"));
+    s.disconnected();
+    try std.testing.expect(!s.panels.hasDecision());
+}

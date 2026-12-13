@@ -1,11 +1,41 @@
 from __future__ import annotations
 
+import os
+import time
+from pathlib import Path
 from typing import Any
+
+from .terminal import Terminal
 
 
 class ShSDK:
-    def __init__(self, rpc: Any) -> None:
+    def __init__(self, rpc: Any, workspace: str | None = None) -> None:
         self._rpc = rpc
+        self._workspace = Path(workspace or os.getcwd()).resolve()
+        self._terminals: set[Terminal] = set()
+
+    async def start(self, cmd: str, cwd: str | None = None, tty: bool = True) -> Terminal:
+        """Start a kernel-local interactive shell command after host approval."""
+        approved = await self._rpc.host_call_async("sh.start", {"cmd": cmd, "cwd": cwd, "tty": tty})
+        if approved is not True:
+            raise PermissionError("sh.start was not approved")
+        # Match the host's resolvePath order (normalize '..' before symlinks).
+        directory = Path(os.path.normpath(self._workspace / (cwd or "."))).resolve(strict=True)
+        if not directory.is_relative_to(self._workspace):
+            raise PermissionError("sh.start requires a cwd inside the workspace")
+        proc = Terminal(cmd, directory, tty)
+        self._terminals.add(proc)
+        proc._start_reader(self._terminals.discard)
+        return proc
+
+    def close(self) -> None:
+        """Stop all interactive groups concurrently within the kernel shutdown grace."""
+        terminals = self._terminals.copy()
+        for proc in terminals:
+            proc._stop.set()
+        deadline = time.monotonic() + 1.5
+        for proc in terminals:
+            proc._reader.join(max(0, deadline - time.monotonic()))
 
     def run(
         self,

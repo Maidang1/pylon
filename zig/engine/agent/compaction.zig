@@ -5,6 +5,10 @@ const session_mod = @import("../session/session.zig");
 const Session = session_mod.Session;
 const spans = @import("../session/spans.zig");
 const Span = spans.Span;
+const budget = @import("context_budget.zig");
+const native = @import("native_compact.zig");
+const llm = @import("../llm/responses.zig");
+const Allocator = std.mem.Allocator;
 const model_io = @import("model_io.zig");
 const skills_mod = @import("../extensibility/harness/skills.zig");
 const hooks_mod = @import("../extensibility/hooks/hooks.zig");
@@ -24,6 +28,34 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
     const a = s.allocator;
     const history = s.historyItems();
     if (history.len == 0) return;
+
+    var settings = try s.rt.llmSnapshot();
+    defer settings.deinit(a);
+    const override = try s.modelOverrideDup(a);
+    defer if (override) |model| a.free(model);
+    var cfg = settings.config();
+    if (override) |model| cfg.model = model;
+    const env = s.rt.paths.environ_map;
+    const limits = budget.limits(cfg, env);
+    const estimated = try budget.estimatedTokens(s, cfg);
+    // Manual /compact deliberately resets to one summary. Automatic
+    // compaction keeps the active request and recent complete tool steps.
+    const split = if (trigger == .automatic)
+        try retainFrom(a, history, @min(16_384, limits.threshold / 4))
+    else
+        history.len;
+    const prefix = history[0..split];
+    var tail: std.ArrayList([]const u8) = .empty;
+    defer tail.deinit(a);
+    var retained_users: usize = 0;
+    for (history[split..]) |item| {
+        if (try session_mod.extractRealUserMessage(a, item)) |user| {
+            a.free(user);
+            retained_users += 1;
+        }
+        // Skill bodies are filtered for current visibility and reinjected below.
+        if (std.mem.indexOf(u8, item, "\"content\":\"<skill ") == null) try tail.append(a, item);
+    }
 
     const rules = try s.copySkillVisibility(a);
     defer skills_mod.freeVisibilityRules(a, rules);
@@ -76,7 +108,7 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
             body_slice,
             trunc_note,
         });
-        if (total_reinject_bytes + msg.len <= MAX_SKILL_REINJECT_TOTAL) {
+        if (total_reinject_bytes + msg.len <= @min(MAX_SKILL_REINJECT_TOTAL, limits.threshold / 2)) {
             total_reinject_bytes += msg.len;
             try reinject.append(a, msg);
         } else {
@@ -106,9 +138,13 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
 
     const request = try model_io.messageItem(a, "user", req_text);
     defer a.free(request);
-    const items = try std.mem.concat(a, []const u8, &.{ history, &.{request} });
-    defer a.free(items);
-
+    var helper = cfg;
+    if (override == null and settings.subagent_model.len > 0) helper.model = settings.subagent_model;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const helper_limits = budget.limits(helper, env);
+    const items = try summaryInput(aa, prefix, request, helper_limits.window -| helper_limits.output);
     var result = try model_io.complete(s, COMPACT_INSTRUCTIONS, items, true, turn_id, "Summarize context");
     defer result.deinit(a);
     const summary = result.text;
@@ -117,6 +153,10 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
     var final_summary_w: std.Io.Writer.Allocating = .init(a);
     defer final_summary_w.deinit();
     try final_summary_w.writer.writeAll(summary);
+    // Rebuild excerpts from the real branch every time, never recursively
+    // quote a previous synthetic summary or introduce duplicate user turns.
+    const users = s.context.user_messages.items;
+    try userExcerpts(&final_summary_w.writer, users[0..users.len -| retained_users], @min(8192, limits.threshold / 4));
     if (omitted.items.len > 0) {
         try final_summary_w.writer.writeAll("\n\nPreviously invoked skills omitted from this reload: ");
         var idx = omitted.items.len;
@@ -127,7 +167,24 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
         try final_summary_w.writer.writeAll(". Invoke them again if needed.");
     }
 
-    try s.appendCompaction(final_summary_w.written(), trigger, result.input_tokens, result.output_tokens);
+    if (s.isCancelled()) return error.Cancelled;
+    const wrapper = if (native.enabled(cfg, env)) blk: {
+        const instructions = try std.mem.concat(aa, u8, &.{ COMPACT_INSTRUCTIONS, "\n", req_text });
+        break :blk native.compact(s, cfg, prefix, instructions, turn_id) catch |err| {
+            if (s.isCancelled()) return error.Cancelled;
+            const notice = try std.fmt.allocPrint(aa, "Native compaction failed ({s}). Continuing with the portable summary.", .{@errorName(err)});
+            s.emitEvent(.{ .@"system.notice" = .{ .text = notice } }, true);
+            break :blk null;
+        };
+    } else null;
+    defer if (wrapper) |item| a.free(item);
+    if (s.isCancelled()) return error.Cancelled;
+    try s.context.appendCompactionWindow(s, final_summary_w.written(), trigger, result.input_tokens, result.output_tokens, .{
+        .native = wrapper,
+        .retained = tail.items,
+        .estimated_tokens = estimated,
+        .threshold_tokens = if (trigger == .automatic) limits.threshold else null,
+    });
 
     var r_idx = reinject.items.len;
     while (r_idx > 0) : (r_idx -= 1) {
@@ -174,4 +231,211 @@ pub fn compactThread(s: *Session, focus: []u8) void {
             else => s.emitError("Compaction failed: {s}", .{@errorName(err)}),
         }
     };
+}
+
+const Items = []const []const u8;
+
+fn field(a: Allocator, raw: []const u8, key: []const u8) ![]const u8 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    return frames.getStringField(v.object, key) orelse "";
+}
+
+fn isCall(item: []const u8) bool {
+    return std.mem.startsWith(u8, item, "{\"type\":\"function_call\"");
+}
+
+fn isResult(item: []const u8) bool {
+    return std.mem.startsWith(u8, item, "{\"type\":\"function_call_output\"");
+}
+
+fn isAssistant(item: []const u8) bool {
+    return std.mem.startsWith(u8, item, "{\"role\":\"assistant\"");
+}
+
+/// The loop writes all parallel calls before their outputs in the same
+/// order. Move boundaries over whole batches, including their native mirror.
+fn retainFrom(allocator: Allocator, history: Items, max_tokens: u64) !usize {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var start = history.len;
+    var i = start;
+    var remaining = max_tokens;
+    var batches: usize = 0;
+    var trailing = true;
+    while (i > 1 and batches < 2) {
+        const end = i;
+        const last = history[i - 1];
+        const batch = isResult(last);
+        if (batch) {
+            while (i > 0 and isResult(history[i - 1])) i -= 1;
+            const results = i;
+            while (i > 0 and isCall(history[i - 1])) i -= 1;
+            if (results - i != end - results) break;
+            for (history[i..results], history[results..end]) |call, output| {
+                const id = try field(a, call, "call_id");
+                if (id.len == 0 or !std.mem.eql(u8, id, try field(a, output, "call_id"))) return start;
+            }
+            if (i > 0 and isAssistant(history[i - 1])) i -= 1;
+            if (i > 0 and llm.isNativeHistory(history[i - 1])) i -= 1;
+            batches += 1;
+            trailing = false;
+        } else {
+            if (isCall(last) or llm.isNativeHistory(last) or
+                std.mem.indexOf(u8, last, "\"content\":\"[Summary of the earlier conversation]") != null) break;
+            i -= 1;
+            if (isAssistant(last)) {
+                trailing = false;
+                if (i > 0 and llm.isNativeHistory(history[i - 1])) i -= 1;
+            }
+        }
+        if (i == 0) break;
+        for (history[i..end]) |item| {
+            const cost = budget.itemTokens(item);
+            if (cost > remaining) return start;
+            remaining -= cost;
+        }
+        if (batch or trailing) start = i;
+    }
+    return start;
+}
+
+/// Oversized histories (including a switch to a smaller helper) cannot be
+/// sent back unchanged. Quote a bounded transcript so clipping never sends a
+/// partial tool exchange to the API. The full original remains searchable.
+fn summaryInput(a: Allocator, prefix: Items, request: []const u8, usable: u64) !Items {
+    var portable: std.ArrayList([]const u8) = .empty;
+    var tokens: u64 = budget.itemTokens(request) + budget.itemTokens(COMPACT_INSTRUCTIONS);
+    for (prefix) |item| {
+        if (llm.isNativeHistory(item)) continue;
+        tokens += budget.itemTokens(item);
+        try portable.append(a, item);
+    }
+    if (tokens > usable) {
+        var text: std.Io.Writer.Allocating = .init(a);
+        for (portable.items) |item| {
+            if (std.mem.indexOf(u8, item, "\"image_url\":") != null) {
+                const caption = try session_mod.extractRealUserMessage(a, item) orelse "[Image]";
+                try text.writer.print("[image omitted] {s}\n", .{caption});
+            } else try text.writer.print("{s}\n", .{item});
+        }
+        var excerpt: std.Io.Writer.Allocating = .init(a);
+        try excerpt.writer.writeAll("Transcript excerpts (oversized history):\n");
+        const available = usable -| (budget.itemTokens(request) + budget.itemTokens(COMPACT_INSTRUCTIONS) + 64);
+        try writeExcerpt(&excerpt.writer, text.written(), @intCast(available));
+        portable.clearRetainingCapacity();
+        try portable.append(a, try model_io.messageItem(a, "user", excerpt.written()));
+    }
+    try portable.append(a, request);
+    return portable.items;
+}
+
+fn writeExcerpt(w: *std.Io.Writer, text: []const u8, max: usize) !void {
+    if (text.len <= max) return w.writeAll(text);
+    const head = skills_mod.utf8Prefix(text, max / 2);
+    var i = text.len - max / 2;
+    while (i < text.len and text[i] & 0xc0 == 0x80) i += 1;
+    try w.print("{s}\n[...omitted...]\n{s}", .{ head, text[i..] });
+}
+
+/// Preserve the original task and latest corrections even if a summarizer
+/// forgets them. Older requests are evidence, not commands to repeat.
+fn userExcerpts(w: *std.Io.Writer, users: Items, max: usize) !void {
+    if (users.len == 0 or max == 0) return;
+    try w.writeAll("\n\nUser excerpts in order (respect later corrections, do not repeat completed tasks):\n");
+    const first = if (users.len == 1) max else max / 2;
+    try writeExcerpt(w, users[0], first);
+    var remaining = max - @min(first, users[0].len);
+    var i = users.len;
+    while (i > 1 and users[i - 1].len + 1 <= remaining) {
+        i -= 1;
+        remaining -= users[i].len + 1;
+    }
+    if (i > 1 and remaining > 0) {
+        try w.writeByte('\n');
+        try writeExcerpt(w, users[i - 1], remaining);
+    }
+    for (users[i..]) |msg| try w.print("\n{s}", .{msg});
+}
+
+test "context budget retains parallel calls atomically with a trailing request" {
+    const a = std.testing.allocator;
+    const items = [_][]const u8{
+        \\{"role":"user","content":"first"}
+        ,
+        \\{"type":"function_call","call_id":"a"}
+        ,
+        \\{"type":"function_call","call_id":"b"}
+        ,
+        \\{"type":"function_call_output","call_id":"a","output":"one"}
+        ,
+        \\{"type":"function_call_output","call_id":"b","output":"two"}
+        ,
+        \\{"role":"user","content":"latest"}
+        ,
+    };
+    try std.testing.expectEqual(1, try retainFrom(a, &items, 1000));
+    try std.testing.expectEqual(5, try retainFrom(a, &items, 45));
+    try std.testing.expectEqual(4, try retainFrom(a, items[0..4], 1000));
+    try std.testing.expectEqual(6, try retainFrom(a, &items, 1));
+}
+
+test {
+    _ = budget;
+    _ = native;
+}
+
+test "context budget manual compact reload restores one summary, with no duplicate real users" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var rt: @import("../runtime.zig").Runtime = undefined;
+    try @import("../composition.zig").init(&rt, a, io, .{ .home_dir = path, .workspace = path, .python_script = "" }, .{ .base_url = "mock", .api_key = "", .model = "m" });
+    defer rt.deinit();
+    const s = try rt.sessions.create(try rt.workspace(path), "compact-reload", "", .ask);
+    const first =
+        \\{"role":"user","content":"Keep the API stable"}
+    ;
+    const live =
+        \\{"role":"user","content":"continue"}
+    ;
+    const wrapper =
+        \\{"type":"pylon_responses_content","compaction":true,"items":[{"type":"compaction","encrypted_content":"opaque"}],"model":"m","base_url":"mock"}
+    ;
+    try s.appendHistory(first);
+    try s.appendHistory(live);
+    try s.context.appendCompactionWindow(s, "automatic", .{ .automatic = 100 }, 5, 2, .{ .native = wrapper, .retained = &.{live} });
+    const reopened = try Session.open(&rt, s.event_log.journal.path, null);
+    defer reopened.destroy();
+    try std.testing.expectEqual(3, reopened.historyItems().len);
+    try std.testing.expectEqualStrings(wrapper, reopened.historyItems()[0]);
+    try std.testing.expectEqualStrings(live, reopened.historyItems()[2]);
+    try std.testing.expectEqual(s.historyBytes(), reopened.historyBytes());
+    try std.testing.expectEqual(2, reopened.context.user_messages.items.len);
+    try reopened.context.appendCompactionWindow(reopened, "manual", .{ .manual = "focus" }, 7, 3, .{});
+    const manual = try Session.open(&rt, s.event_log.journal.path, null);
+    defer manual.destroy();
+    try std.testing.expectEqual(1, manual.historyItems().len);
+    try std.testing.expectEqualStrings(
+        \\{"role":"user","content":"[Summary of the earlier conversation]\nmanual"}
+    , manual.historyItems()[0]);
+    try std.testing.expectEqual(reopened.historyBytes(), manual.historyBytes());
+    try std.testing.expectEqual(2, manual.context.user_messages.items.len);
+}
+
+test "context budget oversized tool history becomes one bounded portable excerpt" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const call = try model_io.functionOutputItem(a, "call", &@as([6000]u8, @splat('x')));
+    const request = try model_io.messageItem(a, "user", "focus");
+    const items = try summaryInput(a, &.{call}, request, 1000);
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expectEqualStrings("user", try field(a, items[0], "role"));
+    try std.testing.expect(std.mem.indexOf(u8, items[0], "omitted") != null);
+    try std.testing.expect(items[0].len < 1000);
+    try std.testing.expectEqualStrings(request, items[1]);
 }

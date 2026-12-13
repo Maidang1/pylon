@@ -3,7 +3,17 @@ const SseReader = @import("../../core/sse.zig");
 const frames = @import("../../core/protocol/frames.zig");
 
 const anthropic = @import("anthropic.zig");
-pub const isNativeHistory = anthropic.isNativeHistory;
+const history = @import("responses_history.zig");
+const retry = @import("provider_retry.zig");
+
+pub fn isNativeHistory(item: []const u8) bool {
+    return history.isResponses(item) or anthropic.isNativeHistory(item);
+}
+
+pub fn writeInput(w: *std.Io.Writer, cfg: Config, items: []const []const u8) !void {
+    try history.writeInput(w, cfg, items);
+}
+
 const Allocator = std.mem.Allocator;
 
 pub const PTC_TOOL_SCHEMA_JSON =
@@ -62,6 +72,7 @@ pub const FunctionCall = struct {
 };
 
 pub const TurnResult = struct {
+    commentary_only: bool = false,
     provider_continuation: bool = false,
     native_history: ?[]u8 = null,
     text: []u8,
@@ -98,6 +109,7 @@ pub const Outcome = union(enum) {
 
 pub const Hooks = struct {
     ctx: ?*anyopaque = null,
+    on_retry: ?*const fn (?*anyopaque, []const u8) void = null,
     on_search: ?*const fn (?*anyopaque, []const u8) void = null,
     on_reasoning: ?*const fn (ctx: ?*anyopaque, delta: []const u8) void = null,
     on_text: ?*const fn (ctx: ?*anyopaque, delta: []const u8) void = null,
@@ -177,6 +189,42 @@ pub fn stream(
     defer allocator.free(payload);
     const bearer = if (native) null else try std.fmt.allocPrint(allocator, "Bearer {s}", .{cfg.api_key});
     defer if (bearer) |value| allocator.free(value);
+    const uri = try std.Uri.parse(url);
+    for (0..retry.attempts) |n| {
+        if (cancel.isSet()) return error.Cancelled;
+        var attempt: retry.Attempt = .{};
+        var outcome = streamOnce(allocator, io, cfg, uri, payload, bearer, hooks, cancel, &attempt) catch |err| {
+            if (cancel.isSet()) return error.Cancelled;
+            attempt.transient = retry.network(err);
+            if (!attempt.canRetry(n)) return err;
+            try attempt.wait(n, hooks, cancel);
+            continue;
+        };
+        if (cancel.isSet()) {
+            outcome.deinit(allocator);
+            return error.Cancelled;
+        }
+        if (outcome == .ok or !attempt.canRetry(n)) return outcome;
+        outcome.deinit(allocator);
+        try attempt.wait(n, hooks, cancel);
+    }
+    unreachable;
+}
+
+// The immutable request is the retry boundary. No calls escape a failed
+// attempt, and a subsequent model step never reruns a previous tool result.
+fn streamOnce(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: Config,
+    uri: std.Uri,
+    payload: []const u8,
+    bearer: ?[]const u8,
+    hooks: Hooks,
+    cancel: *Cancel,
+    attempt: *retry.Attempt,
+) !Outcome {
+    const native = cfg.provider == .anthropic;
     const accept: std.http.Header = .{ .name = "Accept", .value = "text/event-stream" };
     const native_headers = [_]std.http.Header{ accept, .{ .name = "x-api-key", .value = cfg.api_key }, .{ .name = "anthropic-version", .value = anthropic_version } };
 
@@ -185,7 +233,6 @@ pub fn stream(
     var http_client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer http_client.deinit();
 
-    const uri = try std.Uri.parse(url);
     var request = try http_client.request(.POST, uri, .{
         .headers = .{
             .authorization = if (bearer) |value| .{ .override = value } else .omit,
@@ -201,13 +248,14 @@ pub fn stream(
     defer cancel.unbind();
 
     request.transfer_encoding = .{ .content_length = payload.len };
-    var body_w = request.sendBodyUnflushed(&.{}) catch |err| return mapCancel(cancel, err);
-    body_w.writer.writeAll(payload) catch |err| return mapCancel(cancel, err);
-    body_w.end() catch |err| return mapCancel(cancel, err);
-    request.connection.?.flush() catch |err| return mapCancel(cancel, err);
+    var body_w = try request.sendBodyUnflushed(&.{});
+    try body_w.writer.writeAll(payload);
+    try body_w.end();
+    try request.connection.?.flush();
 
     var redirect_buf: [4096]u8 = undefined;
-    var resp = request.receiveHead(&redirect_buf) catch |err| return mapCancel(cancel, err);
+    var resp = try request.receiveHead(&redirect_buf);
+    attempt.headers(resp.head, io);
     var transfer_buf: [16 * 1024]u8 = undefined;
     const decompress_buf = try allocator.alloc(u8, resp.head.content_encoding.minBufferCapacity());
     defer allocator.free(decompress_buf);
@@ -216,21 +264,34 @@ pub fn stream(
 
     if (resp.head.status != .ok) {
         const status = @backingInt(resp.head.status);
+        attempt.transient = retry.status(status);
         const err_body = body_reader.allocRemaining(allocator, .limited(64 * 1024)) catch try allocator.dupe(u8, "");
         defer allocator.free(err_body);
         return .{ .failed = try std.fmt.allocPrint(allocator, "HTTP {d}: {s}", .{ status, err_body }) };
     }
 
-    if (native) return anthropic.readStream(allocator, body_reader, hooks, cancel) catch |err| return mapCancel(cancel, err);
+    if (native) return anthropic.readAttempt(allocator, body_reader, hooks, cancel, attempt);
+    return readResponses(allocator, cfg, body_reader, hooks, cancel, attempt);
+}
 
+fn readResponses(
+    allocator: Allocator,
+    cfg: Config,
+    body_reader: *std.Io.Reader,
+    hooks: Hooks,
+    cancel: *Cancel,
+    attempt: *retry.Attempt,
+) !Outcome {
     var collector = Collector.init(allocator);
     defer collector.deinit();
+    collector.cfg = cfg;
+    collector.attempt = attempt;
 
     var sse = SseReader.init(allocator, body_reader);
     defer sse.deinit();
     while (true) {
         if (cancel.isSet()) return error.Cancelled;
-        const maybe_ev = sse.next() catch |err| return mapCancel(cancel, err);
+        const maybe_ev = try sse.next();
         if (cancel.isSet()) return error.Cancelled;
         const ev = maybe_ev orelse break;
         if (std.mem.eql(u8, ev.data, "[DONE]")) {
@@ -238,16 +299,14 @@ pub fn stream(
             break;
         }
         if (try collector.handle(ev.data, hooks)) |failure| return .{ .failed = failure };
+        if (collector.finished) break;
     }
     if (cancel.isSet()) return error.Cancelled;
     if (!collector.finished) {
+        attempt.transient = true;
         return .{ .failed = try allocator.dupe(u8, "LLM stream ended before the response completed (connection closed or timed out). Partial output was discarded; try again.") };
     }
     return .{ .ok = try collector.finish() };
-}
-
-fn mapCancel(cancel: *Cancel, err: anyerror) anyerror {
-    return if (cancel.isSet()) error.Cancelled else err;
 }
 
 fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
@@ -270,15 +329,9 @@ fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
     }
     try w.writeAll(",\"instructions\":");
     try frames.writeJsonString(w, req.instructions);
-    try w.writeAll(",\"input\":[");
-    var comma = false;
-    for (req.items) |item| {
-        if (anthropic.isNativeHistory(item)) continue;
-        if (comma) try w.writeByte(',');
-        comma = true;
-        try w.writeAll(item);
-    }
-    try w.writeAll("],\"stream\":true,\"store\":false");
+    try w.writeAll(",\"input\":");
+    try writeInput(w, cfg, req.items);
+    try w.writeAll(",\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]");
     if (req.with_tools) {
         try w.writeAll(",\"parallel_tool_calls\":true,\"tools\":");
         if (req.web_search) {
@@ -305,9 +358,10 @@ fn buildPayload(allocator: Allocator, cfg: Config, req: Request) ![]u8 {
 /// Accumulates Responses API stream events into a TurnResult.
 const Collector = struct {
     allocator: Allocator,
-    text: std.Io.Writer.Allocating,
+    cfg: Config = .{ .model = "", .base_url = "", .api_key = "" },
+    attempt: ?*retry.Attempt = null,
+    output: history.Output,
     reasoning: std.Io.Writer.Allocating,
-    calls: std.ArrayList(PendingCall) = .empty,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     cache_read_tokens: ?u64 = null,
@@ -317,66 +371,22 @@ const Collector = struct {
     /// is a provider-reported truncation, so it fails the turn instead.
     finished: bool = false,
 
-    const PendingCall = struct {
-        item_id: []u8,
-        call_id: []u8,
-        name: []u8,
-        args: std.Io.Writer.Allocating,
-    };
-
     fn init(allocator: Allocator) Collector {
-        return .{ .allocator = allocator, .text = .init(allocator), .reasoning = .init(allocator) };
+        return .{ .allocator = allocator, .output = .init(allocator), .reasoning = .init(allocator) };
     }
 
     fn deinit(self: *Collector) void {
-        self.text.deinit();
+        self.output.arena.deinit();
         self.reasoning.deinit();
-        for (self.calls.items) |*c| {
-            self.allocator.free(c.item_id);
-            self.allocator.free(c.call_id);
-            self.allocator.free(c.name);
-            c.args.deinit();
-        }
-        self.calls.deinit(self.allocator);
-    }
-
-    fn findOrAdd(self: *Collector, item_id: []const u8) !*PendingCall {
-        for (self.calls.items) |*c| {
-            if (std.mem.eql(u8, c.item_id, item_id)) return c;
-        }
-        try self.calls.append(self.allocator, .{
-            .item_id = try self.allocator.dupe(u8, item_id),
-            .call_id = try self.allocator.dupe(u8, ""),
-            .name = try self.allocator.dupe(u8, ""),
-            .args = .init(self.allocator),
-        });
-        return &self.calls.items[self.calls.items.len - 1];
-    }
-
-    fn setStr(self: *Collector, slot: *[]u8, value: ?[]const u8) !void {
-        const v = value orelse return;
-        if (v.len == 0) return;
-        const dup = try self.allocator.dupe(u8, v);
-        self.allocator.free(slot.*);
-        slot.* = dup;
-    }
-
-    fn absorbCallItem(self: *Collector, item: std.json.ObjectMap, full: bool) !void {
-        const item_id = frames.getStringField(item, "id") orelse frames.getStringField(item, "call_id") orelse "";
-        const pc = try self.findOrAdd(item_id);
-        try self.setStr(&pc.call_id, frames.getStringField(item, "call_id"));
-        try self.setStr(&pc.name, frames.getStringField(item, "name"));
-        if (full) {
-            if (frames.getStringField(item, "arguments")) |args| {
-                pc.args.clearRetainingCapacity();
-                try pc.args.writer.writeAll(args);
-            }
-        }
     }
 
     /// Returns an owned failure message when the stream reports an error.
     fn handle(self: *Collector, data: []const u8, hooks: Hooks) !?[]u8 {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data, .{}) catch return null;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, data, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (self.attempt) |attempt| attempt.transient = true;
+            return try self.allocator.dupe(u8, "Invalid Responses SSE data. Partial output was discarded.");
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         const obj = parsed.value.object;
@@ -384,9 +394,11 @@ const Collector = struct {
 
         if (std.mem.eql(u8, ev_type, "response.output_text.delta")) {
             if (frames.getStringField(obj, "delta")) |d| {
-                try self.text.writer.writeAll(d);
+                try self.output.delta(obj, .message, "delta", false);
                 if (hooks.on_text) |cb| cb(hooks.ctx, d);
             }
+        } else if (std.mem.eql(u8, ev_type, "response.output_text.done")) {
+            if (frames.getStringField(obj, "text") != null) try self.output.delta(obj, .message, "text", true);
         } else if (std.mem.eql(u8, ev_type, "response.reasoning_summary_part.added")) {
             const written = self.reasoning.written();
             if (written.len > 0 and written[written.len - 1] != '\n') {
@@ -410,6 +422,10 @@ const Collector = struct {
             const item = frames.getObjectField(obj, "item") orelse return null;
             const item_type = frames.getStringField(item, "type") orelse "";
             const is_done = std.mem.eql(u8, ev_type, "response.output_item.done");
+            try self.output.snapshot(data, false, is_done);
+            if (std.mem.eql(u8, item_type, "web_search_call") or (is_done and std.mem.eql(u8, item_type, "function_call"))) {
+                if (self.attempt) |attempt| attempt.tool_seen = true;
+            }
             if (is_done and std.mem.eql(u8, item_type, "web_search_call")) {
                 if (hooks.on_search) |cb| {
                     const action = frames.getObjectField(item, "action");
@@ -428,48 +444,13 @@ const Collector = struct {
                     }
                 };
             }
-            if (std.mem.eql(u8, item_type, "function_call")) {
-                try self.absorbCallItem(item, is_done);
-            } else if (is_done and std.mem.eql(u8, item_type, "message") and self.text.written().len == 0) {
-                // Providers that skip text deltas still deliver the final message item.
-                if (item.get("content")) |content| {
-                    if (content == .array) {
-                        for (content.array.items) |part| {
-                            if (part != .object) continue;
-                            if (frames.getStringField(part.object, "text")) |t| try self.text.writer.writeAll(t);
-                        }
-                    }
-                }
-            } else if (is_done and std.mem.eql(u8, item_type, "reasoning") and self.reasoning.written().len == 0) {
-                const parts_val = item.get("summary") orelse item.get("content");
-                if (parts_val) |parts| {
-                    if (parts == .array) {
-                        var wrote_any = false;
-                        for (parts.array.items) |part| {
-                            if (part != .object) continue;
-                            if (frames.getStringField(part.object, "text")) |t| {
-                                if (t.len == 0) continue;
-                                if (wrote_any) try self.reasoning.writer.writeAll("\n\n");
-                                try self.reasoning.writer.writeAll(t);
-                                wrote_any = true;
-                            }
-                        }
-                    }
-                }
-            }
         } else if (std.mem.eql(u8, ev_type, "response.function_call_arguments.delta")) {
-            const item_id = frames.getStringField(obj, "item_id") orelse "";
-            const pc = try self.findOrAdd(item_id);
-            if (frames.getStringField(obj, "delta")) |d| try pc.args.writer.writeAll(d);
+            try self.output.delta(obj, .function_call, "delta", false);
         } else if (std.mem.eql(u8, ev_type, "response.function_call_arguments.done")) {
-            const item_id = frames.getStringField(obj, "item_id") orelse "";
-            const pc = try self.findOrAdd(item_id);
-            if (frames.getStringField(obj, "arguments")) |args| {
-                pc.args.clearRetainingCapacity();
-                try pc.args.writer.writeAll(args);
-            }
+            if (frames.getStringField(obj, "arguments") != null) try self.output.delta(obj, .function_call, "arguments", true);
         } else if (std.mem.eql(u8, ev_type, "response.completed")) {
             self.finished = true;
+            try self.output.snapshot(data, true, true);
             if (frames.getObjectField(obj, "response")) |r| {
                 if (frames.getObjectField(r, "usage")) |u| {
                     if (frames.getIntField(u, "input_tokens")) |n| self.input_tokens = @intCast(@max(n, 0));
@@ -492,49 +473,32 @@ const Collector = struct {
                 "LLM response was truncated by the provider ({s}) before it finished; partial output was discarded. Raise the output limit, ask for a shorter answer, or continue in a new turn.",
                 .{if (reason.len > 0) reason else "response.incomplete"},
             );
-        } else if (std.mem.eql(u8, ev_type, "response.failed")) {
-            const msg = blk: {
-                const r = frames.getObjectField(obj, "response") orelse break :blk "response.failed";
-                const e = frames.getObjectField(r, "error") orelse break :blk "response.failed";
-                break :blk frames.getStringField(e, "message") orelse "response.failed";
-            };
-            return try self.allocator.dupe(u8, msg);
-        } else if (std.mem.eql(u8, ev_type, "error")) {
-            const msg = frames.getStringField(obj, "message") orelse blk: {
-                const e = frames.getObjectField(obj, "error") orelse break :blk "stream error";
-                break :blk frames.getStringField(e, "message") orelse "stream error";
-            };
-            return try self.allocator.dupe(u8, msg);
+        } else if (std.mem.eql(u8, ev_type, "response.failed") or std.mem.eql(u8, ev_type, "error")) {
+            const r = frames.getObjectField(obj, "response") orelse obj;
+            const detail = frames.getObjectField(r, "error") orelse r;
+            if (self.attempt) |attempt| attempt.providerError(detail);
+            if (frames.getStringField(detail, "code")) |code| {
+                if (frames.getStringField(detail, "message")) |message|
+                    return try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ code, message });
+            }
+            return try self.allocator.dupe(u8, frames.getStringField(detail, "message") orelse frames.getStringField(detail, "code") orelse ev_type);
         }
         return null;
     }
 
     fn finish(self: *Collector) !TurnResult {
-        var calls: std.ArrayList(FunctionCall) = .empty;
-        errdefer {
-            for (calls.items) |*c| c.deinit(self.allocator);
-            calls.deinit(self.allocator);
-        }
-        for (self.calls.items) |*pc| {
-            if (pc.name.len == 0) continue;
-            const call_id = if (pc.call_id.len > 0) pc.call_id else pc.item_id;
-            try calls.append(self.allocator, .{
-                .call_id = try self.allocator.dupe(u8, call_id),
-                .name = try self.allocator.dupe(u8, pc.name),
-                .arguments = try self.allocator.dupe(u8, pc.args.written()),
-            });
-        }
-        const text = try self.text.toOwnedSlice();
-        errdefer self.allocator.free(text);
-        return .{
-            .text = text,
+        var result: TurnResult = .{
+            .text = &.{},
             .reasoning = try self.reasoning.toOwnedSlice(),
-            .calls = calls,
+            .calls = .empty,
             .input_tokens = self.input_tokens,
             .output_tokens = self.output_tokens,
             .cache_read_tokens = self.cache_read_tokens,
             .cache_creation_tokens = self.cache_creation_tokens,
         };
+        errdefer result.deinit(self.allocator);
+        try self.output.finish(self.allocator, self.cfg, &result);
+        return result;
     }
 };
 
@@ -688,4 +652,168 @@ test "Responses resumes a Messages session using its portable history and config
     try std.testing.expectEqual(@as(usize, 2), parsed.value.object.get("input").?.array.items.len);
     try std.testing.expectEqualStrings("priority", frames.getStringField(parsed.value.object, "service_tier").?);
     try std.testing.expect(std.mem.indexOf(u8, payload, "opaque") == null);
+}
+
+test "Responses replay preserves phases, encrypted reasoning and search in output order without portable duplicates" {
+    const a = std.testing.allocator;
+    const cfg: Config = .{ .model = "model", .base_url = "http://example/v1", .api_key = "secret" };
+    var c = Collector.init(a);
+    defer c.deinit();
+    c.cfg = cfg;
+    const events = [_][]const u8{
+        \\{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m","phase":"commentary","content":[]}}
+        ,
+        \\{"type":"response.output_text.delta","item_id":"m","delta":"checking"}
+        ,
+        \\{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m","content":[{"type":"output_text","text":"checking"}]}}
+        ,
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"r","summary":[],"encrypted_content":"opaque"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":2,"item":{"type":"web_search_call","id":"s","action":{"type":"search","query":"docs"}}}
+        ,
+        \\{"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc","call_id":"call","name":"python_repl","arguments":"{}"}}
+        ,
+        \\{"type":"response.output_text.delta","output_index":4,"item_id":"answer","delta":"finished"}
+        ,
+        \\{"type":"response.completed","response":{"output":[{"type":"reasoning","id":"r","encrypted_content":"opaque","summary":[]},{"type":"message","id":"m","content":[{"type":"output_text","text":"checking"}]},{"type":"web_search_call","id":"s","action":{"type":"search","query":"docs"}},{"type":"function_call","id":"fc","call_id":"call","name":"python_repl","arguments":"{}"},{"type":"message","id":"answer","phase":"final_answer","content":[{"type":"output_text","text":"finished"}]}]}}
+    };
+    for (events) |ev| try std.testing.expectEqual(null, try c.handle(ev, .{}));
+    var result = try c.finish();
+    defer result.deinit(a);
+    try std.testing.expect(!result.commentary_only);
+    try std.testing.expectEqualStrings("finished", result.text);
+    try std.testing.expectEqual(1, result.calls.items.len);
+    try std.testing.expect(isNativeHistory(result.native_history.?));
+    try std.testing.expect(std.mem.find(u8, result.native_history.?, "secret") == null);
+    const items = [_][]const u8{
+        result.native_history.?,
+        \\{"role":"assistant","content":"finished"}
+        ,
+        \\{"type":"function_call","call_id":"call","name":"python_repl","arguments":"{}"}
+        ,
+        \\{"type":"function_call_output","call_id":"call","output":"ok"}
+        ,
+        \\{"role":"assistant","content":"extra notice"}
+    };
+    const req: Request = .{ .instructions = "", .items = &items };
+    const raw = try buildPayload(a, cfg, req);
+    defer a.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(!root.get("store").?.bool);
+    try std.testing.expectEqualStrings("reasoning.encrypted_content", root.get("include").?.array.items[0].string);
+    const input = root.get("input").?.array.items;
+    try std.testing.expectEqual(7, input.len);
+    try std.testing.expectEqualStrings("opaque", input[0].object.get("encrypted_content").?.string);
+    try std.testing.expectEqualStrings("commentary", input[1].object.get("phase").?.string);
+    try std.testing.expectEqualStrings("web_search_call", input[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("call", input[3].object.get("call_id").?.string);
+    try std.testing.expectEqualStrings("final_answer", input[4].object.get("phase").?.string);
+    try std.testing.expectEqualStrings("function_call_output", input[5].object.get("type").?.string);
+    try std.testing.expectEqualStrings("extra notice", input[6].object.get("content").?.string);
+    var other = cfg;
+    other.model = "other";
+    const portable = try buildPayload(a, other, req);
+    defer a.free(portable);
+    try std.testing.expect(std.mem.find(u8, portable, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, portable, items[1]) != null);
+    const messages = try anthropic.buildPayload(a, other, req);
+    defer a.free(messages);
+    try std.testing.expect(std.mem.find(u8, messages, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, messages, "finished") != null);
+    try std.testing.expect(std.mem.find(u8, messages, "tool_result") != null);
+}
+
+test "Responses compaction skips only one adjacent summary and keeps it on switch" {
+    const items = [_][]const u8{
+        \\{"type":"pylon_responses_content","compaction":true,"items":[{"type":"compaction","encrypted_content":"opaque"}],"model":"m","base_url":"http://one/v1/"}
+        ,
+        \\{"role":"user","content":"summary"}
+        ,
+        \\{"role":"user","content":"next"}
+    };
+    const a = std.testing.allocator;
+    var w: std.Io.Writer.Allocating = .init(a);
+    defer w.deinit();
+    var cfg: Config = .{ .model = "m", .base_url = "http://one/v1", .api_key = "" };
+    try writeInput(&w.writer, cfg, &items);
+    try std.testing.expectEqualStrings("[" ++ "{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}," ++ items[2] ++ "]", w.written());
+    cfg.base_url = "http://two/v1";
+    w.clearRetainingCapacity();
+    try writeInput(&w.writer, cfg, &items);
+    try std.testing.expectEqualStrings("[" ++ items[1] ++ "," ++ items[2] ++ "]", w.written());
+    const messages = try anthropic.buildPayload(a, cfg, .{ .instructions = "", .items = &items });
+    defer a.free(messages);
+    try std.testing.expect(std.mem.find(u8, messages, "summary") != null);
+    try std.testing.expect(std.mem.find(u8, messages, "opaque") == null);
+}
+
+test "Responses commentary-only snapshot and completed-only calls are actionable" {
+    var c = Collector.init(std.testing.allocator);
+    defer c.deinit();
+    try std.testing.expectEqual(null, try c.handle(
+        \\{"type":"response.completed","response":{"output":[{"type":"message","phase":"commentary","content":[{"type":"output_text","text":"working"}]},{"type":"function_call","call_id":"x","name":"python_repl","arguments":"{}"}]}}
+    , .{}));
+    var r = try c.finish();
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r.commentary_only);
+    try std.testing.expectEqualStrings("working", r.text);
+    try std.testing.expectEqualStrings("x", r.calls.items[0].call_id);
+}
+
+test "provider replay retry classifies interrupted streams and discards their results before dispatch" {
+    const cfg: Config = .{ .model = "m", .base_url = "", .api_key = "" };
+    const a = std.testing.allocator;
+    var cancel = Cancel.init(std.testing.io);
+    const Case = struct { provider: Provider, events: []const u8, retryable: bool };
+    const partial = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+    for ([_]Case{
+        .{ .provider = .responses, .events = partial, .retryable = true },
+        .{ .provider = .responses, .events = partial ++ "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"busy\"}}}\n\n", .retryable = true },
+        .{ .provider = .responses, .events = "data: {\"type\":\"response.incomplete\"}\n\n", .retryable = false },
+        .{ .provider = .responses, .events = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call\",\"name\":\"python_repl\"}}\n\n", .retryable = false },
+        .{ .provider = .anthropic, .events = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n", .retryable = true },
+        .{ .provider = .anthropic, .events = "data: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key\"}}\n\n", .retryable = false },
+        .{ .provider = .anthropic, .events = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\"}}\n\n", .retryable = false },
+    }) |case| {
+        var reader: std.Io.Reader = .fixed(case.events);
+        var attempt: retry.Attempt = .{};
+        var result = if (case.provider == .responses)
+            try readResponses(a, cfg, &reader, .{}, &cancel, &attempt)
+        else
+            try anthropic.readAttempt(a, &reader, .{}, &cancel, &attempt);
+        defer result.deinit(a);
+        try std.testing.expect(result == .failed);
+        try std.testing.expectEqual(case.retryable, attempt.canRetry(0));
+        try std.testing.expect(!attempt.canRetry(2));
+    }
+}
+
+test "provider replay matches parallel calls by identity when done events arrive in reverse order" {
+    const a = std.testing.allocator;
+    var c = Collector.init(a);
+    defer c.deinit();
+    for ([_][]const u8{
+        \\{"type":"response.output_item.done","item":{"type":"function_call","id":"b","call_id":"cb","name":"python_repl","arguments":"{}"}}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"function_call","id":"a","call_id":"ca","name":"python_repl","arguments":"{}"}}
+        ,
+        \\{"type":"response.completed","response":{"output":[{"type":"function_call","id":"a","call_id":"ca","name":"python_repl","arguments":"{}"},{"type":"function_call","id":"b","call_id":"cb","name":"python_repl","arguments":"{}"}]}}
+    }) |event| try std.testing.expectEqual(null, try c.handle(event, .{}));
+    var r = try c.finish();
+    defer r.deinit(a);
+    try std.testing.expectEqual(2, r.calls.items.len);
+    try std.testing.expectEqualStrings("ca", r.calls.items[0].call_id);
+    try std.testing.expectEqualStrings("cb", r.calls.items[1].call_id);
+}
+
+test "provider retry honors cancellation before opening the first connection" {
+    var cancel = Cancel.init(std.testing.io);
+    cancel.trigger();
+    try std.testing.expectError(error.Cancelled, stream(std.testing.allocator, std.testing.io, .{
+        .base_url = "http://127.0.0.1:1",
+        .api_key = "test",
+        .model = "mock",
+    }, .{ .instructions = "", .items = &.{} }, .{}, &cancel));
 }

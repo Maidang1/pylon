@@ -11,8 +11,8 @@ const Row = struct {
     call_id: ?[]const u8 = null,
 };
 
-fn contentText(item: std.json.ObjectMap, buf: *std.Io.Writer.Allocating) !?[]const u8 {
-    const content = item.get("content") orelse return null;
+fn contentText(item: std.json.ObjectMap, key: []const u8, buf: *std.Io.Writer.Allocating) !?[]const u8 {
+    const content = item.get(key) orelse return null;
     if (content == .string) return content.string;
     if (content != .array) return null;
     for (content.array.items) |block| {
@@ -40,7 +40,7 @@ fn message(id: u64, kind: journal.Kind, obj: std.json.ObjectMap, buf: *std.Io.Wr
                 .entry_id = id,
                 .role = std.meta.stringToEnum(Role, role) orelse return null,
                 .kind = "message",
-                .text = try contentText(item, buf) orelse return null,
+                .text = try contentText(item, "content", buf) orelse return null,
             };
             const t = field(item, "type") orelse return null;
             const is_call = std.mem.eql(u8, t, "function_call");
@@ -49,7 +49,7 @@ fn message(id: u64, kind: journal.Kind, obj: std.json.ObjectMap, buf: *std.Io.Wr
                 .entry_id = id,
                 .role = if (is_call) .assistant else .tool,
                 .kind = t,
-                .text = field(item, if (is_call) "arguments" else "output") orelse return null,
+                .text = try contentText(item, if (is_call) "arguments" else "output", buf) orelse return null,
                 .call_id = field(item, "call_id"),
             };
         },

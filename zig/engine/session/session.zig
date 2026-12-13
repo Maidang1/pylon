@@ -18,6 +18,7 @@ const events = @import("event_log.zig");
 pub const EventLog = events.EventLog;
 pub const ContextWindow = context_window.ContextWindow;
 pub const ApprovalGate = approval.ApprovalGate;
+pub const Questions = @import("questions.zig").Questions;
 pub const TurnController = @import("turn_controller.zig").TurnController;
 
 pub const ParentRef = events.ParentRef;
@@ -58,6 +59,7 @@ pub const Session = struct {
     context: ContextWindow,
     /// Only the root constructs a gate. Descendants route through approvalGate().
     approval_gate: ?ApprovalGate,
+    questions: Questions = .{},
     turn: TurnController,
     kernel: Kernel,
 
@@ -198,6 +200,7 @@ pub const Session = struct {
     /// Frees the session. The kernel must already be stopped.
     pub fn destroy(self: *Session) void {
         const a = self.allocator;
+        self.questions.pending.deinit(a);
         self.turn.deinit(a);
         self.kernel.deinit();
         self.context.deinit();
@@ -471,6 +474,7 @@ pub const Session = struct {
         try o.str("title", title);
         try o.int("max_depth", self.maxDepth());
         try o.boolean("turn_options", true);
+        try o.boolean("turn_gate", true);
         if (self.factory_cli) try o.boolean("factory_cli", true);
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.str("mode", self.policy().getMode().toString());
@@ -494,6 +498,11 @@ pub const Session = struct {
         try o.boolean("prefix_frozen", usage.prefix_frozen);
         try o.int("history_bytes", @intCast(self.historyBytes()));
         try o.int("compact_threshold", context_window.AUTO_COMPACT_BYTES);
+        var cfg = settings.config();
+        cfg.model = effective_model;
+        const limits = @import("../llm/context_limits.zig").limits(cfg, self.rt.paths.environ_map);
+        try o.int("compact_threshold_tokens", @intCast(limits.threshold));
+        if (usage.last_input) |n| try o.int("context_input_tokens", @intCast(n));
         try o.int("turn_count", @intCast(self.root().turnCount()));
         try o.boolean("redo_available", self.root().redoAvailable());
         if (self.event_log.degraded.load(.acquire)) try o.boolean("journal_degraded", true);
@@ -712,6 +721,10 @@ pub const Session = struct {
         self.rt.scheduler.notify();
     }
 
+    pub fn askUser(self: *Session, token: *process.CancelToken, args: std.json.ObjectMap) ![]u8 {
+        return Questions.ask(self, token, args);
+    }
+
     // ------------------------------------------------------------- approvals
 
     /// Policy gate for a side effect. Blocks while the user decides (the
@@ -852,7 +865,7 @@ pub const Session = struct {
         };
     }
 
-    /// Wakes approval waiters of this session tree so they re-check cancellation.
+    /// Wakes both approval and question waiters so they re-check cancellation.
     pub fn wakeApprovals(self: *Session) void {
         return self.approvalGate().wakeApprovals();
     }

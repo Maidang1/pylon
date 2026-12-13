@@ -312,7 +312,7 @@ const Bridge = struct {
             };
             s.phase = .selecting;
             s.deadline = self.now() + 5000;
-            s.connection.?.sendCommand(.{ .@"workspace.select" = .{ .path = s.ctx.paths.workspace } }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
+            s.connection.?.sendCommand(.{ .@"workspace.select" = .{ .path = s.ctx.paths.workspace, .questions = false } }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
             return true;
         }
         var progressed = false;

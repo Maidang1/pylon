@@ -14,20 +14,40 @@ class RlmSDK:
         return FactorySDK(self, self._rpc)
 
     async def gather(self, tasks: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
-        """Run subagents in parallel; each task is a string or {'task': ..., 'name': ..., 'agent': ..., 'model': ...}."""
+        """Run tasks in parallel, serializing overlapping sibling owned_paths.
+
+        Each entry is a string or a dict with task and optional spawn fields
+        (name, agent, model, contract, constraints, owned_paths, success_criteria,
+        verify). Results follow input order.
+        """
         return await self._rpc.host_call_async("rlm.gather", {"tasks": tasks})
 
     async def spawn(
         self, task: str, name: str | None = None, background: bool = True,
         agent: str | None = None, model: str | None = None,
-        *, _factory_context: dict | None = None,
+        *, contract: str | None = None, constraints: list[str] | None = None,
+        owned_paths: list[str] | None = None, success_criteria: list[str] | None = None,
+        verify: str | None = None, _factory_context: dict | None = None,
     ) -> dict[str, Any]:
-        """Start a subagent. With background=False this waits and returns its result."""
+        """Start a subagent, or wait for its result with background=False.
+
+        Supply a contract, constraints and success criteria for the child's prompt.
+        owned_paths limits SDK writes to workspace-relative files or directories.
+        [] forbids SDK writes. A nested worker inherits its parent's scope.
+        verify is a shell command checked by the host after the child finishes.
+        Inspect ok and verification.passed in the returned or collected result.
+        """
         args: dict[str, Any] = {"task": task, "name": name, "background": background}
         if agent is not None:
             args["agent"] = agent
         if model is not None:
             args["model"] = model
+        for key, value in (
+            ("contract", contract), ("constraints", constraints), ("owned_paths", owned_paths),
+            ("success_criteria", success_criteria), ("verify", verify),
+        ):
+            if value is not None:
+                args[key] = value
         if _factory_context is not None:
             args["factory_context"] = _factory_context
         return await self._rpc.host_call_async("rlm.spawn", args)

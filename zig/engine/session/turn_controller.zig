@@ -13,6 +13,7 @@ pub const TurnController = struct {
     shell_cancel: process.CancelToken = .{},
     schema: ?[]const u8 = null,
     search: bool = false,
+    gate: ?[]const u8 = null,
     next_shell_exec: u64 = 1,
 
     pub fn init(io: std.Io, mutex: *std.Io.Mutex) TurnController {

@@ -526,7 +526,20 @@ pub const PtcBridge = struct {
             defer self.state_mutex.unlock(self.io);
             self.dirty = true;
         }
-        self.session.emitJson(.@"ptc.exec_end", result, true);
+        // Image bytes belong to the tool result in model history. Do not
+        // duplicate them into every client's execution event or trace.
+        if (std.mem.indexOf(u8, result, "\"display_images\"") != null) {
+            var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, result, .{});
+            defer parsed.deinit();
+            const obj = &parsed.value.object;
+            if (obj.get("display_images")) |images| {
+                if (images == .array) try obj.put(self.allocator, "image_count", .{ .integer = @intCast(images.array.items.len) });
+                _ = obj.orderedRemove("display_images");
+            }
+            const event = try frames.stringifyValue(self.allocator, parsed.value);
+            defer self.allocator.free(event);
+            self.session.emitJson(.@"ptc.exec_end", event, true);
+        } else self.session.emitJson(.@"ptc.exec_end", result, true);
         return result;
     }
 

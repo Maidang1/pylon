@@ -6,7 +6,7 @@ Usage:
   pylon-agent --worktree <name> [command]   Create or reopen an isolated Git worktree
   pylon-agent --search     Enable live web search for interactive prompts
   pylon-agent              Start a new session in the interactive TUI
-  pylon-agent exec|print [--session ID] [--jsonl] [--ephemeral] [--search] [--output-schema FILE] [-o FILE] [PROMPT|-]
+  pylon-agent exec|print [--session ID] [--jsonl] [--ephemeral] [--search] [--gate COMMAND] [--output-schema FILE] [-o FILE] [PROMPT|-]
                            Run one turn. Reads stdin when PROMPT is omitted or "-".
                            -p and --print are aliases. Pending approvals are rejected.
   pylon-agent --fork ID                         Open an independent copy in the TUI
@@ -18,6 +18,12 @@ Usage:
   pylon-agent session status [ID] [--json]       Inspect a session (default: latest)
   pylon-agent trace [--no-open]                 Browse historical execution traces locally
   pylon-agent trace scan [--json]               List possible agent problems in workspace sessions
+  pylon-agent trace improve [--json] [--install REVIEW_ID]  Inspect workflow hints and install a reviewed skill
+  pylon-agent memory [status|list|search QUERY]
+  pylon-agent memory enable project|personal [--auto]
+  pylon-agent memory disable project|personal
+  pylon-agent memory add project|personal TEXT
+  pylon-agent memory forget project|personal ID|all
   pylon-agent resume|attach [ID]                 Open the session in the TUI
   pylon-agent -r ID | -c                        Resume by ID or continue the latest session
   pylon-agent send ID [--steer|--follow-up] MESSAGE   Submit user input (default: steer)
@@ -51,6 +57,9 @@ Environment variables:
   PYLON_DAEMON_LOG  Local daemon log path (default: $PYLON_HOME/pylond.log)
   PYLON_SOCK       Unix socket path for pylond (default: $PYLON_HOME/pylond.sock)
   PYLON_TERMINAL_STATUS  Set to 1 to report TUI status to supporting terminals
+  PYLON_CONTEXT_WINDOW, PYLON_MAX_OUTPUT_TOKENS, PYLON_AUTO_COMPACT_TOKENS   Override model token budgets
+  PYLON_NATIVE_COMPACT     1 to enable the Responses compact endpoint on a custom provider, 0 to disable
+  PYLON_BROWSER_PATH       Chrome/Chromium executable for browser.open
   PYLON_PROVIDER   Default model protocol: responses or anthropic
   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL   Anthropic Messages defaults
   OPENAI_API_KEY   API key for the Responses provider

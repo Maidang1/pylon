@@ -1,4 +1,6 @@
 const std = @import("std");
+const retry = @import("provider_retry.zig");
+const history = @import("responses_history.zig");
 const llm = @import("responses.zig");
 const frames = @import("../../core/protocol/frames.zig");
 const SseReader = @import("../../core/sse.zig");
@@ -92,6 +94,10 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
         if (parsed != .object) return error.InvalidHistoryItem;
         const obj = parsed.object;
         const kind = frames.getStringField(obj, "type") orelse "";
+        if (eql(u8, kind, history.marker)) {
+            native_assistant = false;
+            continue;
+        }
         const role = frames.getStringField(obj, "role") orelse "";
         if (eql(u8, kind, "function_call") or eql(u8, kind, "function_call_output")) has_tool_history = true;
         if (eql(u8, kind, native_type)) {
@@ -127,7 +133,20 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
         if (eql(u8, kind, "function_call")) {
             try appendBlock(a, &messages, "assistant", try object(a, .{ .type = "tool_use", .id = try str(obj, "call_id"), .name = try str(obj, "name"), .input = try json(a, try str(obj, "arguments")) }));
         } else if (eql(u8, kind, "function_call_output")) {
-            try appendBlock(a, &messages, "user", try object(a, .{ .type = "tool_result", .tool_use_id = try str(obj, "call_id"), .content = try str(obj, "output") }));
+            const output = obj.get("output") orelse return error.InvalidHistoryItem;
+            if (output == .array) {
+                for (output.array.items) |*part| {
+                    if (part.* != .object) return error.InvalidHistoryItem;
+                    const t = try str(part.object, "type");
+                    part.* = if (eql(u8, t, "input_image"))
+                        try imageBlock(a, try str(part.object, "image_url"))
+                    else if (eql(u8, t, "input_text"))
+                        try object(a, .{ .type = "text", .text = try str(part.object, "text") })
+                    else
+                        return error.UnsupportedContentBlock;
+                }
+            } else if (output != .string) return error.InvalidHistoryItem;
+            try appendBlock(a, &messages, "user", try object(a, .{ .type = "tool_result", .tool_use_id = try str(obj, "call_id"), .content = output }));
         } else {
             const content = obj.get("content") orelse return error.InvalidHistoryItem;
             // Mid-conversation developer notices are contextual messages in Messages.
@@ -226,13 +245,22 @@ fn indexOf(event: Map) !usize {
 }
 
 pub fn readStream(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks, cancel: *llm.Cancel) !llm.Outcome {
-    return readStreamInner(allocator, reader, hooks, cancel) catch |err| switch (err) {
+    var attempt: retry.Attempt = .{};
+    return readAttempt(allocator, reader, hooks, cancel, &attempt);
+}
+
+pub fn readAttempt(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks, cancel: *llm.Cancel, attempt: *retry.Attempt) !llm.Outcome {
+    return readStreamInner(allocator, reader, hooks, cancel, attempt) catch |err| switch (err) {
+        error.ReadFailed, error.UnexpectedEndOfInput => {
+            attempt.transient = true;
+            return .{ .failed = try std.fmt.allocPrint(allocator, "Anthropic stream interrupted ({s}) before message_stop.", .{@errorName(err)}) };
+        },
         error.Cancelled, error.OutOfMemory => return err,
         else => .{ .failed = try std.fmt.allocPrint(allocator, "Anthropic stream failed ({s}); partial output was discarded. Try again.", .{@errorName(err)}) },
     };
 }
 
-fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks, cancel: *llm.Cancel) !llm.Outcome {
+fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hooks, cancel: *llm.Cancel, attempt: *retry.Attempt) !llm.Outcome {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -248,7 +276,10 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
             return err;
         };
         if (cancel.isSet()) return error.Cancelled;
-        const event = next orelse return .{ .failed = try allocator.dupe(u8, "Anthropic stream ended before message_stop.") };
+        const event = next orelse {
+            attempt.transient = true;
+            return .{ .failed = try allocator.dupe(u8, "Anthropic stream ended before message_stop.") };
+        };
         var parsed = try std.json.parseFromSlice(Value, allocator, event.data, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidStreamEvent;
@@ -263,6 +294,8 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
             const start = try std.json.parseFromSliceLeaky(Value, a, event.data, .{ .allocate = .alloc_always });
             const value = start.object.get("content_block") orelse return error.InvalidStreamEvent;
             if (value != .object) return error.InvalidStreamEvent;
+            const kind = try str(value.object, "type");
+            if (eql(u8, kind, "server_tool_use") or eql(u8, kind, "tool_use")) attempt.tool_seen = true;
             try blocks.append(a, .{ .value = value });
         } else if (eql(u8, tag, "content_block_delta") or eql(u8, tag, "content_block_stop")) {
             const index = try indexOf(obj);
@@ -305,6 +338,7 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
             }
         } else if (eql(u8, tag, "error")) {
             const detail = frames.getObjectField(obj, "error") orelse return error.InvalidStreamEvent;
+            attempt.providerError(detail);
             return .{ .failed = try allocator.dupe(u8, frames.getStringField(detail, "message") orelse "Anthropic stream error") };
         } else if (eql(u8, tag, "message_stop")) break;
     }

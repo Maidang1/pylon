@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Icon } from "./components/Icon"
 import { PylonMark } from "./components/Logo"
 import { ThemeToggle } from "./components/ThemeToggle"
 import { Features } from "./pages/Features"
@@ -15,9 +16,9 @@ const REPO_URL = "https://github.com/Maidang1/pylon"
 type Tab = "features" | "tech" | "research"
 
 const TABS: { id: Tab; label: string }[] = [
-  { id: "features", label: "功能" },
+  { id: "features", label: "功能概览" },
   { id: "tech", label: "技术实现" },
-  { id: "research", label: "技术调研分析" },
+  { id: "research", label: "技术调研" },
 ]
 
 /** `#tech/...` and `#research/...` are page routes; any other hash (e.g. `#start`) stays on features. */
@@ -66,14 +67,11 @@ export function App() {
   }, [])
 
   return (
-    <div className="page">
+    <div className="page" id="features">
       <header className="site-head">
         <a className="site-brand" href="#features" aria-label="pylon 首页">
           <PylonMark size={34} />
-          <span className="site-brand-text">
-            <span className="site-name">pylon</span>
-            <span className="site-sub">PTC-first 编程 Agent</span>
-          </span>
+          <span className="site-name">pylon</span>
         </a>
         <nav className="site-nav" aria-label="页面">
           {TABS.map((t) => (
@@ -81,11 +79,17 @@ export function App() {
               {t.label}
             </a>
           ))}
-          <a href={REPO_URL} target="_blank" rel="noreferrer">
-            GitHub
+        </nav>
+        <div className="site-actions">
+          <a href={REPO_URL} aria-label="GitHub" target="_blank" rel="noreferrer">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="19" height="19" fill="currentColor">
+              <path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.49c-2.23.48-2.7-.95-2.7-.95-.36-.93-.89-1.17-.89-1.17-.73-.49.05-.48.05-.48.81.06 1.23.83 1.23.83.71 1.22 1.87.87 2.33.66.07-.51.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.88.31-1.59.83-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.7 7.7 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.52.56.83 1.27.83 2.15 0 3.08-1.88 3.75-3.66 3.95.29.25.54.74.54 1.49v2.19c0 .21.15.46.55.38A8 8 0 0 0 8 0Z" />
+            </svg>
+            <span>GitHub</span>
+            <Icon name="diagonal" size={13} />
           </a>
           <ThemeToggle />
-        </nav>
+        </div>
       </header>
       <main>
         <Page route={route} />

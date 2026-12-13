@@ -1,6 +1,8 @@
 import { WorkflowList } from "./Workflows"
 import { ModeExplorer, RoundTrips } from "../components/Demos"
 import { Reveal, stagger } from "../components/Motion"
+import { Icon } from "../components/Icon"
+import { InstallCommand, installCommand } from "../components/InstallCommand"
 import { Terminal } from "../components/Terminal"
 
 const FEATURES: { tag: string; title: string; body: string; detail: string }[] = [
@@ -97,30 +99,30 @@ export function Features() {
       <section className="hero">
         <div className="hero-copy">
           <p className="hero-kicker" style={stagger(0)}>
-            本地运行 · PTC-first · 原型
+            <Icon name="terminal" /> PTC-first 编程 Agent
           </p>
           <h1 style={stagger(1)}>
             在本地改代码，
             <br />
-            用测试验收结果。
+            用测试验收结果<span className="hero-caret" aria-hidden="true" />
           </h1>
           <p className="hero-lede" style={stagger(2)}>
-            在终端或支持 ACP 的编辑器里交给 pylon 一个任务。它用常驻 Python 内核搜索代码、修改文件、运行测试。
-            你可以逐项审批 diff，用 <code>/goal</code> 让它根据失败输出继续修复，也可以断开终端，稍后接回会话。
+            在终端或 ACP 编辑器里，交给 pylon 一个任务。它用常驻 Python 内核搜索代码、修改文件、运行测试。你可以逐项审批 diff，也可以用 <code>/goal</code> 让它跟进失败的测试。
           </p>
-          <p className="links" style={stagger(3)}>
-            <a href="#start">快速开始</a>
-            <a href="#workflows">按任务查看功能</a>
-            <a href="#research/agent-parity">功能对照与取舍</a>
-          </p>
+          <div className="hero-actions" style={stagger(3)}>
+            <a className="primary" href="#start">快速开始 <Icon name="arrow" /></a>
+            <a href="#workflows"><Icon name="book" /> 查看工作流</a>
+          </div>
+          <InstallCommand />
         </div>
-        <div className="hero-term" style={stagger(4)}>
-          <Terminal />
-        </div>
+        <Terminal />
       </section>
 
       <section className="section" id="workflows">
-        <h2>在项目里怎么用</h2>
+        <div className="section-heading">
+          <h2>常用工作流</h2>
+          <a href="#research/agent-parity">功能对照与取舍 <Icon name="arrow" size={16} /></a>
+        </div>
         <WorkflowList />
       </section>
 
@@ -187,7 +189,7 @@ export function Features() {
         <p>
           在 macOS 或使用 glibc 的 Linux 上，通过 npm 安装对应架构的可执行文件。先确认终端能找到 <code>python3</code>，再进入项目目录运行：
         </p>
-        <pre className="code"><code>{`npm install -g @madinah/pylon-agent
+        <pre className="code"><code>{`${installCommand}
 pylon-agent doctor
 pylon-agent`}</code></pre>
         <p>

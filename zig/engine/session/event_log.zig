@@ -22,7 +22,6 @@ pub const EventLog = struct {
     mutex: std.Io.Mutex = .init,
     journal: Journal,
     seq: u64 = 0,
-    last_span_id: spans.Id = 0,
     degraded: std.atomic.Value(bool) = .init(false),
     updated_at_ms: i64,
     initial_mode: frames.PermissionMode,
@@ -37,8 +36,8 @@ pub const EventLog = struct {
 
     pub fn load(self: *EventLog) !journal_mod.Loaded {
         const loaded = try self.journal.load();
-        self.seq = self.journal.max_id;
-        self.last_span_id = loaded.meta.last_span_id;
+        // Older copies compacted journal IDs while retaining span ancestry.
+        self.seq = @max(self.journal.max_id, loaded.meta.max_span_id);
         self.updated_at_ms = @max(loaded.meta.updated_at_ms, loaded.header.created_at_ms);
         return loaded;
     }
@@ -234,11 +233,11 @@ pub const EventLog = struct {
     pub fn beginSpan(self: *EventLog, s: *Session, start: spans.Start) spans.Id {
         self.mutex.lockUncancelable(self.journal.io);
         defer self.mutex.unlock(self.journal.io);
-        self.last_span_id += 1;
+        self.seq += 1;
         var event = start;
-        event.span_id = self.last_span_id;
+        event.span_id = self.seq;
         const a = self.journal.allocator;
-        const json = std.json.Stringify.valueAlloc(a, event, .{ .emit_null_optional_fields = false }) catch |err| {
+        const json = frames.encodePayload(a, event) catch |err| {
             std.log.warn("unable to encode span {d}: {s}", .{ event.span_id, @errorName(err) });
             return event.span_id;
         };

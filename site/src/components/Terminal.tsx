@@ -1,186 +1,154 @@
-import { useEffect, useState, type ReactNode } from "react"
-import { prefersReducedMotion, useInView } from "./Motion"
+import "./terminal.css"
+import { useEffect, useState } from "react"
+import { DemoPrompt, type DemoCommand } from "./DemoPrompt"
+import { Icon } from "./Icon"
+import { prefersReducedMotion } from "./Motion"
+import { PixelAgent } from "./PixelAgent"
+import { Signal } from "./Signal"
 
-/**
- * A mock of the pylon TUI that plays one turn: the prompt is typed, the cell
- * appears line by line, the diff approval comes up and is accepted, the result
- * prints. Every row is laid out from the start (just invisible), so the card
- * never changes height while it plays.
- */
+export type Phase = "pending" | "rejected" | "running" | "passed" | "undone"
+type View = "task" | "diff" | "help"
 
-const PROMPT = "把自动压缩阈值调到 512 KB，然后跑一下 Zig 单测"
+const status = {
+  pending: "等待审批",
+  rejected: "已拒绝",
+  running: "测试中",
+  passed: "验收通过",
+  undone: "已撤销",
+}
 
-type Row = { node: ReactNode; wait: number }
+// Only the example below runs in the browser. No shell, model or filesystem access.
+const examples = [[0, 0], [20, 2], [21, 3]] as const
 
-const ROWS: Row[] = [
-  { node: <span className="t-dim">▾ Python · 1 cell</span>, wait: 420 },
-  {
-    node: (
-      <>
-        <span className="t-kw">hits</span> = search.rg(<span className="t-str">"AUTO_COMPACT_BYTES ="</span>, <span className="t-str">"zig"</span>)
-      </>
-    ),
-    wait: 160,
-  },
-  {
-    node: (
-      <>
-        <span className="t-kw">path</span> = hits[<span className="t-num">0</span>][<span className="t-str">"match"</span>].split(<span className="t-str">":"</span>)[<span className="t-num">0</span>]
-      </>
-    ),
-    wait: 160,
-  },
-  {
-    node: (
-      <>
-        edit.replace(path, <span className="t-str">"400 * 1024"</span>, <span className="t-str">"512 * 1024"</span>)
-      </>
-    ),
-    wait: 160,
-  },
-  {
-    node: (
-      <>
-        <span className="t-kw">r</span> = sh.run(<span className="t-str">"zig build test"</span>, cwd=<span className="t-str">"zig"</span>)
-      </>
-    ),
-    wait: 160,
-  },
-  {
-    node: (
-      <>
-        print(r[<span className="t-str">"exit_code"</span>])
-      </>
-    ),
-    wait: 160,
-  },
-  { node: " ", wait: 0 },
-  { node: <span className="t-box">┌ 修改文件  zig/engine/agent/loop.zig</span>, wait: 600 },
-  {
-    node: (
-      <>
-        <span className="t-box">│</span> <span className="t-del">- pub const AUTO_COMPACT_BYTES = 400 * 1024;</span>
-      </>
-    ),
-    wait: 90,
-  },
-  {
-    node: (
-      <>
-        <span className="t-box">│</span> <span className="t-add">+ pub const AUTO_COMPACT_BYTES = 512 * 1024;</span>
-      </>
-    ),
-    wait: 90,
-  },
-  { node: <span className="t-box">│</span>, wait: 0 },
-]
+function checkPages(fixed: boolean) {
+  return examples.map(([total, expected]) => {
+    const actual = fixed ? Math.ceil(total / 10) : Math.floor(total / 10)
+    return { total, expected, actual, pass: actual === expected }
+  })
+}
 
-/** The approval options, shown between ROWS and AFTER. */
-const OPTIONS = ["允许", "本会话总是允许", "拒绝并说明原因"]
-
-const AFTER: Row[] = [
-  { node: <span className="t-box">└ v 分栏 · Esc 拒绝</span>, wait: 0 },
-  { node: " ", wait: 0 },
-  { node: <span className="t-add">✓ 已写入 zig/engine/agent/loop.zig</span>, wait: 900 },
-  { node: <span>0</span>, wait: 700 },
-]
-
-type Phase = { typed: number; rows: number; options: boolean; approved: boolean; after: number; done: boolean }
-
-const FINAL: Phase = { typed: PROMPT.length, rows: ROWS.length, options: true, approved: true, after: AFTER.length, done: true }
-const START: Phase = { typed: 0, rows: 0, options: false, approved: false, after: 0, done: false }
+function Patch({ applied }: { applied: boolean }) {
+  return (
+    <div className="patch">
+      <div className="patch-file">
+        <Icon name="file" size={15} /> src/pagination.ts
+        <span>{applied ? "已写入" : "建议修改"}</span>
+      </div>
+      <div className="patch-line"><span>8 −</span><s>return Math.<b>floor</b>(total / size)</s></div>
+      <div className="patch-line"><span>8 +</span><strong>return Math.<b>ceil</b>(total / size)</strong></div>
+    </div>
+  )
+}
 
 export function Terminal() {
-  const [ref, inView] = useInView<HTMLElement>("0px")
-  const [p, setP] = useState<Phase>(START)
+  const [phase, setPhase] = useState<Phase>("pending")
+  const [view, setView] = useState<View>("task")
+  const [message, setMessage] = useState("")
   const [run, setRun] = useState(0)
+  const busy = phase === "running"
+  const applied = busy || phase === "passed"
+  const results = checkPages(applied)
+  const failed = results.find(test => !test.pass)
 
   useEffect(() => {
-    if (!inView) return
-    if (prefersReducedMotion()) {
-      setP(FINAL)
-      return
-    }
-    setP(START)
-    const timers: number[] = []
-    let t = 500
-    const at = (ms: number, f: () => void) => timers.push(window.setTimeout(f, ms))
-    for (let i = 1; i <= PROMPT.length; i++) {
-      t += 45
-      at(t, () => setP((s) => ({ ...s, typed: i })))
-    }
-    ROWS.forEach((r, i) => {
-      t += r.wait
-      at(t, () => setP((s) => ({ ...s, rows: i + 1 })))
-    })
-    t += 120
-    at(t, () => setP((s) => ({ ...s, options: true })))
-    t += 1100
-    at(t, () => setP((s) => ({ ...s, approved: true })))
-    AFTER.forEach((r, i) => {
-      t += r.wait || 40
-      at(t, () => setP((s) => ({ ...s, after: i + 1 })))
-    })
-    t += 400
-    at(t, () => setP((s) => ({ ...s, done: true })))
-    return () => timers.forEach(clearTimeout)
-  }, [inView, run])
+    if (!busy) return
+    const timer = window.setTimeout(() => setPhase("passed"), prefersReducedMotion() ? 0 : 1450)
+    return () => window.clearTimeout(timer)
+  }, [busy])
 
-  const typing = p.typed < PROMPT.length
+  function change(next: Phase) {
+    setMessage("")
+    setView("task")
+    setPhase(next)
+  }
+
+  function execute(command: DemoCommand) {
+    setMessage("")
+    if (command === "/goal") {
+      change("pending")
+      setRun(n => n + 1)
+    } else if (command === "/diff" || command === "/help") {
+      setView(command === "/diff" ? "diff" : "help")
+    } else if (command === "/undo" && applied) {
+      change("undone")
+    } else if (command === "/redo" && phase === "undone") {
+      change("passed")
+    } else {
+      setMessage(command === "/undo" ? "没有可撤销的修改" : "没有可重做的修改")
+    }
+  }
 
   return (
-    <figure ref={ref} className="term" aria-label="pylon 终端界面示意：输入需求，模型写出一个 Python cell，用户批准文件修改，测试运行">
-      <div className="term-bar">
-        <span className="term-dots" aria-hidden="true">
-          <i />
-          <i />
-          <i />
-        </span>
-        <span className="term-title">pylon — ~/proj</span>
-        <button type="button" className="term-replay" onClick={() => setRun((n) => n + 1)} disabled={!p.done} aria-label="重新播放">
-          ↻ 重播
-        </button>
-      </div>
-      <pre className="term-body" aria-hidden="true">
-        <span className="t-user">
-          › {PROMPT.slice(0, p.typed)}
-          {typing && p.typed > 0 ? <span className="t-caret" /> : null}
-        </span>
-        {"\n\n"}
-        {ROWS.map((r, i) => (
-          <span key={i} className={`t-row ${i < p.rows ? "on" : ""}`}>
-            {r.node}
-            {"\n"}
-          </span>
-        ))}
-        {OPTIONS.map((o, i) => (
-          <span key={o} className={`t-row ${p.options ? "on" : ""}`}>
-            <span className="t-box">│</span>{" "}
-            {i === 0 ? (
-              <span className={`t-sel ${p.approved ? "t-picked" : ""}`}>
-                ❯ 1. {o}
-                {p.approved ? " ✓" : ""}
-              </span>
+    <>
+      <Signal phase={phase} run={run} />
+      <figure className="term" key={run} aria-label="Pylon 交互演示，修复分页测试">
+        <PixelAgent key={phase} phase={phase} />
+        <div className="term-bar">
+          <span className="term-dots" aria-hidden="true"><i /><i /><i /></span>
+          <span>pylon — ~/demo</span>
+          <button type="button" className="term-replay" onClick={() => execute("/goal")} aria-label="重新播放">
+            <Icon name="replay" size={14} /> 重播
+          </button>
+        </div>
+        <div className="term-body">
+          <div className="term-output" key={view}>
+            {view === "help" ? (
+              <>
+                <div className="t-user">❯ /help</div>
+                <p>这是浏览器内的交互演示，只处理示例命令。</p>
+                <p>输入 / 打开菜单，用 ↑ ↓ 选择，按 Enter 运行。<br />按 Esc 关闭菜单。</p>
+                <p>批准补丁后，用 /diff 查看改动，/undo 撤销，/redo 重做。</p>
+              </>
+            ) : view === "diff" ? (
+              <>
+                <div className="t-user">❯ /diff</div>
+                {applied ? <Patch applied /> : <p>工作区没有改动。{phase === "pending" && "补丁仍在等待审批。"}</p>}
+              </>
             ) : (
-              <span className={p.approved ? "t-dim" : ""}>
-                {"  "}
-                {i + 1}. {o}
-              </span>
+              <>
+                <div className="t-user">❯ <span>/goal 修复分页测试 --gate bun test</span></div>
+                <div className="test-log" key={phase}>
+                  {busy ? <span className="test-running">正在验证分页边界…</span>
+                    : failed ? <>× pageCount({failed.total}, 10) <span>期望 {failed.expected}，实际 {failed.actual}</span></>
+                    : <>✓ {results.length} / {results.length} 测试通过</>}
+                </div>
+                {phase === "passed" ? (
+                  <div className="test-results">
+                    {results.map(test => <div key={test.total}>✓ pageCount({test.total}, 10) → {test.actual}</div>)}
+                  </div>
+                ) : <Patch applied={applied} />}
+              </>
             )}
-            {"\n"}
-          </span>
-        ))}
-        {AFTER.map((r, i) => (
-          <span key={i} className={`t-row ${(i === 0 ? p.options : i < p.after) ? "on" : ""}`}>
-            {r.node}
-            {"\n"}
-          </span>
-        ))}
-        {"\n"}
-        <span className={`t-row t-status ${p.done ? "on" : ""}`}>
-          <span className="t-pill">ask</span> 沙箱 bwrap · 变量 hits path r · Shift+Tab 切换模式
-        </span>
-      </pre>
-    </figure>
+          </div>
+          <div className="term-actions">
+            {view !== "task" ? <button onClick={() => change(phase)}>← 返回演示</button>
+              : phase === "pending" ? (
+                <>
+                  <span>应用补丁并重测？</span>
+                  <button className="confirm" onClick={() => change("running")}>允许修改 <Icon name="enter" size={14} /></button>
+                  <button onClick={() => change("rejected")}>拒绝</button>
+                </>
+              ) : busy ? <div className="test-progress" />
+              : phase === "passed" ? (
+                <>
+                  <span>已修复分页计算</span>
+                  <button onClick={() => execute("/diff")}>/diff</button>
+                  <button onClick={() => execute("/undo")}>/undo</button>
+                </>
+              ) : phase === "undone" ? (
+                <><span>已恢复修改前的代码</span><button onClick={() => execute("/redo")}>/redo</button></>
+              ) : (
+                <><span>已拒绝，文件未修改</span><button onClick={() => execute("/goal")}>重新尝试</button></>
+              )}
+          </div>
+        </div>
+        <DemoPrompt disabled={busy} onRun={execute} />
+        <figcaption className="t-status">
+          <span className="t-meter" data-busy={busy} aria-hidden="true"><i /><i /><i /><i /><i /></span>
+          交互演示
+          <span role="status">{message || status[phase]}</span>
+        </figcaption>
+      </figure>
+    </>
   )
 }

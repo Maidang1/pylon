@@ -19,7 +19,7 @@ pub fn receive(s: *Session, text: []const u8, steer: bool) !Delivery {
         return if (in_turn) .steer else .queued;
     }
     errdefer s.end();
-    try s.rt.tasks.spawn(loop.runTurnThread, .{ s, owned, null, true, null, false });
+    try s.rt.tasks.spawn(loop.runTurnThread, .{ s, owned, null, true, null, false, null });
     return .started;
 }
 
@@ -89,7 +89,7 @@ pub fn finish(s: *Session) void {
             return;
         };
         s.emitEvent(.{ .@"daemon.status" = .{ .state = "running" } }, false);
-        s.rt.tasks.spawn(loop.runTurnThread, .{ s, text, null, true, null, false }) catch |err| {
+        s.rt.tasks.spawn(loop.runTurnThread, .{ s, text, null, true, null, false, null }) catch |err| {
             s.allocator.free(text);
             s.emitError("Could not start queued prompt: {s}", .{@errorName(err)});
             continue;

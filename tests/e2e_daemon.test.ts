@@ -2069,7 +2069,8 @@ esac
       await ui.see("Enter 发送反馈")
       ui.key("keep original")
       ui.key("\r")
-      await ui.see("keep original")
+      // The feedback editor also echoes the draft before the rejection reaches the daemon.
+      await ui.see("Rejected by user: keep original")
       expect(existsSync(join(ws, "review.txt"))).toBe(false)
       await ui.see("esc to interrupt", false)
       ui.submit('RUN: sh.bg("sleep 20", name="timer")')

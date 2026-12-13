@@ -4,6 +4,9 @@ const shell = @import("../../../core/process.zig");
 const loop = @import("../loop.zig");
 const hooks_mod = @import("../../extensibility/hooks/hooks.zig");
 const history = @import("history.zig");
+const delegation = @import("delegation.zig");
+const verification = @import("verification.zig");
+const ResolvedPath = @import("../../policy/policy.zig").ResolvedPath;
 const Runtime = @import("../../runtime.zig").Runtime;
 const Session = @import("../../session/session.zig").Session;
 
@@ -44,6 +47,9 @@ pub const Task = struct {
     background: bool,
     status: TaskStatus = .queued,
     slot_held: bool = false,
+    delegation: delegation.Delegation,
+    scope_held: bool = false,
+    evidence: ?verification.Evidence = null,
     // collect waits on this word across repeated runs of the same task.
     terminal: std.atomic.Value(u32) = .init(0),
     followups: std.ArrayList([]u8) = .empty,
@@ -57,7 +63,13 @@ pub const Task = struct {
     pgid: std.posix.pid_t = 0,
     log_path: ?[]u8 = null,
 
+    fn canFinish(self: *Task) bool {
+        return self.status == .running and !self.child.?.isCancelled() and !self.owner.isCancelled();
+    }
+
     fn deinit(self: *Task, allocator: Allocator) void {
+        self.delegation.arena.deinit();
+        if (self.evidence) |ev| allocator.free(ev.json);
         allocator.free(self.id);
         allocator.free(self.name);
         allocator.free(self.cmd);
@@ -109,7 +121,7 @@ pub const RlmScheduler = struct {
         self.unlock();
     }
 
-    fn newTask(self: *RlmScheduler, owner: *Session, kind: TaskKind, prefix: []const u8, name_opt: ?[]const u8, cmd: []const u8, background: bool) !*Task {
+    fn newTask(self: *RlmScheduler, owner: *Session, kind: TaskKind, prefix: []const u8, name_opt: ?[]const u8, cmd: []const u8, background: bool, args: ?std.json.ObjectMap) !*Task {
         const a = self.rt.allocator;
         self.lock();
         if (kind == .subagent) {
@@ -118,9 +130,12 @@ pub const RlmScheduler = struct {
                 return err;
             };
         }
+        const parent_scope = if (kind == .subagent) self.scopeLocked(owner) else null;
         const seq = self.next_seq;
         self.next_seq += 1;
         self.unlock();
+        var grant = try delegation.Delegation.init(a, self.rt.io, owner.workspace.path, parent_scope, args);
+        errdefer grant.arena.deinit();
         const t = try a.create(Task);
         errdefer a.destroy(t);
         const id = try std.fmt.allocPrint(a, "{s}-{d}", .{ prefix, seq });
@@ -136,10 +151,44 @@ pub const RlmScheduler = struct {
             .name = name,
             .cmd = cmd_dup,
             .background = background,
+            .delegation = grant,
             .started_ms = self.rt.nowMs(),
             .result = try a.dupe(u8, ""),
         };
         return t;
+    }
+
+    fn scopeLocked(self: *RlmScheduler, child: *Session) ?delegation.Scope {
+        if (child.parent == null) return null;
+        for (self.tasks.items) |t| {
+            if (t.child == child) return t.delegation.scope;
+        }
+        return null;
+    }
+
+    pub fn allowsWrite(self: *RlmScheduler, child: *Session, path: *const ResolvedPath) bool {
+        if (child.parent == null) return true;
+        self.lock();
+        defer self.unlock();
+        const scope = self.scopeLocked(child) orelse return true;
+        return scope.allows(path);
+    }
+
+    // Earlier queued siblings have priority even if their threads start later.
+    // A running sibling keeps its paths while yielding a slot or verifying.
+    fn blockedLocked(self: *RlmScheduler, t: *Task) bool {
+        const scope = t.delegation.scope orelse return false;
+        var earlier = true;
+        for (self.tasks.items) |other| {
+            if (other == t) {
+                earlier = false;
+                continue;
+            }
+            if (other.owner != t.owner or !(other.scope_held or (earlier and other.status == .queued))) continue;
+            const sibling = other.delegation.scope orelse continue;
+            if (scope.overlaps(sibling)) return true;
+        }
+        return false;
     }
 
     fn register(self: *RlmScheduler, t: *Task) !void {
@@ -245,6 +294,8 @@ pub const RlmScheduler = struct {
             t.terminal.store(0, .release);
             a.free(t.result);
             t.result = &.{};
+            if (t.evidence) |ev| a.free(ev.json);
+            t.evidence = null;
             self.recordStateLocked(t);
             changed = t.owner;
         } else {
@@ -374,18 +425,18 @@ pub const RlmScheduler = struct {
     }
 
     pub fn spawnWithContext(self: *RlmScheduler, owner: *Session, task_desc: []const u8, name_opt: ?[]const u8, background: bool, factory_context: ?std.json.Value) ![]u8 {
-        return self.spawnWithAgent(owner, task_desc, name_opt, background, factory_context, null, null);
+        return self.spawnWithAgent(owner, task_desc, name_opt, background, factory_context, null, null, null);
     }
 
     /// Batch callers share one discovery result. Explicit model overrides
     /// the definition, followed by the configured subagent default.
-    pub fn spawnNamed(self: *RlmScheduler, owner: *Session, task: []const u8, name: ?[]const u8, background: bool, context: ?std.json.Value, agent: ?[]const u8, model: ?[]const u8, discovery: *?Agents) ![]u8 {
-        const agent_name = agent orelse return self.spawnWithAgent(owner, task, name, background, context, null, model);
+    pub fn spawnNamed(self: *RlmScheduler, owner: *Session, task: []const u8, name: ?[]const u8, background: bool, context: ?std.json.Value, agent: ?[]const u8, model: ?[]const u8, discovery: *?Agents, args: ?std.json.ObjectMap) ![]u8 {
+        const agent_name = agent orelse return self.spawnWithAgent(owner, task, name, background, context, null, model, args);
         if (discovery.* == null) discovery.* = try owner.workspace.harness.discoverAgents();
         const def = discovery.*.?.findActive(agent_name) orelse return error.UnknownSubagent;
         const note = try def.formatChildNote(self.rt.allocator);
         defer self.rt.allocator.free(note);
-        return self.spawnWithAgent(owner, task, name orelse agent_name, background, context, note, model orelse def.model);
+        return self.spawnWithAgent(owner, task, name orelse agent_name, background, context, note, model orelse def.model, args);
     }
 
     fn spawnWithAgent(
@@ -397,6 +448,7 @@ pub const RlmScheduler = struct {
         factory_context: ?std.json.Value,
         extra_note: ?[]const u8,
         model_opt: ?[]const u8,
+        args: ?std.json.ObjectMap,
     ) ![]u8 {
         var settings = try self.rt.llmSnapshot();
         defer settings.deinit(self.rt.allocator);
@@ -406,7 +458,7 @@ pub const RlmScheduler = struct {
         } else null;
         const resolved_model: ?[]const u8 = explicit_model orelse if (settings.subagent_model.len > 0) settings.subagent_model else null;
 
-        const t = try self.newTask(owner, .subagent, "rlm", name_opt, task_desc, background);
+        const t = try self.newTask(owner, .subagent, "rlm", name_opt, task_desc, background, args);
         {
             errdefer t.deinit(self.rt.allocator);
             if (factory_context) |ctx| {
@@ -414,9 +466,7 @@ pub const RlmScheduler = struct {
                 t.factory_context = try std.json.Stringify.valueAlloc(self.rt.allocator, ctx, .{});
             }
             t.child = try self.rt.sessions.createChild(owner, t.name);
-            if (extra_note) |note| {
-                if (note.len > 0) t.child.?.skill_dir_note = try self.rt.allocator.dupe(u8, note);
-            }
+            try self.setChildNote(t, extra_note);
             if (resolved_model) |m| try t.child.?.setModelOverride(m);
             try self.register(t);
         }
@@ -427,6 +477,13 @@ pub const RlmScheduler = struct {
         return self.rt.allocator.dupe(u8, t.id);
     }
 
+    fn setChildNote(self: *RlmScheduler, t: *Task, extra: ?[]const u8) !void {
+        const note = extra orelse "";
+        const brief = t.delegation.note orelse "";
+        if (note.len == 0 and brief.len == 0) return;
+        t.child.?.skill_dir_note = try std.mem.concat(self.rt.allocator, u8, &.{ note, if (note.len > 0 and brief.len > 0) "\n" else "", brief });
+    }
+
     /// Runs a `context: fork` skill inside a foreground child session and waits for its result JSON.
     pub fn spawnSkillFork(
         self: *RlmScheduler,
@@ -435,11 +492,13 @@ pub const RlmScheduler = struct {
         skill_dir: []const u8,
         rendered_body: []const u8,
     ) ![]u8 {
-        const t = try self.newTask(owner, .subagent, "rlm", skill_name, rendered_body, false);
+        const t = try self.newTask(owner, .subagent, "rlm", skill_name, rendered_body, false, null);
         {
             errdefer t.deinit(self.rt.allocator);
             t.child = try self.rt.sessions.createChild(owner, t.name);
-            t.child.?.skill_dir_note = try std.fmt.allocPrint(self.rt.allocator, "Skill directory: {s}", .{skill_dir});
+            const note = try std.fmt.allocPrint(self.rt.allocator, "Skill directory: {s}", .{skill_dir});
+            defer self.rt.allocator.free(note);
+            try self.setChildNote(t, note);
             try self.register(t);
         }
         self.rt.tasks.spawn(runSubagent, .{ self, t, null }) catch {
@@ -456,7 +515,7 @@ pub const RlmScheduler = struct {
         defer if (followup) |text| a.free(text);
 
         self.lock();
-        while (self.running_subagents >= MAX_PARALLEL_SUBAGENTS and t.status == .queued and !t.owner.isCancelled()) {
+        while (t.status == .queued and !t.owner.isCancelled() and (self.running_subagents >= MAX_PARALLEL_SUBAGENTS or self.blockedLocked(t))) {
             self.cond.waitUncancelable(self.rt.io, &self.mutex);
         }
         if (t.status != .queued or t.owner.isCancelled()) {
@@ -466,6 +525,7 @@ pub const RlmScheduler = struct {
         self.running_subagents += 1;
         t.slot_held = true;
         t.status = .running;
+        t.scope_held = t.delegation.scope != null;
         // Claim the session before publishing running so a kill cannot be lost
         // to tryBegin's cancellation reset. Keep the claim across queued turns.
         if (!child.tryBegin()) {
@@ -485,18 +545,18 @@ pub const RlmScheduler = struct {
             // retain a Python process or its local variables.
             child.kernel.stop();
             self.lock();
-            if (outcome == .completed and t.status == .running and !child.isCancelled() and !t.owner.isCancelled() and t.followups.items.len != 0) {
+            if (outcome == .completed and t.canFinish() and t.followups.items.len != 0) {
                 followup = t.followups.orderedRemove(0);
                 self.unlock();
                 continue;
             }
-            if (outcome == .completed and t.status == .running and !child.isCancelled() and !t.owner.isCancelled() and subagent_stop_blocks < 3) {
+            if (outcome == .completed and t.canFinish() and subagent_stop_blocks < 3) {
                 self.unlock();
                 const stop_reason = self.runSubagentStopHook(child, t.owner.id, t.name, subagent_stop_blocks > 0);
                 self.lock();
                 if (stop_reason) |reason| {
                     defer a.free(reason);
-                    if (t.status == .running and !child.isCancelled() and !t.owner.isCancelled()) {
+                    if (t.canFinish()) {
                         subagent_stop_blocks += 1;
                         followup = std.fmt.allocPrint(a, "Blocked by SubagentStop hook: {s}", .{reason}) catch null;
                         if (followup != null) {
@@ -504,10 +564,29 @@ pub const RlmScheduler = struct {
                             continue;
                         }
                     }
-                } else if (t.status == .running and !child.isCancelled() and !t.owner.isCancelled() and t.followups.items.len != 0) {
+                } else if (t.canFinish() and t.followups.items.len != 0) {
                     followup = t.followups.orderedRemove(0);
                     self.unlock();
                     continue;
+                }
+            }
+            if (outcome == .completed and t.canFinish()) {
+                if (t.delegation.verify) |command| {
+                    self.unlock();
+                    const evidence = verification.run(child, command) catch null;
+                    self.lock();
+                    // An incoming message invalidates this observation. Verify
+                    // the final turn instead of publishing a stale pass.
+                    if (t.canFinish() and t.followups.items.len == 0) {
+                        t.evidence = evidence;
+                    } else {
+                        if (evidence) |ev| a.free(ev.json);
+                        if (t.canFinish()) {
+                            followup = t.followups.orderedRemove(0);
+                            self.unlock();
+                            continue;
+                        }
+                    }
                 }
             }
             child.end();
@@ -574,7 +653,7 @@ pub const RlmScheduler = struct {
                 },
                 else => return error.InvalidTask,
             };
-            const id = try self.spawnNamed(owner, desc, name, false, null, agent_opt, model_opt, &agents_disc);
+            const id = try self.spawnNamed(owner, desc, name, false, null, agent_opt, model_opt, &agents_disc, if (item == .object) item.object else null);
             errdefer a.free(id);
             try ids.append(a, id);
         }
@@ -629,6 +708,12 @@ pub const RlmScheduler = struct {
         self.lock();
         defer self.unlock();
         const t = self.findLocked(owner.root(), id) orelse return error.UnknownTask;
+        // A sibling cannot start while this caller holds the same paths.
+        if (t.status == .queued and owner.parent == t.owner and t.delegation.scope != null) {
+            if (self.scopeLocked(owner)) |held| {
+                if (held.overlaps(t.delegation.scope.?)) return error.CannotWaitOnConflictingSibling;
+            }
+        }
         const parent = if (t.status.active() and t.kind == .subagent) self.yieldSlotLocked(owner) else null;
         defer if (parent) |p| self.resumeSlotLocked(p);
         while (t.status.active()) {
@@ -645,7 +730,7 @@ pub const RlmScheduler = struct {
     /// inside the sandbox). Returns the status JSON.
     pub fn spawnShell(self: *RlmScheduler, owner: *Session, cmd: []const u8, argv: []const []const u8, cwd: []const u8, name_opt: ?[]const u8) ![]u8 {
         const a = self.rt.allocator;
-        const t = try self.newTask(owner, .shell, "bg", name_opt, cmd, true);
+        const t = try self.newTask(owner, .shell, "bg", name_opt, cmd, true, null);
         errdefer t.deinit(a);
         const artifact_dir = owner.root().artifact_dir;
         try std.Io.Dir.cwd().createDirPath(self.rt.io, artifact_dir);
@@ -719,6 +804,7 @@ pub const RlmScheduler = struct {
         // A user kill wins over whatever the task reports afterwards.
         const final = if (t.status == .killed) TaskStatus.killed else status;
         t.status = final;
+        t.scope_held = false;
         self.signalTerminal(t);
         t.finished_ms = self.rt.nowMs();
         if (dup) |d| {
@@ -843,7 +929,27 @@ pub const RlmScheduler = struct {
         try o.str("name", t.name);
         try o.str("kind", @tagName(t.kind));
         try o.str("status", t.status.toString());
-        try o.boolean("ok", t.status == .done);
+        const accepted = t.status == .done and (t.delegation.verify == null or (t.evidence != null and t.evidence.?.passed));
+        try o.boolean("ok", accepted);
+        if (t.delegation.scope) |scope| {
+            const names = try std.json.Stringify.valueAlloc(self.rt.allocator, scope.names, .{});
+            defer self.rt.allocator.free(names);
+            try o.raw("owned_paths", names);
+        }
+        if (t.delegation.verify) |command| {
+            try o.boolean("accepted", accepted);
+            if (t.evidence) |ev| {
+                try o.raw("verification", ev.json);
+            } else {
+                const pending = try std.json.Stringify.valueAlloc(self.rt.allocator, .{
+                    .command = command,
+                    .passed = if (t.status.active()) @as(?bool, null) else false,
+                    .@"error" = if (t.status.active()) @as(?[]const u8, null) else if (t.status == .done) "Could not capture verification evidence" else "Child did not complete",
+                }, .{});
+                defer self.rt.allocator.free(pending);
+                try o.raw("verification", pending);
+            }
+        }
         try o.int("elapsed_ms", @max(end - t.started_ms, 0));
         if (t.child) |c| {
             try o.str("session_id", c.id);
@@ -1030,3 +1136,61 @@ pub const RlmScheduler = struct {
         self.broadcastTree(r);
     }
 };
+
+test "rlm coordination gates real host writes and checks the workspace independently of child text" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const mem = scratch.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", mem);
+    var rt: Runtime = undefined;
+    try @import("../../composition.zig").init(&rt, a, io, .{ .home_dir = path, .workspace = path, .python_script = "" }, .{ .base_url = "", .api_key = "", .model = "" });
+    defer rt.deinit();
+    const scheduler = @import("runtime_scheduler.zig").forRuntime(&rt);
+    const root = try rt.sessions.create(try rt.workspace(path), "coordination", "", .full_access);
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, mem,
+        \\{"owned_paths":["allowed"],"verify":"test -f forbidden || exit 7"}
+    , .{});
+    const task = try scheduler.newTask(root, .subagent, "rlm", null, "write", false, args.object);
+    const child = try rt.sessions.createChild(root, task.name);
+    task.child = child;
+    try scheduler.register(task);
+    const sibling = try scheduler.newTask(root, .subagent, "rlm", null, "review", false, args.object);
+    sibling.child = try rt.sessions.createChild(root, sibling.name);
+    try scheduler.register(sibling);
+    try std.testing.expect(!scheduler.blockedLocked(task));
+    try std.testing.expect(scheduler.blockedLocked(sibling));
+    task.status = .running;
+    task.scope_held = true;
+    try std.testing.expectError(error.CannotWaitOnConflictingSibling, scheduler.wait(child, sibling.id));
+
+    const tools = @import("../../kernel/tools.zig");
+    const Arguments = @import("../../extensibility/hooks/tool_use.zig").Invocation.Arguments;
+    for ([_][]const u8{ "allowed", "forbidden" }, 0..) |file, i| {
+        var input: Arguments = .{ .value = .empty };
+        try input.value.put(mem, "path", .{ .string = file });
+        try input.value.put(mem, "content", .{ .string = "ready" });
+        var outcome = tools.dispatch(child, &child.turn.shell_cancel, "fs.write", null, mem, &input, null);
+        defer outcome.deinit(a);
+        try std.testing.expect(if (i == 0) outcome == .ok else outcome == .err and std.mem.indexOf(u8, outcome.err, "owned_paths") != null);
+    }
+    const pass = try verification.run(child, "grep -qx ready allowed");
+    defer a.free(pass.json);
+    try std.testing.expect(pass.passed);
+    task.evidence = try verification.run(child, task.delegation.verify.?);
+    scheduler.complete(task, .done, "All checks passed");
+    try std.testing.expect(!scheduler.blockedLocked(sibling));
+    const result = try scheduler.wait(root, task.id);
+    defer a.free(result);
+    var token: shell.CancelToken = .{};
+    const collected = try scheduler.collect(root, &.{.{ .string = task.id }}, 0, &token);
+    defer a.free(collected);
+    try std.testing.expectEqualStrings(result, collected[1 .. collected.len - 1]);
+    const row = (try std.json.parseFromSliceLeaky(std.json.Value, mem, result, .{})).object;
+    try std.testing.expect(!row.get("ok").?.bool and !row.get("accepted").?.bool);
+    try std.testing.expectEqual(7, row.get("verification").?.object.get("exit_code").?.integer);
+    scheduler.complete(sibling, .done, "");
+}

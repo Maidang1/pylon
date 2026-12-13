@@ -3,7 +3,7 @@
 const std = @import("std");
 const S = []const u8;
 const Strings = []const S;
-const Text = struct { text: ?S = null };
+const Text = struct { text: ?S = null, reset_stream: ?bool = null };
 const Delta = struct { delta: S = "" };
 const Chunk = struct { id: S = "", chunk: S = "", stream: S = "", type: ?S = null };
 const Empty = struct {};
@@ -27,6 +27,7 @@ pub const Snapshot = struct {
     subagent_model: S = "",
     sandbox: S = "",
     turn_options: bool = false,
+    turn_gate: bool = false,
     long_tasks_result: bool = false,
     factory_cli: bool = false,
     skills_count: i64 = 0,
@@ -46,6 +47,8 @@ pub const Snapshot = struct {
     prefix_frozen: bool = false,
     history_bytes: i64 = 0,
     compact_threshold: i64 = 0,
+    context_input_tokens: ?i64 = null,
+    compact_threshold_tokens: ?i64 = null,
     turn_count: i64 = 0,
     redo_available: bool = false,
     journal_degraded: bool = false,
@@ -88,10 +91,14 @@ pub const Usage = struct {
     prefix_frozen: ?bool = null,
     history_bytes: ?i64 = null,
     compact_threshold: i64 = 0,
+    context_input_tokens: ?i64 = null,
+    compact_threshold_tokens: ?i64 = null,
 };
 pub const Outcome = struct {
     outcome: ?S = null,
     model_steps: ?i64 = null,
+    verification: ?S = null,
+    verification_attempts: ?i64 = null,
     duration_ms: ?i64 = null,
     goal_signal: ?S = null,
     budget_exhausted: ?bool = null,
@@ -252,6 +259,8 @@ pub const Kernel = struct {
     skipped: Strings = &.{},
 };
 pub const Event = union(enum) {
+    @"question.request": struct { call_id: S, session_id: S, question: S, options: Strings },
+    @"question.resolved": struct { call_id: S, session_id: S, status: enum { answered, cancelled, interrupted, unavailable } },
     @"approval.request": approval.Request,
     @"approval.resolved": approval.Decision,
     @"bg.task_done": BackgroundTask,

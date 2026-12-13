@@ -32,9 +32,9 @@
       <header class="pane-head">
         <div class="heading-line"><h2 id="sessions-heading" tabindex="-1">Recent sessions</h2><span class="count" id="session-count"></span></div>
         <label class="search-box">
-          <span class="sr-only">Search sessions by title or first prompt</span>
+          <span class="sr-only">Search sessions by title, first prompt or trace reference</span>
           <span class="search-icon" aria-hidden="true"></span>
-          <input id="search" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">
+          <input id="search" type="search" placeholder="Search sessions or trace refs" autocomplete="off" spellcheck="false">
         </label>
       </header>
       <div class="scroll session-scroll" id="session-list"><p class="message">Loading sessions…</p></div>
@@ -58,6 +58,11 @@
             <div><dt>Output tokens</dt><dd id="usage-output"></dd></div>
           </dl>
         </section>
+        <details class="problems" id="improvements" hidden>
+          <summary>Workflow hints and checks <span class="count" id="improvement-count"></span></summary>
+          <ol id="improvement-list"></ol>
+          <p>Review recurring workflows on current branches with <code>pylon-agent trace improve</code>.</p>
+        </details>
         <details class="span-panel" id="span-panel" hidden>
           <summary>Execution spans <span class="count" id="span-count"></span></summary>
           <ol id="span-roots" aria-label="Execution span hierarchy"></ol>

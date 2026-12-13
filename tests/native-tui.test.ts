@@ -25,8 +25,8 @@ test("native TUI preserves drafts, routes modal input and reattaches after a soc
     })
   })
   await new Promise<void>((ready, reject) => server.once("error", reject).listen(path, ready))
-  const send = (type: string, payload: Record<string, unknown>) =>
-    peer!.write(JSON.stringify({ type, session_id: "fixture", payload }) + "\n")
+  const send = (type: string, payload: Record<string, unknown>, session_id = "fixture") =>
+    peer!.write(JSON.stringify({ type, session_id, payload }) + "\n")
   let output = ""
   const screen = new Terminal({ cols: 88, rows: 28, allowProposedApi: true })
   const frame = () => Array.from({ length: screen.rows }, (_, y) => screen.buffer.active.getLine(screen.buffer.active.viewportY + y)?.translateToString(true)).join("\n")
@@ -125,10 +125,13 @@ test("native TUI preserves drafts, routes modal input and reattaches after a soc
     expect(frame()).not.toContain("当前会话")
     tty.write("\x1b[B\x1b[C")
     expect(await request("session.attach")).toEqual({ session_id: "worker" })
-    send("session.attached", { session_id: "worker" })
+    send("session.attached", { session_id: "worker" }, "worker")
+    // Opening the manager before attachment completes races its automatic refresh.
+    send("session.snapshot", { busy: false, model: "worker-attached" }, "worker")
+    await shown("worker-attached")
     tty.write("\x1b[D")
     await request("session.list", 3)
-    listed()
+    send("session.list_result", { sessions: [root, saved] }, "worker")
     tty.write("\x0e")
     expect(await request("session.create", 2)).toMatchObject({ title: "New PTC Session" })
     send("session.attached", { session_id: "fixture" })

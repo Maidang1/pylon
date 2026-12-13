@@ -19,6 +19,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             // publishWorkspaceHook reads `workspace` from other threads.
             self.clients_mutex.lockUncancelable(rt.io);
             conn.workspace = ws;
+            conn.questions = p.questions orelse true;
             self.clients_mutex.unlock(rt.io);
             return self.replyTyped(conn, null, .{ .@"workspace.selected" = .{ .session_trace = true, .long_tasks_result = true, .review_target = true } });
         },

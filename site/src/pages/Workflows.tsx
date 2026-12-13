@@ -1,3 +1,4 @@
+import { Icon } from "../components/Icon"
 import { ChapterNav, PrevNext } from "../components/Reading"
 import { PostSection } from "../components/Blog"
 import type { Workflow } from "../workflows/types"
@@ -10,17 +11,36 @@ import { workspace } from "../workflows/workspace"
 
 export const workflows = [goals, factory, sessions, clients, models, workspace]
 
+const exampleCommands = {
+  goals: "/goal status",
+  factory: "/rlm",
+  sessions: "/fork --turn 12",
+  clients: "pylon-agent acp",
+  models: "/models",
+  workspace: "/review",
+}
+
 function workflowUrl(topic: Workflow) {
   return `#tech/workflows/${topic.slug}`
 }
 
 export function WorkflowList() {
-  return <ul className="index-list">
-    {workflows.map(topic => <li key={topic.slug}>
-      <a href={workflowUrl(topic)}>{topic.title}</a>
-      <p>{topic.summary}</p>
-    </li>)}
-  </ul>
+  return (
+    <ul className="workflow-list">
+      {workflows.map(topic => (
+        <li key={topic.slug}>
+          <a href={workflowUrl(topic)}>
+            <span className="workflow-icon" data-command={exampleCommands[topic.slug]} aria-hidden="true">
+              <Icon name={topic.slug} size={22} />
+            </span>
+            <Icon name="diagonal" size={16} />
+            {topic.title}
+          </a>
+          <p>{topic.summary}</p>
+        </li>
+      ))}
+    </ul>
+  )
 }
 
 export function WorkflowPage({ topic }: { topic: Workflow }) {

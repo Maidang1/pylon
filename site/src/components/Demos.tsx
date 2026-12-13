@@ -1,16 +1,10 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
+import { useRef, useState, type KeyboardEvent } from "react"
 import { stagger, useCountUp } from "./Motion"
 
-/** A segmented control with a sliding indicator; arrow keys move between options. */
+/** Arrow keys move focus and selection together, including across lines. */
 function Segmented<T extends string>({ options, value, onChange, label }: { options: { id: T; label: string }[]; value: T; onChange: (v: T) => void; label: string }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([])
-  const [pill, setPill] = useState({ left: 0, width: 0 })
   const at = options.findIndex((o) => o.id === value)
-
-  useLayoutEffect(() => {
-    const el = refs.current[at]
-    if (el) setPill({ left: el.offsetLeft, width: el.offsetWidth })
-  }, [at])
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return
@@ -22,7 +16,6 @@ function Segmented<T extends string>({ options, value, onChange, label }: { opti
 
   return (
     <div className="seg" role="radiogroup" aria-label={label} onKeyDown={onKey}>
-      <span className="seg-pill" style={{ transform: `translateX(${pill.left}px)`, width: pill.width }} aria-hidden="true" />
       {options.map((o, i) => (
         <button
           key={o.id}

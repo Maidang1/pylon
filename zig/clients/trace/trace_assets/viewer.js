@@ -86,6 +86,36 @@ function renderContext(context) {
   byId('branch-context').hidden = false
 }
 
+function renderImprovements({ hints = [], checks = [], delegations = [] } = {}) {
+  const items = []
+  function evidence(text, ...ids) {
+    const item = el('li', '', text)
+    for (const id of new Set(ids)) {
+      if (!indexById.has(id)) continue
+      const button = el('button', '', `#${id}`)
+      button.type = 'button'
+      button.addEventListener('click', () => openLinkedStep(indexById.get(id)))
+      item.append(' ', button)
+    }
+    items.push(item)
+  }
+  for (const hint of hints) {
+    const bytes = hint.outputBytes ? ` (${exactNumber.format(hint.outputBytes)} bytes)` : ''
+    evidence(hint.action + bytes, hint.relatedStepId, hint.compactionId, hint.stepId)
+  }
+  for (const check of checks) {
+    const exit = check.exitCode == null ? '' : ` (exit ${check.exitCode})`
+    const attempts = check.attempts == null ? '' : ' · ' + count(check.attempts, 'attempt')
+    evidence([check.source, check.runner, check.result + exit + attempts].join(' · '), check.stepId)
+  }
+  for (const call of delegations) {
+    evidence(`${call.operation} call ${call.ok ? 'returned' : 'failed'} · Check child results separately.`, call.stepId)
+  }
+  byId('improvements').hidden = !items.length
+  byId('improvement-count').textContent = items.length
+  byId('improvement-list').replaceChildren(...items)
+}
+
 function renderSpans(spans) {
   const list = byId('span-roots')
   byId('span-panel').hidden = !spans.length
@@ -192,7 +222,7 @@ document.querySelector('.skip').addEventListener('click', () => showPane('timeli
 
 function renderSessions() {
   const query = search.value.trim().toLowerCase()
-  const matches = sessions.filter(s => [s.title, s.first_prompt].some(text => text.toLowerCase().includes(query)))
+  const matches = sessions.filter(s => [s.title, s.first_prompt, s.sessionRef].some(text => text?.toLowerCase().includes(query)))
   byId('session-count').textContent = query ? `${matches.length} / ${sessions.length}` : sessions.length
   if (!matches.length) {
     sessionList.replaceChildren(message(query ? 'No matching sessions.' : 'No persisted sessions found.'))
@@ -209,7 +239,7 @@ function renderSessions() {
       button.append(el('span', 'session-preview', session.first_prompt))
     }
     const date = session.updated_at_ms || session.created_at_ms
-    button.append(el('span', 'session-meta', [count(session.turn_count, 'turn'), date && dates.format(date)].filter(Boolean).join(' · ')))
+    button.append(el('span', 'session-meta', [count(session.turn_count, 'turn'), date && dates.format(date), session.sessionRef].filter(Boolean).join(' · ')))
     button.addEventListener('click', () => openSession(session))
     const item = el('li')
     item.append(button)
@@ -274,6 +304,7 @@ async function loadTrace(leaf, refresh = false) {
   if (!refresh) {
     followLive.disabled = true
     renderSpans([])
+    renderImprovements()
     steps = []
     indexById.clear()
     rows = []
@@ -310,6 +341,7 @@ async function loadTrace(leaf, refresh = false) {
     steps = trace.steps
     indexById = new Map(steps.map((step, index) => [step.id, index]))
     renderSpans(trace.spans ?? [])
+    renderImprovements(trace.improvements)
     renderContext(trace.context)
     renderProblems(trace.problems ?? [])
     renderTimeline()
@@ -494,8 +526,9 @@ function compactionDetails(step) {
   const delta = quantity(change, 'bytes', true)
   if (change !== null) delta.prepend(change < 0 ? 'Reduction ' : change > 0 ? 'Growth ' : 'No change ')
   fact('Size change', delta)
-  fact('Automatic threshold', data.trigger === 'manual' && data.thresholdBytes == null
-    ? 'Not applicable' : quantity(data.thresholdBytes, 'bytes'))
+  if (data.estimatedTokens != null) fact('Estimated input', quantity(data.estimatedTokens, 'tokens'))
+  fact('Automatic threshold', data.thresholdTokens != null ? quantity(data.thresholdTokens, 'tokens')
+    : data.trigger === 'manual' && data.thresholdBytes == null ? 'Not applicable' : quantity(data.thresholdBytes, 'bytes'))
   fact('Summary input tokens', quantity(data.inputTokens, 'tokens'))
   fact('Summary output tokens', quantity(data.outputTokens, 'tokens'))
   overview.append(facts)
@@ -579,6 +612,8 @@ function outcomeDetails(outcomes) {
     }
     fact('Outcome', result.outcome)
     fact('Model calls', result.modelSteps)
+    fact('Verification', result.verification)
+    fact('Verification attempts', result.verificationAttempts)
     fact('Duration', result.durationMs !== undefined ? duration(result.durationMs) : undefined)
     fact('Goal signal', result.goalSignal)
     if (result.budgetExhausted !== undefined) fact('Budget exhausted', result.budgetExhausted ? 'Yes' : 'No')
@@ -645,6 +680,7 @@ function actionDetails(step, index) {
     parent.append(stepButton(step.parentStepId))
     evidence.append(parent)
   }
+  if (step.spawnedSubagents) evidence.append(el('p', 'step-meta', count(step.spawnedSubagents, 'subagent') + ' spawned'))
   if (step.hostCalls?.length) evidence.append(hostCallTable(step.hostCalls))
   const latest = stepButton(step.contextCompactionId)
   if (latest) {

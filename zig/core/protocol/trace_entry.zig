@@ -32,6 +32,8 @@ const Metadata = struct {
     before_bytes: ?u64 = null,
     after_bytes: ?u64 = null,
     threshold_bytes: ?u64 = null,
+    threshold_tokens: ?u64 = null,
+    estimated_tokens: ?u64 = null,
     summary_input_tokens: ?u64 = null,
     summary_output_tokens: ?u64 = null,
 };

@@ -107,6 +107,7 @@ fn finishTool(a: Allocator, step: *Value, entry: Value, p: anytype) !void {
     try j.optional(a, step, "durationMs", scalar(p.duration_ms));
     const shell = @TypeOf(p) == tools.ShellResult;
     const cell = @TypeOf(p) == tools.CellResult;
+    if (cell and (p.spawned_subagents orelse 0) > 0) try step.object.put(a, "spawnedSubagents", scalar(p.spawned_subagents));
     const cancelled = (shell or cell) and p.cancelled;
     const truncated = (shell or cell) and p.truncated;
     const status: []const u8 = if ((shell or cell) and p.timed_out) "timeout" else if (cancelled or p.ok == false) "failed" else if (shell and p.exit_code != null) (if (p.exit_code.? == 0) "ok" else "failed") else if (p.ok == true) "ok" else "incomplete";
@@ -144,6 +145,8 @@ fn skipReason(reason: []const u8) []const u8 {
 fn outcome(a: Allocator, p: @import("../../core/protocol/events.zig").Outcome) !Value {
     var result = try j.object(a, .{ .outcome = j.s(p.outcome orelse "unknown") });
     try j.optional(a, &result, "modelSteps", scalar(p.model_steps));
+    try j.optional(a, &result, "verification", scalar(p.verification));
+    try j.optional(a, &result, "verificationAttempts", scalar(p.verification_attempts));
     try j.optional(a, &result, "durationMs", scalar(p.duration_ms));
     try j.optional(a, &result, "goalSignal", scalar(p.goal_signal));
     try j.optional(a, &result, "budgetExhausted", scalar(p.budget_exhausted));
@@ -328,7 +331,7 @@ fn analyzeContext(a: Allocator, path: []const Value, steps: []Value) !Value {
             try contributors.array.appendSlice(history.contributors.values());
             std.sort.insertion(Value, contributors.array.items, {}, contributorOrder);
             var compaction = try j.object(a, .{ .beforeItems = if (j.get(entry, "before_items") != .null) j.get(entry, "before_items") else j.n(history.items), .contributors = contributors, .sizeSource = j.s(if (j.get(entry, "before_bytes") != .null and j.get(entry, "after_bytes") != .null) "recorded" else if (before != .null or after != .null) "reconstructed" else "unavailable"), .sourceUserIds = user_ids });
-            inline for (.{ .{ "trigger", "trigger" }, .{ "focus", "focus" }, .{ "threshold_bytes", "thresholdBytes" }, .{ "summary_input_tokens", "inputTokens" }, .{ "summary_output_tokens", "outputTokens" } }) |pair| try j.optional(a, &compaction, pair[1], j.get(entry, pair[0]));
+            inline for (.{ .{ "trigger", "trigger" }, .{ "focus", "focus" }, .{ "threshold_bytes", "thresholdBytes" }, .{ "threshold_tokens", "thresholdTokens" }, .{ "estimated_tokens", "estimatedTokens" }, .{ "summary_input_tokens", "inputTokens" }, .{ "summary_output_tokens", "outputTokens" } }) |pair| try j.optional(a, &compaction, pair[1], j.get(entry, pair[0]));
             try j.optional(a, &compaction, "beforeBytes", before);
             try j.optional(a, &compaction, "afterBytes", after);
             if (previous) |prev| try compaction.object.put(a, "previousId", j.get(steps[prev], "id"));

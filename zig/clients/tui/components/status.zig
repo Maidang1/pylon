@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const text_utils = @import("../renderer/text.zig");
 
 fn activeActivity(a: Allocator, s: *const state.State) !struct { label: []const u8, amber: bool } {
+    if (s.panels.question() != null) return .{ .label = "Waiting for answer", .amber = false };
     if (s.panels.approval() != null or s.panels.trust() != null) {
         return .{ .label = "Waiting for approval", .amber = true };
     }
@@ -52,7 +53,7 @@ fn activeActivity(a: Allocator, s: *const state.State) !struct { label: []const 
 pub fn working(t: Surface, f: view.Frame, a: Allocator, box_x: u32, box_w: u32, working_y: u32) !void {
     const act = try activeActivity(a, f.state);
     const spin = text_utils.spinnerGlyph(f.spinner_frame);
-    const suffix = if (f.busy_elapsed_s) |sec| blk: {
+    const suffix = if (f.state.panels.question() != null) " (esc to cancel question)" else if (f.busy_elapsed_s) |sec| blk: {
         const dur = try text_utils.formatDurationSec(a, sec);
         break :blk if (box_w >= 44)
             try a.print(" ({s} · esc to interrupt)", .{dur})

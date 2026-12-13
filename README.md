@@ -74,9 +74,14 @@ For Anthropic, `/effort default` leaves thinking up to the model and `/effort no
 
 ## Local workflows
 
+See the [harness guide](docs/harness-workflows.md) for model recovery, context budgets, visual tools, delegation and cross-session learning. The [evaluation runner](evals/README.md) compares Pylon and Codex on the same disposable fixtures.
+
 | Task | Entry point |
 | --- | --- |
 | Run one turn from a script | `pylon-agent exec --jsonl "summarize the staged changes"` |
+| Require a check before accepting the answer | `pylon-agent exec --gate "bun test" "Fix the parser"` or `/verify Fix the parser --gate bun test` |
+| Inspect private project and personal memory settings | `pylon-agent memory status` |
+| Find repeated workflows and preview proposed skills | `pylon-agent trace improve` |
 | Inspect execution history in a local browser | `pylon-agent trace` (use `--no-open` to print the URL only) |
 | List likely agent mistakes across sessions | `pylon-agent trace scan` (add `--json` for scripts) |
 | Reopen a conversation | `pylon-agent session list`, then `pylon-agent resume ID` |

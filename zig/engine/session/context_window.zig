@@ -6,6 +6,7 @@ const EventLog = @import("event_log.zig").EventLog;
 const Session = @import("session.zig").Session;
 const Allocator = std.mem.Allocator;
 
+/// Legacy UI/trace reference. Decisions use context_budget.
 pub const AUTO_COMPACT_BYTES = 400 * 1024;
 
 pub const CompactionTrigger = union(enum) {
@@ -38,6 +39,9 @@ pub const ContextWindow = struct {
     /// Real user message texts on the current path (survive compaction for reviewer).
     user_messages: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
+    /// The prefix before the last successful model response
+    /// was measured by the provider, including instructions and cached input.
+    measurement: ?Measurement = null,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
     cache_read_tokens: u64 = 0,
@@ -58,6 +62,8 @@ pub const ContextWindow = struct {
     frozen_skills_index: ?[]u8 = null,
     frozen_agents_index: ?[]u8 = null,
     frozen_mcp_index: ?[]u8 = null,
+
+    pub const Measurement = struct { key: u64, items: usize, tokens: u64 };
 
     pub fn init(a: Allocator, io: std.Io, mutex: *std.Io.Mutex) !ContextWindow {
         return .{ .allocator = a, .io = io, .mutex = mutex, .last_text = try a.dupe(u8, "") };
@@ -102,6 +108,13 @@ pub const ContextWindow = struct {
                 };
             }
 
+            fn pushValue(c: *@This(), v: std.json.Value) void {
+                c.push(frames.stringifyValue(c.a, v) catch {
+                    c.failed = true;
+                    return;
+                });
+            }
+
             fn each(c: *@This(), _: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
                 switch (kind) {
                     .item => {
@@ -125,10 +138,15 @@ pub const ContextWindow = struct {
                     .compaction => {
                         for (c.list.items) |h| c.a.free(h);
                         c.list.clearRetainingCapacity();
+                        if (obj.get("native")) |v| c.pushValue(v);
                         c.push(journal_mod.summaryItem(c.a, frames.getStringField(obj, "summary") orelse "") catch {
                             c.failed = true;
                             return;
                         });
+                        // These are copies of earlier entries, not new user turns.
+                        if (obj.get("retained")) |v| {
+                            if (v == .array) for (v.array.items) |item| c.pushValue(item);
+                        }
                     },
                     .undo, .redo => {
                         const text = frames.getStringField(obj, "notice") orelse return;
@@ -167,6 +185,7 @@ pub const ContextWindow = struct {
         self.user_messages.deinit(a);
         self.user_messages = ctx.user_msgs;
         self.history_bytes = bytes;
+        self.measurement = null;
         self.unfreezeInstructionsLocked();
     }
 
@@ -193,17 +212,55 @@ pub const ContextWindow = struct {
     /// rewritten) and a history that starts over from the summary.
     /// Caller holds the turn.
     pub fn appendCompaction(self: *ContextWindow, s: *Session, summary: []const u8, trigger: CompactionTrigger, input_tokens: ?u64, output_tokens: ?u64) !void {
+        return self.appendCompactionWindow(s, summary, trigger, input_tokens, output_tokens, .{});
+    }
+
+    pub const Replacement = struct {
+        native: ?[]const u8 = null,
+        retained: []const []const u8 = &.{},
+        estimated_tokens: ?u64 = null,
+        threshold_tokens: ?u64 = null,
+    };
+
+    const RawItem = struct {
+        json: []const u8,
+        pub fn jsonStringify(self: RawItem, out: *std.json.Stringify) std.json.Stringify.Error!void {
+            try out.print("{s}", .{self.json});
+        }
+    };
+
+    /// Commit the replacement as one entry. Re-appending the tail as new
+    /// journal items would duplicate real messages, calls and reviewer input.
+    pub fn appendCompactionWindow(self: *ContextWindow, s: *Session, summary: []const u8, trigger: CompactionTrigger, input_tokens: ?u64, output_tokens: ?u64, replacement: Replacement) !void {
         const a = self.allocator;
-        const item = try journal_mod.summaryItem(a, summary);
-        errdefer a.free(item);
+        var next: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (next.items) |h| a.free(h);
+            next.deinit(a);
+        }
+        try next.ensureTotalCapacity(a, 2 + replacement.retained.len);
+        if (replacement.native) |native| next.appendAssumeCapacity(try a.dupe(u8, native));
+        next.appendAssumeCapacity(try journal_mod.summaryItem(a, summary));
+        const retained = try a.alloc(RawItem, replacement.retained.len);
+        defer a.free(retained);
+        for (retained, replacement.retained) |*raw, item| {
+            raw.* = .{ .json = item };
+            next.appendAssumeCapacity(try a.dupe(u8, item));
+        }
+        var bytes: usize = 0;
+        for (next.items) |h| bytes += journal_mod.contextBytes(h);
         const entry = try std.json.Stringify.valueAlloc(a, .{
             .summary = summary,
+            .native = if (replacement.native) |n| RawItem{ .json = n } else null,
+            .retained = if (retained.len > 0) retained else null,
             .trigger = @tagName(trigger),
             .focus = if (trigger == .manual and trigger.manual.len > 0) trigger.manual else null,
             .before_bytes = self.historyBytes(),
             .before_items = self.historyItems().len,
-            .after_bytes = item.len,
+            .after_bytes = bytes,
             .threshold_bytes = if (trigger == .automatic) trigger.automatic else null,
+            .estimated_tokens = replacement.estimated_tokens,
+            .threshold_tokens = replacement.threshold_tokens,
             .summary_input_tokens = input_tokens,
             .summary_output_tokens = output_tokens,
         }, .{ .emit_null_optional_fields = false });
@@ -214,9 +271,10 @@ pub const ContextWindow = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.history.items) |h| a.free(h);
-        self.history.clearRetainingCapacity();
-        try self.history.append(a, item);
-        self.history_bytes = item.len;
+        self.history.deinit(a);
+        self.history = next;
+        self.history_bytes = bytes;
+        self.measurement = null;
         self.unfreezeInstructionsLocked();
     }
 
@@ -402,6 +460,7 @@ pub const ContextWindow = struct {
         cache_creation_tokens: u64,
         cache_reported: bool,
         prefix_frozen: bool,
+        last_input: ?u64,
     };
 
     pub fn usageSnapshot(self: *ContextWindow) UsageSnapshot {
@@ -414,6 +473,7 @@ pub const ContextWindow = struct {
             .cache_creation_tokens = self.cache_creation_tokens,
             .cache_reported = self.cache_reported,
             .prefix_frozen = self.frozen_instructions != null,
+            .last_input = if (self.measurement) |m| m.tokens else null,
         };
     }
 

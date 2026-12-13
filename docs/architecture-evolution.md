@@ -24,7 +24,7 @@ Zig 的三个可执行文件共用同一套协议和本地 I/O 原语。daemon �
 | [ApprovalGate](../zig/engine/session/approval_gate.zig) | 根会话持有审批队列。子会话将审批交给根会话，决定写入会话日志。 |
 | [TurnController](../zig/engine/session/turn_controller.zig) | 轮次占用、steering 队列和取消信号。 |
 
-会话日志的 `parent_id` 用于选择对话分支和撤销、重做。调用关系使用事件 payload 中的 `span_id` 和 `parent_span_id`。开始事件在日志锁内分配会话级递增编号。结束事件引用同一编号。TUI 可以实时显示正在运行的操作，Trace 可以在所选历史分支上重建调用关系。旧日志继续使用已有的 `exec_id` 等字段展示历史。
+会话日志的 `parent_id` 用于选择对话分支和撤销、重做。调用关系使用事件 payload 中的 `span_id` 和 `parent_span_id`。开始调用时，EventLog 在同一把锁内从会话序列取一个 `u64` 作为 span ID，再取下一个序号写入 `trace.span_start`。结束事件引用开始时的 span ID。新建分支和 JSONL 导出在同一把锁内记录源会话已使用的最大序号。v2 归档的副本从该序号之后继续分配，并保留所选记录里的 span ID 及父子关系。导入 v1 时，保留的 span 引用提供序号下限。恢复旧版副本时，序号会越过已有日志编号及保留的 span 引用。TUI 可以实时显示正在运行的操作，Trace 可以在所选历史分支上重建调用关系。旧日志继续使用已有的 `exec_id` 等字段展示历史。
 
 ### 模块与兼容边界
 

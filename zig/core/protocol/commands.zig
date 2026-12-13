@@ -80,8 +80,11 @@ pub const Command = union(enum) {
         images: ?[]const S = null,
         // JSON Schema is supplied by the caller and has an open vocabulary.
         output_schema: ?std.json.Value = null,
+        gate: ?S = null,
         web_search: bool = false,
     },
+    // Null or omitted answer cancels the question.
+    @"question.resolve": struct { call_id: S, answer: ?S = null },
     @"refine.apply": Id,
     @"refine.history": Empty,
     @"refine.rollback": Id,
@@ -119,5 +122,5 @@ pub const Command = union(enum) {
     @"turn.list": Empty,
     @"vars.request": Empty,
     @"workspace.reload": Empty,
-    @"workspace.select": struct { path: S },
+    @"workspace.select": struct { path: S, questions: ?bool = null },
 };

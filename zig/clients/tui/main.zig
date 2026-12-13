@@ -196,7 +196,7 @@ const App = struct {
     }
 
     fn focusedPanel(app: *App) *Panels {
-        if (app.state.panels.approval() != null or app.state.panels.trust() != null) return app.approvals;
+        if (app.state.panels.hasDecision()) return app.approvals;
         return if (app.state.panel == .tasks) app.tasks else app.panels;
     }
 

@@ -9,6 +9,8 @@
     "test:tui": "cd zig && bash ../scripts/prepare-opentui.sh && zig build test-tui",
     "test:py": "python3 -m unittest discover -s python/tests -v",
     "test": "bun test",
+    "evals": "bun evals/run.ts",
+    "evals:smoke": "bun evals/run.ts --smoke",
     "start": "./zig/zig-out/bin/pylon-agent",
     "dev": "bun run build:zig && ./zig/zig-out/bin/pylon-agent",
     "typecheck": "tsc --noEmit",

@@ -109,7 +109,7 @@ pub fn wrap(arena: Allocator, io: std.Io, backend: Backend, spec: Spec, inner: [
                 \\(allow default)
                 \\(deny network*)
                 \\(deny file-write*)
-                \\(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/fd/") (regex #"^/dev/ttys")
+                \\(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/fd/") (regex #"^/dev/ttys")
                 \\  (subpath "/private/tmp") (subpath "/private/var/folders"))
                 \\
             );

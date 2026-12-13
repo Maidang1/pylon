@@ -23,7 +23,10 @@ if str(_PACKAGE_PARENT) not in sys.path:
 
 from ptc_worker.rewind import observe_writes
 from ptc_worker.rpc import McpToolError, RpcTransport, cell_origin
+from ptc_worker.sdk.browser import BrowserSDK
+from ptc_worker.sdk.display import DisplaySDK
 from ptc_worker.sdk.edit import EditSDK
+from ptc_worker.sdk.user import UserSDK
 from ptc_worker.sdk.fs import FsSDK
 from ptc_worker.sdk.harness import HarnessSDK
 from ptc_worker.sdk.mcp import McpSDK
@@ -165,7 +168,13 @@ class PtcRuntime:
         self._cancelled_exec_ids: dict[str, None] = {}
         self._turn_count = 0
         self._loop = asyncio.new_event_loop()
+        self._sh = ShSDK(rpc, self.workspace)
+        self._browser = BrowserSDK(rpc)
+        self._display = DisplaySDK()
         self._reserved_keys = {
+            "browser",
+            "display",
+            "user",
             "__builtins__",
             "__name__",
             "__doc__",
@@ -186,7 +195,10 @@ class PtcRuntime:
             "fs": FsSDK(rpc),
             "edit": EditSDK(rpc),
             "search": SearchSDK(rpc),
-            "sh": ShSDK(rpc),
+            "sh": self._sh,
+            "browser": self._browser,
+            "user": UserSDK(rpc),
+            "display": self._display,
             "rlm": RlmSDK(rpc),
             "harness": HarnessSDK(rpc),
             "skills": SkillsSDK(rpc),
@@ -363,6 +375,7 @@ class PtcRuntime:
 
         return {
             "type": "exec_result",
+            **self._display.drain(),
             "id": req_id,
             "turn": self._turn_count,
             "ok": ok,
@@ -421,8 +434,12 @@ class PtcRuntime:
                 elif msg_type == "restore_state":
                     self.rpc.send(self.restore_state(msg))
         finally:
-            self.rpc.close()
-            self._loop.close()
+            try:
+                self._browser.close()
+            finally:
+                self._sh.close()
+                self.rpc.close()
+                self._loop.close()
 
 
 def _user_frames(tb: Any) -> Any:

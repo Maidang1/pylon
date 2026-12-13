@@ -34,6 +34,7 @@ pub const Entry = struct {
     private: bool = false,
     complete: bool = false,
     pending_echo: bool = false,
+    prior_text: ?[]const u8 = null,
     // Geometric buffers live in the session arena; appending one token is amortized O(1).
     text_buffer: std.ArrayList(u8) = .empty,
     stdout_buffer: std.ArrayList(u8) = .empty,
@@ -80,9 +81,11 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
                 const tokens: f64 = @floatFromInt(p.output_tokens.?);
                 s.latest_speed = tokens * 1000 / @as(f64, @floatFromInt(elapsed));
             }
-            const limit = p.compact_threshold;
-            if (limit > 0 and p.history_bytes != null) {
-                const used: i128 = @max(0, p.history_bytes.?);
+            const token_budget = p.compact_threshold_tokens != null;
+            const limit = p.compact_threshold_tokens orelse p.compact_threshold;
+            const current = if (token_budget) p.context_input_tokens else p.history_bytes;
+            if (limit > 0 and current != null) {
+                const used: i128 = @max(0, current.?);
                 s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(limit, 2), limit)));
             }
             if (@hasField(@TypeOf(s.*), "total_input_tokens")) {
@@ -123,6 +126,22 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             s.entries.appendAssumeCapacity(e);
         },
         .@"search.activity", .@"prompt.instructions", .@"system.notice" => |p| {
+            if (p.reset_stream orelse false) {
+                var i = s.entries.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const entry = s.entries.items[i];
+                    if (entry.kind == .system) continue;
+                    if (entry.complete or (entry.kind != .assistant and entry.kind != .thinking)) break;
+                    if (entry.prior_text) |prior| {
+                        const row = &s.entries.items[i];
+                        row.text = prior;
+                        row.text_buffer = .empty;
+                        row.prior_text = null;
+                        row.complete = true;
+                    } else _ = s.entries.orderedRemove(i);
+                }
+            }
             const bytes = p.text orelse return false;
             if (bytes.len == 0) return false;
             try s.notice(bytes);
@@ -186,7 +205,13 @@ fn prose(s: anytype, kind: Kind, bytes: []const u8, seq: i64, final: bool) !bool
         } else if (final) {
             row.text = try s.str(bytes);
             row.text_buffer = .empty;
-        } else try row.append(s.a(), "text", bytes);
+        } else {
+            // Adjacent deltas can reopen a completed row. A retry must only
+            // discard the new stream, preserving its completed prefix.
+            if (row.complete) row.prior_text = row.text;
+            try row.append(s.a(), "text", bytes);
+        }
+        if (final) row.prior_text = null;
         row.complete = final;
         return true;
     }
@@ -462,6 +487,20 @@ test "private consult clear retains public answers and compaction replaces the t
     try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
     try std.testing.expectEqual(Kind.compact, s.entries.getLast().kind);
     try std.testing.expectEqualStrings("recap", s.entries.getLast().text);
+}
+
+test "retry drops unfinished text and token budget takes precedence over bytes" {
+    var s: TestState = .{};
+    defer s.deinit();
+    try s.emit("llm.text_done", 1, "{\"text\":\"Prior\"}");
+    try s.emit("llm.text_delta", 2, "{\"delta\":\"Partial\"}");
+    try s.emit("llm.reasoning_delta", 2, "{\"delta\":\"Aborted thought\"}");
+    try s.emit("system.notice", 3, "{\"text\":\"Retrying\",\"reset_stream\":true}");
+    try std.testing.expectEqual(2, s.entries.items.len);
+    try std.testing.expectEqualStrings("Prior", s.entries.items[0].text);
+    try std.testing.expectEqualStrings("Retrying", s.entries.items[1].text);
+    try s.emit("llm.usage", 4, "{\"elapsed_ms\":0,\"context_input_tokens\":500,\"compact_threshold_tokens\":2000,\"history_bytes\":9999,\"compact_threshold\":8}");
+    try std.testing.expectEqual(@as(u8, 25), s.ctx_percent);
 }
 
 test "usage and restore notices" {

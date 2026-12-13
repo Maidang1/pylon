@@ -19,6 +19,8 @@ const help =
     \\Read daemon envelopes from stdout: {type,session_id,seq,payload}. Direct replies
     \\use seq 0. Session replay, streamed updates and unsolicited events share stdout.
     \\Use native IDs such as call_id to answer approval.request via approval.resolve.
+    \\For question.request send question.resolve with call_id and a string answer
+    \\(null to cancel). Questions expire when the last interactive client detaches.
     \\Project MCP trust requests require an explicit mcp.trust decision. The bridge
     \\leaves these decisions to the controller. Diagnostics go to stderr.
     \\

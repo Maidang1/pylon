@@ -32,6 +32,7 @@ pub const State = struct {
     subagent_model: []const u8 = "",
     web_search: bool = false,
     prepared_plan: ?[]const u8 = null,
+    supports_gate: bool = false,
     mode: []const u8 = "ask",
     sandbox: []const u8 = "",
     title: []const u8 = "",
@@ -292,6 +293,7 @@ pub const State = struct {
             if (eq(u8, json.text(p, "request_id"), "config.save")) s.awaiting_config_save = true;
             return false;
         } else if (eq(u8, event, "session.snapshot")) {
+            s.supports_gate = json.flag(p, "turn_gate");
             inline for (.{ "workspace", "model", "subagent_model", "mode", "sandbox", "title" }) |key| {
                 const value = json.get(p, key);
                 if (value == .string and !eq(u8, @field(s, key), value.string)) @field(s, key) = try s.str(value.string);
@@ -334,7 +336,14 @@ pub const State = struct {
                 else
                     "";
                 const prefix_part = if (s.prefix_frozen) "frozen" else "unfrozen";
-                try s.noticeFmt("{s} · {s}{s} · {s}\n{d} tokens{s} · prefix: {s}\nhistory {d} / {d} bytes · {d} turns", .{
+                const budget = if (json.int(p, "compact_threshold_tokens") > 0) blk: {
+                    const last = if (json.get(p, "context_input_tokens") == .integer)
+                        try s.a().print("{d}", .{json.int(p, "context_input_tokens")})
+                    else
+                        "unknown";
+                    break :blk try s.a().print("last input {s} / {d} tokens · history {d} bytes", .{ last, json.int(p, "compact_threshold_tokens"), json.int(p, "history_bytes") });
+                } else try s.a().print("history {d} / {d} bytes", .{ json.int(p, "history_bytes"), json.int(p, "compact_threshold") });
+                try s.noticeFmt("{s} · {s}{s} · {s}\n{d} tokens{s} · prefix: {s}\n{s} · {d} turns", .{
                     s.title,
                     s.model,
                     sub_part,
@@ -342,8 +351,7 @@ pub const State = struct {
                     json.int(p, "total_tokens"),
                     cache_part,
                     prefix_part,
-                    json.int(p, "history_bytes"),
-                    json.int(p, "compact_threshold"),
+                    budget,
                     json.int(p, "turn_count"),
                 });
             }
@@ -432,9 +440,12 @@ pub const State = struct {
     }
 
     pub fn updateContext(s: *State, p: Val) void {
-        const threshold = json.int(p, "compact_threshold");
-        if (threshold > 0 and json.get(p, "history_bytes") == .integer) {
-            const used: i128 = @max(0, json.int(p, "history_bytes"));
+        const tokens = json.int(p, "compact_threshold_tokens") > 0;
+        const threshold = json.int(p, if (tokens) "compact_threshold_tokens" else "compact_threshold");
+        const key = if (tokens) "context_input_tokens" else "history_bytes";
+        if (tokens and json.get(p, key) != .integer) s.ctx_percent = 0;
+        if (threshold > 0 and json.get(p, key) == .integer) {
+            const used: i128 = @max(0, json.int(p, key));
             s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(threshold, 2), threshold)));
         }
     }

@@ -56,6 +56,8 @@ fn enqueue(q: *Queue, a: Allocator, v: Value) !void {
 pub const Panels = struct {
     a: Allocator,
     storage: [@typeInfo(Panel).@"enum".field_names.len]?Parsed = @splat(null),
+    questions: Queue = .empty,
+    question_sent: bool = false,
     approvals: Queue = .empty,
     approval_sent: bool = false,
     trust_requests: Queue = .empty,
@@ -68,8 +70,10 @@ pub const Panels = struct {
     }
     pub fn deinit(p: *Panels) void {
         for (&p.storage) |*slot| if (slot.*) |old| old.deinit();
+        clear(&p.questions);
         clear(&p.approvals);
         clear(&p.trust_requests);
+        p.questions.deinit(p.a);
         p.approvals.deinit(p.a);
         p.trust_requests.deinit(p.a);
     }
@@ -84,8 +88,10 @@ pub const Panels = struct {
         p.clearDecisions();
     }
     pub fn clearDecisions(p: *Panels) void {
+        clear(&p.questions);
         clear(&p.approvals);
         clear(&p.trust_requests);
+        p.question_sent = false;
         p.approval_sent = false;
         p.trust_sent = false;
     }
@@ -108,6 +114,18 @@ pub const Panels = struct {
         if (p.model_loading) return "Loading models…";
         if (p.model_error.len > 0) return p.model_error;
         return if (p.rows(.models).len == 0) "No models returned · enter a model ID" else "";
+    }
+    pub fn hasDecision(p: *const Panels) bool {
+        return p.question() != null or p.approval() != null or p.trust() != null;
+    }
+    pub fn question(p: *const Panels) ?Value {
+        return if (p.questions.items.len != 0) p.questions.items[0].value else null;
+    }
+    fn finishQuestion(p: *Panels, id: []const u8) void {
+        if (p.question()) |head| {
+            if (eq(u8, j.text(head, "call_id"), id)) p.question_sent = false;
+        }
+        remove(&p.questions, "call_id", id);
     }
     pub fn approval(p: *const Panels) ?Value {
         return if (p.approvals.items.len != 0) p.approvals.items[0].value else null;
@@ -200,7 +218,15 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
             return true;
         }
     }
-    if (eq(u8, event, "approval.request")) {
+    if (eq(u8, event, "question.request")) {
+        const id = j.text(v, "call_id");
+        if (id.len == 0 or j.text(v, "question").len == 0) return false;
+        for (j.items(j.get(v, "options"))) |opt| if (opt != .string) return false;
+        for (p.questions.items) |item| if (eq(u8, j.text(item.value, "call_id"), id)) return true;
+        try enqueue(&p.questions, p.a, v);
+    } else if (eq(u8, event, "question.resolved")) {
+        p.finishQuestion(j.text(v, "call_id"));
+    } else if (eq(u8, event, "approval.request")) {
         for (p.approvals.items) |item| if (eq(u8, j.text(item.value, "call_id"), j.text(v, "call_id"))) return true;
         try enqueue(&p.approvals, p.a, v);
     } else if (eq(u8, event, "approval.resolved")) {
@@ -317,10 +343,23 @@ pub fn refreshModels(s: anytype) !void {
 }
 
 pub fn resolutionError(p: *Panels, message: []const u8) void {
+    const question_missing = "No pending question ";
+    if (std.mem.startsWith(u8, message, question_missing)) p.finishQuestion(message[question_missing.len..]);
+    if (std.mem.startsWith(u8, message, "question.resolve failed: ")) p.question_sent = false;
     const missing = "No pending approval ";
     if (std.mem.startsWith(u8, message, missing)) p.finishApproval(message[missing.len..]);
     if (std.mem.startsWith(u8, message, "approval.resolve failed: ")) p.approval_sent = false;
     if (std.mem.startsWith(u8, message, "mcp.trust failed: ")) p.trust_sent = false;
+}
+
+pub fn resolveQuestion(s: anytype, answer: ?[]const u8) !void {
+    const v = s.panels.question() orelse return;
+    if (s.panels.question_sent or !connected(s)) return;
+    if (answer) |value| {
+        if (std.mem.trim(u8, value, " \r\n\t").len == 0) return;
+    }
+    try s.request("question.resolve", .{ .call_id = j.text(v, "call_id"), .answer = answer });
+    s.panels.question_sent = true;
 }
 
 pub fn resolveApproval(s: anytype, decision: @import("../../../core/protocol/frames.zig").ApprovalDecision, feedback: []const u8) !void {

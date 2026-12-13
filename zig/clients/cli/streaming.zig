@@ -26,7 +26,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
         if (value != .object) return ctx.fail("Output schema must be a JSON object");
         break :blk value;
     } else null;
-    const turn_options: TurnOptions = .{ .session = opts.session, .jsonl = opts.jsonl, .schema = schema, .output = opts.output, .search = opts.search or eq(ctx.env.get("PYLON_WEB_SEARCH") orelse "", "1") };
+    const turn_options: TurnOptions = .{ .gate = opts.gate, .session = opts.session, .jsonl = opts.jsonl, .schema = schema, .output = opts.output, .search = opts.search or eq(ctx.env.get("PYLON_WEB_SEARCH") orelse "", "1") };
     if (opts.ephemeral) {
         if (opts.session != null) return ctx.fail("--ephemeral starts a new session and cannot resume a saved one");
         return privateTurn(ctx, prompt, turn_options);
@@ -60,6 +60,7 @@ fn privateTurn(ctx: *Ctx, prompt: []const u8, options: TurnOptions) !u8 {
 
 const HeadlessOptions = struct {
     ephemeral: bool = false,
+    gate: ?[]const u8 = null,
     schema: ?[]const u8 = null,
     output: ?[]const u8 = null,
     search: bool = false,
@@ -82,10 +83,10 @@ fn parseHeadless(a: std.mem.Allocator, args: []const []const u8) !HeadlessOption
             result.ephemeral = true;
         } else if (!positional and eq(arg, "--search")) {
             result.search = true;
-        } else if (!positional and (eq(arg, "--output-schema") or eq(arg, "-o") or eq(arg, "--output-last-message"))) {
+        } else if (!positional and (eq(arg, "--gate") or eq(arg, "--output-schema") or eq(arg, "-o") or eq(arg, "--output-last-message"))) {
             i += 1;
             if (i == args.len or args[i].len == 0) return error.MissingValue;
-            if (eq(arg, "--output-schema")) result.schema = args[i] else result.output = args[i];
+            if (eq(arg, "--gate")) result.gate = args[i] else if (eq(arg, "--output-schema")) result.schema = args[i] else result.output = args[i];
         } else if (!positional and (eq(arg, "--jsonl") or eq(arg, "--json"))) {
             result.jsonl = true;
         } else if (!positional and (eq(arg, "--continue") or eq(arg, "-c"))) {
@@ -116,7 +117,7 @@ fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
     interrupted.store(true, .release);
 }
 
-const TurnOptions = struct { schema: ?Value = null, output: ?[]const u8 = null, search: bool = false, session: ?[]const u8 = null, jsonl: bool = false, factory: bool = false };
+const TurnOptions = struct { gate: ?[]const u8 = null, schema: ?Value = null, output: ?[]const u8 = null, search: bool = false, session: ?[]const u8 = null, jsonl: bool = false, factory: bool = false };
 const TurnResult = struct { code: u8, session_id: []const u8, report: ?Value = null };
 
 fn cloneValue(a: std.mem.Allocator, value: Value) !Value {
@@ -172,7 +173,7 @@ fn turn(ctx: *Ctx, prompt: []const u8, opts: TurnOptions) !TurnResult {
     const id = p.session_id;
     if (p.busy) return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Session {s} is busy", .{id}));
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
-    const direct = p.parent_id == null and trimmed.len > 1 and trimmed[0] == '!';
+    const direct = opts.gate == null and opts.schema == null and !opts.search and p.parent_id == null and trimmed.len > 1 and trimmed[0] == '!';
     if (opts.factory) try ctx.err(try std.fmt.allocPrint(ctx.allocator, "Factory session: {s}\n", .{id}));
     if (opts.jsonl) try jsonLine(ctx, snapshot);
 
@@ -186,9 +187,10 @@ fn turn(ctx: *Ctx, prompt: []const u8, opts: TurnOptions) !TurnResult {
     var pending: std.ArrayList(Value) = .empty;
     var approvals = factory.Approvals.init(ctx, opts.factory and try std.Io.File.stdin().isTty(ctx.io) and try std.Io.File.stderr().isTty(ctx.io));
     defer approvals.deinit();
-    const turn_options = opts.schema != null or opts.search;
+    if (opts.gate != null and !p.turn_gate) return ctx.fail("Restart pylond to use --gate");
+    const turn_options = opts.schema != null or opts.search or opts.gate != null;
     if (turn_options and !p.turn_options) return ctx.fail("Restart pylond to use structured output or web search");
-    try conn.sendCommand(.{ .@"prompt.submit" = .{ .text = prompt, .literal = turn_options, .output_schema = opts.schema, .web_search = opts.search } });
+    try conn.sendCommand(.{ .@"prompt.submit" = .{ .text = prompt, .literal = turn_options, .output_schema = opts.schema, .web_search = opts.search, .gate = opts.gate } });
     var frame_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer frame_arena.deinit();
     while (!(state.accepted and state.released)) {
@@ -260,12 +262,18 @@ fn consume(scratch: std.mem.Allocator, ctx: *Ctx, conn: *core.Connection, state:
             try ctx.err(state.error_message);
             try ctx.err("\n");
         }
+    } else if (eq(kind, "system.notice") and !jsonl and (core.boolean(p, "reset_stream") or std.mem.startsWith(u8, core.text(p, "text"), "Verification "))) {
+        try ctx.err(core.text(p, "text"));
+        try ctx.err("\n");
     } else if (eq(kind, "search.activity") and !jsonl) {
         try ctx.err(core.text(p, "text"));
         try ctx.err("\n");
     } else if (eq(kind, "error")) {
         try ctx.err(state.error_message);
         try ctx.err("\n");
+    } else if (eq(kind, "question.request")) {
+        try conn.sendCommand(.{ .@"question.resolve" = .{ .call_id = core.text(p, "call_id"), .answer = null } });
+        try ctx.err("Question cancelled in headless mode\n");
     } else if (eq(kind, "approval.request")) try approvals.request(conn, p);
 }
 

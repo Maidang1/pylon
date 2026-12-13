@@ -38,6 +38,7 @@ const specs = .{
     .fast = Spec{ .desc = "Toggle priority service tier" },
     .speed = Spec{ .desc = "Inspect latest response throughput" },
     .effort = Spec{ .desc = "Inspect or set the provider reasoning level", .takes_args = true },
+    .verify = Spec{ .desc = "Check a task before completion: /verify TASK --gate COMMAND", .takes_args = true },
     .search = Spec{ .desc = "Search the live web for a question", .takes_args = true },
     .plan = Spec{ .desc = "Plan [task] or implement the last approved plan: /plan implement", .takes_args = true },
     .@"resume" = Spec{ .desc = "Browse sessions or attach by ID", .takes_args = true },
@@ -529,6 +530,14 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
             try s.request("mcp.list", .{});
             try s.request("config.get", .{});
         },
+        .verify => {
+            if (!s.supports_gate) return s.notice("Restart pylond to use /verify.");
+            if (eq(s.mode, "plan")) return s.notice("Leave plan mode before using /verify.");
+            var task = args;
+            const gate = splitGate(&task) orelse return s.notice("Usage: /verify TASK --gate COMMAND");
+            if (task.len == 0) return s.notice("Provide a task before --gate.");
+            try start(s, "prompt.submit", .{ .text = task, .literal = true, .web_search = s.web_search, .gate = gate }, try s.str(task));
+        },
         .search => {
             if (args.len == 0) return s.notice("Usage: /search <question>");
             try start(s, "prompt.submit", .{ .text = args, .literal = true, .web_search = true }, try s.str(args));
@@ -657,6 +666,20 @@ const Goal = struct {
     gate_timeout_seconds: ?i64 = null,
     gate: ?[]const u8 = null,
 };
+fn splitGate(task: *[]const u8) ?[]const u8 {
+    // Split at the literal --gate token so shell quoting stays intact.
+    var tail = task.*;
+    while (tail.len > 0) {
+        const token = words(tail);
+        if (eq(token.first, "--gate") and token.rest.len != 0) {
+            task.* = trim(task.*[0 .. task.len - tail.len]);
+            return token.rest;
+        }
+        tail = token.rest;
+    }
+    return null;
+}
+
 fn goalCommand(s: anytype, cmd: Command, args: []const u8) !void {
     if (eq(args, "pause") or (cmd == .autonomous and eq(args, "off"))) return taskRequest(s, "goal.pause", .{});
     if (eq(args, "complete")) return taskRequest(s, "goal.complete", .{});
@@ -680,17 +703,7 @@ fn goalCommand(s: anytype, cmd: Command, args: []const u8) !void {
         } else return s.notice(usage);
         rest = arg.rest;
     }
-    // Split at the literal --gate token; shell quoting and whitespace in the gate are significant.
-    var tail = rest;
-    while (tail.len > 0) {
-        const token = words(tail);
-        if (eq(token.first, "--gate") and token.rest.len != 0) {
-            goal.gate = token.rest;
-            rest = trim(rest[0 .. rest.len - tail.len]);
-            break;
-        }
-        tail = token.rest;
-    }
+    goal.gate = splitGate(&rest);
     if (resuming) {
         if (rest.len != 0) return s.notice("Use /goal resume [--turns N --tokens N --seconds N].");
         return taskRequest(s, "goal.resume", goal);
@@ -938,8 +951,10 @@ test "command submission preserves task and session arguments in daemon frames" 
     defer s.deinit();
     s.connection = .connected;
     s.io = std.testing.io;
+    s.supports_gate = true;
     const Case = struct { []const u8, []const u8, []const u8 };
     for ([_]Case{
+        .{ "/verify 修复 --gate printf '%s' pass", "prompt.submit", "{\"text\":\"修复\",\"literal\":true,\"web_search\":false,\"gate\":\"printf '%s' pass\"}" },
         .{ "/goal --turns 3 --seconds 120 写一个例子 --gate printf '%s' pass", "goal.set", "{\"objective\":\"写一个例子\",\"max_turns\":3,\"max_seconds\":120,\"gate\":\"printf '%s' pass\"}" },
         .{ "/autonomous resume --tokens 750", "goal.resume", "{\"max_tokens\":750}" },
         .{ "/autonomous off", "goal.pause", "{}" },

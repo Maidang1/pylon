@@ -86,7 +86,7 @@ pub const Header = struct {
 
 /// Values folded over the whole file in write order; undo does not change them.
 pub const Meta = struct {
-    last_span_id: u64 = 0,
+    max_span_id: u64 = 0,
     max_depth: u8 = 2,
     title: ?[]u8 = null,
     archived: bool = false,
@@ -372,13 +372,8 @@ pub const Journal = struct {
         meta.updated_at_ms = @max(meta.updated_at_ms, ts);
         switch (kind) {
             .event => {
-                if (isSpanEvent(frames.getStringField(obj, "event") orelse "")) {
-                    if (frames.getObjectField(obj, "payload")) |p| {
-                        // A copied branch can include a late finish whose start
-                        // is on another branch. Reserve referenced parents too.
-                        meta.last_span_id = @max(meta.last_span_id, optId(p, "span_id") orelse 0, optId(p, "parent_span_id") orelse 0);
-                    }
-                }
+                const name = frames.getStringField(obj, "event") orelse "";
+                meta.max_span_id = @max(meta.max_span_id, spanHighWater(name, frames.getObjectField(obj, "payload")));
             },
             .session_info => {
                 if (frames.getIntField(obj, "max_depth")) |n| {
@@ -592,6 +587,13 @@ pub fn isSpanEvent(event: []const u8) bool {
     return std.mem.eql(u8, event, "trace.span_start") or std.mem.eql(u8, event, "trace.span_end");
 }
 
+/// A branch can retain a finish or a parent reference without its start.
+pub fn spanHighWater(event: []const u8, payload: ?std.json.ObjectMap) u64 {
+    if (!isSpanEvent(event)) return 0;
+    const p = payload orelse return 0;
+    return @max(optId(p, "span_id") orelse 0, optId(p, "parent_span_id") orelse 0);
+}
+
 /// Trace metadata and out-of-band decisions leave the redo target available.
 pub fn preservesRedo(event: []const u8) bool {
     return isSpanEvent(event) or std.mem.eql(u8, event, "host.call") or std.mem.eql(u8, event, "mcp.call_end") or
@@ -728,6 +730,12 @@ pub fn traceJson(a: Allocator, io: std.Io, reader: *std.Io.Reader, id: []const u
         const kind = Kind.parse(type_name);
         if (kind) |k| switch (k) {
             .compaction, .undo, .redo => {
+                // Keep the native state and retained tools on disk for resume.
+                // Neither their opaque tokens nor inline images belong in trace exports.
+                if (k == .compaction) {
+                    _ = parsed.value.object.orderedRemove("native");
+                    _ = parsed.value.object.orderedRemove("retained");
+                }
                 // Reconstruct the replacement summary or developer notice exactly as on attach.
                 const text_item = switch (k) {
                     .compaction => if (frames.getIntField(obj, "after_bytes") == null) try summaryItem(a, frames.getStringField(obj, "summary") orelse "") else null,

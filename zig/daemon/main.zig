@@ -32,6 +32,7 @@ comptime {
     _ = @import("../core/process.zig");
     _ = @import("../engine/kernel/tools.zig");
     _ = @import("../engine/agent/loop.zig");
+    _ = @import("../engine/agent/compaction.zig");
     _ = @import("../engine/agent/reviewer.zig");
 }
 

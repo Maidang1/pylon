@@ -73,7 +73,7 @@ fn review(s: *Session, request: wire.ReviewRequest, turn_id: spans.Id) !void {
             .ok => |result| result,
         };
         s.addUsage(answer.input_tokens, answer.output_tokens, answer.cache_read_tokens, answer.cache_creation_tokens);
-        if (answer.calls.items.len == 0) {
+        if (answer.calls.items.len == 0 and !answer.commentary_only and !answer.provider_continuation) {
             const Finding = struct { priority: enum { P0, P1, P2, P3 }, path: []const u8, line: u32, message: []const u8 };
             const open = std.mem.indexOfScalar(u8, answer.text, '{') orelse return error.InvalidReviewResponse;
             const close = std.mem.lastIndexOfScalar(u8, answer.text, '}') orelse return error.InvalidReviewResponse;

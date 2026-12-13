@@ -298,3 +298,31 @@ test("interrupting an open Messages stream finishes as interrupted without a tra
     mock.stop(true)
   }
 }, 20_000)
+
+test("display.image reaches Messages in the corresponding tool_result", async () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  const code = "import base64; display.image(base64.b64decode('" + png + "')); print('preview')"
+  const requests: Data[] = []
+  const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    requests.push(await req.json() as Data)
+    if (requests.length === 1) return sse([start,
+      ...block(0, { type: "tool_use", id: "inspect", name: "python_repl", input: {} },
+        { type: "input_json_delta", partial_json: JSON.stringify({ code }) }), ...end("tool_use", 1)])
+    return sse([start, ...block(0, { type: "text", text: "" }, { type: "text_delta", text: "Seen." }), ...end("end_turn", 2)])
+  } })
+  try {
+    await withDaemon({ provider: "anthropic", model: "mock", api_key: "test", base_url: mock.url.origin + "/v1" }, {},
+      async (client, events) => {
+        const done = idle(client)
+        client.submitPrompt("inspect an image")
+        await done
+        expect(events.filter(e => e.type === "error")).toEqual([])
+        expect(requests[1]!.messages.at(-1).content[0]).toMatchObject({
+          type: "tool_result", tool_use_id: "inspect", content: [
+            { type: "text", text: expect.stringContaining("preview") },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: png } },
+          ],
+        })
+      })
+  } finally { mock.stop(true) }
+}, 25000)

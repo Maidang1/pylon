@@ -127,9 +127,8 @@ class TestPtcRuntime(unittest.TestCase):
         self.assertIn("sse_handlers", names)
 
     def test_host_call_roundtrip(self) -> None:
-        out = MemoryStream()
-        rpc = RpcTransport(proto_in=io.StringIO(""), proto_out=out)
-        rt = PtcRuntime(rpc=rpc)
+        rt, out = self.make_runtime()
+        rpc = rt.rpc
 
         def responder() -> None:
             while True:

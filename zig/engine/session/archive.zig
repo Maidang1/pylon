@@ -11,10 +11,16 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Event = struct { name: []const u8, payload: Value };
 const Row = union(enum) { turn: []const u8, item: Value, event: Event, compaction: []const u8 };
-const Header = struct { format: []const u8, version: u8, title: []const u8 };
+const Header = struct {
+    format: []const u8,
+    version: u8,
+    title: []const u8,
+    sequence_high_water: ?u64 = null,
+};
 const Document = struct {
     title: []const u8,
     rows: []const Row,
+    sequence_high_water: u64 = 0,
 };
 
 fn line(w: *std.Io.Writer, value: anytype) !void {
@@ -69,9 +75,9 @@ pub fn capture(a: Allocator, s: *Session, point: tree.Point, require_idle: bool)
     s.mutex.lockUncancelable(s.rt.io);
     defer s.mutex.unlock(s.rt.io);
     if (require_idle and s.turn.busy) return error.WaitForCurrentTurn;
-    try line(&out.writer, Header{ .format = "pylon-session", .version = 1, .title = s.title });
     s.event_log.mutex.lockUncancelable(s.rt.io);
     defer s.event_log.mutex.unlock(s.rt.io);
+    try line(&out.writer, Header{ .format = "pylon-session", .version = 2, .title = s.title, .sequence_high_water = s.event_log.seq });
     var set = try s.event_log.journal.pathSetFrom(a, try tree.leafAt(&s.event_log.journal, point));
     var c = Capture{ .w = &out.writer };
     try s.event_log.journal.forEachIn(&set, &c, Capture.visit);
@@ -82,7 +88,12 @@ pub fn capture(a: Allocator, s: *Session, point: tree.Point, require_idle: bool)
 pub fn decode(a: Allocator, raw: []const u8) !Document {
     var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
     const h = try std.json.parseFromSliceLeaky(Header, a, lines.next() orelse return error.EmptyArchive, .{});
-    if (!std.mem.eql(u8, h.format, "pylon-session") or h.version != 1) return error.UnsupportedArchive;
+    if (!std.mem.eql(u8, h.format, "pylon-session")) return error.UnsupportedArchive;
+    const sequence_high_water = switch (h.version) {
+        1 => 0,
+        2 => h.sequence_high_water orelse return error.MissingSequenceHighWater,
+        else => return error.UnsupportedArchive,
+    };
     var rows: std.ArrayList(Row) = .empty;
     while (lines.next()) |raw_line| {
         const r = try std.json.parseFromSliceLeaky(Row, a, raw_line, .{});
@@ -93,21 +104,23 @@ pub fn decode(a: Allocator, raw: []const u8) !Document {
         }
         try rows.append(a, r);
     }
-    return .{ .title = h.title, .rows = rows.items };
+    return .{ .title = h.title, .rows = rows.items, .sequence_high_water = sequence_high_water };
 }
 
 const JournalWriter = struct {
     a: Allocator,
     w: *std.Io.Writer,
     seq: u64 = 0,
+    parent: ?u64 = null,
     now: i64,
 
     fn entry(j: *JournalWriter, kind: journal.Kind, fields: anytype) !void {
         const json = try std.json.Stringify.valueAlloc(j.a, fields, .{});
         defer j.a.free(json);
-        j.seq += 1;
-        try journal.writeEntry(j.w, kind, j.seq, if (j.seq == 1) null else j.seq - 1, j.now, json);
+        j.seq = try std.math.add(u64, j.seq, 1);
+        try journal.writeEntry(j.w, kind, j.seq, j.parent, j.now, json);
         try j.w.writeByte('\n');
+        j.parent = j.seq;
     }
 };
 
@@ -119,7 +132,12 @@ pub fn openCopy(a: Allocator, source: *Session, doc: Document, title: []const u8
     const now = rt.nowMs();
     var out: std.Io.Writer.Allocating = .init(a);
     try line(&out.writer, .{ .type = "session", .id = id, .workspace = source.workspace.path, .created_at_ms = now });
-    var j = JournalWriter{ .a = a, .w = &out.writer, .now = now };
+    var j = JournalWriter{ .a = a, .w = &out.writer, .now = now, .seq = doc.sequence_high_water };
+    // V1 archives carry only the selected entries. Their span IDs and
+    // parent references provide the lower bound for the copy's sequence.
+    for (doc.rows) |row| {
+        if (row == .event) j.seq = @max(j.seq, journal.spanHighWater(row.event.name, row.event.payload.object));
+    }
     var first: ?[]const u8 = null;
     for (doc.rows) |row| switch (row) {
         .turn => |label| try j.entry(.turn, .{ .label = label }),

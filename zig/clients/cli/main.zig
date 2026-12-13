@@ -93,6 +93,7 @@ fn start(ctx: *core.Context, process_args: std.process.Args, management: Managem
         try ctx.print("pylon {s}\n\n{s}", .{ ctx.version, @embedFile("help.txt") });
         return 0;
     }
+    if (args.len > 0 and eq(args[0], "memory")) return @import("memory.zig").run(ctx, args[1..]);
     if (try embedded.extract(ctx.allocator, ctx.io, ctx.paths.home)) |runtime| {
         if (ctx.env.get("PYLON_DAEMON_BIN") == null) ctx.paths.binary = runtime.daemon;
         if (ctx.env.get("PYLON_PYTHON_SCRIPT") == null) ctx.paths.python = runtime.python;

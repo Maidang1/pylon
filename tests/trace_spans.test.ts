@@ -53,6 +53,10 @@ test("live and restarted traces retain the originating cell for late Python and 
       await request("mode.set", { mode: "full_access" }, "mode.changed")
       await request("prompt.submit", { text: "Run the two cells" }, "turn.finished")
       const frames = replay.filter(ev => ev.type === start || ev.type === end)
+      for (const frame of frames.filter(ev => ev.type === start)) {
+        expect(frame.payload.span_id).toBeGreaterThan(0)
+        expect(frame.seq).toBe(frame.payload.span_id + 1)
+      }
       const starts = frames.filter(ev => ev.type === start).map(ev => ev.payload as Payload)
       const ids = starts.map(p => p.span_id)
       expect(ids.every(Number.isSafeInteger)).toBe(true)
@@ -126,7 +130,7 @@ test("fork, portable import and restart keep span ancestry and allocate higher I
       const copy = await snapshot(cmd, cmd === "session.import" ? { path: "session.jsonl" } : {})
       const id = copy.session_id!
       const copied = await starts(id)
-      expect(copied.map(p => p.kind)).toEqual(after.map(p => p.kind))
+      expect(copied).toEqual(after)
       expect(copied[1]!.parent_span_id).toBe(copied[0]!.span_id)
       expect(copied[3]!.parent_span_id).toBe(copied[2]!.span_id)
       await prompt("on copy")
@@ -134,6 +138,54 @@ test("fork, portable import and restart keep span ancestry and allocate higher I
       expect(extended.slice(0, 4)).toEqual(copied)
       expect(extended[4]!.span_id).toBeGreaterThan(Math.max(...copied.map(p => p.span_id)))
       expect(extended[5]!.parent_span_id).toBe(extended[4]!.span_id)
+    }
+  })
+}, 30_000)
+
+test("a compacted journal copy resumes above its retained span IDs", async () => {
+  await withSessionDaemon(async ({ home, ws, snapshot, prompt, request }) => {
+    const session_id = "compact-span-ids"
+    const rows = [
+      { type: "session", id: session_id, workspace: ws },
+      { type: "event", id: 1, parent_id: null, event: start, payload: { span_id: 900, kind: "Turn", name: "Prior turn", ts_ms: 1 } },
+      { type: "event", id: 2, parent_id: 1, event: end, payload: { span_id: 900, status: "completed", ts_ms: 2, duration_ms: 1 } },
+    ]
+    mkdirSync(join(home, "sessions"), { recursive: true })
+    writeFileSync(join(home, "sessions", session_id + ".jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n")
+    await snapshot("session.attach", { session_id })
+    await prompt("continue")
+    const { payload } = await request("session.trace", { session_id }, "session.trace_result")
+    const starts = (payload.entries as Entry[]).filter(row => row.event === start)
+    expect(starts[0]!.payload.span_id).toBe(900)
+    expect(starts[1]!.payload.span_id).toBeGreaterThan(900)
+    expect(starts[1]!.id).toBe(starts[1]!.payload.span_id + 1)
+  })
+}, 30_000)
+
+test("fork and import retain the source sequence even when the selected rows end earlier", async () => {
+  await withSessionDaemon(async ({ home, ws, snapshot, request, prompt }) => {
+    const session_id = "sparse-source"
+    const rows = [
+      { type: "session", id: session_id, workspace: ws },
+      { type: "event", id: 3, parent_id: null, event: start, payload: { span_id: 2, kind: "Turn", name: "Prior turn", ts_ms: 1 } },
+      { type: "event", id: 4, parent_id: 3, event: end, payload: { span_id: 2, status: "completed", ts_ms: 2, duration_ms: 1 } },
+      { type: "session_info", id: 700, parent_id: 4, title: "Renamed" },
+    ]
+    mkdirSync(join(home, "sessions"), { recursive: true })
+    writeFileSync(join(home, "sessions", session_id + ".jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n")
+    await snapshot("session.attach", { session_id })
+    await request("session.export", { path: "sparse.jsonl" }, "session.exported")
+    const [header, ...entries] = readFileSync(join(ws, "sparse.jsonl"), "utf8").trimEnd().split("\n")
+    const metadata = JSON.parse(header!)
+    expect(metadata.sequence_high_water).toBeGreaterThanOrEqual(700)
+    writeFileSync(join(ws, "v1.jsonl"), [JSON.stringify({ format: metadata.format, version: 1, title: metadata.title }), ...entries].join("\n") + "\n")
+    for (const path of [null, "sparse.jsonl", "v1.jsonl"]) {
+      const copy = path ? await snapshot("session.import", { path }) : await snapshot("session.fork")
+      await prompt("continue on copy")
+      const { payload } = await request("session.trace", { session_id: copy.session_id }, "session.trace_result")
+      const starts = (payload.entries as Entry[]).filter(row => row.event === start)
+      expect(starts[0]!.payload.span_id).toBe(2)
+      expect(starts[1]!.payload.span_id).toBeGreaterThan(path === "v1.jsonl" ? 2 : 700)
     }
   })
 }, 30_000)

@@ -17,7 +17,11 @@ describe("CLI entry", () => {
   let root: string
   let workspace: string
   let env: NodeJS.ProcessEnv
-  type ModelItem = { content?: string; type?: string; role?: string; call_id?: string }
+  type ModelItem = { content?: string | Array<{ text?: string }>; type?: string; role?: string; call_id?: string }
+  function messageText(item?: ModelItem) {
+    const value = item?.content
+    return Array.isArray(value) ? value.map(part => part.text ?? "").join("") : value
+  }
   const requests: ModelItem[][] = []
   const heldTurns = new Map<string, { entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> }>()
   function hold(prompt: string) {
@@ -42,7 +46,7 @@ describe("CLI entry", () => {
           throw new Error(`Unexpected model request: ${request.method} ${request.url} ${request.headers.get("user-agent")}`)
         }
         const { input } = await request.json() as { input: ModelItem[] }
-        const prompt = input.at(-1)?.content
+        const prompt = messageText(input.at(-1))
         requests.push(input)
         const held = heldTurns.get(prompt ?? "")
         if (held) {
@@ -454,7 +458,7 @@ describe("CLI entry", () => {
       blocking.release.resolve()
     }
     expect((await idle()).turn_count).toBe(3)
-    expect(requests.flat().some(item => item.content?.startsWith("discard-"))).toBe(false)
+    expect(requests.flat().some(item => messageText(item)?.startsWith("discard-"))).toBe(false)
     expect((await cli(["-r", sid, "-p", "after-stop"])).out).toContain("reply=after-stop")
     expect((await cli(["-c", "-p", "continue-latest"])).out).toContain("reply=continue-latest")
     for (const cmd of ["agents", "list"]) expect(JSON.parse((await cli([cmd, "--json"])).out)[0].id).toBe(sid)

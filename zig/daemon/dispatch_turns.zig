@@ -21,7 +21,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             if (!target.tryBeginPrompt(true)) return error.SessionBusy;
             errdefer target.end();
             self.attach(conn, target);
-            try rt.tasks.spawn(loop.runTurnThread, .{ target, prompt, null, true, null, false });
+            try rt.tasks.spawn(loop.runTurnThread, .{ target, prompt, null, true, null, false, null });
             return self.replyTyped(conn, target.id, .{ .@"turn.accepted" = .{} });
         },
         .@"rlm.depth" => {
@@ -44,6 +44,10 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             const text = p.text;
             const trimmed = std.mem.trim(u8, text, " \r\n\t");
             const direct_python = !p.literal and trimmed.len > 1 and trimmed[0] == '!' and p.images == null;
+            if (p.gate) |cmd| {
+                if (direct_python or s.parent != null or s.policy().getMode() == .plan or std.mem.trim(u8, cmd, " \t\r\n").len == 0)
+                    return self.replyError(conn, s.id, "Verification needs a nonempty command and a normal root prompt outside plan mode.", .{});
+            }
             if (!s.tryBeginPrompt(!direct_python)) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
             errdefer s.end();
             const images = p.images;
@@ -59,7 +63,9 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
                 break :blk try std.json.Stringify.valueAlloc(self.allocator, v, .{});
             } else null;
             errdefer if (schema) |bytes| self.allocator.free(bytes);
-            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item, p.literal, schema, p.web_search });
+            const gate = if (p.gate) |cmd| try self.allocator.dupe(u8, cmd) else null;
+            errdefer if (gate) |cmd| self.allocator.free(cmd);
+            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item, p.literal, schema, p.web_search, gate });
             return self.replyTyped(conn, s.id, .{ .@"turn.accepted" = .{} });
         },
         .@"shell.exec" => {
@@ -78,6 +84,11 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
         },
         .@"stream.interrupt" => {
             return long_tasks.interrupt(s);
+        },
+        .@"question.resolve" => {
+            if (!try @import("../engine/session/session.zig").Questions.resolve(s, p.call_id, p.answer))
+                self.replyError(conn, s.id, "No pending question {s}", .{p.call_id});
+            return;
         },
         .@"approval.resolve" => {
             const call_id = p.call_id;

@@ -120,7 +120,7 @@ fn shouldRunToolHooks(tool: []const u8) bool {
         "fs.write",    "edit.create",   "edit.replace",
         "search.glob", "search.rg",     "sh.run",
         "sh.bg",       "mcp.call",      "rlm.spawn",
-        "rlm.gather",  "skills.invoke",
+        "rlm.gather",  "skills.invoke", "sh.start",
     };
     for (hooked) |h| if (std.mem.eql(u8, tool, h)) return true;
     return false;
@@ -188,6 +188,7 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "search.glob")) return searchGlob(c);
     if (eql(u8, tool, "search.rg")) return searchRg(c);
     if (eql(u8, tool, "sh.run")) return shRun(c);
+    if (eql(u8, tool, "sh.start")) return authorizeTerminal(c);
     if (eql(u8, tool, "sh.bg")) return shBg(c);
     if (eql(u8, tool, "sh.bg_status")) return .{ .ok = try schedulerFor(c.s.rt).statusJson(c.s, try c.need("id")) };
     if (eql(u8, tool, "rlm.factory.report")) {
@@ -231,6 +232,10 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
         const mem = try c.s.workspace.harness.readMemory();
         defer c.a.free(mem);
         return .{ .ok = try c.jsonString(mem) };
+    }
+    if (eql(u8, tool, "user.ask")) return .{ .ok = try c.s.askUser(c.token, c.args) };
+    if (eql(u8, tool, "harness.search_memories")) {
+        return .{ .ok = try @import("../extensibility/harness/memory.zig").searchJson(c.s, try c.need("query"), try integerArg(c, "limit", 5)) };
     }
     if (eql(u8, tool, "harness.search_history")) {
         return .{ .ok = try c.s.searchHistoryJson(try c.need("query"), try optionalStringArg(c, "role"), try integerArg(c, "limit", 10)) };
@@ -348,6 +353,7 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
     const content = try c.need("content");
     var rp = try c.resolve(try c.need("path"));
     defer rp.deinit(c.a);
+    if (!schedulerFor(c.s.rt).allowsWrite(c.s, &rp)) return fail(c, "Outside delegated owned_paths: {s}", .{c.displayPath(rp.full)});
     const current = try readExisting(c, rp.full);
     defer if (current) |cur| c.a.free(cur);
 
@@ -393,6 +399,7 @@ fn editReplace(c: Ctx) !Outcome {
     if (old.len == 0) return fail(c, "edit.replace: `old` must not be empty", .{});
     var rp = try c.resolve(try c.need("path"));
     defer rp.deinit(c.a);
+    if (!schedulerFor(c.s.rt).allowsWrite(c.s, &rp)) return fail(c, "Outside delegated owned_paths: {s}", .{c.displayPath(rp.full)});
     const display = c.displayPath(rp.full);
 
     const current = (try readExisting(c, rp.full)) orelse return fail(c, "edit.replace: {s} does not exist", .{display});
@@ -638,6 +645,26 @@ fn planShell(c: Ctx, kind: []const u8, cmd: []const u8, rejected: *?[]u8) !?Shel
     return .{ .arena = arena, .argv = argv, .cwd = cwd };
 }
 
+/// A PTY is opened in the persistent kernel. Do not authorize a different
+/// command than the one that kernel will start or allow a sandbox escape.
+fn authorizeTerminal(c: Ctx) !Outcome {
+    if (c.requested != null) return fail(c, "sh.start cannot run a command rewritten by a hook", .{});
+    if (c.flag("escalate") orelse false) return fail(c, "Interactive terminals cannot escalate", .{});
+    var cwd = try resolveCwd(c);
+    defer cwd.deinit(c.a);
+    if (!cwd.inside) return fail(c, "Terminal cwd must be inside the workspace", .{});
+    if (try c.gate(.{
+        .effect = .exec,
+        .kind = "sh.start",
+        .inside = true,
+        .path = c.approvalPath(&cwd),
+        .cwd = cwd.real,
+        .command = try c.need("cmd"),
+        .sandboxed = c.s.rt.sandboxProfile(c.s.policy().getMode()) != .none,
+    })) |msg| return .{ .err = msg };
+    return .{ .ok = try c.a.dupe(u8, "true") };
+}
+
 fn shRun(c: Ctx) !Outcome {
     const cmd = try c.need("cmd");
     var rejected: ?[]u8 = null;
@@ -733,7 +760,7 @@ fn rlmSpawn(c: Ctx) !Outcome {
     const explicit_model = c.str("model");
     var agents: ?@import("../extensibility/harness/agents.zig").DiscoveryResult = null;
     defer if (agents) |*d| d.deinit(c.a);
-    const id = schedulerFor(c.s.rt).spawnNamed(c.s, task, c.str("name"), background, c.args.get("factory_context"), agent_opt, explicit_model, &agents) catch |err| switch (err) {
+    const id = schedulerFor(c.s.rt).spawnNamed(c.s, task, c.str("name"), background, c.args.get("factory_context"), agent_opt, explicit_model, &agents, c.args) catch |err| switch (err) {
         error.UnknownSubagent => return fail(c, "Unknown subagent definition: '{s}'", .{agent_opt.?}),
         else => return err,
     };

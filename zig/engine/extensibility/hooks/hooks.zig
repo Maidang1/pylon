@@ -426,7 +426,7 @@ pub fn toolAliases(
     out_slots: *[2][]const u8,
     mcp_buf: *[128]u8,
 ) []const []const u8 {
-    if (std.mem.eql(u8, tool_name, "sh.run") or std.mem.eql(u8, tool_name, "sh.bg")) {
+    if (std.mem.eql(u8, tool_name, "sh.run") or std.mem.eql(u8, tool_name, "sh.bg") or std.mem.eql(u8, tool_name, "sh.start")) {
         out_slots[0] = "Bash";
         return out_slots[0..1];
     }
