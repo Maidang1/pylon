@@ -58,6 +58,50 @@ pub const CommandHeader = struct {
 // std.json accepts numeric strings and arrays of bytes. Commands deliberately
 // use JSON integers, arrays, and strings without those coercions.
 fn readField(comptime T: type, a: Allocator, v: Value) !T {
+    if (T == @import("launch.zig").Options or T == @import("launch.zig").Resources) {
+        if (v != .object) return error.InvalidFieldType;
+        var opts: T = .{};
+        inline for (@typeInfo(T).@"struct".field_names) |key| {
+            if (v.object.get(key)) |field| @field(opts, key) = try readField(@FieldType(T, key), a, field);
+        }
+        return opts;
+    }
+    if (T == @import("autonomous.zig").Config) {
+        if (v != .object) return error.InvalidFieldType;
+        var options: T = .{};
+        var supplied: usize = 0;
+        inline for (@typeInfo(T).@"struct".field_names) |key| {
+            if (v.object.get(key)) |field| {
+                @field(options, key) = try readField(@FieldType(T, key), a, field);
+                supplied += 1;
+            }
+        }
+        if (supplied != v.object.count() or !options.valid()) return error.InvalidAutonomousOptions;
+        return options;
+    }
+    if (T == @import("commands.zig").SideTurn) {
+        if (v != .object) return error.InvalidFieldType;
+        return .{
+            .question = try readField([]const u8, a, v.object.get("question") orelse return error.MissingField),
+            .answer = try readField([]const u8, a, v.object.get("answer") orelse return error.MissingField),
+        };
+    }
+    if (T == @import("commands.zig").TreeLabel) {
+        if (v != .object) return error.InvalidFieldType;
+        return .{
+            .entry_id = try readField(u64, a, v.object.get("entry_id") orelse return error.MissingField),
+            .label = if (v.object.get("label")) |label| try readField(?[]const u8, a, label) else null,
+        };
+    }
+    if (T == @FieldType(@import("pending.zig").Change, "mutation")) {
+        if (v != .object) return error.InvalidFieldType;
+        const kind = v.object.get("type") orelse return error.MissingField;
+        var result: T = .{ .type = try readField(@FieldType(T, "type"), a, kind) };
+        inline for (.{ "lane", "direction", "text", "images" }) |key| {
+            if (v.object.get(key)) |field| @field(result, key) = try readField(@FieldType(T, key), a, field);
+        }
+        return result;
+    }
     if (T == Value) {
         if (v != .object) return error.InvalidOutputSchema;
         return v;
@@ -191,4 +235,21 @@ test "wire integers preserve the full span id range" {
     const frame = try decodeEventFrame(a, try std.json.parseFromSliceLeaky(Value, a, raw, .{}));
     try std.testing.expectEqual(std.math.maxInt(u64), frame.event.?.@"trace.span_end".span_id);
     try std.testing.expectEqual(std.math.maxInt(u64), frame.seq);
+}
+
+test "autonomous prompt rejects malformed limits and gate commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Config = @import("autonomous.zig").Config;
+    const good = try std.json.parseFromSliceLeaky(Value, a, "{\"gates\":[\"test -d src\"],\"max_turns\":2}", .{});
+    const config = try readField(Config, a, good);
+    try std.testing.expectEqual(2, config.max_turns);
+    try std.testing.expectEqualStrings("test -d src", config.gates[0]);
+    for ([_][]const u8{ "{\"max_turns\":0}", "{\"gate\":\"true\"}", "{\"gates\":[\" \"]}" }) |json| {
+        try std.testing.expectError(error.InvalidAutonomousOptions, readField(Config, a, try std.json.parseFromSliceLeaky(Value, a, json, .{})));
+    }
+    for ([_][]const u8{ "{\"max_turns\":\"2\"}", "{\"gates\":[{}]}" }) |json| {
+        try std.testing.expectError(error.InvalidFieldType, readField(Config, a, try std.json.parseFromSliceLeaky(Value, a, json, .{})));
+    }
 }

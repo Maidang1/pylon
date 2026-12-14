@@ -6,22 +6,33 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
     const rt = self.rt;
     const s = self.targetSession(conn) orelse return error.NoSession;
     switch (tag) {
-        .@"consult.ask" => {
-            const text = p.text;
-            conn.consult.ask(s, text, conn, server.DaemonServer.replyConsult) catch |err| server.DaemonServer.replyConsult(conn, s.id, "consult.error", switch (err) {
+        .@"consult.ask", .@"consult.bash" => {
+            const request: @import("../engine/agent/consult.zig").Request = if (tag == .@"consult.ask")
+                .{ .question = p }
+            else
+                .{ .bash = p };
+            conn.consult.start(s, request, conn, server.DaemonServer.replyConsult) catch |err| self.replyTyped(conn, s.id, .{ .@"consult.error" = .{ .text = switch (err) {
                 error.EmptyQuestion => "Provide a side question.",
+                error.InvalidCommand => "Provide a nonempty Bash command without NUL bytes.",
                 error.ConsultationAlreadyRunning => "A side question is running. Wait for it or use /btw cancel.",
                 else => @errorName(err),
-            });
+            } } });
             return;
+        },
+        .@"consult.bash.resolve" => {
+            if (!conn.consult.resolve(s, p.call_id, p.allow))
+                self.replyTyped(conn, s.id, .{ .@"consult.error" = .{ .text = "No matching private Bash approval." } });
         },
         .@"consult.clear" => {
             conn.consult.clear(rt.io, self.allocator);
-            return server.DaemonServer.replyConsult(conn, s.id, "consult.cleared", "Side conversation cleared.");
+            return self.replyTyped(conn, s.id, .{ .@"consult.cleared" = .{ .text = "Side conversation cleared." } });
         },
         .@"consult.cancel" => {
-            if (conn.consult.cancel(rt.io)) return server.DaemonServer.replyConsult(conn, s.id, "consult.cancelled", "Side question cancelled.");
-            return server.DaemonServer.replyConsult(conn, s.id, "consult.error", "No side question is running.");
+            if (conn.consult.cancel(rt.io)) |kind| {
+                const text = if (kind == .bash) "Side Bash cancelled." else "Side question cancelled.";
+                return self.replyTyped(conn, s.id, .{ .@"consult.cancelled" = .{ .text = text } });
+            }
+            return self.replyTyped(conn, s.id, .{ .@"consult.error" = .{ .text = "No side question is running." } });
         },
         .@"review.run" => {
             if (!p.valid()) {

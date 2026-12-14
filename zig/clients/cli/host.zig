@@ -6,14 +6,13 @@ const eq = core.eq;
 const cwd = std.Io.Dir.cwd;
 
 pub fn run(ctx: *Context, args: []const []const u8) !u8 {
-    if (eq(args[0], "update")) {
-        if (args.len == 2 and eq(args[1], "--check")) return checkUpdate(ctx);
-        if (args.len != 1) return ctx.fail("Usage: pylon-agent update [--check]");
-        return update(ctx);
-    }
-    if (eq(args[0], "doctor")) {
-        if (args.len != 1) return ctx.fail("Usage: pylon-agent doctor");
-        return doctor(ctx);
+    if (eq(args[0], "update")) return @import("update.zig").run(ctx, args[1..]);
+    if (eq(args[0], "incident")) return @import("incident.zig").run(ctx, args[1..], try logPath(ctx));
+    if (eq(args[0], "doctor") or eq(args[0], "status") or eq(args[0], "shutdown")) {
+        const code = try @import("host_services.zig").run(ctx, args);
+        // Preserve the original isolated installation check for plain doctor.
+        if (args.len == 1 and eq(args[0], "doctor")) return doctor(ctx);
+        return code;
     }
     if (args.len < 2) return ctx.fail("Usage: pylon-agent daemon status [--json] | logs [--lines N] | restart");
     if (eq(args[1], "status")) return status(ctx, args[2..]);
@@ -33,7 +32,7 @@ const ProcessInfo = struct {
     elapsed: ?[]const u8 = null,
     detail: ?[]const u8 = null,
 };
-fn inspectPid(ctx: *Context) !ProcessInfo {
+pub fn inspectPid(ctx: *Context) !ProcessInfo {
     const file = try std.fmt.allocPrint(ctx.allocator, "{s}.pid", .{ctx.paths.socket});
     const bytes = cwd().readFileAlloc(ctx.io, file, ctx.allocator, .limited(128)) catch |err| return .{
         .state = if (err == error.FileNotFound) "missing" else "unavailable",
@@ -66,7 +65,7 @@ fn probe(ctx: *Context) Probe {
     return .{ .detail = "Timed out waiting for pylond" };
 }
 fn logPath(ctx: *Context) ![]const u8 {
-    return core.path(ctx, ctx.env.get("PYLON_DAEMON_LOG") orelse try std.fs.path.join(ctx.allocator, &.{ ctx.paths.home, "pylond.log" }));
+    return @import("../shared/logs.zig").daemonPath(ctx.allocator, ctx.paths);
 }
 fn status(ctx: *Context, args: []const []const u8) !u8 {
     if (args.len > 1 or (args.len == 1 and !eq(args[0], "--json"))) return ctx.fail("Usage: pylon-agent daemon status [--json]");
@@ -97,7 +96,7 @@ fn logs(ctx: *Context, args: []const []const u8) !u8 {
     const log = try logPath(ctx);
     const stat = cwd().statFile(ctx.io, log, .{}) catch |err| {
         if (err != error.FileNotFound) return err;
-        return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "No daemon log at {s}. Hot reload writes this log; the detached CLI launcher discards daemon output.", .{log}));
+        return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "No daemon log at {s}. A detached daemon writes here when started by Pylon.", .{log}));
     };
     if (stat.kind != .file) return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Daemon log is not a regular file: {s}", .{log}));
     return inherit(ctx, &.{ "tail", "-n", count, log });
@@ -138,24 +137,14 @@ pub fn describeRelease(current: []const u8, latest: []const u8) []const u8 {
         .gt => "Current version is ahead of npm latest",
     };
 }
-fn checkUpdate(ctx: *Context) !u8 {
-    const result = try core.run(ctx, &.{ "npm", "view", "@madinah/pylon-agent@latest", "version", "--json" });
+pub fn checkUpdate(ctx: *Context, target: []const u8, tag: []const u8) !u8 {
+    const result = try core.run(ctx, &.{ "npm", "view", target, "version", "--json" });
     if (!result.term.success()) return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "npm version lookup failed: {s}", .{if (result.stderr.len > 0) std.mem.trim(u8, result.stderr, " \r\n") else try std.fmt.allocPrint(ctx.allocator, "exit {d}", .{if (result.term == .exited) result.term.exited else @as(u8, 1)})}));
     const parsed = std.json.parseFromSlice(core.Value, ctx.allocator, result.stdout, .{}) catch return ctx.fail("npm returned an invalid release version");
     if (parsed.value != .string) return ctx.fail("npm returned an invalid release version");
     const latest = parsed.value.string;
     _ = std.SemanticVersion.parse(std.mem.trimStart(u8, latest, "v")) catch return ctx.fail("npm returned an invalid release version");
-    try ctx.print("Current: {s}\nnpm latest: {s}\n{s}\n", .{ ctx.version, latest, describeRelease(ctx.version, latest) });
-    return 0;
-}
-fn update(ctx: *Context) !u8 {
-    const prefix = try core.run(ctx, &.{ "npm", "prefix", "-g" });
-    if (!prefix.term.success()) return ctx.fail("Could not locate the global npm prefix");
-    if (try inherit(ctx, &.{ "npm", "install", "-g", "--include=optional", "@madinah/pylon-agent@latest" }) != 0) return ctx.fail("npm install failed");
-    const binary = try std.fs.path.join(ctx.allocator, &.{ std.mem.trim(u8, prefix.stdout, " \r\n"), "bin", "pylon-agent" });
-    const help = try core.run(ctx, &.{ binary, "--help" });
-    if (!help.term.success() or std.mem.indexOf(u8, help.stdout, "pylon-agent daemon restart") == null) return ctx.fail("The installed npm release does not support daemon restart");
-    if (try inherit(ctx, &.{ binary, "daemon", "restart" }) != 0) return ctx.fail("Installed the npm release, but daemon restart failed");
+    try ctx.print("Current: {s}\nnpm {s}: {s}\n{s}\n", .{ ctx.version, tag, latest, describeRelease(ctx.version, latest) });
     return 0;
 }
 fn doctor(ctx: *Context) !u8 {
@@ -190,6 +179,11 @@ fn doctor(ctx: *Context) !u8 {
     conn.deinit();
     try ctx.out("status: ok\n");
     return 0;
+}
+
+test {
+    _ = @import("host_services.zig");
+    _ = @import("incident.zig");
 }
 
 test "release comparisons use semver and distinguish local builds" {

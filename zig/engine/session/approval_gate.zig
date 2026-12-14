@@ -101,6 +101,7 @@ pub const ApprovalGate = struct {
             r.mutex.lockUncancelable(r.rt.io);
             defer r.mutex.unlock(r.rt.io);
             if (self.policy.getMode() == mode) return;
+            r.discardAutoRefineLocked();
             self.policy.setMode(mode);
             for (self.pending.items) |*pending| {
                 if (pending.decision != null) continue;

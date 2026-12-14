@@ -7,19 +7,29 @@ const Value = std.json.Value;
 const eq = core.eq;
 
 pub const help =
-    "  pylon-agent factory validate PATH [--params JSON] [--json]   Check a local machine.toml offline\n" ++
-    "  pylon-agent factory run PATH [--params JSON] [--json]        Run a local agent workflow in a new session";
+    "  pylon-agent factory list [--json]                                  List local and bundled machines offline\n" ++
+    "  pylon-agent factory validate NAME|PATH [--params JSON] [--json]    Check a machine offline\n" ++
+    "  pylon-agent factory compile NAME|PATH [--param NAME=VALUE]...      Print the JSON spec (use NAME=@FILE to read a value)\n" ++
+    "  pylon-agent factory convert MACHINE.md|NAME --out DIR [--json]     Create a new machine directory\n" ++
+    "  pylon-agent factory import PATH [--json]                           Add a MACHINE.md to your library\n" ++
+    "  pylon-agent factory export NAME --out FILE [--json]                Copy a library MACHINE.md\n" ++
+    "  pylon-agent factory run NAME|PATH [--params JSON] [--json]         Run a local agent workflow in a new session\n" ++
+    "  pylon-agent factory start NAME|PATH [--params JSON] [--json]\n" ++
+    "  pylon-agent factory runs | status|graph|watch|stop|resume RUN_ID [--json]";
 
 pub const Options = struct {
     command: []const u8 = "",
     path: []const u8 = "",
     params: ?[]const u8 = null,
+    bindings: []const []const u8 = &.{},
+    out: ?[]const u8 = null,
     json: bool = false,
     help: bool = false,
 };
 
 pub fn parse(ctx: *Ctx, args: []const []const u8) !Options {
     var result: Options = .{};
+    var bindings: std.ArrayList([]const u8) = .empty;
     var n: usize = 0;
     var positional = false;
     var i: usize = 0;
@@ -37,6 +47,17 @@ pub fn parse(ctx: *Ctx, args: []const []const u8) !Options {
             result.params = args[i];
         } else if (!positional and std.mem.startsWith(u8, arg, "--params=")) {
             result.params = arg[9..];
+        } else if (!positional and (eq(arg, "--param") or eq(arg, "--out"))) {
+            i += 1;
+            const binding = eq(arg, "--param");
+            if (i == args.len or args[i].len == 0 or std.mem.startsWith(u8, args[i], "-"))
+                return ctx.fail(if (binding) "--param requires name=value" else "--out requires a path");
+            if (binding) {
+                try bindings.append(ctx.allocator, args[i]);
+            } else {
+                if (result.out != null) return ctx.fail("--out is given twice");
+                result.out = args[i];
+            }
         } else if (!positional and std.mem.startsWith(u8, arg, "-")) {
             return ctx.fail("Unknown factory option");
         } else {
@@ -48,56 +69,51 @@ pub fn parse(ctx: *Ctx, args: []const []const u8) !Options {
             n += 1;
         }
     }
-    if (!result.help and (n != 2 or result.path.len == 0 or (!eq(result.command, "validate") and !eq(result.command, "run")))) return ctx.fail(help);
+    if (result.help) return result;
+    result.bindings = bindings.items;
+    if (bindings.items.len > 0 and !eq(result.command, "compile")) return ctx.fail("--param is only valid for factory compile");
+    const needs_out = eq(result.command, "convert") or eq(result.command, "export");
+    if (needs_out != (result.out != null)) return ctx.fail(if (needs_out) "--out requires a path" else "--out is only valid for factory convert or export");
+    if (eq(result.command, "list")) {
+        if (n != 1 or result.params != null) return ctx.fail("Usage: pylon-agent factory list [--json]");
+    } else if (@import("factory_runs.zig").accepts(result.command)) {
+        const list = eq(result.command, "runs");
+        if (n != @as(usize, if (list) 1 else 2) or (!list and result.path.len == 0)) return ctx.fail(help);
+        if (!eq(result.command, "start") and result.params != null) return ctx.fail("--params is only valid for factory start, run or validate");
+    } else if (isLibraryCommand(result.command)) {
+        if (n != 2 or result.path.len == 0 or result.params != null) return ctx.fail(help);
+        if (eq(result.command, "compile") and result.json) return ctx.fail("Usage: pylon-agent factory compile NAME|PATH [--param NAME=VALUE]...");
+    } else if (n != 2 or result.path.len == 0 or (!eq(result.command, "validate") and !eq(result.command, "run"))) return ctx.fail(help);
     return result;
 }
 
+const factory = @import("../shared/factory.zig");
+pub const prompt = factory.prompt;
+const validatorProcess = factory.validatorProcess;
+const validateParams = factory.validateParams;
+
+pub fn isLibraryCommand(command: []const u8) bool {
+    return eq(command, "compile") or eq(command, "convert") or eq(command, "import") or eq(command, "export");
+}
+
 pub fn request(ctx: *Ctx, opts: Options) ![]const u8 {
-    if (opts.params) |raw| validateParams(ctx.allocator, raw) catch |err| return ctx.fail(switch (err) {
+    if (eq(opts.command, "list")) return factory.listRequest(ctx.allocator, ctx.paths.workspace, ctx.paths.home);
+    if (isLibraryCommand(opts.command)) return core.stringify(ctx.allocator, .{
+        .command = opts.command,
+        .path = opts.path,
+        .out = opts.out,
+        .bindings = opts.bindings,
+        .workspace = ctx.paths.workspace,
+        .home = ctx.paths.home,
+    });
+    return factory.machineRequest(ctx.allocator, opts.path, opts.params, ctx.paths.workspace, ctx.paths.home) catch |err| return ctx.fail(switch (err) {
         error.InvalidParams => "--params expects a JSON object",
+        error.OutOfMemory => return err,
         else => "Invalid JSON in --params",
     });
-    return buildRequest(ctx.allocator, try core.path(ctx, opts.path), opts.params);
 }
 
-fn validateParams(a: std.mem.Allocator, raw: []const u8) !void {
-    const value = try std.json.parseFromSliceLeaky(Value, a, raw, .{ .parse_numbers = false, .duplicate_field_behavior = .use_last });
-    if (value != .object) return error.InvalidParams;
-}
-
-fn buildRequest(a: std.mem.Allocator, path: []const u8, params: ?[]const u8) ![]const u8 {
-    const encoded_path = try core.stringify(a, path);
-    // Keep original JSON number tokens: Python must see exact integers.
-    return if (params) |raw| std.fmt.allocPrint(a, "{{\"path\":{s},\"params\":{s}}}", .{ encoded_path, raw }) else std.fmt.allocPrint(a, "{{\"path\":{s}}}", .{encoded_path});
-}
-
-pub fn prompt(a: std.mem.Allocator, request_json: []const u8) ![]const u8 {
-    const encoder = std.base64.standard.Encoder;
-    const encoded = try a.alloc(u8, encoder.calcSize(request_json.len));
-    _ = encoder.encode(encoded, request_json);
-    return std.fmt.allocPrint(a, "!await rlm.factory._run_cli(__import__('json').loads(__import__('base64').b64decode('{s}')))", .{encoded});
-}
-
-/// Python consumes the full request before writing output; drain stdout and
-/// stderr together so validation errors cannot deadlock a piped invocation.
-fn validatorProcess(a: std.mem.Allocator, io: std.Io, argv: []const []const u8, input: []const u8) !std.process.RunResult {
-    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
-    defer child.kill(io);
-    const written = child.stdin.?.writeStreamingAll(io, input);
-    child.stdin.?.close(io);
-    child.stdin = null;
-    var buffers: std.Io.File.MultiReader.Buffer(2) = undefined;
-    var output: std.Io.File.MultiReader = undefined;
-    output.init(a, io, buffers.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer output.deinit();
-    while (output.fill(256, .none)) |_| {} else |err| if (err != error.EndOfStream) return err;
-    try output.checkAnyError();
-    const term = try child.wait(io);
-    if (term.success()) try written;
-    return .{ .term = term, .stdout = try output.toOwnedSlice(0), .stderr = try output.toOwnedSlice(1) };
-}
-
-pub fn validate(ctx: *Ctx, input: []const u8) !Value {
+fn offline(ctx: *Ctx, input: []const u8) ![]const u8 {
     const script = try std.fs.path.join(ctx.allocator, &.{ std.fs.path.dirname(ctx.paths.python) orelse ".", "factory_validate.py" });
     const result = try validatorProcess(ctx.allocator, ctx.io, &.{ "python3", "-I", "-S", script }, input);
     if (!result.term.success()) {
@@ -109,7 +125,41 @@ pub fn validate(ctx: *Ctx, input: []const u8) !Value {
             else => 0,
         } }));
     }
-    return std.json.parseFromSliceLeaky(Value, ctx.allocator, result.stdout, .{}) catch return ctx.fail("Factory validator returned invalid JSON");
+    return result.stdout;
+}
+
+pub fn validate(ctx: *Ctx, input: []const u8) !Value {
+    return std.json.parseFromSliceLeaky(Value, ctx.allocator, try offline(ctx, input), .{}) catch return ctx.fail("Factory validator returned invalid JSON");
+}
+
+pub fn libraryCommand(ctx: *Ctx, opts: Options) !u8 {
+    const input = try request(ctx, opts);
+    // Preserve exact integers and @file contents in the compiled JSON.
+    if (eq(opts.command, "compile")) {
+        const raw = try offline(ctx, input);
+        const spec = std.json.parseFromSliceLeaky(Value, ctx.allocator, raw, .{ .parse_numbers = false }) catch return ctx.fail("Factory compiler returned invalid JSON");
+        if (core.field(spec, "states") != .array and core.field(spec, "nodes") != .array) return ctx.fail("Invalid Factory spec");
+        try ctx.out(raw);
+        return 0;
+    }
+    const result = try validate(ctx, input);
+    const name = core.text(result, "name");
+    const path = core.text(result, "path");
+    const ok = core.field(result, "ok");
+    if (ok != .bool or !ok.bool or name.len == 0 or path.len == 0) return ctx.fail("Invalid Factory library response");
+    if (opts.json) {
+        try ctx.print("{s}\n", .{try core.stringify(ctx.allocator, result)});
+    } else if (eq(opts.command, "import")) {
+        try ctx.print("Imported {s} into {s}.\n", .{ name, path });
+    } else if (eq(opts.command, "export")) {
+        try ctx.print("Exported {s} to {s} (from library).\n", .{ name, path });
+    } else {
+        const files = core.field(result, "files");
+        if (files != .array) return ctx.fail("Invalid Factory conversion response");
+        try ctx.print("Converted {s} to {s} ({d} files).\n", .{ name, path, files.array.items.len });
+        try ctx.out("Review the original output instructions in the prompts. The generated Outputs section now asks for rlm.factory.emit.\n");
+    }
+    return 0;
 }
 
 fn joined(ctx: *Ctx, value: Value) ![]const u8 {
@@ -117,6 +167,22 @@ fn joined(ctx: *Ctx, value: Value) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     for (value.array.items) |part| if (part == .string) try parts.append(ctx.allocator, part.string);
     return std.mem.join(ctx.allocator, ", ", parts.items);
+}
+
+pub fn printLibrary(ctx: *Ctx, library: Value, json: bool) !void {
+    const warnings = core.field(library, "warnings");
+    if (warnings == .array) {
+        for (warnings.array.items) |warning| {
+            if (warning == .string) try ctx.err(try std.fmt.allocPrint(ctx.allocator, "Warning: {s}\n", .{warning.string}));
+        }
+    }
+    const machines = core.field(library, "machines");
+    if (machines != .array) return ctx.fail("Invalid Factory library response");
+    if (json) return ctx.print("{s}\n", .{try core.stringify(ctx.allocator, library)});
+    if (machines.array.items.len == 0) return ctx.out("No machines in the library.\n");
+    for (machines.array.items) |machine| {
+        try ctx.print("{s}  {s}  {s}\n", .{ core.text(machine, "name"), core.text(machine, "source"), core.text(machine, "description") });
+    }
 }
 
 pub fn printPlan(ctx: *Ctx, plan: Value, json: bool) !void {
@@ -128,6 +194,8 @@ pub fn printPlan(ctx: *Ctx, plan: Value, json: bool) !void {
         while (it.next()) |entry| {
             const after = try joined(ctx, entry.value_ptr.*);
             try ctx.print("  {s}  {s}{s}\n", .{ entry.key_ptr.*, if (after.len > 0) "after " else "(entry)", after });
+            const spec = core.field(core.field(plan, "foreach"), entry.key_ptr.*);
+            if (spec == .object) try ctx.print("    foreach {s} · max {d}\n", .{ core.text(spec, "over"), core.integer(spec, "max") });
         }
     }
     const required = try joined(ctx, core.field(plan, "required_params"));
@@ -153,6 +221,21 @@ pub fn printReport(ctx: *Ctx, report: Value, id: []const u8, json: bool) !void {
         const row = entry.value_ptr.*;
         const child_id = core.text(row, "id");
         try ctx.print("  {s}  {s}{s}{s}\n", .{ entry.key_ptr.*, core.text(row, "status"), if (child_id.len != 0) "  " else "", child_id });
+        const group = core.field(row, "foreach");
+        if (group == .object) {
+            const total = core.integer(group, "total");
+            const omitted = core.integer(group, "truncated");
+            try ctx.print("    foreach {s} · selected {d}/{d}", .{ core.text(group, "over"), total - omitted, total });
+            if (omitted > 0) try ctx.print(" · {d} skipped by foreach.max", .{omitted});
+            try ctx.out("\n");
+            const instances = core.field(row, "instances");
+            if (instances == .array) {
+                for (instances.array.items) |instance| {
+                    const id_text = core.text(instance, "id");
+                    if (id_text.len > 0) try ctx.print("    [{d}] {s}  {s}\n", .{ core.integer(instance, "index"), id_text, core.text(instance, "status") });
+                }
+            }
+        }
         const result = if (core.text(row, "error").len != 0) core.text(row, "error") else core.text(row, "result");
         if (result.len != 0) try ctx.print("{s}\n", .{result});
     }
@@ -258,7 +341,7 @@ test "Factory requests preserve number tokens and quote paths as data" {
     // JSON.parse accepts duplicate object keys; preserve the original request
     // and let Python apply the same last-value-wins semantics.
     try validateParams(a, "{\"topic\":\"first\",\"topic\":\"last\"}");
-    const request_json = try buildRequest(a, "/tmp/quoted ' machine", raw);
+    const request_json = try factory.machineRequest(a, "/tmp/quoted ' machine", raw, "/ws", "/home");
     try std.testing.expect(std.mem.indexOf(u8, request_json, raw) != null);
     const py = try prompt(a, request_json);
     try std.testing.expect(std.mem.indexOf(u8, py, "quoted") == null);
@@ -269,6 +352,42 @@ test "Factory requests preserve number tokens and quote paths as data" {
     try std.testing.expectEqualStrings(request_json, decoded);
     try std.testing.expectError(error.InvalidParams, validateParams(a, "[]"));
     try std.testing.expectError(error.InvalidParams, validateParams(a, "null"));
+    try std.testing.expectError(error.InvalidParams, factory.machineRequest(a, "/tmp/dir", "false", "/ws", "/home"));
+    const target = try std.json.parseFromSliceLeaky(Value, a, try factory.machineRequest(a, "/tmp/dir", "{\"n\":1}", "/ws", "/home"), .{});
+    try std.testing.expectEqualStrings("/tmp/dir", core.text(target, "path"));
+    try std.testing.expectEqual(@as(i64, 1), core.integer(core.field(target, "params"), "n"));
+}
+
+test "Factory list is offline and name requests retain their workspace and home" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var ctx: Ctx = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .env = &env,
+        .paths = .{ .home = "/tmp/home", .socket = "", .workspace = "/tmp/project", .binary = "", .python = "" },
+        .mute_errors = true,
+    };
+    const opts = try parse(&ctx, &.{ "list", "--json" });
+    try std.testing.expect(opts.json);
+    const listing = try std.json.parseFromSliceLeaky(Value, a, try request(&ctx, opts), .{});
+    try std.testing.expectEqualStrings("list", core.text(listing, "command"));
+    try std.testing.expectEqualStrings(ctx.paths.workspace, core.text(listing, "workspace"));
+    try std.testing.expectEqualStrings(ctx.paths.home, core.text(listing, "home"));
+    try std.testing.expectError(error.CommandFailed, parse(&ctx, &.{ "list", "unexpected" }));
+    try std.testing.expectError(error.CommandFailed, parse(&ctx, &.{ "list", "--params", "{}" }));
+    for ([_][]const u8{ "validate", "run" }) |command| {
+        for ([_][]const u8{ "review", "./review", "/tmp/quoted ' machine/machine.toml" }) |path| {
+            const action = try parse(&ctx, &.{ command, path, "--params", "{\"n\":42}" });
+            const value = try std.json.parseFromSliceLeaky(Value, a, try request(&ctx, action), .{});
+            try std.testing.expectEqualStrings(path, core.text(value, "path"));
+            try std.testing.expectEqualStrings(ctx.paths.workspace, core.text(value, "workspace"));
+            try std.testing.expectEqualStrings(ctx.paths.home, core.text(value, "home"));
+            try std.testing.expectEqual(@as(i64, 42), core.integer(core.field(value, "params"), "n"));
+        }
+    }
 }
 
 test "Factory approval accepts only affirmative answers" {
@@ -308,4 +427,35 @@ test "Factory params reject missing option values before building a request" {
     const opts = try parse(&ctx, &.{ "run", "machine", "--params={}", "--json" });
     try std.testing.expect(opts.json);
     try std.testing.expectEqualStrings("{}", opts.params.?);
+}
+
+test "Factory offline library commands keep bindings as data and reject misplaced flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var ctx: Ctx = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .env = &env,
+        .paths = .{ .home = "/tmp/home", .socket = "", .workspace = "/tmp/project", .binary = "", .python = "" },
+        .mute_errors = true,
+    };
+    const opts = try parse(&ctx, &.{ "compile", "--param", "task=@a b", "./dir", "--param", "label=a=b" });
+    const value = try std.json.parseFromSliceLeaky(Value, a, try request(&ctx, opts), .{});
+    try std.testing.expectEqualStrings("compile", core.text(value, "command"));
+    const bindings = core.field(value, "bindings").array.items;
+    try std.testing.expectEqualStrings("task=@a b", bindings[0].string);
+    try std.testing.expectEqualStrings("label=a=b", bindings[1].string);
+    for ([_][]const u8{ "convert", "export" }) |action| {
+        const save = try parse(&ctx, &.{ action, "review", "--out", "file ' x", "--json" });
+        try std.testing.expect(save.json);
+        try std.testing.expectEqualStrings("file ' x", save.out.?);
+        try std.testing.expectError(error.CommandFailed, parse(&ctx, &.{ action, "review" }));
+    }
+    for ([_][]const []const u8{
+        &.{ "import", "source", "--out", "path" }, &.{ "compile", "a", "--json" },
+        &.{ "compile", "a", "--param" },           &.{ "compile", "a", "--params", "{}" },
+        &.{ "export", "a", "--out", "--json" },    &.{ "run", "a", "--param", "n=42" },
+    }) |args| try std.testing.expectError(error.CommandFailed, parse(&ctx, args));
 }

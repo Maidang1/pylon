@@ -30,6 +30,7 @@ pub const HostCall = struct {
 pub const Variable = struct { name: []const u8, type: []const u8, size: []const u8, preview: []const u8 };
 pub const CellResult = struct {
     type: ?[]const u8 = null,
+    image_count: ?usize = null,
     id: []const u8 = "",
     turn: ?u64 = null,
     code: []const u8 = "",

@@ -17,11 +17,15 @@ fn textTokens(text: []const u8) u64 {
 pub fn itemTokens(item: []const u8) u64 {
     var remaining = item;
     var total: u64 = 4;
-    const prefix = "\"image_url\":\"";
-    while (std.mem.indexOf(u8, remaining, prefix)) |pos| {
-        total += textTokens(remaining[0..pos]) + 1024;
-        const url = remaining[pos + prefix.len ..];
+    // Inline media is tokenized by the provider. Counting base64 as prose
+    // can compact a small video out of the very request that attached it.
+    const suffix = "_url\":\"data:";
+    while (std.mem.indexOf(u8, remaining, suffix)) |pos| {
+        const url = remaining[pos + suffix.len ..];
         const end = std.mem.indexOfScalar(u8, url, '"') orelse return total;
+        if (std.mem.startsWith(u8, url, "video/") or std.mem.startsWith(u8, url, "image/")) {
+            total += textTokens(remaining[0..pos]) + 1024;
+        } else total += textTokens(remaining[0 .. pos + suffix.len + end]);
         remaining = url[end + 1 ..];
     }
     return total + textTokens(remaining);
@@ -78,17 +82,14 @@ fn estimate(a: std.mem.Allocator, cfg: llm.Config, items: []const []const u8, in
 
 pub fn estimatedTokens(s: *Session, cfg: llm.Config) !u64 {
     const a = s.allocator;
-    const frozen = try s.frozenInstructionsDup();
-    defer if (frozen) |text| a.free(text);
-    // On a fresh session/reattach the first prompt may itself be large.
-    var current = if (frozen == null) try @import("loop.zig").instructions(s) else null;
-    defer if (current) |*assembled| assembled.deinit(a);
-    return estimate(a, cfg, s.historyItems(), frozen orelse current.?.text, s.turn.schema orelse "", s.turn.search, s.context.measurement);
+    var current = try @import("loop.zig").instructions(s);
+    defer current.deinit(a);
+    return estimate(a, cfg, s.historyItems(), current.text, s.turn.schema orelse "", s.turn.search, s.context.measurement);
 }
 
 pub fn shouldCompact(s: *Session) bool {
     if (s.historyItems().len == 0) return false;
-    var settings = s.rt.llmSnapshot() catch return false;
+    var settings = s.llmSnapshot() catch return false;
     defer settings.deinit(s.allocator);
     const model = s.modelOverrideDup(s.allocator) catch return false;
     defer if (model) |m| s.allocator.free(m);
@@ -106,6 +107,8 @@ test "context budget measures only new items, including images, after usage" {
     const m = Measurement{ .key = requestKey(cfg, "rules", "", false), .tokens = 125000, .items = 1 };
     try std.testing.expectEqual(125000 + itemTokens(image), estimate(a, cfg, &items, "rules", "", false, m));
     try std.testing.expect(itemTokens(image) >= 1024 and itemTokens(image) < 1100);
+    const video = "{\"type\":\"input_video\",\"video_url\":\"data:video/mp4;base64," ++ @as([10000]u8, @splat('A')) ++ "\"}";
+    try std.testing.expect(itemTokens(video) >= 1024 and itemTokens(video) < 1100);
     try std.testing.expect(estimate(a, cfg, &items, "changed", "", false, m) < 2000);
     cfg.model = "mock";
     try std.testing.expect(estimate(a, cfg, &items, "rules", "", false, m) < 2000);

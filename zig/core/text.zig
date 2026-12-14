@@ -28,3 +28,12 @@ pub fn trim(text: []const u8) []const u8 {
     }
     return text[@min(start, end)..end];
 }
+
+pub fn prefix(text: []const u8, width: usize) []const u8 {
+    var i: usize = 0;
+    for (0..width) |_| {
+        if (i >= text.len) return text;
+        i += std.unicode.utf8ByteSequenceLength(text[i]) catch return text[0..i];
+    }
+    return text[0..@min(i, text.len)];
+}

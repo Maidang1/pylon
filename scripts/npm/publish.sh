@@ -23,7 +23,9 @@ fi
 tarballs=$(cd -- "$tarballs" && pwd -P)
 
 dist_tag=latest
-if [[ "$version" == *-* ]]; then
+if [[ "$version" == *-nightly || "$version" == *-nightly.* ]]; then
+  dist_tag=nightly
+elif [[ "$version" == *-* ]]; then
   dist_tag=next
 fi
 

@@ -22,6 +22,7 @@ pub const Revision = struct {
 pub const Authorization = struct {
     revision: Revision,
     header: []const u8,
+    is_static: bool = false,
 };
 
 pub const Cache = struct {
@@ -32,12 +33,14 @@ pub const Cache = struct {
     mutex: std.Io.Mutex = .init,
     entry: ?Entry = null,
     flight: ?*Flight = null,
+    refreshing: ?*std.atomic.Value(bool) = null,
     workers: std.Io.Group = .init,
 
     const Entry = struct {
         revision: Revision,
         header: []u8,
         expires: ?f64,
+        is_static: bool,
     };
 
     const Flight = struct {
@@ -91,13 +94,13 @@ pub const Cache = struct {
         var reader = file.reader(self.io, &.{});
         const raw = try reader.interface.allocRemaining(self.allocator, .limited(1024 * 1024));
         defer self.allocator.free(raw);
-        const Grant = struct { url: []const u8, access: []const u8, expires: ?f64 };
+        const Grant = struct { url: []const u8, access: []const u8, expires: ?f64, is_static: bool = false };
         const parsed = try std.json.parseFromSlice(Grant, self.allocator, raw, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const grant = parsed.value;
         if (!std.mem.eql(u8, grant.url, self.url) or grant.access.len == 0) return null;
         for (grant.access) |c| if (c < 33 or c >= 127) return error.InvalidBearerToken;
-        self.entry = .{ .revision = revision, .header = try self.allocator.print("Bearer {s}", .{grant.access}), .expires = grant.expires };
+        self.entry = .{ .revision = revision, .header = try self.allocator.print("Bearer {s}", .{grant.access}), .expires = grant.expires, .is_static = grant.is_static };
         return self.entry;
     }
 
@@ -118,9 +121,8 @@ pub const Cache = struct {
             const usable = expires > now + (if (rejected == null) @as(f64, 30) else 0);
             if (budget == null or already_refreshed or (!force and !refreshing_this and usable)) {
                 if (expires <= now) return error.OAuthExpired;
-                return .{ .revision = entry.revision, .header = try a.dupe(u8, entry.header) };
+                return .{ .revision = entry.revision, .header = try a.dupe(u8, entry.header), .is_static = entry.is_static };
             }
-            _ = try budget.?.remaining(self.io);
             refreshed = try self.refreshLocked(entry.revision, budget.?);
         }
     }
@@ -128,7 +130,7 @@ pub const Cache = struct {
     // Enter and leave with the mutex held. The helper owns the exchange
     // through atomic save, even when its last caller leaves.
     fn refreshLocked(self: *Cache, revision: Revision, budget: Budget) !?Revision {
-        const flight = self.flight orelse try self.startRefresh(revision);
+        const flight = self.flight orelse try self.startRefresh(revision, budget);
         const same_grant = std.meta.eql(flight.revision, revision);
         // A different credential is already on disk. A hung exchange for the
         // superseded revision must release flock before we can refresh this one.
@@ -144,7 +146,10 @@ pub const Cache = struct {
         return flight.result;
     }
 
-    fn startRefresh(self: *Cache, revision: Revision) !*Flight {
+    fn startRefresh(self: *Cache, revision: Revision, budget: Budget) !*Flight {
+        if (self.refreshing) |flag| flag.store(true, .release);
+        errdefer if (self.refreshing) |flag| flag.store(false, .release);
+        _ = try budget.remaining(self.io);
         const flight = try self.allocator.create(Flight);
         errdefer self.allocator.destroy(flight);
         flight.* = .{ .revision = revision };
@@ -159,6 +164,7 @@ pub const Cache = struct {
         defer self.mutex.unlock(self.io);
         flight.result = result;
         self.flight = null;
+        if (self.refreshing) |flag| flag.store(false, .release);
         flight.done.set(self.io);
         self.release(flight);
     }

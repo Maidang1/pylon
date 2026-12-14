@@ -9,7 +9,7 @@ const root = resolve(import.meta.dir, "..")
 const session = "long-tasks-test"
 const ok = { type: "response.completed", response: { usage: { input_tokens: 8, output_tokens: 3 } } }
 const delta = (text: string) => ({ type: "response.output_text.delta", delta: text })
-type Reply = (prompt: string, attempt: number) => unknown[] | "hold"
+type Reply = (prompt: string, attempt: number) => unknown[] | Promise<unknown[]> | "hold"
 
 async function fixture(reply: Reply) {
   const dir = mkdtempSync(join(tmpdir(), "pylon-long-"))
@@ -27,7 +27,7 @@ async function fixture(reply: Reply) {
       const prompt = data.input.at(-1)?.content ?? ""
       prompts.push(prompt)
       inputs.push(data.input)
-      const events = reply(prompt, prompts.length)
+      const events = await reply(prompt, prompts.length)
       const body = events === "hold" ? new ReadableStream({
         start(controller) { controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"waiting"}\n\n')) },
       }) : [...events, ok].map(event => "data: " + JSON.stringify(event) + "\n\n").join("")
@@ -36,7 +36,7 @@ async function fixture(reply: Reply) {
   })
   writeFileSync(join(home, "config.json"), JSON.stringify({ api_key: "local-test", base_url: mock.url.href + "v1", model: "fixture" }))
   const spawn = () => Bun.spawn([
-    join(root, "zig/zig-out/bin/pylond"), "--socket", socketPath, "--home", home, "--workspace", workspace,
+    process.env.PYLON_DAEMON_BIN ?? join(root, "zig/zig-out/bin/pylond"), "--socket", socketPath, "--home", home, "--workspace", workspace,
     "--python-script", join(root, "python/ptc_worker/runtime.py"),
   ], { env: { ...process.env, HOME: dir }, stdout: "ignore", stderr: "inherit" })
   const statePath = join(home, "session-artifacts", session, "long-tasks.json")
@@ -459,3 +459,198 @@ test("self-paced /loop honors the model delay, stops on completion and pauses on
     expect(f.prompts[2]).toContain("unfinished work")
   } finally { await f.close() }
 }, 15000)
+
+test("heartbeat steers exactly once before turn completion and follow-up waits for idle", async () => {
+  const first = Promise.withResolvers<unknown[]>()
+  const second = Promise.withResolvers<unknown[]>()
+  const f = await fixture((_, n) => n === 1 ? first.promise : n === 2 ? second.promise : [delta("awake")])
+  try {
+    let finished = false
+    const done = f.client.waitForEvent(e => e.type === "turn.finished", 10000).then(() => { finished = true })
+    f.client.submitPrompt("foreground")
+    await waitUntil(() => f.prompts.length === 1)
+    const added = f.state(s => s.schedules.length === 2)
+    for (const mode of ["follow_up", "steer"]) {
+      f.client.send("schedule.add", { delivery_mode: mode, prompt: mode, every_seconds: 1 })
+    }
+    const [follow, steer] = (await added).schedules
+    await waitUntil(() => Date.now() > steer!.next_at_ms!)
+    expect(f.prompts).toEqual(["foreground"])
+    first.resolve([delta("provisional answer")])
+    await waitUntil(() => f.prompts.length >= 2)
+    expect(finished).toBe(false)
+    expect(f.prompts).toEqual(["foreground", "steer"])
+    expect(f.persisted().schedules[1]).toMatchObject({ delivery_mode: "steer", status: "running", next_at_ms: null })
+    // A slow model step spans another interval. It must still be able to finish.
+    await Bun.sleep(1100)
+    const rearmed = f.state(s => s.schedules[0]?.status === "scheduled" && s.schedules[0]?.next_at_ms !== follow!.next_at_ms && s.schedules[1]?.status === "scheduled")
+    second.resolve([delta("done")])
+    await done
+    await rearmed
+    expect(f.prompts).toEqual(["foreground", "steer", "follow_up"])
+    expect(f.inputs[2]?.filter(i => i.role === "user" && i.content === "steer")).toHaveLength(1)
+  } finally { first.resolve([]); second.resolve([]); await f.close() }
+}, 15000)
+
+test("heartbeat pause withdraws a due steer, resume wakes idle, restart never replays a claim", async () => {
+  const first = Promise.withResolvers<unknown[]>()
+  const f = await fixture((_, n) => n === 1 ? first.promise : "hold")
+  try {
+    f.client.submitPrompt("keep working")
+    await waitUntil(() => f.prompts.length === 1)
+    const added = f.state(s => s.schedules.length === 1)
+    f.client.send("schedule.add", { delivery_mode: "steer", prompt: "!literal", every_seconds: 1 })
+    const job = (await added).schedules[0]!
+    await waitUntil(() => Date.now() > job.next_at_ms! + 250)
+    const paused = f.state(s => s.schedules[0]?.status === "paused")
+    f.api.pauseSchedule(job.id)
+    await paused
+    const idle = f.client.waitForEvent(e => e.type === "daemon.status" && e.payload.state === "idle")
+    first.resolve([delta("done")])
+    await idle
+    expect(f.prompts).toEqual(["keep working"])
+    const streaming = f.client.waitForEvent(e => e.type === "llm.text_delta")
+    f.api.resumeSchedule(job.id)
+    await streaming
+    expect(f.prompts).toEqual(["keep working", "!literal"])
+    await f.restartDetached()
+    const restored = await f.attach(false)
+    expect(restored.schedules[0]).toMatchObject({ status: "paused", delivery_mode: "steer", next_at_ms: null })
+    expect(f.prompts).toHaveLength(2)
+  } finally { first.resolve([]); await f.close() }
+}, 15000)
+
+test("heartbeat rejects invalid delivery modes, loops and one-shot triggers without a mutation", async () => {
+  const f = await fixture(() => [delta("unused")])
+  try {
+    for (const [cmd, fields] of [
+      ["schedule.add", { every_seconds: 1, delivery_mode: "typo" }],
+      ["schedule.add", { at_ms: Date.now(), delivery_mode: "steer" }],
+      ["loop.add", { every_seconds: 1, delivery_mode: "follow_up" }],
+    ] as const) {
+      const reply = f.client.waitForEvent(e => e.type === "long_tasks.result" && e.payload.request_id === "bad")
+      f.client.send(cmd, { prompt: "invalid", request_id: "bad", ...fields })
+      expect((await reply).payload.error).toBeTruthy()
+    }
+    const snapshot = f.state(() => true)
+    f.api.get()
+    expect((await snapshot).schedules).toEqual([])
+  } finally { await f.close() }
+})
+
+test("Esc pauses due heartbeats without cancelling a separate ordinary schedule", async () => {
+  const f = await fixture((_, n) => n === 1 ? "hold" : [delta("done")])
+  try {
+    const streaming = f.client.waitForEvent(e => e.type === "llm.text_delta")
+    f.client.submitPrompt("blocked")
+    await streaming
+    const jobs = f.state(s => s.schedules.length === 3)
+    for (const mode of ["steer", "follow_up"]) {
+      f.client.send("schedule.add", { delivery_mode: mode, every_seconds: 1, prompt: mode })
+    }
+    f.api.at(Date.now(), "ordinary")
+    const due = (await jobs).schedules[1]!.next_at_ms!
+    await waitUntil(() => Date.now() > due)
+    const finished = f.state(s => s.schedules[2]?.status === "completed")
+    f.client.send("stream.interrupt")
+    expect((await finished).schedules.map(job => job.status)).toEqual(["paused", "paused", "completed"])
+    expect(f.prompts).toEqual(["blocked", "ordinary"])
+  } finally { await f.close() }
+}, 12000)
+
+interface HeartbeatRow {
+  agent_owned: boolean
+  label: string | null
+  session_id: string
+  title: string
+  workspace: string
+  id: string
+  status: string
+  prompt: string
+  delivery_mode: "steer" | "follow_up"
+  every_seconds: number
+  next_at_ms: number | null
+  reason: string
+}
+
+async function heartbeatCatalog(client: DaemonClient, change?: { session_id: string; id: string; action: "pause" | "resume" | "stop" }) {
+  const reply = client.waitForEvent<{ heartbeats: HeartbeatRow[] }>(e => e.type === "heartbeat.list_result" || e.type === "error")
+  if (change) client.send("heartbeat.manage", change)
+  else client.send("heartbeat.list")
+  const event = await reply
+  expect(event.type).toBe("heartbeat.list_result")
+  expect(event.seq).toBe(0)
+  expect(event).not.toHaveProperty("session_id")
+  return event.payload.heartbeats
+}
+
+test("global heartbeat catalog spans workspaces, survives restart and keeps the caller attached", async () => {
+  const f = await fixture(() => [delta("unused")])
+  const workspace = join(f.workspace, "other")
+  mkdirSync(workspace)
+  const owner = new DaemonClient({ autoSpawn: false, workspace, socketPath: f.client.socketPath })
+  try {
+    expect(await heartbeatCatalog(f.client)).toEqual([])
+    const local = f.state(s => s.schedules.length === 1)
+    f.client.send("schedule.add", { every_seconds: 3600, delivery_mode: "steer", prompt: "local" })
+    const localJob = (await local).schedules[0]!
+
+    await owner.connect()
+    const ready = owner.waitForEvent(e => e.type === "long_tasks.state" && e.session_id === "other-root")
+    owner.createSession("Other project", "other-root")
+    await ready
+    const added = owner.waitForEvent<LongTasksState>(e => e.type === "long_tasks.state" && e.payload.schedules.length === 2)
+    longTasks(owner).every(3600, "ordinary")
+    owner.send("schedule.add", { every_seconds: 1800, delivery_mode: "follow_up", prompt: "remote" })
+    const [ordinary, job] = (await added).payload.schedules
+    const target = { session_id: "other-root", id: job!.id }
+    const rows = await heartbeatCatalog(f.client)
+    expect(rows).toHaveLength(2)
+    expect(rows.find(row => row.id === job!.id)).toEqual({
+      ...target, workspace, title: "Other project", prompt: "remote", delivery_mode: "follow_up", agent_owned: false, label: null,
+      status: "scheduled", every_seconds: 1800, next_at_ms: job!.next_at_ms, reason: "",
+    })
+    const changed = owner.waitForEvent<LongTasksState>(e => e.type === "long_tasks.state" && e.payload.schedules[1]?.status === "paused")
+    const paused = await heartbeatCatalog(f.client, { ...target, action: "pause" })
+    expect(paused.find(row => row.id === job!.id)).toMatchObject({ status: "paused", next_at_ms: null, reason: "Paused by user" })
+    expect((await changed).payload.schedules[0]).toEqual(ordinary!)
+    const inspect = f.client.waitForEvent(e => e.type === "session.snapshot")
+    f.client.send("session.inspect")
+    expect((await inspect).payload.session_id).toBe(session)
+    owner.close()
+
+    await f.restartDetached()
+    await f.client.connect()
+    expect(await heartbeatCatalog(f.client)).toEqual(paused)
+    const now = Date.now()
+    const resumed = await heartbeatCatalog(f.client, { ...target, action: "resume" })
+    const remote = resumed.find(row => row.id === job!.id)!
+    expect(remote.status).toBe("scheduled")
+    expect(remote.next_at_ms!).toBeGreaterThanOrEqual(now + 1800_000)
+    const after = await heartbeatCatalog(f.client, { ...target, action: "stop" })
+    expect(after.map(row => row.id)).toEqual([localJob.id])
+    const stillThere = f.client.waitForEvent<LongTasksState>(e => e.type === "long_tasks.state" && e.session_id === target.session_id)
+    f.client.attachSession(target.session_id)
+    expect((await stillThere).payload.schedules).toEqual([ordinary!])
+    expect(f.prompts).toEqual([])
+  } finally { owner.close(); await f.close() }
+}, 15000)
+
+test("global heartbeat pause interrupts the selected worker without rearming the job", async () => {
+  const f = await fixture(() => "hold")
+  const observer = new DaemonClient({ autoSpawn: false, workspace: f.workspace, socketPath: f.client.socketPath })
+  try {
+    await observer.connect()
+    const streaming = f.client.waitForEvent(e => e.type === "llm.text_delta")
+    f.client.send("schedule.add", { every_seconds: 1, delivery_mode: "follow_up", prompt: "check" })
+    await streaming
+    const [row] = await heartbeatCatalog(observer)
+    expect(row).toMatchObject({ session_id: session, status: "running", next_at_ms: null })
+    const idle = f.client.waitForEvent(e => e.type === "daemon.status" && e.payload.state === "idle")
+    const paused = await heartbeatCatalog(observer, { session_id: session, id: row!.id, action: "pause" })
+    await idle
+    expect(paused[0]).toMatchObject({ status: "paused", next_at_ms: null })
+    expect(await heartbeatCatalog(observer)).toEqual(paused)
+    expect(f.prompts).toEqual(["check"])
+  } finally { observer.close(); await f.close() }
+}, 12000)

@@ -5,6 +5,7 @@ Implements the top-level page views, shelf configurations, interactive parity/fe
 
 ## Interface
 - `POSTS` (`Post[]` containing `persistencePost` and `permissionsPost`), `Shelf` type, `BLOG` (`Shelf` configured for `#tech/blog/`), and `PostPage({ post, shelf = BLOG })` [`Blog.tsx:POSTS`], [`Blog.tsx:Shelf`], [`Blog.tsx:BLOG`], [`Blog.tsx:PostPage`]
+- `Configuration()` provides searchable fields, defaults, scope, examples and implementation evidence at `#tech/configuration`. Query links use `?q=...` [`Configuration.tsx`].
 - `Features()` (renders feature cards, slash commands, keyboard shortcuts, workflow links, round-trips, mode explorer, and terminal preview) [`Features.tsx:Features`]
 - `Parity()` (searchable and filterable command/flag parity explorer) [`Parity.tsx:Parity`]
 - `EPISODES` (`Episode[]` containing `ep01` and `ep02`), `UPCOMING_EPISODES` (`[string, string][]`), and `EpisodePage({ episode })` [`Podcast.tsx:EPISODES`], [`Podcast.tsx:UPCOMING_EPISODES`], [`Podcast.tsx:EpisodePage`]
@@ -23,11 +24,11 @@ Implements the top-level page views, shelf configurations, interactive parity/fe
 - `Tech` pairs TOC navigation buttons and `Section` containers using fixed anchor IDs in `SECTIONS` and renders static reference tables from `SOURCE` and `LIMITS` [`Tech.tsx:SECTIONS`].
 - `TechIndex` numbers `UPCOMING_EPISODES` sequentially starting from `EPISODES.length + 1`, zero-padded to 2 digits [`TechIndex.tsx:TechIndex`].
 - `WorkflowPage` always appends a `"对照源码与测试"` section listing `topic.files` and derives chapter IDs deterministically as `"${topic.slug}-${i + 1}"` [`Workflows.tsx:WorkflowPage`].
-- `CommandRow` entries in `slash`, `cli`, and `flags` reference Prime Agent commit `5efc589` line numbers and Pylon repo-relative file paths [`parity-commands.ts:CommandRow`].
+- `CommandRow` entries in `slash`, `cli`, and `flags` reference Prime Agent commit `35ca7fa9306b22c0d4c850a8c55c55edbd1fd618` line numbers and Pylon repo-relative file paths [`parity-commands.ts:CommandRow`].
 
 ## Side Effects
 - `Parity` updates React local state (`filter` and `query`) on select and search input change events [`Parity.tsx:Parity`].
 - `scrollTo` queries `document.getElementById(id)` and calls `scrollIntoView` with `behavior: "auto"` when `prefers-reduced-motion: reduce` matches or `"smooth"` otherwise [`Tech.tsx:scrollTo`].
 
 ## Verification
-- Run: `cd site && npm run build`
+- Run `cd site && npm test && npm run build`. Set `PRIME_AGENT_SOURCE` to a checkout of the pinned Prime revision to verify upstream registry anchors.

@@ -149,6 +149,8 @@ test("native budget and heartbeat CLI forms map to the durable task protocol", a
     for (const args of [
       ["goal", "fixture", "--turns", "3", "--seconds", "120", "写一个例子"],
       ["heartbeat", "fixture", "5m", "检查进度"],
+      ["heartbeat", "--follow-up", "fixture", "--every", "2m", "--", "print", "--help"],
+      ["heartbeat", "fixture", "--steer", "check CI"],
       ["schedule", "add", "fixture", "cron", "30 9 * * MON-FRI", "检查昨天的结果"],
       ["schedule", "pause", "fixture", "daily"],
       ["schedule", "resume", "fixture", "daily"],
@@ -156,14 +158,16 @@ test("native budget and heartbeat CLI forms map to the durable task protocol", a
     ]) expect(await cli(...args)).toMatchObject({ code: 0, err: "" })
     expect(sent).toEqual([
       ["goal.set", { objective: "写一个例子", max_turns: 3, max_seconds: 120 }],
-      ["schedule.add", { every_seconds: 300, prompt: "检查进度" }],
+      ["schedule.add", { every_seconds: 300, prompt: "检查进度", delivery_mode: "steer" }],
+      ["schedule.add", { every_seconds: 120, prompt: "print --help", delivery_mode: "follow_up" }],
+      ["schedule.add", { every_seconds: 300, prompt: "check CI", delivery_mode: "steer" }],
       ["schedule.add", { cron: "30 9 * * MON-FRI", prompt: "检查昨天的结果" }],
       ["schedule.pause", { id: "daily" }],
       ["schedule.resume", { id: "daily" }],
       ["goal.set", { objective: "check --gate-timeout help", gate: "printf '%s' pass" }],
     ])
     expect((await cli("goal", "fixture", "--tokens", "0", "test")).code).toBe(1)
-    expect(sent).toHaveLength(6)
+    expect(sent).toHaveLength(8)
   })
 })
 

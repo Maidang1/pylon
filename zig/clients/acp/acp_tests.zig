@@ -85,6 +85,7 @@ pub fn exercise(comptime Bridge: type, comptime Session: type) !void {
     const submit = try core.stringify(a, .{ .jsonrpc = "2.0", .id = 29, .method = "session/prompt", .params = .{ .sessionId = "one", .prompt = .{.{ .type = "text", .text = "first turn" }} } });
     try bridge.receive(submit);
     _ = try one[1].next(0);
+    try bridge.event(&first, try wire.value(a, .{ .type = "llm.text_done", .session_id = "one", .payload = .{ .text = "answer" } }));
     try bridge.event(&first, try wire.value(a, .{ .type = "turn.finished", .session_id = "one", .payload = .{ .outcome = "completed" } }));
     try bridge.event(&first, try wire.value(a, .{ .type = "daemon.status", .session_id = "one", .payload = .{ .state = "running" } }));
     try std.testing.expectEqual(@as(i64, 29), core.integer(output.getLast(), "id"));
@@ -111,6 +112,48 @@ pub fn exercise(comptime Bridge: type, comptime Session: type) !void {
     try bridge.event(&first, try wire.value(bridge.scratch.allocator(), .{ .type = "error", .seq = 0, .payload = .{ .message = "fixture failure" } }));
     try std.testing.expect(first.prompt_id == null);
 }
+pub fn incompleteReplies(comptime Bridge: type, comptime Session: type) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var ctx = core.Context{ .allocator = a, .io = std.testing.io, .env = &env, .paths = .{ .workspace = "/tmp", .home = "/tmp", .socket = "", .binary = "", .python = "" } };
+    var output: std.ArrayList(std.json.Value) = .empty;
+    var bridge = Bridge{ .ctx = &ctx, .test_output = &output };
+    defer bridge.deinit();
+    var session = Session{ .ctx = ctx, .operation = .new, .request_id = .null, .id = "s", .phase = .ready };
+    try bridge.sessions.append(bridge.allocator, &session);
+    const idle = try wire.value(a, .{ .type = "daemon.status", .session_id = "s", .payload = .{ .state = "idle" } });
+    const limit = "Model output was truncated at the output token limit (max_output_tokens). Partial output was discarded. Ask for a shorter answer or continue in a new turn.";
+    const Case = struct { outcome: []const u8, failure: ?[]const u8 = null, stop: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .outcome = "failed", .failure = limit, .stop = "max_tokens" },
+        .{ .outcome = "failed", .failure = "HTTP 400: invalid max_tokens" },
+        .{ .outcome = "failed", .failure = "Model completed without a final answer or tool call after 3 empty reply retries." },
+        .{ .outcome = "completed" },
+        .{ .outcome = "interrupted", .failure = limit, .stop = "cancelled" },
+    }) |case| {
+        session.prompt_id = .{ .integer = 1 };
+        if (case.failure) |message| try bridge.event(&session, try wire.value(a, .{ .type = "error", .session_id = "s", .seq = 1, .payload = .{ .message = message } }));
+        try bridge.event(&session, try wire.value(a, .{ .type = "turn.finished", .session_id = "s", .payload = .{ .outcome = case.outcome } }));
+        try std.testing.expect(session.prompt_id != null);
+        try bridge.event(&session, idle);
+        if (case.stop) |stop| {
+            try std.testing.expectEqualStrings(stop, core.text(core.field(output.getLast(), "result"), "stopReason"));
+        } else {
+            try std.testing.expectEqual(-32603, core.integer(core.field(output.getLast(), "error"), "code"));
+        }
+    }
+    session.prompt_id = .{ .integer = 2 };
+    try bridge.event(&session, try wire.value(a, .{ .type = "llm.text_delta", .session_id = "s", .payload = .{ .delta = " " } }));
+    try bridge.event(&session, try wire.value(a, .{ .type = "system.notice", .session_id = "s", .payload = .{ .reset_stream = true } }));
+    try bridge.event(&session, try wire.value(a, .{ .type = "llm.text_done", .session_id = "s", .payload = .{ .text = "recovered" } }));
+    try std.testing.expectEqualStrings("recovered", core.text(core.field(core.field(core.field(output.getLast(), "params"), "update"), "content"), "text"));
+    try bridge.event(&session, try wire.value(a, .{ .type = "turn.finished", .session_id = "s", .payload = .{ .outcome = "completed" } }));
+    try bridge.event(&session, idle);
+    try std.testing.expectEqualStrings("end_turn", core.text(core.field(output.getLast(), "result"), "stopReason"));
+}
+
 pub fn opening(comptime Bridge: type, comptime Session: type) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

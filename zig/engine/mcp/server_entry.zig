@@ -11,6 +11,7 @@ const LOG_TAIL_BYTES = 16 * 1024;
 pub const ServerSource = enum {
     user,
     project,
+    acp,
 
     pub fn toString(self: ServerSource) []const u8 {
         return @tagName(self);
@@ -55,12 +56,16 @@ pub const ServerEntry = struct {
     enabled: bool = true,
     timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
     always_allow: std.ArrayList([]u8) = .empty,
+    restrict_tools: bool = false,
+    enabled_tools: std.ArrayList([]u8) = .empty,
     disabled_tools: std.ArrayList([]u8) = .empty,
 
     // Raw values (for trust fingerprint & display)
     raw_command: ?[]u8 = null,
     raw_args: std.ArrayList([]u8) = .empty,
+    cwd: ?[]u8 = null,
     raw_url: ?[]u8 = null,
+    oauth_required: bool = false,
 
     // Expanded values (for spawning / connecting)
     command: ?[]u8 = null,
@@ -87,11 +92,14 @@ pub const ServerEntry = struct {
         a.free(self.name);
         for (self.always_allow.items) |s| a.free(s);
         self.always_allow.deinit(a);
+        for (self.enabled_tools.items) |s| a.free(s);
+        self.enabled_tools.deinit(a);
         for (self.disabled_tools.items) |s| a.free(s);
         self.disabled_tools.deinit(a);
         if (self.raw_command) |c| a.free(c);
         for (self.raw_args.items) |s| a.free(s);
         self.raw_args.deinit(a);
+        if (self.cwd) |dir| a.free(dir);
         if (self.raw_url) |u| a.free(u);
         if (self.command) |c| a.free(c);
         for (self.args.items) |s| a.free(s);
@@ -113,7 +121,9 @@ pub const ServerEntry = struct {
         for (self.disabled_tools.items) |d| {
             if (std.mem.eql(u8, d, tool_name)) return true;
         }
-        return false;
+        if (!self.restrict_tools) return false;
+        for (self.enabled_tools.items) |allowed| if (std.mem.eql(u8, allowed, tool_name)) return false;
+        return true;
     }
 
     pub fn isAlwaysAllowed(self: *const ServerEntry, tool_name: []const u8) bool {

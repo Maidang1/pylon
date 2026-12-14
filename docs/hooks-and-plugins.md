@@ -111,7 +111,7 @@ Strings inside plugin hooks, skills, agents, and `.mcp.json` expand `${CLAUDE_PL
 
 ```sh
 pylon-agent plugin validate ./my-plugin
-pylon-agent plugin install ./my-plugin [--local] [--force]
+pylon-agent plugin install <directory|git-url|npm:spec> [--local] [--force]
 pylon-agent plugin list [--local] [--json]
 pylon-agent plugin enable <name> [--local]
 pylon-agent plugin disable <name> [--local]
@@ -126,10 +126,40 @@ pylon-agent plugin search [query] [--json]
 pylon-agent plugin install <name>[@marketplace] [--local]
 ```
 
-In the TUI:
-- `/plugins` lists installed plugins and component counts
-- `/plugins enable <name> [user|project]` / `/plugins disable <name> [user|project]` toggles a plugin and reloads skills & MCP servers live
-- `/reload` reloads workspace skills, hooks, plugins, and MCP servers
+### Using the plugin picker
+
+`/plugins [search]` and `/plugin [search]` open a combined picker. Type or paste to refine the search. Each word must match. Try a marketplace keyword plus the marketplace name, or a service alias plus a word from its description. Names and aliases rank ahead of description matches. The picker also accepts close ASCII abbreviations for service names.
+
+Use **↑/↓** to select or **Page Up/Down** to move eight rows. **Tab** and **Shift+Tab** cycle through all results, installed plugins, available marketplace entries and MCP services. **Esc** closes the picker.
+
+| Selected row | Action |
+| --- | --- |
+| Marketplace entry | **Enter** shows the plugin, marketplace, version, source and installation scope. **Tab** switches between user and project inside this confirmation. Installation enables the plugin. |
+| Installed plugin | **Enter** toggles loading in the displayed scope. **Ctrl+U** reviews an update from the recorded directory, Git, npm or marketplace source. **Delete** removes that scope's installed copy and registry entry. |
+| Registered MCP server | **Enter** toggles the server. **Ctrl+O** opens its live management view in `/mcp` for trust, credentials, tools and reconnect. |
+| MCP suggestion | **Enter** shows registration guidance. Supply and verify your own endpoint using [MCP registration](mcp-registration.md). The picker never takes endpoints or credentials from a suggestion. |
+
+Press **y** to confirm a change or **n** / **Esc** to cancel. Plugins may provide executable hooks, commands and MCP servers. Check the source before enabling a plugin. A Git marketplace entry can require network access after explicit install confirmation. **Ctrl+R** rereads the local registries and service catalog without downloading or updating packages. A matching installed copy replaces its marketplace result.
+
+**Ctrl+A** opens a separate source field for direct installation. Enter a directory, a Git URL or `npm:package`. Press **Enter** to review the source, then **Tab** to choose user or project scope and **y** to install. Search text is never used as a source. Keep credentials out of this field. Git and npm can access the network after confirmation. The native CLI disables npm lifecycle scripts.
+
+**Ctrl+G** opens the user marketplace registry, including empty marketplaces. It preserves the current search when you return with **Esc**.
+
+| In the marketplace registry | Action |
+| --- | --- |
+| **Ctrl+A** | Enter a directory, Git URL or GitHub `owner/repo`. An existing directory takes precedence. Review the resolved source and confirm registration. This installs no plugins. |
+| **Enter** | Search the combined picker by the selected marketplace name. |
+| **Ctrl+U** | Review a fast-forward Git pull or revalidate a local marketplace. This leaves installed versions unchanged. |
+| **Delete** | Confirm unregistering the marketplace. Pylon removes its managed Git checkout and keeps local source directories and installed plugins. |
+| **Ctrl+R** | Reread local records without contacting the remote. |
+
+A plugin update affects one installed copy and retains its enabled state. The catalog version is informational. Direct Git refs, explicit npm versions and Git marketplaces pinned to a ref are skipped on update. A marketplace entry with a Git ref uses that ref when checked out.
+
+For local operations, the picker passes `--expect-local=<absolute-path>` to the CLI. For remote catalog installs, remote updates and registered marketplace changes it passes `--expect-source=<digest>`. The CLI checks the source again before fetching or removing a marketplace. If the URL, ref, subdirectory or registration changed after review, refresh and review again. These checks identify the source. Files, branch contents and unpinned package versions can still change at that source.
+
+Use the CLI for forced replacement or bulk updates. `--local` selects project scope for plugins. Marketplace registrations belong to the user.
+
+`/plugins list` prints an installed inventory. `/plugins enable <name> [user|project]` and `/plugins disable <name> [user|project]` change loading directly. `/reload` reloads workspace skills, hooks, plugins and MCP servers.
 
 ---
 

@@ -1,6 +1,6 @@
 import { cliBinary } from "./helpers/cli"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Terminal } from "@xterm/headless"
@@ -8,6 +8,8 @@ import { DaemonClient } from "./helpers/daemon-client"
 import type { DaemonEnvelope } from "./helpers/protocol"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
+const bundledSkills = readdirSync(join(REPO_ROOT, "zig/engine/extensibility/harness/bundled"), { withFileTypes: true })
+  .filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
 const PYLOND_BIN = resolve(REPO_ROOT, "zig/zig-out/bin/pylond")
 const PYTHON_SCRIPT = resolve(REPO_ROOT, "python/ptc_worker/runtime.py")
 const T = 30_000
@@ -551,6 +553,32 @@ describe("pylond agent daemon E2E", () => {
       c.resolveApproval(id, "allow")
       expect((await end).payload.ok).toBe(false)
       expect(existsSync(join(workspaceDir, "stale-approval.txt"))).toBe(false)
+    } finally {
+      c.close()
+    }
+  }, T)
+
+  test("async edit requires a current read and still goes through host policy", async () => {
+    const c = await freshSession("sess-checked-edit")
+    try {
+      const target = join(workspaceDir, "edit-fixture.txt")
+      writeFileSync(target, "first")
+      const modify = 'await edit(path="edit-fixture.txt", old_str="first", new_str="second")'
+      expect(String((await execOnce(c, modify)).payload.error)).toContain("Read edit-fixture.txt before editing")
+      await execOnce(c, 'fs.read("edit-fixture.txt")')
+      writeFileSync(target, "first and editor input")
+      expect(String((await execOnce(c, modify)).payload.error)).toContain("changed on disk")
+      expect(readFileSync(target, "utf8")).toBe("first and editor input")
+      c.setMode("auto_edit")
+      const edit = await execOnce(c, 'from pathlib import Path\nPath("edit-fixture.txt").read_text()\n' + modify)
+      expect(edit.payload.error || edit.payload.ok).toBe(true)
+      expect(readFileSync(target, "utf8")).toBe("second and editor input")
+      const next = await execOnce(c, 'await edit("edit-fixture.txt", "second", "third")')
+      expect(next.payload.ok).toBe(true)
+      c.setMode("plan")
+      const denied = await execOnce(c, 'fs.read("edit-fixture.txt")\nawait edit("edit-fixture.txt", "third", "fourth")')
+      expect(String(denied.payload.error)).toContain("Blocked by permission mode")
+      expect(readFileSync(target, "utf8")).toBe("third and editor input")
     } finally {
       c.close()
     }
@@ -1136,7 +1164,7 @@ print([p["relationship"] for p in peers])`
 
     const upd = c.waitForEvent((e) => e.type === "skills.state")
     c.applyRefine(proposals[0]!.id)
-    expect((await upd).payload.skills_count).toBe(3)
+    expect((await upd).payload.skills_count).toBe(bundledSkills.length + 1)
     expect(readFileSync(proposals[0]!.target, "utf8")).toContain("Always run the tests")
     const revisions = c.waitForEvent(e => e.type === "refine.revisions")
     c.send("refine.history")
@@ -2040,6 +2068,92 @@ esac
     }
   }, T)
 
+  test("TUI replies to a nested child through its original parent and rejects an unrelated root", async () => {
+    const ws = join(tmpRoot, "nested-reply-project")
+    mkdirSync(ws)
+    const root = await freshSession("nested-owner", undefined, ws)
+    const other = await freshSession("separate-root", undefined, ws)
+    try {
+      const done = root.waitForEvent(e => e.type === "rlm.tree_update" && (e.payload.nodes as Item[]).length === 2 &&
+        (e.payload.nodes as Item[]).every(n => n.status === "done"), 20_000)
+      const code = 'RUN: await rlm.spawn("SUBTASK: inner review", name="leaf-reader", background=False)'
+      const [parent] = await readRlmRows(root, `[await rlm.spawn(${JSON.stringify(code)}, name="outer-reader", background=False)]`)
+      const nodes = (await done).payload.nodes as Item[]
+      const leaf = nodes.find(n => n.name === "leaf-reader")!
+      expect(leaf.parent_session_id).toBe(parent!.session_id)
+      const denied = other.waitForEvent(e => e.type === "error")
+      other.send("rlm.send", {from:"session:separate-root",parent_session_id:parent!.session_id,target:"child:"+leaf.session_id,message:"foreign"})
+      expect((await denied).payload.message).toContain("UnknownTask")
+
+      const ui = openTui(ws)
+      try {
+        await ui.see("mock-model")
+        ui.key("\x1b[D")
+        await ui.see("Search sessions")
+        ui.key("leaf-reader")
+        await ui.see("leaf-reader · done")
+        ui.key("\x1b[F")
+        ui.key(" ")
+        await ui.see("Reply to leaf-reader")
+        ui.submit("check nested result")
+        await ui.see("Reply queued")
+        ui.key("\x17")
+        await ui.see("Watching · leaf-reader")
+        await ui.see("check nested result")
+        const expected = `[Agent message from ${parent!.session_id}]\ncheck nested result`
+        const deadline = Date.now() + 8_000
+        while (!requests.some(r => r.input.at(-1)?.content === expected) && Date.now() < deadline) await Bun.sleep(20)
+        expect(requests.filter(r => r.input.at(-1)?.content === expected)).toHaveLength(1)
+        await ui.see("echo: [Agent message from")
+      } finally {
+        await ui.close()
+      }
+    } finally {
+      root.close()
+      other.close()
+    }
+  }, T)
+
+  test("TUI edits an image follow-up during a turn and delivers it after interruption", async () => {
+    const ws = join(tmpRoot, "queue-image-project")
+    mkdirSync(ws)
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    writeFileSync(join(ws, "frame.png"), Buffer.from(png, "base64"))
+    const ui = openTui(ws)
+    try {
+      await ui.see("mock-model")
+      const before = requests.length
+      ui.submit("SLOW")
+      await ui.see("esc to interrupt")
+      // The running indicator also covers kernel startup, before the first HTTP request.
+      const deadline = Date.now() + 8000
+      while (requests.length === before && Date.now() < deadline) await Bun.sleep(20)
+      expect(requests[before]?.input.at(-1)?.content).toBe("SLOW")
+      ui.submit("/attach frame.png")
+      await ui.see("[Image #1")
+      ui.key("describe it")
+      await ui.see("describe it")
+      ui.key("\x1b[13;3u")
+      await ui.see("Follow-up 1 · 1 image · describe it")
+      ui.key("\x1b[1;3A")
+      await ui.see("› describe it")
+      ui.key(" briefly")
+      await ui.see("› describe it briefly")
+      ui.key("\x1b[13;3u")
+      await ui.see("Follow-up 1 · 1 image · describe it briefly")
+      expect(requests.length).toBe(before + 1)
+      ui.key("\x1b")
+      await ui.see("Interrupted by user")
+      await ui.see("echo:")
+      const parts = requests[before + 1]!.input.at(-1)!.content
+      expect(parts[0].text).toBe("describe it briefly")
+      expect(parts[1].image_url).toBe("data:image/png;base64," + png)
+      expect(parts).toHaveLength(2)
+    } finally {
+      await ui.close()
+    }
+  }, T)
+
   test("TUI preserves a busy draft, rejects one edit with Esc, and kills the selected background task with k", async () => {
     const ws = join(tmpRoot, "keyboard-project")
     mkdirSync(ws)
@@ -2053,7 +2167,21 @@ esac
       ui.submit("/btw clear")
       expect(await ui.see("Side conversation cleared.")).not.toContain("keyboard question")
       await ui.see("esc to interrupt")
-      ui.submit("my follow-up")
+      // Enter steers a busy model. An unsubmitted draft survives queue browsing and Esc.
+      ui.submit("queued change")
+      await ui.see("Steer 1 · queued change")
+      ui.key("my follow-up")
+      await ui.see("› my follow-up")
+      ui.key("\x1b[1;3A")
+      await ui.see("› queued change")
+      ui.key("\x1b")
+      await ui.see("› my follow-up")
+      ui.key("\x1b[1;3A")
+      await ui.see("› queued change")
+      ui.key("\x15")
+      await ui.see("› queued change", false)
+      ui.key("\r")
+      await ui.see("Queue 1", false)
       await ui.see("› my follow-up")
       ui.key("\x1b")
       await ui.see("Interrupted by user")
@@ -2272,8 +2400,10 @@ esac
         client.createSession("Skills E2E", "sess-skills")
         const snap = await snapP
         const initState = await stateP
-        expect(snap.payload.skills_model_visible).toBe(4)
-        expect(snap.payload.skills_total).toBe(5)
+        const bundled = (initState.payload.skills as { source: string, name: string }[]).filter(s => s.source === "bundled")
+        expect(bundled.map(s => s.name).sort()).toEqual(bundledSkills)
+        expect(snap.payload.skills_model_visible).toBe(bundledSkills.length + 2)
+        expect(snap.payload.skills_total).toBe(bundledSkills.length + 3)
         expect((initState.payload.skills as Array<any>).find((s) => s.name === "deploy").visibility).toBe("manual")
 
         // 1. Model sees alpha & fork-helper in instructions, NOT deploy; manual invoke fails
@@ -2558,11 +2688,23 @@ esac
         const slowIdle = client.waitForEvent((e) => e.type === "daemon.status" && e.payload.state === "idle", 15_000)
         client.submitPrompt("RUN: await mcp.mock.slow_tool(delay_ms=10000)")
         await slowStarted
+        // call_start precedes the transport write. Interrupt only once the
+        // server has received and registered the actual request.
+        const waitForLog = async (path: string) => {
+          const deadline = Date.now() + 5000
+          while (Date.now() < deadline) {
+            if (existsSync(path)) {
+              const data = readFileSync(path, "utf8").trim()
+              if (data) return JSON.parse(data)
+            }
+            await Bun.sleep(10)
+          }
+          throw new Error(`No MCP server acknowledgement at ${path}`)
+        }
+        const requestId = await waitForLog(`${cancelLogPath}.started`)
         client.interruptStream()
         await slowIdle
-        await Bun.sleep(150)
-        expect(existsSync(cancelLogPath)).toBe(true)
-        expect(readFileSync(cancelLogPath, "utf8")).toContain("user interrupt")
+        expect(await waitForLog(cancelLogPath)).toEqual({ requestId, reason: "user interrupted" })
 
         // 7. crash_once fails with stderr, next call reconnects once & succeeds
         const crash1 = client.waitForEvent((e) => e.type === "ptc.exec_end", 20_000)

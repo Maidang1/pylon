@@ -1,4 +1,6 @@
 //! Session-facing operations of a persistent execution kernel.
+const KernelBash = @import("../../core/protocol/commands.zig").KernelBash;
+
 pub const Kernel = struct {
     ptr: *anyopaque,
     ops: *const Ops,
@@ -10,7 +12,9 @@ pub const Kernel = struct {
         dirty: *const fn (*anyopaque) bool,
         snapshot: *const fn (*anyopaque) anyerror!void,
         inspect: *const fn (*anyopaque) anyerror![]u8,
-        exec: *const fn (*anyopaque, []const u8, ?u64) anyerror![]u8,
+        bash_activity: ?*const fn (*anyopaque, KernelBash) anyerror![]u8 = null,
+        load_skills: ?*const fn (*anyopaque, []const u8) anyerror![]u8 = null,
+        exec: *const fn (*anyopaque, []const u8, ?u64, ?bool) anyerror![]u8,
     };
 
     pub fn deinit(self: Kernel) void {
@@ -43,7 +47,18 @@ pub const Kernel = struct {
     pub fn inspectVars(self: Kernel) ![]u8 {
         return self.ops.inspect(self.ptr);
     }
+    pub fn bashActivity(self: Kernel, request: KernelBash) ![]u8 {
+        const call = self.ops.bash_activity orelse return error.KernelBashUnavailable;
+        return call(self.ptr, request);
+    }
+    pub fn loadSkills(self: Kernel, packages: []const u8) ![]u8 {
+        const load = self.ops.load_skills orelse return error.PythonSkillLoadingUnavailable;
+        return load(self.ptr, packages);
+    }
     pub fn execWithSpan(self: Kernel, code: []const u8, span_id: ?u64) ![]u8 {
-        return self.ops.exec(self.ptr, code, span_id);
+        return self.ops.exec(self.ptr, code, span_id, null);
+    }
+    pub fn execWithMedia(self: Kernel, code: []const u8, span_id: ?u64, native_video: bool) ![]u8 {
+        return self.ops.exec(self.ptr, code, span_id, native_video);
     }
 };

@@ -89,9 +89,21 @@ pub const Terminal = struct {
         try ctx.textViewCommand(detail_view, .{ .wrap_mode = .word });
         return .{ .home = home, .detail_document = detail_document, .detail_view = detail_view, .a = a, .transcript = .{ .markdown_scratch = .init(a) }, .host = host, .ctx = ctx, .width = host.width, .height = host.height, .canvas = canvas, .document = document, .viewport = vp };
     }
-    fn applyTheme(t: *Terminal, theme: Theme, p: *prompt.Prompt) !void {
-        if (t.theme == theme) return;
-        const colors = theme.colors();
+    // Discovered themes can change without changing the base Theme enum.
+    // Drop every borrowed palette pointer before the old arena is released.
+    pub fn invalidateTheme(t: *Terminal) void {
+        t.theme = null;
+        t.colors = Theme.dark.colors();
+        t.prefix.key = null;
+        t.transcript.last_chat = null;
+        t.composer.last_background = null;
+        for (t.replies.items) |*slot| if (slot.*) |*reply| {
+            reply.colors = null;
+        };
+    }
+    fn applyTheme(t: *Terminal, theme: Theme, colors: *const Appearance.Colors, p: *prompt.Prompt) !void {
+        if (t.theme == theme and t.colors == colors) return;
+        t.invalidateTheme();
         const defaults: ot.context.TextDefaults = .{ .fields = .{ .foreground = true }, .foreground = colors.fg };
         try t.ctx.textBufferSetDefaults(t.document, defaults);
         try t.ctx.textBufferSetDefaults(t.detail_document, defaults);
@@ -155,7 +167,7 @@ pub const Terminal = struct {
     }
     fn paint(t: *Terminal, f: view.Frame) !void {
         try t.resizeSurface();
-        try t.applyTheme(f.state.theme, f.prompt);
+        try t.applyTheme(f.state.theme, if (f.state.custom_theme) |def| &def.colors else f.state.theme.colors(), f.prompt);
         var scratch = std.heap.ArenaAllocator.init(t.a);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -170,9 +182,21 @@ pub const Terminal = struct {
             return;
         };
         const docked = f.modal != null and f.modal.?.placement == .docked;
-        const show_working = (f.state.busy or f.state.pending_turn) and !docked and t.height >= 6;
+        const show_working = (f.state.busy or f.state.pending_turn) and !docked and !f.state.side.open and t.height >= 6;
         var cursor: composer.Cursor = .{};
-        if (docked) {
+        if (f.state.side.open) {
+            const layout = try composer.Layout.measure(screen, f, false);
+            // Dock the conversation above its editor. Leave the main timeline
+            // live above the pane without routing clicks into hidden decisions.
+            var above = screen;
+            above.height = @min(screen.height, layout.composer_y + 1);
+            const side = try f.state.side.modal(f.state, a, t.entryContext(), screen.width);
+            const top = try f.state.side.top(screen.width, layout.composer_y, side.details);
+            try t.paintTimelineAndVars(f, a, 0, top);
+            try modal_view.draw(above, side, a, top);
+            var side_composer: composer.Composer = .{};
+            cursor = try side_composer.draw(screen, f, a, layout);
+        } else if (docked) {
             try t.paintTimelineAndVars(f, a, 0, t.modalBounds(f.modal.?, 0).y);
         } else {
             const layout = try composer.Layout.measure(screen, f, show_working);
@@ -772,4 +796,81 @@ test "single-step Python renders one clickable command line and expands on click
     try std.testing.expect(std.mem.indexOf(u8, expanded, "row 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "row 6") != null);
     try std.testing.expect(std.mem.indexOf(u8, expanded, "[output truncated]") != null);
+}
+
+test "terminal settings reload rebinds a selected theme, editor and cached transcript across attachments" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, ".pylon/themes");
+    const path = ".pylon/themes/sky.json";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data =
+        \\{"colors":{"bg":"#112233"}}
+    });
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const paths = @import("../shared/paths.zig").Paths{ .workspace = root, .home = root, .binary = "", .socket = "", .python = "", .environ_map = &env };
+    var settings = @import("terminal_settings.zig").Settings.init(a);
+    defer settings.deinit();
+    var s = state.State.init(a);
+    defer s.deinit();
+    try settings.startup(&s, io, paths);
+    try s.submit("/theme sky");
+    _ = try s.applyLine(
+        \\{"type":"session.attached","payload":{"session_id":"other"}}
+    );
+    const ctx = try ot.Context.init(a, io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 80, 24, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = io, .ctx = ctx, .session = session, .width = 80, .height = 24, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    const frame: view.Frame = .{ .state = &s, .prompt = &p };
+    try s.entries.append(a, .{ .kind = .assistant, .text = "unchanged **reply**", .complete = true });
+    try s.notice("settled");
+    try t.paint(frame);
+    try std.testing.expectEqualDeep(ot.rgbColor(17, 34, 51, 255), t.colors.bg);
+    try std.testing.expect(t.replies.items[0].?.colors == t.colors);
+
+    s.connection = .connected;
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data =
+        \\{"colors":{"bg":"#445566"}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".pylon/keybindings.json", .data =
+        \\{"tui.input.submit":"ctrl+y","tui.editor.cursorLeft":"ctrl+x"}
+    });
+    try s.submit("/reload");
+    try std.testing.expect(std.mem.find(u8, s.outbound.items, "workspace.reload") != null);
+    try std.testing.expect(!s.reload_terminal);
+    _ = try s.applyLine(
+        \\{"type":"workspace.reloaded","session_id":"other","payload":{"ok":true}}
+    );
+    try std.testing.expect(s.reload_terminal);
+    try settings.reload(&s, io, paths, &t);
+    try std.testing.expect(t.replies.items[0].?.colors == null);
+    try t.paint(frame);
+    try std.testing.expectEqualDeep(ot.rgbColor(68, 85, 102, 255), t.colors.bg);
+    try std.testing.expect(t.replies.items[0].?.colors == t.colors);
+    const context: prompt.Context = .{ .keys = &s.keybindings };
+    try p.setText("ab");
+    _ = try p.key(.{ .name = "x", .ctrl = true }, context);
+    _ = try p.key(.{ .text = "!" }, context);
+    try std.testing.expectEqualStrings("a!b", p.text());
+    try std.testing.expectEqual(prompt.Action.unhandled, try p.key(.{ .name = "enter" }, context));
+    try std.testing.expectEqual(prompt.Action.submit, try p.key(.{ .name = "y", .ctrl = true }, context));
+
+    try s.submit("/theme light");
+    try env.put("PYLON_NO_THEMES", "1");
+    try settings.reload(&s, io, paths, &t);
+    try t.paint(frame);
+    try std.testing.expect(s.custom_theme == null and s.themes.len == 0 and t.theme == .light);
 }

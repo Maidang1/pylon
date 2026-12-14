@@ -10,6 +10,7 @@ import { TechIndex } from "./pages/TechIndex"
 import { Parity } from "./pages/Parity"
 import { workflows, WorkflowPage } from "./pages/Workflows"
 import { Tech } from "./pages/Tech"
+import { Configuration } from "./pages/Configuration"
 
 const REPO_URL = "https://github.com/Maidang1/pylon"
 
@@ -33,6 +34,8 @@ function tabOf(route: string): Tab {
 }
 
 function Page({ route }: { route: string }) {
+  route = route.split("?")[0]!
+  if (route === "tech/configuration") return <Configuration />
   if (route === "features") return <Features />
   if (route === "research/agent-parity") return <Parity />
   if (route.startsWith("research")) {

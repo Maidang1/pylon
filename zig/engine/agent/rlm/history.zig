@@ -24,7 +24,19 @@ pub const TreeNode = struct {
     status: []const u8,
     result: []const u8,
     duration: []const u8,
+    duration_ms: ?i64 = null,
+    ok: ?bool = null,
+    tool_uses: ?u64 = null,
+    board_posts: ?u64 = null,
+    replied_since_task: ?bool = null,
     tokens: []const u8,
+    progress_note: ?[]const u8 = null,
+    progress_note_at_ms: ?i64 = null,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_creation_tokens: u64 = 0,
+    billing: ?@import("../../../core/protocol/usage.zig").Billing = null,
     model: ?[]const u8 = null,
     updated_at_ms: ?i64 = null,
     logs: ?[]const []const u8 = null,
@@ -32,6 +44,7 @@ pub const TreeNode = struct {
 
 const Scan = struct {
     a: Allocator,
+    tool_uses: u64 = 0,
     task: ?[]const u8 = null,
     result: []const u8 = "",
     status: []const u8 = "unknown",
@@ -59,6 +72,7 @@ const Scan = struct {
         if (kind == .item) {
             const item = frames.getObjectField(obj, "item") orelse return;
             if (eq(u8, frames.getStringField(item, "type") orelse "", "function_call")) {
+                s.tool_uses += 1;
                 s.status = "unknown";
                 s.a.free(s.result);
                 s.result = "";
@@ -108,7 +122,7 @@ const Row = struct {
 
 /// Index the links and display metadata without repairing a torn journal tail.
 /// Journal.pathSet and forEachIn then replay just the active branch.
-fn readIndex(j: *journal.Journal) !journal.Loaded {
+pub fn readIndex(j: *journal.Journal) !journal.Loaded {
     const a = j.allocator;
     var header = journal.readHeader(a, j.io, j.path) catch |err| switch (err) {
         error.UnexpectedEndOfInput => return error.MissingHeader,
@@ -154,8 +168,7 @@ fn readIndex(j: *journal.Journal) !journal.Loaded {
                 meta.title = copy;
             }
         } else if (kind == .usage) {
-            meta.input_tokens += @intCast(@max(0, frames.getIntField(obj, "input_tokens") orelse 0));
-            meta.output_tokens += @intCast(@max(0, frames.getIntField(obj, "output_tokens") orelse 0));
+            try meta.usage.replay(a, obj);
         }
     }
     j.exists = true;
@@ -163,6 +176,27 @@ fn readIndex(j: *journal.Journal) !journal.Loaded {
 }
 
 const Selection = enum { all, legacy };
+
+/// The tree stores only a short answer. Re-read the recorded terminal answer
+/// on explicit collection without changing the child's residency.
+pub fn savedAnswer(a: Allocator, owner: *Session, node: TreeNode) ![]const u8 {
+    if (node.result.len < 1997 or !eq(u8, node.status, "done")) return node.result;
+    const path = try owner.rt.store.childFile(owner.id, node.session_id);
+    defer owner.allocator.free(path);
+    var j = try journal.Journal.init(owner.allocator, owner.rt.io, path);
+    defer j.deinit();
+    var loaded = try readIndex(&j);
+    defer loaded.header.deinit(owner.allocator);
+    defer loaded.meta.deinit(owner.allocator);
+    if (!eq(u8, loaded.header.id, node.session_id) or !eq(u8, loaded.header.parent_id orelse "", owner.id)) return error.InvalidChildJournal;
+    var set = try j.pathSet(a);
+    var scan = Scan{ .a = owner.allocator };
+    defer scan.deinit();
+    try j.forEachIn(&set, &scan, Scan.visit);
+    if (scan.err) |err| return err;
+    if (scan.state) |state| return a.dupe(u8, state.value.result);
+    return node.result;
+}
 
 fn descendants(rt: *Runtime, a: Allocator, parent: []const u8, selection: Selection, rows: *std.ArrayList(Row)) !void {
     const io = rt.io;
@@ -202,7 +236,8 @@ fn descendants(rt: *Runtime, a: Allocator, parent: []const u8, selection: Select
         if (scan.err) |err| return err;
         try descendants(rt, a, id, selection, rows);
         if (selection == .legacy and scan.state != null) continue;
-        const tokens = loaded.meta.input_tokens + loaded.meta.output_tokens;
+        const usage = try loaded.meta.usage.snapshot(a);
+        const tokens = usage.own.input_tokens + usage.own.output_tokens;
         const ms = @max(0, loaded.meta.updated_at_ms - loaded.header.created_at_ms);
         var duration: [32]u8 = undefined;
         var token_count: [32]u8 = undefined;
@@ -215,13 +250,23 @@ fn descendants(rt: *Runtime, a: Allocator, parent: []const u8, selection: Select
             .status = scan.status,
             .result = scan.result,
             .duration = try std.fmt.bufPrint(&duration, "{d}.{d}s", .{ @divTrunc(ms, 1000), @divTrunc(@mod(ms, 1000), 100) }),
-            .tokens = try std.fmt.bufPrint(&token_count, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 }),
+            .tokens = "",
         };
+        // Rebuild exact counts from usage entries even for journals whose
+        // task rows only carried a rounded display label.
+        node.tokens = try std.fmt.bufPrint(&token_count, "{d}.{d}k", .{ tokens / 1000, (tokens % 1000) / 100 });
+        node.input_tokens = usage.own.input_tokens;
+        node.output_tokens = usage.own.output_tokens;
+        node.cache_read_tokens = usage.own.cache_read_tokens;
+        node.cache_creation_tokens = usage.own.cache_creation_tokens;
+        node.billing = usage;
         if (eq(u8, node.status, "queued") or eq(u8, node.status, "running")) {
             node.status = "killed";
             node.result = "Daemon stopped before the task finished.";
         }
         if (node.model) |model| node.model = try a.dupe(u8, model);
+        if (node.tool_uses == null) node.tool_uses = scan.tool_uses;
+        if (node.progress_note) |note| node.progress_note = try a.dupe(u8, note);
         if (node.updated_at_ms == null) node.updated_at_ms = @max(loaded.header.created_at_ms, loaded.meta.updated_at_ms);
         node.result = resultPreview(node.result);
         // Retain only the final row in the caller's arena. Discard intermediate
@@ -254,14 +299,8 @@ pub fn legacyNodes(root: *Session, allocator: std.mem.Allocator) ![]std.json.Val
     std.mem.sort(Row, rows.items, {}, Row.less);
     const nodes = try allocator.alloc(std.json.Value, rows.items.len);
     for (rows.items, nodes) |row, *node| {
-        var object: std.json.ObjectMap = .empty;
-        inline for (@typeInfo(TreeNode).@"struct".field_names) |name| {
-            if (@FieldType(TreeNode, name) == []const u8) try object.put(allocator, name, .{ .string = @field(row.node, name) });
-        }
-        var logs = std.json.Array.init(allocator);
-        for (row.node.logs.?) |line| try logs.append(.{ .string = line });
-        try object.put(allocator, "logs", .{ .array = logs });
-        node.* = .{ .object = object };
+        const bytes = try std.json.Stringify.valueAlloc(allocator, row.node, .{ .emit_null_optional_fields = false });
+        node.* = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{});
     }
     return nodes;
 }

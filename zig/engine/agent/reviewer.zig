@@ -54,13 +54,13 @@ pub fn review(s: *Session, action: Action) !Review {
     const user_item = try o.finish();
     defer a.free(user_item);
 
-    var settings = try s.rt.llmSnapshot();
+    var settings = try s.llmSnapshot();
     defer settings.deinit(a);
     var outcome = llm.stream(a, s.rt.io, settings.config(), .{
         .instructions = INSTRUCTIONS,
         .items = &.{user_item},
         .with_tools = false,
-    }, .{}, &s.turn.cancel) catch |err| {
+    }, s.helperUsageHooks(), &s.turn.cancel) catch |err| {
         if (err == error.Cancelled) return error.Interrupted;
         return .{ .unavailable = try a.dupe(u8, @errorName(err)) };
     };
@@ -68,7 +68,7 @@ pub fn review(s: *Session, action: Action) !Review {
     switch (outcome) {
         .failed => |msg| return .{ .unavailable = try a.dupe(u8, msg[0..@min(msg.len, 200)]) },
         .ok => |r| {
-            s.addUsage(r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_creation_tokens);
+            _ = s.addUsage(settings.config(), r.meter());
             return parseDecision(a, r.text);
         },
     }

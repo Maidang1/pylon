@@ -16,14 +16,56 @@ pub fn apply(s: anytype, event: []const u8, p: V) !bool {
         try s.noticeFmt("Renamed session to {s}", .{s.title});
     } else if (eq(u8, event, "session.info_result")) {
         try s.noticeFmt("{s}\nSession: {s}\nWorkspace: {s}\nModel: {s}\nMode: {s}\nTurns: {d} · Tokens: {d} · Kernel: {s}", .{ j.text(p, "title"), j.text(p, "session_id"), j.text(p, "workspace"), j.text(p, "model"), j.text(p, "mode"), j.int(p, "turn_count"), j.int(p, "total_tokens"), if (j.flag(p, "kernel_alive")) "running" else "stopped" });
+    } else if (eq(u8, event, "session.import_branches")) {
+        if (j.items(j.get(p, "branches")).len == 0) {
+            try s.notice("The file has no branches to import.");
+        } else {
+            try s.panels.set(.import_branches, p);
+            s.panel = .import_branches;
+        }
     } else if (eq(u8, event, "session.tree_result")) {
         try tree(s, p);
+    } else if (eq(u8, event, "session.tree_switched")) {
+        if (j.flag(p, "cancelled")) {
+            try s.notice("Branch summary cancelled. Kept the current conversation.");
+            return true;
+        }
+        const draft = j.text(p, "editor_text");
+        if (draft.len > 0) s.tree_draft = try s.str(draft);
+        if (!j.flag(p, "changed")) try s.notice("Already on this branch.");
+    } else if (eq(u8, event, "telemetry.result")) {
+        try @import("traces.zig").result(s, p);
+    } else if (eq(u8, event, "session.trace_result")) {
+        try @import("traces.zig").apply(s, p);
     } else if (eq(u8, event, "session.paths_result")) {
-        try s.noticeFmt("Session journal: {s}\nArtifacts: {s}", .{ j.text(p, "journal"), j.text(p, "artifacts") });
+        var arena = std.heap.ArenaAllocator.init(s.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const journal = j.text(p, "journal");
+        const artifacts = j.text(p, "artifacts");
+        const details = if (s.paths != null and s.io != null)
+            @import("../../shared/logs.zig").inventory(a, s.io.?, s.paths.?.*, journal, artifacts) catch |err|
+                try a.print("Could not list logs ({s})\nSession journal: {s}\nArtifacts: {s}", .{ @errorName(err), journal, artifacts })
+        else
+            try a.print("Session journal: {s}\nArtifacts: {s}", .{ journal, artifacts });
+        try s.panels.set(.logs, .{ .string = details });
+        s.panel = .logs;
+    } else if (eq(u8, event, "rlm.board_result")) {
+        var arena = std.heap.ArenaAllocator.init(s.allocator);
+        defer arena.deinit();
+        try s.notice(try @import("../../shared/board.zig").format(arena.allocator(), p));
     } else if (eq(u8, event, "rlm.depth_result")) {
         const d = j.get(p, "depth");
-        if (d == .integer and d.integer >= 0 and d.integer <= 8) s.max_depth = @intCast(d.integer);
-        try s.noticeFmt("Maximum subagent depth: {d}", .{j.int(p, "depth")});
+        if (d == .integer) s.max_depth = std.math.cast(u32, d.integer) orelse s.max_depth;
+        const err = j.text(p, "global_error");
+        if (err.len > 0) {
+            try s.noticeFmt("Maximum subagent depth: {d} in this session. Could not save the global default ({s}).", .{ j.int(p, "depth"), err });
+            s.entries.items[s.entries.items.len - 1].tone = .@"error";
+            return true;
+        }
+        const source = j.text(p, "source");
+        const suffix = if (j.flag(p, "global_saved")) " · saved as global default" else if (source.len > 0) try s.a().print(" · {s}", .{source}) else "";
+        try s.noticeFmt("Maximum subagent depth: {d}{s}", .{ j.int(p, "depth"), suffix });
     } else if (eq(u8, event, "hooks.state")) {
         var out: std.Io.Writer.Allocating = .init(s.allocator);
         defer out.deinit();
@@ -48,6 +90,11 @@ pub fn apply(s: anytype, event: []const u8, p: V) !bool {
         }
         try s.notice(out.written());
     } else if (eq(u8, event, "plugins.state")) {
+        if (s.panel == .plugins) {
+            try @import("resources.zig").update(s, p);
+            return true;
+        }
+        if (j.get(p, "search") == .string) return true;
         var out: std.Io.Writer.Allocating = .init(s.allocator);
         defer out.deinit();
         const rows = j.items(j.get(p, "plugins"));
@@ -77,26 +124,42 @@ pub fn apply(s: anytype, event: []const u8, p: V) !bool {
         }
         try s.notice(out.written());
     } else if (eq(u8, event, "workspace.reloaded")) {
-        try s.notice("Reloaded skills, hooks, plugins, and MCP state.");
+        if (j.flag(p, "ok")) {
+            s.reload_terminal = true;
+        } else if (s.panel == .plugins) {
+            s.plugin_ui.message = "Workspace reload failed. Run /reload to retry.";
+        } else try s.notice("Workspace reload failed. Kept the current terminal settings.");
     } else if (eq(u8, event, "refine.revisions")) {
         var out: std.Io.Writer.Allocating = .init(s.allocator);
         defer out.deinit();
         for (j.items(j.get(p, "revisions")), 0..) |row, i| {
             if (i > 0) try out.writer.writeAll("\n\n");
+            if (j.flag(row, "automatic")) try out.writer.writeAll("[auto · compact] ");
             try out.writer.print("{s} · {s} · {s}\n{s}", .{ j.text(row, "id"), if (j.flag(row, "restored")) "restored" else "applied", j.text(row, "target"), j.text(row, "reason") });
         }
         try s.notice(if (out.written().len > 0) out.written() else "No refinements applied in this session.");
+    } else if (eq(u8, event, "factory.report")) {
+        try @import("factory.zig").report(s, p);
     } else if (eq(u8, event, "long_tasks.state")) {
         const old: V = if (s.task_state) |old| old.value else .null;
         const g = j.get(p, "goal");
         const goal_changed = g == .object and !eq(u8, j.text(g, "status"), j.text(j.get(old, "goal"), "status"));
-        if (s.requested_tasks or goal_changed or scheduleFinished(old, p)) try describeTasks(s, p);
+        if (s.requested_tasks and s.requested_heartbeat) {
+            try @import("../heartbeat_view.zig").status(s, p);
+        } else if (s.requested_tasks or goal_changed or scheduleFinished(old, p)) try describeTasks(s, p);
         const next = try j.snapshot(s.allocator, p);
         if (s.task_state) |old_snapshot| old_snapshot.deinit();
         s.task_state = next;
         s.requested_tasks = false;
+        s.requested_heartbeat = false;
     } else return false;
     return true;
+}
+
+pub fn describeChildren(s: anytype, arena: std.mem.Allocator, snapshot: V) ![]const u8 {
+    // A child attachment receives the whole root's tree panel, including its siblings.
+    const children = if (j.get(snapshot, "parent_id") == .string) &.{} else s.panels.rows(.rlm);
+    return @import("usage_costs.zig").describe(arena, snapshot, s.session_id, children);
 }
 
 fn scheduleFinished(old: V, next: V) bool {
@@ -126,8 +189,13 @@ fn describeTasks(s: anytype, p: V) !void {
     const jobs = j.items(j.get(p, "schedules"));
     for (jobs) |job| {
         try w.print("\n\n{s} · {s} · ", .{ j.text(job, "id"), j.text(job, "status") });
-        if (j.text(job, "cron").len > 0) try w.print("{s} UTC", .{j.text(job, "cron")}) else if (j.int(job, "every_seconds") > 0) try w.print("every {d}s", .{j.int(job, "every_seconds")}) else try w.writeAll(if (j.int(job, "loop_expires_at_ms") > 0) "self-paced" else "once");
+        if (j.text(job, "cron").len > 0 or j.text(job, "delivery_mode").len > 0) {
+            try w.writeAll(try @import("../heartbeat_view.zig").schedule(s.a(), job, true));
+        } else if (j.int(job, "every_seconds") > 0) try w.print("every {d}s", .{j.int(job, "every_seconds")}) else try w.writeAll(if (j.int(job, "loop_expires_at_ms") > 0) "self-paced" else "once");
         var date_buf: [96]u8 = undefined;
+        if (j.get(job, "agent_owned") == .bool and j.get(job, "agent_owned").bool) try w.writeAll(" · RLM");
+        const mode = j.text(job, "delivery_mode");
+        if (mode.len > 0) try w.writeAll(if (eq(u8, mode, "steer")) " · steer" else " · follow-up");
         try w.print(" · {s}", .{@import("state_commands.zig").localScheduleTime(&date_buf, j.int(job, "next_at_ms"))});
         const prompt = j.text(job, "prompt");
         try w.print("\n{s}", .{if (prompt.len > 0) prompt else "Default loop instructions"});
@@ -137,14 +205,32 @@ fn describeTasks(s: anytype, p: V) !void {
     try s.notice(out.written());
 }
 
+/// The daemon sends the original text only to the requesting client. A draft
+/// typed while waiting for the switch, including attachments, takes precedence.
+pub fn restoreTreeDraft(s: anytype, prompt: anytype) !void {
+    const draft = s.tree_draft orelse return;
+    s.tree_draft = null;
+    if (prompt.shell or prompt.pending != null or prompt.chips.items.len > 0 or std.mem.trim(u8, prompt.text(), " \r\n\t").len > 0)
+        return s.notice("Kept your draft. The selected message was not inserted.");
+    try prompt.setText(draft);
+}
+
 fn tree(s: anytype, p: V) !void {
+    const values = @import("../../trace/trace_values.zig");
+    if (s.panel != .none and s.panel != .tree) return;
+    if (j.int(p, "label_entry_id") != 0 and s.panel != .tree) return;
+    if (j.items(j.get(p, "entries")).len != 0) {
+        try s.panels.set(.tree, p);
+        s.panel = .tree;
+        return;
+    }
     const turns = j.items(j.get(p, "turns"));
     if (turns.len == 0) return s.notice("This session has no recorded turns.");
-    var out: std.Io.Writer.Allocating = .init(s.allocator);
-    defer out.deinit();
     var scratch = std.heap.ArenaAllocator.init(s.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
+    var rows = values.array(a);
+    var selected: i64 = 0;
     var children = std.AutoHashMap(i64, std.ArrayList(V)).init(a);
     for (turns) |row| {
         // Journal IDs start at one; the null parent groups top-level turns.
@@ -167,16 +253,17 @@ fn tree(s: anytype, p: V) !void {
         if (last) _ = stack.pop();
         const id = j.int(row, "id");
         const connector: []const u8 = if (!branching) "" else if (last) "└─ " else "├─ ";
-        try out.writer.print("{s}{s}#{d} {s}", .{ prefix, connector, id, j.text(row, "label") });
-        if (id == current) try out.writer.writeAll(" (current)") else if (!j.flag(row, "active")) try out.writer.writeAll(" (off branch)");
-        try out.writer.writeByte('\n');
+        if (id == current) selected = @intCast(rows.array.items.len);
+        const status: []const u8 = if (id == current) " (current)" else if (!j.flag(row, "active")) " (off branch)" else "";
+        const label = try a.print("{s}{s}#{d}{s}  {s}", .{ prefix, connector, id, status, j.text(row, "label") });
+        try rows.array.append(try values.object(a, .{ .id = values.n(id), .label = values.s(label) }));
         if (children.fetchRemove(id)) |descendants| {
             const indent = if (branching) try std.mem.concat(a, u8, &.{ prefix, if (last) "   " else "│  " }) else prefix;
             try stack.append(a, .{ .rows = descendants.value.items, .prefix = indent });
         }
     }
-    try out.writer.writeAll("Use /tree <id> to continue after a turn, or /fork --turn <id> to branch before it.");
-    try s.notice(out.written());
+    try s.panels.set(.tree, try values.object(a, .{ .rows = rows, .selected = values.n(selected) }));
+    s.panel = .tree;
 }
 
 test "tree display follows each branch before showing its sibling" {
@@ -190,6 +277,47 @@ test "tree display follows each branch before showing its sibling" {
         \\{"id":13,"parent_turn_id":2,"label":"alternative","active":true},
         \\{"id":14,"parent_turn_id":6,"label":"continued","active":false}]}}
     );
-    try std.testing.expectEqualStrings("#2 first\n├─ #6 discarded (off branch)\n│  #14 continued (off branch)\n└─ #13 alternative (current)\n" ++
-        "Use /tree <id> to continue after a turn, or /fork --turn <id> to branch before it.", s.entries.getLast().text);
+    const rows = s.panels.rows(.tree);
+    try std.testing.expectEqual(4, rows.len);
+    try std.testing.expectEqualStrings("#2  first", j.text(rows[0], "label"));
+    try std.testing.expectEqualStrings("├─ #6 (off branch)  discarded", j.text(rows[1], "label"));
+    try std.testing.expectEqualStrings("│  #14 (off branch)  continued", j.text(rows[2], "label"));
+    try std.testing.expectEqualStrings("└─ #13 (current)  alternative", j.text(rows[3], "label"));
+    try std.testing.expectEqual(3, j.int(s.panels.get(.tree), "selected"));
+}
+
+test "branch edit restores multiline text once and keeps newer input" {
+    const a = std.testing.allocator;
+    const native = try @import("opentui").Context.init(a, std.testing.io, .{});
+    defer native.deinit() catch unreachable;
+    var prompt = try @import("../prompt.zig").Prompt.init(a, native);
+    defer prompt.deinit();
+    var s = @import("state.zig").State.init(a);
+    defer s.deinit();
+    const result =
+        \\{"type":"session.tree_switched","payload":{"turn_id":12,"changed":true,"editor_text":"first\n继续"}}
+    ;
+    _ = try s.applyLine(result);
+    try restoreTreeDraft(&s, &prompt);
+    try std.testing.expectEqualStrings("first\n继续", prompt.text());
+    try std.testing.expect(s.tree_draft == null);
+    _ = try s.applyLine(result);
+    try prompt.setText("new input");
+    try restoreTreeDraft(&s, &prompt);
+    try std.testing.expectEqualStrings("new input", prompt.text());
+    try std.testing.expectEqual(0, s.outbound.items.len);
+}
+
+test "board result renders in the conversation without starting a turn" {
+    const State = @import("state.zig").State;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    _ = try s.applyLine(
+        \\{"type":"rlm.board_result","payload":{"topic":"review","latest_seq":5,"post_count":2,
+        \\"posts":[{"seq":4,"topic":"review","message":"ready\nnow","author":"one","author_session_id":"a","created_at_ms":5}],
+        \\"claims":[{"key":"src","owner":"one","owner_session_id":"a","note":"fix","acquired_at_ms":1,"expires_at_ms":1000}],
+        \\"proposals":[{"proposal_id":"merge","total_voters":2,"tied":true}]}}
+    );
+    try std.testing.expectEqualStrings("Agent board · review · Posts 1/2 · Active claims 1 · Proposals 1\n#4 [review] one · ready now\nClaim · src · one · fix\nVote · merge · Voters 2 · Tied", s.entries.getLast().text);
+    try std.testing.expect(!s.pending_turn and s.outbound.items.len == 0);
 }

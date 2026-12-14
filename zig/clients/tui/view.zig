@@ -26,11 +26,16 @@ pub const Modal = struct {
     rows_first: bool = false,
     toggle_details: bool = false,
     search: ?[]const u8 = null,
+    search_label: []const u8 = "Search  ",
+    search_placeholder: []const u8 = "Type a model name or ID",
+    search_cursor: ?usize = null,
     details: []const u8 = "",
+    detail_spans: []const @import("opentui").context.StyledTextChunk = &.{},
     rows: []const []const u8 = &.{},
     max_rows: usize = std.math.maxInt(usize),
     selected: usize = 0,
     scroll: ?*usize = null,
+    scroll_end: ?*usize = null,
     hint: []const u8 = "↑/↓ select · Enter confirm · Esc close",
 };
 pub const Steps = enum { steps, code, summary };

@@ -8,6 +8,7 @@ import { sessions } from "../workflows/sessions"
 import { clients } from "../workflows/clients"
 import { models } from "../workflows/models"
 import { workspace } from "../workflows/workspace"
+import { sourceUrl } from "../configuration/types"
 
 export const workflows = [goals, factory, sessions, clients, models, workspace]
 
@@ -47,7 +48,7 @@ export function WorkflowPage({ topic }: { topic: Workflow }) {
   const sections = [...topic.sections, {
     title: "对照源码与测试",
     body: <>
-      <ul className="bullets">{topic.files.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+      <ul className="bullets">{topic.files.map(path => <li key={path}><a href={sourceUrl(path)} target="_blank" rel="noreferrer"><code>{path}</code></a></li>)}</ul>
       <a href="#research/agent-parity">查看命令对照与支持范围 →</a>
     </>,
   }]
@@ -59,6 +60,8 @@ export function WorkflowPage({ topic }: { topic: Workflow }) {
       <a className="back-link" href="#tech">← 技术实现</a>
       <h1>{topic.title}</h1>
       <p className="lede">{topic.summary}</p>
+      <p><a href="#tech/configuration">查找配置字段与默认值</a> · <a href="#research/agent-parity">查看功能对照</a></p>
+      <p className="muted">按当前工作区实现整理。源码链接打开 GitHub main，尚未同步的改动可在本地查看同名路径。</p>
     </header>
     <div className="doc-grid">
       <ChapterNav chapters={chapters} title="目录" />

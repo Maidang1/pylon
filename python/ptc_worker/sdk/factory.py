@@ -2,69 +2,110 @@
 
 from __future__ import annotations
 
-import json
-import math
+import os
+from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
 
-from .factory_machine import PLACEHOLDER, MachineError, State, check_value, load_machine
+from .factory_files import publish
+from .factory_graph import FactoryGraph, checked_outputs, render
+from .factory_library import MachineLibrary
+from .factory_machine import Machine, MachineError, STATE_ID
+from .factory_runs import FactoryRunsMixin, run_managed
+from .factory_runtime import runtime_machine
 
 
-def render(state: State, params, inputs):
-    values = {**params, **inputs}
-    displayed = {k: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for k, v in values.items()}
-    used = set()
-
-    def substitute(match):
-        name = match.group(1)
-        used.add(name)
-        return displayed[name]
-
-    prompt = PLACEHOLDER.sub(substitute, state.prompt)
-    extra = [f"- {key}: {displayed[key]}" for key in inputs if key not in used]
-    if extra:
-        prompt += "\n\n## Inputs\n" + "\n".join(extra)
-    if state.outputs:
-        ports = ", ".join(f"{key}: {kind}" for key, kind in state.outputs.items())
-        prompt += ("\n\n## Outputs\nBefore finishing, call await rlm.factory.emit(port=value, ...) "
-                   f"with the following required ports: {ports}. "
-                   "await rlm.factory.inputs() returns your inputs and parameters.")
-    return prompt
-
-
-def checked_outputs(values, schema, *, complete):
-    if not isinstance(values, dict):
-        raise MachineError("outputs: expected a JSON object")
-    for name, value in values.items():
-        if name not in schema:
-            raise MachineError(f"outputs.{name}: undeclared port")
-        check_value(value, schema[name], f"outputs.{name}")
-    if complete:
-        missing = schema.keys() - values.keys()
-        if missing:
-            raise MachineError(f"outputs: missing {', '.join(sorted(missing))}")
-
-
-class FactorySDK:
-    def __init__(self, rlm, rpc):
+class FactorySDK(FactoryRunsMixin):
+    def __init__(self, rlm, rpc, *, workspace=None, home=None):
         self._rlm = rlm
         self._rpc = rpc
+        self._library = MachineLibrary(workspace, home)
+
+    def help(self) -> str:
+        """Return a short authoring guide even when background runs are disabled."""
+        return (
+            "Inspect a library machine with rlm.factory.describe('builder'). "
+            "Use rlm.factory.compile(path, params=values) to bind a directory without running it. "
+            "Enable background runs with /factory on. Register a session spec with "
+            "rlm.harness.create_factory('Review', 'Review files', id='review', "
+            "dag={'nodes':[{'id':'check','subagent':{'prompt':'Review the changes'}}]}). "
+            "Use machine={'states': [...], 'transitions': [...]} for guarded cycles and joins. "
+            "await rlm.factory.graph('review') previews the stored spec. "
+            "job = await rlm.factory.run('review') starts it. "
+            "Use await rlm.factory.status(job['run_id']), graph, watch, stop or resume. "
+            "await rlm.factory.run_machine(machine_dict) launches an inline spec. "
+            "For a library name or path, run waits for completion and start returns a background job. "
+            "In a child, await rlm.factory.inputs() and await rlm.factory.emit(port=value)."
+        )
+
+    def register(self, spec_id, *, machine=None, dag=None, description=None):
+        """Register a session spec under a stable ID. Use rlm.harness.update_factory to replace it."""
+        return self._rlm.harness.create_factory(spec_id, description or spec_id, id=spec_id, machine=machine, dag=dag)
+
+    def _stored(self, ref):
+        registry = getattr(self._rlm, "harness", None)
+        if registry and isinstance(ref, str) and STATE_ID.fullmatch(ref):
+            return registry.get("factory", ref)
+        return None
+
+    def list(self) -> dict:
+        """List usable project and personal machines with discovery warnings."""
+        return self._library.list()
+
+    def describe(self, name: str) -> dict:
+        """Inspect a library template, parameter declarations and source files without running it."""
+        return self._library.describe(name)
+
+    def compile(self, path: str | Path, *, params: dict | None = None) -> dict:
+        """Bind parameters and return the canonical spec, as in the offline Factory compiler."""
+        return self._library.compile(path, params=params)
 
     def validate(self, path: str | Path, *, params: dict | None = None) -> dict:
-        """Inspect a machine without spawning. Pass params to check start-time bindings too."""
-        machine = load_machine(path)
+        """Inspect a machine by name or path. Pass params to check start-time bindings too."""
+        entry = self._stored(path)
+        machine = runtime_machine(entry.id, entry.spec, self._library.workspace) if entry else self._library.load(path)
         if params is not None:
             machine.bind(params)
         return {
             "name": machine.name, "states": list(machine.states),
-            "required_params": [name for name, spec in machine.params.items() if "default" not in spec],
+            "required_params": machine.required_params,
             "dependencies": {sid: sorted(deps) for sid, deps in machine.predecessors.items()},
+            "routes": {sid: state.route for sid, state in machine.states.items() if state.route},
+            "joins": {sid: state.join for sid, state in machine.states.items() if state.join and not state.extra_joins},
+            "join_groups": {sid: state.join_groups for sid, state in machine.states.items() if state.extra_joins},
+            "python": {sid: state.run for sid, state in machine.states.items() if state.kind == "python"},
+            "state_limits": {
+                sid: {"max_entries": state.max_entries, "retries": state.retries, "budget_seconds": state.budget_seconds,
+                      "failure_policy": state.failure_policy or machine.failure_policy}
+                for sid, state in machine.states.items()
+            },
+            "foreach": {sid: asdict(state.foreach) for sid, state in machine.states.items() if state.foreach},
             "limits": {"max_parallel": machine.max_parallel, "max_children": machine.max_children,
                        "max_transitions": machine.max_transitions, "budget_seconds": machine.budget_seconds},
         }
 
     async def _run_cli(self, request: dict) -> None:
-        report = await self.run(request["path"], params=request.get("params"))
+        library = MachineLibrary(request.get("workspace"), request.get("home"))
+        if request.get("run_id"):
+            checkpoint, name = {}, request["path"]
+            try:
+                request = {**request, **await self._rpc.host_call_async("rlm.factory.restore", {})}
+                checkpoint = request.get("checkpoint") or {}
+                name = checkpoint.get("name", request["path"])
+                if request.get("spec") is not None:
+                    machine = runtime_machine(request["path"], request["spec"], library.workspace)
+                else:
+                    machine = library.load(request["path"])
+                name = machine.name
+                report = await run_managed(self, request, machine)
+            except Exception as exc:
+                report = {"name": name, "status": "failed", "reason": str(exc),
+                          "children": checkpoint.get("children", 0),
+                          "transitions": checkpoint.get("transitions", 0),
+                          "states": checkpoint.get("states", {})}
+        else:
+            machine = library.load(request["path"])
+            report = await self._run_machine(machine, request.get("params"))
         await self._rpc.host_call_async("rlm.factory.report", {"report": report})
 
     async def inputs(self) -> dict:
@@ -72,90 +113,34 @@ class FactorySDK:
         context = await self._rpc.host_call_async("rlm.factory.context", {})
         return context["inputs"]
 
-    async def emit(self, **values) -> None:
-        """Type-check and set the named outputs. Later emits replace those fields."""
+    async def emit(self, **values) -> dict:
+        """Copy file ports, publish one set of outputs and return the remaining obligations."""
+        cwd = Path.cwd()
         context = await self._rpc.host_call_async("rlm.factory.context", {})
-        checked_outputs(values, context["outputs"], complete=False)
-        await self._rpc.host_call_async("rlm.factory.emit", {"values": values})
+        if not values:
+            raise MachineError("factory.emit needs at least one output")
+        schema = context["outputs"]
+        for name, value in values.items():
+            if schema.get(name) == "file" and isinstance(value, os.PathLike):
+                values[name] = os.fspath(value)
+        checked_outputs(values, schema, complete=False, records=context.get("types"))
+        await publish(self._rpc, values, schema, cwd)
+        # rlm.factory is a property. Keep receipts on the child kernel's RLM object.
+        owner = self._rlm if self._rlm is not None else self
+        if not hasattr(owner, "_factory_accepted"):
+            owner._factory_accepted = set()
+        owner._factory_accepted.update(values)
+        return {"accepted": list(values), "missing": [k for k in schema if k not in owner._factory_accepted]}
 
-    async def run(self, path: str | Path, *, params: dict | None = None) -> dict:
-        """Run to completion or the first failure/budget stop. Return every started child id."""
-        machine = load_machine(path)
-        params = machine.bind(params)
-        rows = {sid: {"status": "pending"} for sid in machine.states}
-        active = {}  # daemon task id -> state id
-        done = set()
-        prompted = set()
-        children = transitions = 0
-        deadline = monotonic() + machine.budget_seconds if machine.budget_seconds is not None else None
+    async def run(self, path: str | Path | dict, *, name=None, params: dict | None = None) -> dict:
+        """Start a stored or inline spec. Existing path/library calls still wait for the result."""
+        if isinstance(path, dict):
+            return await self.run_machine(path, name=name, params=params)
+        if entry := self._stored(path):
+            return await self._start_spec(entry.id, entry.spec, name, params)
+        if name is not None:
+            return await self.start(path, name=name, params=params)
+        return await self._run_machine(self._library.load(path), params)
 
-        def report(status, reason=None):
-            return {"name": machine.name, "status": status, "reason": reason,
-                    "children": children, "transitions": transitions, "states": rows}
-
-        while len(done) < len(rows):
-            for sid, state in machine.states.items():
-                if len(active) >= machine.max_parallel:
-                    break
-                if rows[sid]["status"] != "pending" or not machine.predecessors[sid] <= done:
-                    continue
-                if deadline is not None and monotonic() >= deadline:
-                    return report("budget_exceeded", "run.budget")
-                if children >= machine.max_children:
-                    return report("budget_exceeded", "run.max_children")
-                if not state.entry and transitions >= machine.max_transitions:
-                    return report("budget_exceeded", "run.max_transitions")
-
-                inputs = {}
-                for name, source in state.inputs.items():
-                    producer, port = source.split(".")
-                    inputs[name] = rows[producer]["outputs"][port]
-                context = {"inputs": {**params, **inputs}, "outputs": state.outputs}
-                try:
-                    handle = await self._rlm.spawn(render(state, params, inputs), name=state.label,
-                                                   _factory_context=context)
-                except RuntimeError as exc:
-                    rows[sid].update(status="failed", error=str(exc))
-                    return report("failed", f"{sid}: {exc}")
-                children += 1
-                transitions += int(not state.entry)
-                active[handle["id"]] = sid
-                rows[sid].update(status="active", id=handle["id"], session_id=handle["session_id"])
-
-            timeout_ms = 250
-            if deadline is not None:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    return report("budget_exceeded", "run.budget")
-                timeout_ms = min(timeout_ms, math.ceil(remaining * 1000))
-            snapshot = await self._rlm.collect(list(active), timeout_ms=timeout_ms)
-            if deadline is not None and monotonic() >= deadline:
-                return report("budget_exceeded", "run.budget")
-            for child in snapshot:
-                if child["status"] in ("queued", "running"):
-                    continue
-                task_id = child["id"]
-                sid = active[task_id]
-                row = rows[sid]
-                row["result"] = child["result"]
-                if not child["ok"]:
-                    row.update(status=child["status"])
-                    return report("failed", f"{sid}: child {child['status']}")
-                schema = machine.states[sid].outputs
-                outputs = await self._rpc.host_call_async("rlm.factory.outputs", {"id": task_id}) if schema else {}
-                try:
-                    checked_outputs(outputs, schema, complete=True)
-                except MachineError as exc:
-                    if sid not in prompted and deadline is not None and monotonic() >= deadline:
-                        return report("budget_exceeded", "run.budget")
-                    if sid not in prompted:
-                        prompted.add(sid)
-                        await self._rlm.send(task_id, f"{exc}. Use await rlm.factory.emit(...) to complete the declared outputs.")
-                        continue
-                    row.update(status="failed", error=str(exc))
-                    return report("failed", f"{sid}: {exc}")
-                row.update(status="done", outputs=outputs)
-                done.add(sid)
-                del active[task_id]
-
-        return report("done")
+    async def _run_machine(self, machine: Machine, params, *, checkpoint=None, progress=None) -> dict:
+        return await FactoryGraph(self._rlm, self._rpc, machine, params, checkpoint, progress, monotonic).run()

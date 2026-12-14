@@ -125,7 +125,8 @@ export class DaemonClient {
     this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting")
     if (this.restartStale) await this.restartStaleDaemonIfNeeded()
 
-    for (let attempt = 0; attempt < 25; attempt++) {
+    // Match the native CLI startup window, including the first launch after a rebuild.
+    for (let attempt = 0; attempt < 50; attempt++) {
       if (this.disposed) return
       try {
         await this.openUnixSocket()

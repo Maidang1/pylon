@@ -32,6 +32,7 @@ pub const HttpTransport = struct {
     closed: *const std.atomic.Value(bool),
     headers: []Header,
     oauth_cache: ?oauth.Cache = null,
+    oauth_required: bool,
     mutex: std.Io.Mutex = .init,
     session_id: ?[]u8 = null,
     protocol_version: []u8,
@@ -44,6 +45,7 @@ pub const HttpTransport = struct {
         url: []const u8,
         headers_in: []const Header,
         oauth_path: ?[]const u8,
+        oauth_required: bool,
         closed: *const std.atomic.Value(bool),
     ) !*HttpTransport {
         const self = try allocator.create(HttpTransport);
@@ -78,6 +80,7 @@ pub const HttpTransport = struct {
             .closed = closed,
             .headers = hdrs,
             .oauth_cache = if (oauth_path) |path| try oauth.Cache.init(allocator, io, path, url_dup) else null,
+            .oauth_required = oauth_required,
             .protocol_version = ver_dup,
         };
         return self;
@@ -176,7 +179,13 @@ pub const HttpTransport = struct {
         defer arena.deinit();
         const refresh_budget = if (credentials == .refresh) budget else null;
         var grant = try self.authorization(arena.allocator(), refresh_budget, null);
-        var may_retry = credentials == .refresh and grant != null;
+        // Legacy registrations may connect anonymously. Explicit OAuth must
+        // never send an unauthenticated request, including after logout.
+        if (self.oauth_required and grant == null) {
+            self.setLastError("OAuth login required. Run 'pylon-agent mcp login <name>' and reconnect.");
+            return error.OAuthLoginRequired;
+        }
+        var may_retry = credentials == .refresh and grant != null and !grant.?.is_static;
         while (true) {
             const header = if (grant) |g| g.header else null;
             return self.sendWithinBudget(method, payload, sid, header, cb, sent, budget, may_retry) catch |err| {
@@ -247,6 +256,7 @@ pub const HttpTransport = struct {
 
         const uri = try std.Uri.parse(self.url);
         var request = try http_client.request(method, uri, .{
+            .redirect_behavior = .unhandled,
             .headers = .{
                 .authorization = if (auth_override) |au| .{ .override = au } else .default,
                 .content_type = if (method == .POST) .{ .override = "application/json" } else .omit,
@@ -303,14 +313,8 @@ pub const HttpTransport = struct {
         }
         if (status == 202 or status == 204) return .accepted_empty;
         if (status < 200 or status >= 300) {
-            const err_body = body_reader.allocRemaining(a, .limited(64 * 1024)) catch try a.dupe(u8, "");
-            defer a.free(err_body);
-            const snippet = std.mem.trim(u8, err_body[0..@min(err_body.len, 240)], " \r\n\t");
-            std.log.warn("MCP HTTP {d}: {s}", .{ status, snippet });
-            const msg = if (snippet.len > 0)
-                std.fmt.allocPrint(a, "HTTP {d}: {s}", .{ status, snippet }) catch null
-            else
-                std.fmt.allocPrint(a, "HTTP {d}", .{status}) catch null;
+            // Error pages can echo Authorization and other private headers.
+            const msg = std.fmt.allocPrint(a, "HTTP {d}", .{status}) catch null;
             if (msg) |m| {
                 defer a.free(m);
                 self.setLastError(m);

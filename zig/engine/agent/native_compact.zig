@@ -20,15 +20,8 @@ pub fn enabled(cfg: llm.Config, env: ?*const std.process.Environ.Map) bool {
 
 const Result = struct {
     item: []u8,
-    input: ?u64,
-    output: ?u64,
-    cached: ?u64,
+    meter: llm.Meter,
 };
-
-fn tokens(obj: ?std.json.ObjectMap, field: []const u8) ?u64 {
-    const n = frames.getIntField(obj orelse return null, field) orelse return null;
-    return if (n >= 0) @intCast(n) else null;
-}
 
 fn decode(a: Allocator, cfg: llm.Config, bytes: []const u8) !Result {
     var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
@@ -47,7 +40,6 @@ fn decode(a: Allocator, cfg: llm.Config, bytes: []const u8) !Result {
         }
     }
     if (!found) return error.InvalidCompaction;
-    const usage = frames.getObjectField(obj, "usage");
     return .{
         .item = try std.json.Stringify.valueAlloc(a, .{
             .type = "pylon_responses_content",
@@ -56,13 +48,11 @@ fn decode(a: Allocator, cfg: llm.Config, bytes: []const u8) !Result {
             .model = cfg.model,
             .base_url = cfg.base_url,
         }, .{}),
-        .input = tokens(usage, "input_tokens"),
-        .output = tokens(usage, "output_tokens"),
-        .cached = tokens(if (usage) |u| frames.getObjectField(u, "input_tokens_details") else null, "cached_tokens"),
+        .meter = llm.Meter.responses(obj),
     };
 }
 
-pub fn compact(s: *Session, cfg: llm.Config, items: []const []const u8, instructions: []const u8, turn_id: spans.Id) ![]u8 {
+pub fn compact(s: *Session, cfg: llm.Config, items: []const []const u8, instructions: []const u8, turn_id: spans.Id, identity: *@import("../llm/semantic_request.zig").Request) ![]u8 {
     const step = spans.Span.begin(s, .ModelStep, turn_id, "Compact Responses context", null);
     var status: spans.Status = .completed;
     defer step.finish(status);
@@ -79,15 +69,18 @@ pub fn compact(s: *Session, cfg: llm.Config, items: []const []const u8, instruct
     try w.writeAll(",\"input\":");
     try llm.writeInput(w, cfg, items);
     try w.writeByte('}');
-    const bytes = try post(a, s.rt.io, cfg, payload.written(), &s.turn.cancel);
+    const bytes = try post(a, s.rt.io, cfg, payload.written(), &s.turn.cancel, identity);
     defer a.free(bytes);
     if (s.isCancelled()) return error.Cancelled;
     const result = try decode(a, cfg, bytes);
-    s.addUsage(result.input, result.output, result.cached, null);
+    // This endpoint does not send the chat request's service tier.
+    var compact_cfg = cfg;
+    compact_cfg.tier = .auto;
+    _ = s.addUsage(compact_cfg, result.meter);
     return result.item;
 }
 
-fn post(a: Allocator, io: std.Io, cfg: llm.Config, payload: []u8, cancel: *llm.Cancel) ![]u8 {
+fn post(a: Allocator, io: std.Io, cfg: llm.Config, payload: []u8, cancel: *llm.Cancel, identity: *@import("../llm/semantic_request.zig").Request) ![]u8 {
     if (cfg.api_key.len == 0) return error.InvalidKey;
     for (cfg.api_key) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidKey;
     const url = try std.fmt.allocPrint(a, "{s}/responses/compact", .{std.mem.trimEnd(u8, cfg.base_url, "/")});
@@ -105,6 +98,8 @@ fn post(a: Allocator, io: std.Io, cfg: llm.Config, payload: []u8, cancel: *llm.C
         .keep_alive = false,
     });
     defer req.deinit();
+    req.extra_headers = try identity.headers(a, io, payload, &.{});
+    defer a.free(req.extra_headers);
     // Same single in-flight socket as llm.stream. Interrupt must also wake
     // a non-streaming receiveHead blocked waiting for the compacted window.
     cancel.mutex.lockUncancelable(io);
@@ -151,8 +146,8 @@ test "context budget native compaction preserves order and rejects incomplete ou
         \\{"output":[{"role":"user","content":"original"},{"type":"compaction","encrypted_content":"state"}],"usage":{"input_tokens":50,"output_tokens":12}}
     );
     defer a.free(result.item);
-    try std.testing.expectEqual(50, result.input.?);
-    try std.testing.expectEqual(12, result.output.?);
+    try std.testing.expectEqual(50, result.meter.input_tokens.?);
+    try std.testing.expectEqual(12, result.meter.output_tokens.?);
     try std.testing.expect(std.mem.indexOf(u8, result.item, "\"original\"").? < std.mem.indexOf(u8, result.item, "\"state\"").?);
     try std.testing.expectError(error.InvalidCompaction, decode(a, cfg,
         \\{"output":[{"type":"compaction"}]}

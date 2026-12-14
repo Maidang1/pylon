@@ -236,9 +236,11 @@ pub fn stateJson(a: Allocator, servers: []const *ServerEntry, diagnostics: []con
         const cmd_disp = if (e.raw_command) |c| try formatCmdLine(a, c, e.raw_args.items) else null;
         defer if (cmd_disp) |cd| a.free(cd);
         try o.optStr("command", cmd_disp);
+        if (e.source != .acp) if (e.cwd) |dir| try o.str("cwd", dir);
+        if (e.oauth_required) try o.boolean("oauth", true);
         try o.optStr("url", e.raw_url);
 
-        const stderr_tail = if (e.client) |c| (c.stderrTailDup() catch try a.dupe(u8, "")) else try a.dupe(u8, "");
+        const stderr_tail = if (e.source != .acp and e.client != null) (e.client.?.stderrTailDup() catch try a.dupe(u8, "")) else try a.dupe(u8, "");
         defer a.free(stderr_tail);
         try o.str("stderr", stderr_tail);
         try o.str("logs", e.logs.items);

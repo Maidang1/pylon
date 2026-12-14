@@ -207,15 +207,7 @@ pub const ValidationOutcome = struct {
     }
 };
 
-pub fn isValidPluginName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64) return false;
-    const first = name[0];
-    if (!((first >= 'a' and first <= 'z') or (first >= '0' and first <= '9'))) return false;
-    for (name[1..]) |c| {
-        if (!((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-')) return false;
-    }
-    return true;
-}
+pub const isValidPluginName = @import("../../../core/protocol/management.zig").isValidPluginName;
 
 pub fn isSafeRelativePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;

@@ -32,7 +32,19 @@ Automatic compaction preserves the active request and up to two recent complete 
 
 For Responses, Pylon keeps native phase, encrypted reasoning when returned, and tool history together. Switching models or endpoints uses the portable representation. Native compaction defaults on for GPT-5 and GPT-6 names at the default Responses endpoint. It costs an additional request alongside the portable summary. If compact is unavailable the summary remains usable. Treat persisted session files as private.
 
-Transient provider failures and broken streams can retry the current request up to three attempts in total. The default waits are 250 and 500 ms. Provider retry hints are capped at ten seconds. Cancellation interrupts waiting. A tool or hosted search observed in the failed attempt can prevent a retry. The TUI discards partial text from abandoned attempts. A progress-only response gets one continuation. Empty completions fail.
+Transient provider failures and broken streams can retry the current request up to three attempts in total. The default waits are 250 and 500 ms. Provider retry hints are capped at ten seconds. Cancellation interrupts waiting. A tool or hosted search observed in the failed attempt can prevent a retry. The TUI discards partial text from abandoned attempts.
+
+### Empty replies and output limits
+
+Ordinary agent notifications may end silently. An explicit request expecting an answer still uses the empty-reply recovery path.
+
+When the model stops normally without a visible answer or tool activity, Pylon retries the current step up to three times per turn. Whitespace and reasoning alone count as empty. Each attempt counts toward usage. Pylon drops the empty assistant message, keeps earlier tool results and sends a `system.notice` with `reset_stream`. A progress-only response gets one separate continuation. A provider request to continue, such as Anthropic’s `pause_turn`, follows the provider’s continuation flow.
+
+If the empty step used at least half the context window or 200,000 tokens, Pylon tries automatic compaction once before retrying. It counts input and output together, including cached input once. A failed summary leaves the current history available for the retry. Cancellation stops recovery. The summary itself gets no empty-reply retries.
+
+An explicit output limit (`length`, `max_output_tokens` or `max_tokens`) ends the turn immediately. Pylon reports truncation and discards the partial answer and any tool calls from that step. Request a shorter answer or continue in a new turn. Earlier tool effects remain in place.
+
+Both exhausted retries and truncation make `exec` exit with code 1 without publishing an answer to stdout or `-o`. With `--jsonl`, streamed deltas are provisional. Check `turn.finished` before using them. ACP returns `max_tokens` for truncation, a prompt error for exhausted retries and `cancelled` for an interruption.
 
 ## Work with the running Python kernel
 
@@ -82,6 +94,12 @@ With `--auto`, a background job learns locally from completed turns. It recogniz
 Use `memory enable project` again to stop automatic extraction while keeping recall active. Disable pauses recall and keeps entries for inspection. Delete a note with `pylon-agent memory forget project ID` using its ID from the list. Replace `project` with `personal` to manage that scope. Deletion leaves earlier conversations intact. This index is separate from `memory.md` and `/refine`.
 
 ## Coordinate workers and improve workflows
+
+See [session controls](session-controls.md) for model lookup, independent roots, child progress and ending a tool batch. [Agent messaging](agent-messaging.md) covers external root addresses and the family inbox. For agent SDK commands, [persistent Bash jobs](shell-sdk.md), [tool discovery](mcp-discovery.md) and [independent web search and artifact hosts](artifacts-search.md) share the existing permission model.
+
+Set [`--subagent-effort`](subagent-effort.md) when starting a new session to guide delegation. Use `rlm.spawn_many` for named background tasks and `rlm.collect(handles, timeout_ms=5000, wait_any=True)` to handle results as they arrive. For a repeated step over an array, [Factory foreach](local-factory.md) also gathers the outputs in input order.
+
+Use [the session board](prime-agent-parity.md#coordinate-a-review) for shared findings and work claims. Inspect it with `/board`. For a private report to the root, a direct child can call `await rlm.send("parent", message)`. The root can check `await rlm.inbox.count()` without consuming reports. To check progress periodically, choose when [heartbeats](heartbeat.md) reach an active turn.
 
 Use [delegation contracts](agent-delegation.md) to pass constraints, success criteria, write paths and an independent verification command to children. Siblings with conflicting declared paths wait for each other. Scope enforcement covers SDK writes. Raw shell and Python use the kernel sandbox. Check independent verification evidence before accepting results.
 

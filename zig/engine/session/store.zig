@@ -55,14 +55,21 @@ pub const SessionStore = struct {
     allocator: Allocator,
     io: std.Io,
     home_dir: []u8,
+    sessions_path: []u8,
 
     index_mutex: std.Io.Mutex = .init,
     index: std.ArrayList(IndexEntry) = .empty,
 
     pub fn init(allocator: Allocator, io: std.Io, home_dir: []const u8) !SessionStore {
-        const dup_home = try allocator.dupe(u8, home_dir);
+        return initAt(allocator, io, home_dir, null);
+    }
+
+    pub fn initAt(allocator: Allocator, io: std.Io, home_dir: []const u8, custom: ?[]const u8) !SessionStore {
+        const dup_home = try allocator.dupe(u8, custom orelse home_dir);
         errdefer allocator.free(dup_home);
-        var store = SessionStore{ .allocator = allocator, .io = io, .home_dir = dup_home };
+        const sessions = if (custom) |dir| try allocator.dupe(u8, dir) else try std.fs.path.join(allocator, &.{ home_dir, "sessions" });
+        errdefer allocator.free(sessions);
+        var store = SessionStore{ .allocator = allocator, .io = io, .home_dir = dup_home, .sessions_path = sessions };
         try store.ensureBaseDirs();
         if (store.loadIndex()) |_| {
             store.reconcileIndex() catch |e| std.log.warn("index reconcile failed: {s}", .{@errorName(e)});
@@ -76,13 +83,16 @@ pub const SessionStore = struct {
     pub fn deinit(self: *SessionStore) void {
         for (self.index.items) |*e| e.deinit(self.allocator);
         self.index.deinit(self.allocator);
+        self.allocator.free(self.sessions_path);
         self.allocator.free(self.home_dir);
         self.* = undefined;
     }
 
     fn ensureBaseDirs(self: *SessionStore) !void {
-        inline for (.{ "sessions", "session-artifacts" }) |sub| {
-            const p = try std.fmt.allocPrint(self.allocator, "{s}/" ++ sub, .{self.home_dir});
+        try std.Io.Dir.cwd().createDirPath(self.io, self.sessions_path);
+        if (!std.mem.eql(u8, self.home_dir, self.sessions_path)) fs.chmodPath(self.allocator, self.sessions_path, 0o700);
+        {
+            const p = try std.fmt.allocPrint(self.allocator, "{s}/session-artifacts", .{self.home_dir});
             defer self.allocator.free(p);
             try std.Io.Dir.cwd().createDirPath(self.io, p);
             fs.chmodPath(self.allocator, p, 0o700);
@@ -94,7 +104,7 @@ pub const SessionStore = struct {
     /// `sessions/<id>.jsonl`.
     pub fn rootFile(self: *SessionStore, id: []const u8) ![]u8 {
         if (!frames.isValidSessionId(id)) return error.InvalidSessionId;
-        return std.fmt.allocPrint(self.allocator, "{s}/sessions/{s}.jsonl", .{ self.home_dir, id });
+        return std.fmt.allocPrint(self.allocator, "{s}/{s}.jsonl", .{ self.sessions_path, id });
     }
 
     /// `session-artifacts/<parent_id>/rlm/<id>.jsonl`.
@@ -143,7 +153,7 @@ pub const SessionStore = struct {
     // ---------------------------------------------------------------- index
 
     fn indexPath(self: *SessionStore) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}/sessions/index.json", .{self.home_dir});
+        return std.fmt.allocPrint(self.allocator, "{s}/index.json", .{self.sessions_path});
     }
 
     fn loadIndex(self: *SessionStore) !void {
@@ -186,8 +196,7 @@ pub const SessionStore = struct {
         const a = self.allocator;
         for (self.index.items) |*e| e.deinit(a);
         self.index.clearRetainingCapacity();
-        const dir_path = try std.fmt.allocPrint(a, "{s}/sessions", .{self.home_dir});
-        defer a.free(dir_path);
+        const dir_path = self.sessions_path;
         var dir = try std.Io.Dir.cwd().openDir(self.io, dir_path, .{ .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
@@ -242,8 +251,7 @@ pub const SessionStore = struct {
             i += 1;
         }
 
-        const dir_path = try std.fmt.allocPrint(a, "{s}/sessions", .{self.home_dir});
-        defer a.free(dir_path);
+        const dir_path = self.sessions_path;
         var dir = try std.Io.Dir.cwd().openDir(self.io, dir_path, .{ .iterate = true });
         defer dir.close(self.io);
         var it = dir.iterate();
@@ -269,6 +277,35 @@ pub const SessionStore = struct {
         }
 
         if (changed) try self.writeIndexLocked();
+    }
+
+    /// The manager has validated the entire tree and excluded concurrent
+    /// loads. A failed unlink must leave the index and artifacts untouched.
+    pub fn deleteRoot(self: *SessionStore, id: []const u8, path: []const u8, tree: []const @import("deletion.zig").Node) !void {
+        self.index_mutex.lockUncancelable(self.io);
+        defer self.index_mutex.unlock(self.io);
+        try std.Io.Dir.cwd().deleteFile(self.io, path);
+        var i: usize = 0;
+        while (i < self.index.items.len) {
+            if (std.mem.eql(u8, self.index.items[i].id, id)) {
+                var removed = self.index.swapRemove(i);
+                removed.deinit(self.allocator);
+            } else i += 1;
+        }
+        const index_result = self.writeIndexLocked();
+        var it = std.mem.reverseIterator(tree);
+        var cleanup_failed = false;
+        while (it.next()) |node| {
+            std.Io.Dir.cwd().deleteTree(self.io, node.artifacts) catch |err| {
+                std.log.warn("deleted session {s}, artifact cleanup failed for {s}: {s}", .{ id, node.id, @errorName(err) });
+                cleanup_failed = true;
+            };
+        }
+        index_result catch |err| {
+            std.log.warn("deleted session {s}, index write failed: {s}", .{ id, @errorName(err) });
+            return error.SessionDeletedButIndexWriteFailed;
+        };
+        if (cleanup_failed) return error.SessionDeletedButArtifactCleanupFailed;
     }
 
     /// Replaces (or adds) one entry and writes the index file.

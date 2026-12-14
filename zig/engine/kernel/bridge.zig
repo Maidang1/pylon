@@ -142,8 +142,18 @@ pub const PtcBridge = struct {
                 .extra_writable = self.session.artifact_dir,
             }, inner);
         };
+        // A nested daemon may have inherited another session's environment.
+        var kernel_env = if (rt.environ_map) |base| try base.clone(arena.allocator()) else null;
+        if (kernel_env) |*env| {
+            try env.put("PYLON_HOME", rt.paths.home_dir);
+            try env.put("RLM_SESSION_ID", self.session.id);
+            try env.put("RLM_SESSION_DIR", self.session.artifact_dir);
+            try env.put("RLM_HARNESS_STATE_DIR", try std.fs.path.join(arena.allocator(), &.{ self.session.artifact_dir, "harness" }));
+            try env.put("RLM_GLOBAL_HARNESS_STATE_DIR", try std.fs.path.join(arena.allocator(), &.{ rt.paths.home_dir, "harness" }));
+        }
         const child = try std.process.spawn(self.io, .{
             .argv = argv,
+            .environ_map = if (kernel_env) |*env| env else null,
             .cwd = .{ .path = self.session.workspace.path },
             .stdin = .pipe,
             .stdout = .pipe,
@@ -502,6 +512,15 @@ pub const PtcBridge = struct {
     }
 
     pub fn execWithSpan(self: *PtcBridge, code: []const u8, tool_span_id: ?spans.Id) ![]u8 {
+        // Direct Python execution has no serving model. A metadata-only read
+        // follows the current session without refreshing any credential.
+        var settings = self.session.rt.providerSettings(self.session.launchOptions() orelse .{}, false) catch
+            return self.execWithMedia(code, tool_span_id, false);
+        defer settings.deinit(self.allocator);
+        return self.execWithMedia(code, tool_span_id, settings.provider == .google);
+    }
+
+    pub fn execWithMedia(self: *PtcBridge, code: []const u8, tool_span_id: ?spans.Id, native_video: bool) ![]u8 {
         const id = try std.fmt.allocPrint(self.allocator, "exec-{x}-{d}", .{ @as(u64, @intCast(@max(self.session.rt.nowMs(), 0))), self.takeId() });
         defer self.allocator.free(id);
         {
@@ -511,7 +530,7 @@ pub const PtcBridge = struct {
         }
 
         const children_before = self.session.spawned_subagents.load(.monotonic);
-        const raw = self.execInner(id, code, tool_span_id) catch |err| blk: {
+        const raw = self.execInner(id, code, tool_span_id, native_video) catch |err| blk: {
             const tail = self.stderrTailDup() catch try self.allocator.dupe(u8, "");
             defer self.allocator.free(tail);
             const msg = try std.fmt.allocPrint(self.allocator, "Python kernel unavailable ({s}). It restarts on the next run and restores the variables of its latest snapshot; anything newer is lost.\n{s}", .{ @errorName(err), tail });
@@ -532,13 +551,28 @@ pub const PtcBridge = struct {
             var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, result, .{});
             defer parsed.deinit();
             const obj = &parsed.value.object;
+            var visible: std.ArrayList(std.json.Value) = .empty;
             if (obj.get("display_images")) |images| {
-                if (images == .array) try obj.put(self.allocator, "image_count", .{ .integer = @intCast(images.array.items.len) });
+                if (images == .array) {
+                    // ACP advertises images only. Keep videos in the model
+                    // result, with just a count on the public exec event.
+                    const a = parsed.arena.allocator();
+                    for (images.array.items) |url| {
+                        if (url == .string and std.mem.startsWith(u8, url.string, "data:image/")) try visible.append(a, url);
+                    }
+                    if (visible.items.len > 0) {
+                        try obj.put(a, "image_count", .{ .integer = @intCast(visible.items.len) });
+                        const rt = self.session.rt;
+                        if (rt.publish_images_fn) |send| send(rt.publish_ctx, self.session.id, id, visible.items);
+                    }
+                    const videos = images.array.items.len - visible.items.len;
+                    if (videos > 0) try obj.put(a, "video_count", .{ .integer = @intCast(videos) });
+                }
                 _ = obj.orderedRemove("display_images");
             }
             const event = try frames.stringifyValue(self.allocator, parsed.value);
             defer self.allocator.free(event);
-            self.session.emitJson(.@"ptc.exec_end", event, true);
+            self.session.emitJsonWithImages(.@"ptc.exec_end", event, true, visible.items);
         } else self.session.emitJson(.@"ptc.exec_end", result, true);
         return result;
     }
@@ -756,7 +790,7 @@ pub const PtcBridge = struct {
         s.queueNotice(msg);
     }
 
-    fn execInner(self: *PtcBridge, id: []const u8, code: []const u8, tool_span_id: ?spans.Id) ![]u8 {
+    fn execInner(self: *PtcBridge, id: []const u8, code: []const u8, tool_span_id: ?spans.Id, native_video: bool) ![]u8 {
         self.applyProfile();
         try self.ensureStarted();
         {
@@ -787,6 +821,7 @@ pub const PtcBridge = struct {
         defer o.deinit();
         try o.str("type", "exec");
         try o.str("id", id);
+        if (native_video) try o.boolean("native_video", true);
         if (tool_span_id) |span_id| try o.int("tool_span_id", @intCast(span_id));
         try o.str("code", code);
         const req = try o.finish();
@@ -803,6 +838,35 @@ pub const PtcBridge = struct {
             freePending(self.allocator, list.orderedRemove(idx));
             return;
         }
+    }
+
+    pub fn loadSkills(self: *PtcBridge, packages: []const u8) ![]u8 {
+        self.applyProfile();
+        try self.ensureStarted();
+        const id = try self.allocator.print("skills-{d}", .{self.takeId()});
+        defer self.allocator.free(id);
+        var o = try frames.JsonObject.init(self.allocator);
+        defer o.deinit();
+        try o.str("type", "load_skills");
+        try o.str("id", id);
+        try o.raw("packages", packages);
+        const req = try o.finish();
+        defer self.allocator.free(req);
+        return self.request(&self.pending_state, id, req, SNAPSHOT_TIMEOUT_MS) orelse error.PythonSkillLoadFailed;
+    }
+
+    pub fn bashActivity(self: *PtcBridge, p: @import("../../core/protocol/commands.zig").KernelBash) ![]u8 {
+        const id = try self.allocator.print("bash-{d}", .{self.takeId()});
+        defer self.allocator.free(id);
+        const req = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "bash_activity",
+            .id = id,
+            .action = p.action,
+            .activityId = p.activity_id,
+            .lines = p.lines,
+        }, .{});
+        defer self.allocator.free(req);
+        return self.request(&self.pending_state, id, req, 3_000) orelse error.KernelBashRequestFailed;
     }
 
     pub fn inspectVars(self: *PtcBridge) ![]u8 {
@@ -969,7 +1033,7 @@ pub const PtcBridge = struct {
             self.completePending(&self.pending_vars, id, line);
         } else if (std.mem.eql(u8, msg_type, "exec_result")) {
             self.completePending(&self.pending_execs, id, line);
-        } else if (std.mem.eql(u8, msg_type, "snapshot_result") or std.mem.eql(u8, msg_type, "restore_result")) {
+        } else if (std.mem.eql(u8, msg_type, "snapshot_result") or std.mem.eql(u8, msg_type, "restore_result") or std.mem.eql(u8, msg_type, "skills_result") or std.mem.eql(u8, msg_type, "bash_activity_result")) {
             self.completePending(&self.pending_state, id, line);
         } else if (std.mem.eql(u8, msg_type, "host_cancel")) {
             {
@@ -1050,6 +1114,12 @@ pub const PtcBridge = struct {
         // by the frame; older workers only have the exec captured at registration.
         const exec_id = frames.getStringField(obj, "exec_id") orelse call.exec_id;
         const tool_span_id = if (frames.getIntField(obj, "tool_span_id")) |n| std.math.cast(spans.Id, n) else null;
+        if (std.mem.eql(u8, tool, "rlm.end_turn") or std.mem.startsWith(u8, tool, "compact.") or std.mem.eql(u8, tool, "goal.complete")) {
+            self.state_mutex.lockUncancelable(self.io);
+            const active = if (self.current_exec) |id| exec_id != null and std.mem.eql(u8, id, exec_id.?) else false;
+            self.state_mutex.unlock(self.io);
+            if (!active) return self.sendHostError(call.id, "This operation requires an active foreground cell", null);
+        }
 
         const started_ms = self.session.rt.nowMs();
         var scratch = std.heap.ArenaAllocator.init(self.allocator);

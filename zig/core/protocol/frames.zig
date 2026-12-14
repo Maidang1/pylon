@@ -1,6 +1,24 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Match the effective recursion bound used by Prime's child host.
+pub fn parseRlmDepth(raw: []const u8) ?u32 {
+    for (raw) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseUnsigned(u32, raw, 10) catch null;
+}
+
+/// Delegation guidance for one session tree. Null leaves the prompt unchanged.
+pub const SubagentEffort = enum(u8) {
+    off = 0,
+    low = 1,
+    medium = 2,
+    high = 3,
+
+    pub fn atDepth(self: SubagentEffort, depth: u8) SubagentEffort {
+        return @fromBackingInt(@backingInt(self) -| depth);
+    }
+};
+
 pub const PermissionMode = enum {
     /// Read-only: the kernel runs in a read-only sandbox, SDK writes are blocked.
     plan,

@@ -48,7 +48,7 @@ def _deadline(timeout: float) -> float:
 class Terminal:
     """One sh.start process group, with a single merged output stream."""
 
-    def __init__(self, cmd: str, cwd: Path, tty: bool) -> None:
+    def __init__(self, cmd: str, cwd: Path, tty: bool, *, shell="/bin/sh", env=None) -> None:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._pending = ""
@@ -72,7 +72,7 @@ class Terminal:
             self._input = self._output = os.fdopen(master, "r+b", buffering=0)
         else:
             self._child = subprocess.Popen(
-                ["/bin/sh", "-c", cmd], cwd=cwd, stdin=subprocess.PIPE,
+                [shell, "-c", cmd], cwd=cwd, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, start_new_session=True,
             )
             self._input, self._output = self._child.stdin, self._child.stdout

@@ -8,7 +8,7 @@ const Runtime = @import("../runtime.zig").Runtime;
 const Kernel = @import("kernel.zig").Kernel;
 const process = @import("../../core/process.zig");
 const harness_mod = @import("../extensibility/harness/harness.zig");
-const RefineProposal = harness_mod.RefineProposal;
+const RefineProposal = @import("../extensibility/harness/proposal.zig").Proposal;
 const skills_mod = @import("../extensibility/harness/skills.zig");
 const hooks_mod = @import("../extensibility/hooks/hooks.zig");
 const approval = @import("approval_gate.zig");
@@ -33,6 +33,8 @@ pub const writeEscapedAttr = context_window.writeEscapedAttr;
 pub const extractRealUserMessage = context_window.extractRealUserMessage;
 
 const Allocator = std.mem.Allocator;
+const pricing = @import("../llm/pricing.zig");
+const llm = @import("../llm/responses.zig");
 const Policy = policy_mod.Policy;
 const Node = journal_mod.Node;
 
@@ -46,13 +48,27 @@ const Node = journal_mod.Node;
 pub const Session = struct {
     rt: *Runtime,
     workspace: *@import("../runtime.zig").Workspace,
+    mcp: @import("../mcp/registry.zig").McpRegistry,
+    mcp_tasks: @import("../../core/tasks.zig").TaskGroup,
     allocator: Allocator,
     id: []u8,
     title: []u8,
     parent: ?*Session,
-    depth: u8,
+    depth: u32,
     factory_cli: bool,
-    max_depth: std.atomic.Value(u8) = .init(2),
+    /// Set only while a managed driver owns this session. Protected by rt.factory_mutex.
+    managed_factory_id: ?[32]u8 = null,
+    // Session-owned immutable views let an in-flight child finish with the
+    // options it observed, even if another client subsequently attaches.
+    launch_arena: ?std.heap.ArenaAllocator = null,
+    launch_profile: std.atomic.Value(?*Profile) = .init(null),
+    /// A child may override the inherited delegation effort for its subtree.
+    root_subagent_effort: ?frames.SubagentEffort = null,
+    child_thinking: ?[]const u8 = null, // canonical static level
+    child_provider: ?@import("../llm/responses.zig").Provider = null,
+    child_profile: ?[]u8 = null,
+    max_depth: std.atomic.Value(u32) = .init(2),
+    max_depth_source: enum { default, env, global, inherited, chat } = .default, // event_log.mutex
     created_at_ms: i64,
 
     event_log: EventLog,
@@ -67,6 +83,11 @@ pub const Session = struct {
     artifact_dir: []u8,
     recovery_notice: ?[]const u8 = null,
     long_tasks: @import("task_control.zig").Control = .{},
+    /// Only the root's lock is used. Independent of turn admission and scheduling.
+    board_mutex: std.Io.Mutex = .init,
+    retirement_mutex: std.Io.Mutex = .init,
+    inbox_mutex: std.Io.Mutex = .init,
+    agent_messages_paused: bool = false, // guarded by inbox_mutex
     /// Last shadow git commit written for this session (turn owner only).
     git_last: LastCommit = .{},
     /// Set by a root turn only when it executes Python or a shell.
@@ -75,6 +96,8 @@ pub const Session = struct {
     turn_writes: ?@import("shadow_git.zig").TurnWrites = null,
     /// Direct children registered by this session, including foreground gathers and skill forks.
     spawned_subagents: std.atomic.Value(u64) = .init(0),
+    child_tool_uses: std.atomic.Value(u64) = .init(0),
+    child_board_posts: std.atomic.Value(u64) = .init(0),
 
     /// Task history owned by the scheduler, under its mutex. Archived nodes belong to the root.
     archived_nodes_json: ?[]u8 = null,
@@ -105,10 +128,12 @@ pub const Session = struct {
         id: []const u8,
         title: []const u8,
         parent: ?*Session = null,
+        inherited_max_depth: ?u32 = null,
         mode: frames.PermissionMode = .ask,
         created_at_ms: i64,
         title_auto: bool = true,
         factory_cli: bool = false,
+        subagent_effort: ?frames.SubagentEffort = null,
     };
 
     fn alloc(rt: *Runtime, opts: Init, path: []const u8) !*Session {
@@ -124,11 +149,14 @@ pub const Session = struct {
         self.* = .{
             .rt = rt,
             .workspace = opts.workspace,
+            .mcp_tasks = .init(rt.io),
+            .mcp = .session(opts.workspace.mcp, &self.mcp_tasks),
             .allocator = allocator,
             .id = id,
             .title = title,
             .parent = opts.parent,
             .factory_cli = opts.factory_cli,
+            .root_subagent_effort = opts.subagent_effort,
             .depth = if (opts.parent) |p| p.depth + 1 else 0,
             .created_at_ms = opts.created_at_ms,
             .event_log = try EventLog.init(allocator, rt.io, path, opts.created_at_ms, opts.mode),
@@ -139,6 +167,19 @@ pub const Session = struct {
             .artifact_dir = artifact_dir,
             .title_auto = opts.title_auto,
         };
+        if (opts.parent) |parent| {
+            self.max_depth.store(opts.inherited_max_depth orelse parent.maxDepth(), .release);
+            self.max_depth_source = .inherited;
+        } else if (rt.globalRlmMaxDepth()) |depth| {
+            self.max_depth.store(depth, .release);
+            self.max_depth_source = .global;
+        } else if (rt.getEnv("RLM_MAX_DEPTH")) |raw| {
+            const depth = frames.parseRlmDepth(raw) orelse 0;
+            if (depth > 0) {
+                self.max_depth.store(depth, .release);
+                self.max_depth_source = .env;
+            }
+        }
         errdefer self.event_log.deinit();
         errdefer if (self.approval_gate) |*gate| gate.deinit();
         errdefer self.turn.deinit(allocator);
@@ -166,6 +207,8 @@ pub const Session = struct {
             .id = header.id,
             .title = "",
             .parent = parent,
+            .inherited_max_depth = header.inherited_max_depth,
+            .subagent_effort = header.subagent_effort,
             .created_at_ms = header.created_at_ms,
         }, path);
         errdefer self.destroy();
@@ -177,7 +220,10 @@ pub const Session = struct {
         if (m.title) |t| self.setTitle(t);
         self.archived.store(m.archived, .release);
         self.title_auto = m.title_auto;
-        self.max_depth.store(m.max_depth, .release);
+        if (m.max_depth) |depth| {
+            self.max_depth.store(depth, .release);
+            self.max_depth_source = .chat;
+        }
         if (m.first_prompt) |f| self.first_prompt = try a.dupe(u8, f);
         if (self.approval_gate) |*gate| {
             if (m.mode) |mode| gate.policy.setMode(mode);
@@ -198,8 +244,17 @@ pub const Session = struct {
     }
 
     /// Frees the session. The kernel must already be stopped.
+    pub fn clearAcpServers(self: *Session) !void {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        const owner = self.mcp.owner orelse return;
+        try self.mcp.replaceAcp(owner, &.{});
+    }
+
     pub fn destroy(self: *Session) void {
         const a = self.allocator;
+        if (self.launch_arena) |*arena| arena.deinit();
+        self.mcp.deinit();
         self.questions.pending.deinit(a);
         self.turn.deinit(a);
         self.kernel.deinit();
@@ -219,11 +274,61 @@ pub const Session = struct {
         self.activity_lines.deinit(a);
         self.git_last.deinit(a);
         if (self.turn_writes) |*writes| writes.deinit(a);
+        if (self.child_profile) |id| a.free(id);
         if (self.first_prompt) |f| a.free(f);
         a.free(self.artifact_dir);
         a.free(self.id);
         a.free(self.title);
         a.destroy(self);
+    }
+
+    const Launch = @import("../../core/protocol/launch.zig").Options;
+    const Profile = struct { options: Launch, harness: harness_mod.HarnessManager };
+
+    pub fn applyLaunch(self: *Session, options: ?Launch) !void {
+        const r = self.root();
+        if (options == null and r.launch_profile.load(.acquire) == null) return;
+        if (r.isBusy()) {
+            if (options != null) return error.SessionBusy;
+            return;
+        }
+        r.mutex.lockUncancelable(r.rt.io);
+        defer r.mutex.unlock(r.rt.io);
+        var profile: ?*Profile = null;
+        if (options) |opts| {
+            if (r.launch_arena == null) r.launch_arena = std.heap.ArenaAllocator.init(r.allocator);
+            const a = r.launch_arena.?.allocator();
+            const copy = try a.create(Profile);
+            const json = try std.json.Stringify.valueAlloc(r.allocator, opts, .{});
+            defer r.allocator.free(json);
+            copy.* = .{ .options = try std.json.parseFromSliceLeaky(Launch, a, json, .{ .allocate = .alloc_always }), .harness = r.workspace.harness };
+            copy.harness.resources = copy.options.resources;
+            profile = copy;
+        }
+        r.launch_profile.store(profile, .release);
+        if (options != null and options.?.offline) r.discardAutoRefineLocked();
+        r.context.unfreezeInstructionsLocked();
+    }
+
+    pub fn launchOptions(self: *Session) ?Launch {
+        const profile = self.root().launch_profile.load(.acquire) orelse return null;
+        return profile.options;
+    }
+
+    pub fn harness(self: *Session) *harness_mod.HarnessManager {
+        return if (self.root().launch_profile.load(.acquire)) |profile| &profile.harness else &self.workspace.harness;
+    }
+
+    pub fn llmSnapshot(self: *Session) !@import("../runtime.zig").LlmSettings {
+        var options = self.launchOptions() orelse Launch{};
+        if (self.child_thinking) |thinking| options.thinking = thinking;
+        var settings = try self.rt.launchSettings(options);
+        errdefer settings.deinit(self.allocator);
+        if (self.child_provider) |provider| {
+            if (settings.provider != provider) return error.AgentProviderChanged;
+            if (self.child_profile) |id| if (!std.mem.eql(u8, id, settings.providerId())) return error.AgentProviderChanged;
+        }
+        return settings;
     }
 
     pub fn root(self: *Session) *Session {
@@ -250,19 +355,30 @@ pub const Session = struct {
         self.title = dup;
     }
 
-    pub fn maxDepth(self: *Session) u8 {
-        return self.root().max_depth.load(.acquire);
+    pub fn maxDepth(self: *Session) u32 {
+        return self.max_depth.load(.acquire);
     }
 
-    pub fn setMaxDepth(self: *Session, value: i64) !void {
-        if (value < 0 or value > 8) return error.DepthMustBeZeroToEight;
-        const r = self.root();
-        const json = try std.json.Stringify.valueAlloc(r.allocator, .{ .max_depth = value }, .{});
-        defer r.allocator.free(json);
-        r.event_log.mutex.lockUncancelable(r.rt.io);
-        defer r.event_log.mutex.unlock(r.rt.io);
-        _ = try r.event_log.appendEntryLocked(r, .{ .kind = .session_info }, json, .leaf);
-        r.max_depth.store(@intCast(value), .release);
+    pub fn maxDepthStatus(self: *Session) struct { depth: u32, source: []const u8 } {
+        self.event_log.mutex.lockUncancelable(self.rt.io);
+        defer self.event_log.mutex.unlock(self.rt.io);
+        return .{ .depth = self.maxDepth(), .source = @tagName(self.max_depth_source) };
+    }
+
+    pub fn subagentEffort(self: *Session) ?frames.SubagentEffort {
+        if (self.root_subagent_effort) |level| return level;
+        const parent = self.parent orelse return null;
+        return (parent.subagentEffort() orelse return null).atDepth(1);
+    }
+
+    pub fn setMaxDepth(self: *Session, value: u32) !void {
+        const json = try std.json.Stringify.valueAlloc(self.allocator, .{ .max_depth = value }, .{});
+        defer self.allocator.free(json);
+        self.event_log.mutex.lockUncancelable(self.rt.io);
+        defer self.event_log.mutex.unlock(self.rt.io);
+        _ = try self.event_log.appendEntryLocked(self, .{ .kind = .session_info }, json, .leaf);
+        self.max_depth.store(value, .release);
+        self.max_depth_source = .chat;
     }
 
     pub fn titleDup(self: *Session) ![]u8 {
@@ -320,6 +436,7 @@ pub const Session = struct {
             if (self.archived.load(.acquire) == archived) return;
             _ = try self.appendEntry(.{ .kind = .session_info }, if (archived) "{\"archived\":true}" else "{\"archived\":false}", .leaf);
             self.archived.store(archived, .release);
+            if (archived) self.discardAutoRefineLocked();
         }
         self.updateIndex();
     }
@@ -449,7 +566,8 @@ pub const Session = struct {
 
     /// Current session metadata snapshot payload for `session.snapshot`.
     pub fn snapshotJson(self: *Session) ![]u8 {
-        var settings = try self.rt.llmSnapshot();
+        const launch = self.root().launch_profile.load(.acquire);
+        var settings = try self.rt.providerSettings(if (launch) |profile| profile.options else .{}, false);
         defer settings.deinit(self.allocator);
         const title = try self.titleDup();
         defer self.allocator.free(title);
@@ -461,9 +579,11 @@ pub const Session = struct {
             }
             self.allocator.free(rules);
         }
-        const sc = self.workspace.harness.skillsCounts(rules);
-        const mc = self.workspace.mcp.counts();
-        const usage = self.usageSnapshot();
+        const sc = self.harness().skillsCounts(rules);
+        const mc = self.mcp.counts();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const usage = try self.context.usageDetails(scratch.allocator());
         const effective_model = try self.effectiveModelDup(self.allocator, settings.model);
         defer self.allocator.free(effective_model);
         var o = try frames.JsonObject.init(self.allocator);
@@ -473,8 +593,10 @@ pub const Session = struct {
         try o.boolean("long_tasks_result", true);
         try o.str("title", title);
         try o.int("max_depth", self.maxDepth());
+        if (self.subagentEffort()) |level| try o.str("subagent_effort", @tagName(level));
         try o.boolean("turn_options", true);
         try o.boolean("turn_gate", true);
+        try o.boolean("turn_autonomous", true);
         if (self.factory_cli) try o.boolean("factory_cli", true);
         try o.optStr("parent_id", if (self.parent) |p| p.id else null);
         try o.str("mode", self.policy().getMode().toString());
@@ -490,6 +612,7 @@ pub const Session = struct {
         try o.boolean("busy", self.isBusy());
         try o.boolean("kernel_alive", self.kernel.isAlive());
         try o.int("total_tokens", @intCast(usage.input_tokens + usage.output_tokens));
+        try o.raw("billing", try std.json.Stringify.valueAlloc(scratch.allocator(), usage.billing, .{}));
         try o.int("input_tokens", @intCast(usage.input_tokens));
         try o.int("output_tokens", @intCast(usage.output_tokens));
         try o.int("cache_read_tokens", @intCast(usage.cache_read_tokens));
@@ -529,7 +652,11 @@ pub const Session = struct {
     /// Child sessions also forward a one-line summary of notable events to
     /// their ancestors as `rlm.child_event`.
     pub fn emitJson(self: *Session, event: wire.Event, payload_json: []const u8, persist: bool) void {
-        self.event_log.publishEvent(self, @tagName(event), payload_json, persist) catch return;
+        self.emitJsonWithImages(event, payload_json, persist, &.{});
+    }
+
+    pub fn emitJsonWithImages(self: *Session, event: wire.Event, payload_json: []const u8, persist: bool, images: []const std.json.Value) void {
+        self.event_log.publishEventWithImages(self, @tagName(event), payload_json, persist, images) catch return;
         if (self.parent) |p| self.forwardToParent(p, @tagName(event), payload_json);
     }
 
@@ -656,10 +783,6 @@ pub const Session = struct {
         return self.context.hasFrozenInstructions();
     }
 
-    pub fn frozenInstructionsDup(self: *Session) !?[]u8 {
-        return self.context.frozenInstructionsDup();
-    }
-
     pub fn resolveWindowInstructions(self: *Session, current: *const harness_mod.InstructionsResult) !WindowInstructions {
         return self.context.resolveWindowInstructions(current);
     }
@@ -668,8 +791,19 @@ pub const Session = struct {
         return self.context.usageSnapshot();
     }
 
-    pub fn addUsage(self: *Session, input: ?u64, output: ?u64, cache_read: ?u64, cache_creation: ?u64) void {
-        return self.context.addUsage(self, input, output, cache_read, cache_creation);
+    pub fn addUsage(self: *Session, cfg: llm.Config, meter: llm.Meter) pricing.Record {
+        const row = pricing.record(self.allocator, self.rt.io, self.rt.paths.home_dir, cfg, meter);
+        self.context.addUsage(self, row);
+        return row;
+    }
+
+    pub fn helperUsageHooks(self: *Session) llm.Hooks {
+        return .{ .ctx = self, .helper_session_id = self.id, .on_failed_usage = struct {
+            fn charge(ctx: ?*anyopaque, cfg: llm.Config, meter: llm.Meter) void {
+                const s: *Session = @ptrCast(@alignCast(ctx.?));
+                _ = s.addUsage(cfg, meter);
+            }
+        }.charge };
     }
 
     pub fn totalTokens(self: *Session) u64 {
@@ -690,8 +824,43 @@ pub const Session = struct {
 
     pub fn tryBeginPrompt(self: *Session, accepts_steer: bool) bool {
         if (!self.turn.tryBeginPrompt(accepts_steer)) return false;
+        if (self.rt.auto_refine_slot.load(.acquire)) |cancel| cancel.trigger();
         self.emitEvent(.{ .@"daemon.status" = .{ .state = "running" } }, false);
         return true;
+    }
+
+    /// Only clients that present cost notices and proposals count. An idle
+    /// headless connection must not keep paid background work alive.
+    pub fn observeAutoRefine(self: *Session, attached: bool) void {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        const c = &self.turn.auto_refine;
+        if (attached) {
+            c.observers += 1;
+        } else {
+            c.observers -= 1;
+            if (c.observers == 0) self.discardAutoRefineLocked();
+        }
+    }
+
+    /// Caller holds mutex. A manually requested review survives auto opt-out.
+    pub fn discardAutoRefineLocked(self: *Session) void {
+        self.turn.auto_refine.discard();
+        var i = self.proposals.items.len;
+        while (i > 0) {
+            i -= 1;
+            const p = self.proposals.items[i];
+            if (p == .entry and p.entry.value.automatic) {
+                var removed = self.proposals.orderedRemove(i);
+                removed.deinit(self.allocator);
+            }
+        }
+    }
+
+    pub fn discardAutoRefine(self: *Session) void {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        self.discardAutoRefineLocked();
     }
 
     pub fn end(self: *Session) void {
@@ -895,7 +1064,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         for (self.proposals.items, 0..) |p, i| {
-            if (std.mem.eql(u8, p.id, id)) return self.proposals.orderedRemove(i);
+            if (std.mem.eql(u8, p.id(), id)) return self.proposals.orderedRemove(i);
         }
         return null;
     }

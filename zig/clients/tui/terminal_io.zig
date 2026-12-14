@@ -40,6 +40,15 @@ fn keyName(code: u32, raw: []const u8, name: *[1]u8) []const u8 {
         api.OT_INPUT_KEY_END => "end",
         api.OT_INPUT_KEY_PAGE_UP => "pageup",
         api.OT_INPUT_KEY_PAGE_DOWN => "pagedown",
+        api.OT_INPUT_KEY_F1...api.OT_INPUT_KEY_F1 + 34 => blk: {
+            const names = comptime names: {
+                @setEvalBranchQuota(30000);
+                var keys: [35][]const u8 = undefined;
+                for (&keys, 1..) |*key, i| key.* = std.fmt.comptimePrint("f{d}", .{i});
+                break :names keys;
+            };
+            break :blk names[code - api.OT_INPUT_KEY_F1];
+        },
         32...126 => blk: {
             name[0] = std.ascii.toLower(@intCast(code));
             break :blk name;
@@ -156,15 +165,22 @@ pub const Host = struct {
         cfmakeraw(&raw);
         try std.posix.tcsetattr(0, .NOW, raw);
     }
-    fn suspendJob(h: *Host) !void {
+    pub fn releaseTerminal(h: *Host) !void {
         try h.ctx.suspendSession(h.session);
         try h.drain();
         try std.posix.tcsetattr(0, .FLUSH, h.original);
-        // Resume at this instruction after the shell foregrounds the job with SIGCONT.
-        try std.posix.raise(.STOP);
+    }
+    pub fn resumeTerminal(h: *Host) !void {
         try h.enterRaw();
         try h.ctx.resumeSession(h.session);
         try h.drain();
+    }
+    pub fn suspendJob(h: *Host) !void {
+        try h.releaseTerminal();
+        // Resume at this instruction after the shell foregrounds the job with SIGCONT.
+        const stopped = std.posix.raise(.STOP);
+        try h.resumeTerminal();
+        try stopped;
     }
     pub fn deinit(h: *Host) void {
         h.close() catch {
@@ -248,11 +264,10 @@ pub const Host = struct {
         switch (r.kind) {
             api.OT_INPUT_KEY => {
                 if (r.action == api.OT_INPUT_KEY_RELEASE) return .none;
-                if (r.code == 'z' and r.modifiers == api.OT_INPUT_MOD_CTRL) {
-                    suspend_requested.store(true, .release);
-                    return .none;
-                }
-                return .{ .key = .{ .name = keyName(r.code, raw, &h.name), .text = text, .ctrl = r.modifiers & api.OT_INPUT_MOD_CTRL != 0, .shift = r.modifiers & api.OT_INPUT_MOD_SHIFT != 0, .meta = r.modifiers & (api.OT_INPUT_MOD_ALT | api.OT_INPUT_MOD_META) != 0, .super = r.modifiers & api.OT_INPUT_MOD_SUPER != 0 } };
+                // Legacy terminals send Alt+Shift+M as ESC M. Preserve the
+                // distinction from ESC m before keyName folds ASCII case.
+                const shifted_alt = raw.len == 2 and raw[0] == 0x1b and std.ascii.isUpper(raw[1]);
+                return .{ .key = .{ .name = keyName(r.code, raw, &h.name), .text = text, .ctrl = r.modifiers & api.OT_INPUT_MOD_CTRL != 0, .shift = shifted_alt or r.modifiers & api.OT_INPUT_MOD_SHIFT != 0, .meta = r.modifiers & (api.OT_INPUT_MOD_ALT | api.OT_INPUT_MOD_META) != 0, .super = r.modifiers & api.OT_INPUT_MOD_SUPER != 0 } };
             },
             api.OT_INPUT_MOUSE => {
                 const action: @FieldType(@FieldType(Event, "mouse"), "action") = if (r.action == api.OT_INPUT_MOUSE_DOWN and r.code == 0) .click else if (r.action == api.OT_INPUT_MOUSE_SCROLL and r.code < 2) (if (r.code == 0) .wheel_up else .wheel_down) else return .none;

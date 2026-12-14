@@ -12,10 +12,28 @@ const eql = std.mem.eql;
 pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag: wire.Command, p: @FieldType(wire.CommandPayload, @tagName(tag)), raw: std.json.ObjectMap) !void {
     const rt = self.rt;
     switch (tag) {
+        .@"heartbeat.list", .@"heartbeat.manage" => {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const rows = try @import("../engine/agent/long_tasks.zig").heartbeats(rt, a, if (tag == .@"heartbeat.manage") p else null);
+            // Only rows have a session ID. Keep next_at_ms explicitly null for
+            // paused and running jobs even though typed replies omit nulls.
+            const result: @FieldType(wire.EventPayload, "heartbeat.list_result") = .{ .heartbeats = rows };
+            return conn.enqueue(try std.json.Stringify.valueAlloc(a, .{
+                .type = "heartbeat.list_result",
+                .version = wire.version,
+                .seq = 0,
+                .payload = result,
+            }, .{}));
+        },
         .@"session.create" => {
             const title = p.title;
             const mode = if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
-            const s = rt.sessions.createRoot(conn.workspace, p.session_id, title, mode, p.factory_cli) catch |err| switch (err) {
+            const s = rt.sessions.createRootWithOptions(conn.workspace, p.session_id, title, mode, .{
+                .factory_cli = p.factory_cli,
+                .subagent_effort = p.subagent_effort,
+            }) catch |err| switch (err) {
                 error.InvalidSessionId => return self.replyError(conn, null, "Invalid session id (use letters, digits, '-' or '_')", .{}),
                 error.SessionExists => return self.replyError(conn, null, "Session already exists", .{}),
                 else => return err,
@@ -24,8 +42,11 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
         },
         .@"session.attach" => {
             const req = p.session_id;
-            const s = if (eql(u8, req, "latest")) try rt.sessions.latest(conn.workspace) else rt.sessions.get(req) orelse
-                return self.replyError(conn, null, "Unknown session: {s}", .{req});
+            const s = if (eql(u8, req, "latest")) try rt.sessions.latest(conn.workspace) else rt.sessions.bySelector(conn.workspace, req) catch |err| switch (err) {
+                error.UnknownSession => return self.replyError(conn, null, "Unknown session: {s}", .{req}),
+                error.AmbiguousSession => return self.replyError(conn, null, "Ambiguous session: {s}. Use a full session ID.", .{req}),
+                else => return err,
+            };
             return self.attach(conn, s);
         },
         .@"session.trace" => {
@@ -47,6 +68,8 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             const scope: SessionManager.ListScope = if (eql(u8, p.scope, "all")) .all else .workspace;
             const json = if (eql(u8, p.view orelse "", "manager"))
                 try rt.sessions.managementJson(conn.workspace, archived)
+            else if (eql(u8, p.view orelse "", "active") or eql(u8, p.view orelse "", "catalog"))
+                try rt.sessions.agentListJson(conn.workspace, scope, archived, eql(u8, p.view.?, "active"))
             else
                 try rt.sessions.listJson(conn.workspace, self.attachedSession(conn), p.query, scope, archived);
             defer self.allocator.free(json);
@@ -62,21 +85,74 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
         },
         .@"session.info", .@"session.fork", .@"session.tree", .@"session.rename", .@"session.export", .@"session.import", .@"session.copy", .@"session.transcript" => {
             if (tag == .@"session.rename" and p.session_id != null) {
-                const id = p.session_id.?;
-                const target = rt.sessions.get(id) orelse return error.UnknownSession;
+                const target = try rt.sessions.bySelector(conn.workspace, p.session_id.?);
                 if (target.parent != null or target.workspace != conn.workspace) return error.UnknownSession;
                 const title = try @import("../engine/session/actions.zig").rename(target, raw);
                 self.emitSnapshot(target);
-                self.replyTyped(conn, null, .{ .@"session.renamed" = .{ .session_id = id, .title = title } });
+                self.replyTyped(conn, null, .{ .@"session.renamed" = .{ .session_id = target.id, .title = title } });
                 return;
             }
-            const s = self.targetSession(conn) orelse return error.NoSession;
+            // Imports and cross-session forks copy into this workspace. Avoid
+            // replaying or applying launch options to an unrelated latest chat.
+            const external = tag == .@"session.import" or (tag == .@"session.fork" and p.source_session_id != null);
+            const s = if (external)
+                self.attachedSession(conn) orelse try rt.sessions.latest(conn.workspace)
+            else
+                self.targetSession(conn) orelse return error.NoSession;
             const action = comptime @field(session_actions.Command, @tagName(tag)["session.".len..]);
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
+            if (tag == .@"session.tree" and p.set_label != null) {
+                if (p.action != null or p.turn_id != null or p.title != null or p.summarize or p.custom_instructions != null or p.replace_instructions)
+                    return error.LabelCannotNavigate;
+                if (s.parent != null or rt.paths.temporary_state != null) return error.PersistentRootSessionRequired;
+                const json = try @import("../engine/session/tree.zig").listWithLabel(arena.allocator(), s, p.set_label);
+                return self.reply(conn, s.id, "session.tree_result", json);
+            }
+            if (tag == .@"session.tree" or tag == .@"session.fork") {
+                if (p.summarize) {
+                    if (tag == .@"session.fork" and p.source_session_id != null and !eql(u8, p.source_session_id.?, s.id)) return error.AttachSourceBeforeSummarizing;
+                    if (s.parent != null or rt.paths.temporary_state != null) return error.PersistentRootSessionRequired;
+                    if (schedulerFor(rt).hasActive(s)) return error.StopBackgroundTasksFirst;
+                    const n = p.turn_id orelse return error.ExpectedTurnId;
+                    if (n <= 0) return error.ExpectedTurnId;
+                    const move = if (tag == .@"session.tree") p.action else null;
+                    if (move != null and p.title != null) return error.TitleOnlyForCopy;
+                    const before = tag == .@"session.fork" or move == .edit;
+                    return @import("branch_summary.zig").start(conn, s, @intCast(n), before, move != null, p.title, p.custom_instructions, p.replace_instructions);
+                }
+                if (p.custom_instructions != null or p.replace_instructions) return error.SummarizeFlagRequired;
+            }
+            if (tag == .@"session.tree" and raw.contains("action")) {
+                const tree = @import("../engine/session/tree.zig");
+                const move = p.action orelse return error.ExpectedTreeAction;
+                const n = p.turn_id orelse return error.ExpectedTurnId;
+                if (n <= 0) return error.ExpectedTurnId;
+                if (p.title != null) return error.TitleOnlyForCopy;
+                if (s.parent != null) return error.RootSessionRequired;
+                if (schedulerFor(rt).hasActive(s))
+                    return self.replyError(conn, s.id, "Stop background tasks before switching branches.", .{});
+                if (!s.tryBegin())
+                    return self.replyError(conn, s.id, "Wait for the current turn or interrupt it before switching branches.", .{});
+                defer s.end();
+                s.discardAutoRefine();
+                const result = try tree.navigate(arena.allocator(), s, switch (move) {
+                    .@"switch" => .{ .after = @intCast(n) },
+                    .edit => .{ .before = @intCast(n) },
+                });
+                if (result.changed) {
+                    try s.event_log.republishPath(s);
+                    self.emitSnapshot(s);
+                    rt.scheduler.broadcastTree(s);
+                    s.emitEvent(.{ .@"system.notice" = .{ .text = "Switched conversation branch. Python state and workspace files were kept." } }, false);
+                }
+                // Only the client that requested editing should receive the draft.
+                return self.replyTyped(conn, s.id, .{ .@"session.tree_switched" = result });
+            }
             switch (try session_actions.run(arena.allocator(), s, action, raw)) {
                 .attach => |copy| {
                     self.attach(conn, copy);
+                    if (tag == .@"session.import" and p.@"resume") return;
                     const note = try std.fmt.allocPrint(arena.allocator(), "Opened an independent session with a fresh Python kernel in the same workspace. Return with /resume {s}.", .{s.id});
                     self.replyTyped(conn, copy.id, .{ .@"system.notice" = .{ .text = note } });
                 },
@@ -89,10 +165,14 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
         },
         .@"session.paths" => {
             const s = self.targetSession(conn) orelse return error.NoSession;
+            if (p.durable) try s.ensureDurable();
             return self.replyTyped(conn, s.id, .{ .@"session.paths_result" = .{ .journal = s.event_log.journal.path, .artifacts = s.artifact_dir } });
         },
         .@"session.inspect" => {
             const s = self.targetSession(conn) orelse return error.NoSession;
+            // A running child can accrue usage between task state changes.
+            // Refresh this connection's tree before /context reads the snapshot.
+            if (s.parent == null) self.sendSessionTree(conn, s);
             return self.sendSnapshot(conn, s);
         },
         .@"turn.list" => {
@@ -120,6 +200,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
                 schedulerFor(rt).killTree(root);
             }
             if (!root.tryBegin()) return self.replyError(conn, s.id, "Cannot undo or redo while a turn is running; interrupt first.", .{});
+            root.discardAutoRefine();
             if (tag == .@"session.redo") {
                 rt.tasks.spawn(rewind.redoThread, .{root}) catch |err| {
                     root.end();

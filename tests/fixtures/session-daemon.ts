@@ -4,7 +4,7 @@ import { join, resolve } from "node:path"
 import { DaemonClient } from "../helpers/daemon-client"
 import type { DaemonEnvelope } from "../helpers/protocol"
 
-function sessionDaemon() {
+function sessionDaemon(env: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "pylon-fork-"))
   const home = join(root, "home")
   const ws = join(root, "workspace")
@@ -28,14 +28,14 @@ function sessionDaemon() {
     },
   })
   writeFileSync(join(home, "config.json"), JSON.stringify({ api_key: "test", model: "mock", base_url: `http://127.0.0.1:${mock.port}/v1` }))
-  const bin = resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
-  const start = () => Bun.spawn([bin, "--socket", sock, "--home", home, "--workspace", ws], { env: { ...process.env, HOME: root }, stdout: "ignore", stderr: "inherit" })
+  const bin = process.env.PYLON_DAEMON_BIN ?? resolve(import.meta.dir, "../../zig/zig-out/bin/pylond")
+  const start = () => Bun.spawn([bin, "--socket", sock, "--home", home, "--workspace", ws], { env: { ...process.env, ...env, HOME: root }, stdout: "ignore", stderr: "inherit" })
   const replay: DaemonEnvelope[] = []
   const client = () => new DaemonClient({ socketPath: sock, homeDir: home, workspace: ws, autoSpawn: false, onEvent: e => replay.push(e) })
   let daemon = start()
   let c = client()
-  const request = async (cmd: string, payload: Record<string, unknown>, type: string) => {
-    const pending = c.waitForEvent(ev => ev.type === type || ev.type === "error")
+  const request = async (cmd: string, payload: Record<string, unknown>, type: string, timeoutMs?: number) => {
+    const pending = c.waitForEvent(ev => ev.type === type || ev.type === "error", timeoutMs)
     c.send(cmd, payload)
     const ev = await pending
     if (type !== "error" && ev.type === "error") throw Error(String(ev.payload.message))
@@ -49,9 +49,9 @@ function sessionDaemon() {
     })
     await Promise.all([completed, request("prompt.submit", { text }, "turn.accepted")])
   }
+  const waitForIdle = (timeoutMs = 5000) => c.waitForEvent(ev => ev.type === "daemon.status" && ev.payload.state === "idle", timeoutMs)
   const undo = async () => {
-    const idle = c.waitForEvent(ev => ev.type === "daemon.status" && ev.payload.state === "idle")
-    await Promise.all([idle, request("session.undo", { restore_files: false }, "session.restore_result")])
+    await Promise.all([waitForIdle(), request("session.undo", { restore_files: false }, "session.restore_result")])
   }
   const snapshot = (cmd: string, payload: Record<string, unknown> = {}) => request(cmd, payload, "session.snapshot")
   const restart = async (signal: "SIGTERM" | "SIGKILL" = "SIGTERM") => {
@@ -70,11 +70,11 @@ function sessionDaemon() {
     mock.stop(true)
     rmSync(root, { recursive: true, force: true })
   }
-  return { home, ws, modelInputs, replay, request, prompt, snapshot, undo, restart, connect: () => c.connect(), dispose }
+  return { home, ws, bin, modelInputs, replay, request, prompt, snapshot, waitForIdle, undo, restart, connect: () => c.connect(), dispose }
 }
 
-export async function withSessionDaemon(run: (f: ReturnType<typeof sessionDaemon>) => Promise<void>) {
-  const fixture = sessionDaemon()
+export async function withSessionDaemon(run: (f: ReturnType<typeof sessionDaemon>) => Promise<void>, env?: Record<string, string>) {
+  const fixture = sessionDaemon(env)
   try {
     await fixture.connect()
     await run(fixture)

@@ -5,12 +5,13 @@ Defines declarative documentation topics (`Workflow` objects) detailing Pylon's 
 
 ## Interface
 - `Workflow` (`{ slug, title, summary, sections: { title, body }[], files: string[] }`) [`types.ts:Workflow`]
-- `clients` (`Workflow` with slug `"clients"`, 5 sections covering `exec`, `acp`, `rpc`, and daemon protocols) [`clients.tsx:clients`]
-- `factory` (`Workflow` with slug `"factory"`, 5 sections covering factory/scheduler/`rlm` workflows) [`factory.tsx:factory`]
-- `goals` (`Workflow` with slug `"goals"`, 6 sections covering long tasks, `/goal`, `/loop`, gate, and `/schedule`) [`goals.tsx:goals`]
-- `models` (`Workflow` with slug `"models"`, 7 sections covering `/config`, `/models`, `/attach-video`, media, and UI status) [`models.tsx:models`]
-- `sessions` (`Workflow` with slug `"sessions"`, 5 sections covering `/tree`, `/fork`, `/steer`, `/btw`, and consult) [`sessions.tsx:sessions`]
-- `workspace` (`Workflow` with slug `"workspace"`, 7 sections covering `/diff`, `/review`, `/refine`, package, MCP, and harness rules) [`workspace.tsx:workspace`]
+- `clients` covers execution, native RPC, all 104 Prime worker request names, lifecycle, ACP, A2A and daemon diagnostics [`clients.tsx`].
+- `factory` covers RLM lifecycle, depth and concurrency, messaging, boards, machine formats, typed execution, recovery and the host bridge [`factory.tsx`].
+- `goals` covers persistent goals, autonomous gates, loops, heartbeats, schedules, cron and restart behavior [`goals.tsx`].
+- `models` covers account setup, five protocols, cloud routing, model metadata, reasoning, transport, context, retries, costs and media [`models.tsx`].
+- `sessions` covers storage, imports and exports, branch navigation, input queues, side questions, shells and terminal controls [`sessions.tsx`].
+- `workspace` covers rules, permissions, sandboxing, resources, MCP, hooks, plugins, review, refine and reporting [`workspace.tsx`].
+- Every workflow links to `#tech/configuration`. The configuration handbook and parity catalog link back to the relevant workflow.
 
 ## Invariants
 - All workflow modules export static declarative data conforming to `Workflow` without runtime logic or state [`types.ts:Workflow`].
@@ -24,4 +25,4 @@ Defines declarative documentation topics (`Workflow` objects) detailing Pylon's 
 - None
 
 ## Verification
-- Run: `cd site && npm run build`
+- Run `cd site && npm test && npm run build`. Check example formats with the implementation loader and review pages at desktop and mobile widths.

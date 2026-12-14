@@ -62,12 +62,14 @@ pub fn expandEnvVars(a: Allocator, input: []const u8, lookup: EnvLookup, missing
 const TrustEntry = struct {
     command: ?[]u8 = null,
     args: std.ArrayList([]u8) = .empty,
+    cwd: ?[]u8 = null,
     url: ?[]u8 = null,
 
     fn deinit(self: *TrustEntry, a: Allocator) void {
         if (self.command) |c| a.free(c);
         for (self.args.items) |s| a.free(s);
         self.args.deinit(a);
+        if (self.cwd) |dir| a.free(dir);
         if (self.url) |u| a.free(u);
         self.* = undefined;
     }
@@ -100,6 +102,12 @@ fn loadTrustMap(a: Allocator, io: std.Io, config_path: []const u8) std.StringHas
         if (frames.getStringField(obj, "command")) |cmd| {
             te.command = a.dupe(u8, cmd) catch continue;
         }
+        if (frames.getStringField(obj, "cwd")) |dir| {
+            te.cwd = a.dupe(u8, dir) catch {
+                te.deinit(a);
+                continue;
+            };
+        }
         if (obj.get("args")) |av| {
             if (av == .array) {
                 for (av.array.items) |item| {
@@ -122,6 +130,18 @@ fn loadTrustMap(a: Allocator, io: std.Io, config_path: []const u8) std.StringHas
     return map;
 }
 
+pub fn trustedStdio(a: Allocator, io: std.Io, home: []const u8, workspace: []const u8, e: *const ServerEntry) !bool {
+    const path = try std.fs.path.join(a, &.{ home, "config.json" });
+    defer a.free(path);
+    var map = loadTrustMap(a, io, path);
+    defer freeTrustMap(a, &map);
+    const key = try a.print("{s}::{s}", .{ workspace, e.name });
+    defer a.free(key);
+    const tr = map.get(key) orelse return false;
+    if (tr.url != null or !optStrEq(tr.cwd, e.cwd)) return false;
+    return optStrEq(tr.command, e.command) and sliceStrEq(tr.args.items, e.args.items);
+}
+
 fn trustMatches(tr: TrustEntry, e: *const ServerEntry) bool {
     if (e.transport == .http) {
         if (tr.command != null) return false;
@@ -129,7 +149,7 @@ fn trustMatches(tr: TrustEntry, e: *const ServerEntry) bool {
         const cur_url = e.raw_url orelse return false;
         return std.mem.eql(u8, tr_url, cur_url);
     }
-    if (tr.url != null) return false;
+    if (tr.url != null or !optStrEq(tr.cwd, e.cwd)) return false;
     const c1 = tr.command orelse return false;
     const c2 = e.raw_command orelse return false;
     if (!std.mem.eql(u8, c1, c2)) return false;
@@ -297,12 +317,17 @@ pub const Loader = struct {
                 }
             }
         }
-        if (obj.get("disabled_tools")) |dv| {
-            if (dv == .array) {
-                for (dv.array.items) |item| {
-                    if (item == .string) try e.disabled_tools.append(a, try a.dupe(u8, item.string));
-                }
-            }
+        if (obj.get("enabled_tools") orelse obj.get("enabledTools")) |allow| {
+            e.restrict_tools = true;
+            if (allow == .array) for (allow.array.items) |item| {
+                if (item == .string) try e.enabled_tools.append(a, try a.dupe(u8, item.string));
+            };
+        }
+        for ([_][]const u8{ "disabled_tools", "disabledTools" }) |key| {
+            const deny = obj.get(key) orelse continue;
+            if (deny == .array) for (deny.array.items) |item| {
+                if (item == .string) try e.disabled_tools.append(a, try a.dupe(u8, item.string));
+            };
         }
 
         const type_str = frames.getStringField(obj, "type") orelse "";
@@ -310,6 +335,7 @@ pub const Loader = struct {
         const cmd_raw = frames.getStringField(obj, "command");
         const is_http = std.mem.eql(u8, type_str, "http") or std.mem.eql(u8, type_str, "streamable_http") or (url_raw != null and cmd_raw == null);
         e.transport = if (is_http) .http else .stdio;
+        e.oauth_required = frames.getBoolField(obj, "oauth") orelse false;
 
         var missing_var: ?[]u8 = null;
         defer if (missing_var) |mv| a.free(mv);
@@ -349,6 +375,11 @@ pub const Loader = struct {
             const c_exp = try expandWithPluginRoot(a, cmd, plugin_root, self.env_lookup, &missing_var);
             e.raw_command = c_exp.raw_expanded;
             e.command = c_exp.env_expanded;
+            // A cwd is a literal path, relative to the workspace at spawn.
+            // Keep the exact reviewed value for the trust fingerprint.
+            if (frames.getStringField(obj, "cwd")) |dir| {
+                e.cwd = if (plugin_root) |root| try plugins.expandPluginRoot(a, dir, root) else try a.dupe(u8, dir);
+            }
             if (obj.get("args")) |av| {
                 if (av == .array) {
                     for (av.array.items) |item| {
@@ -378,9 +409,29 @@ pub const Loader = struct {
             }
         }
 
-        if (missing_var) |mv| {
-            e.config_error = try std.fmt.allocPrint(a, "missing environment variable: {s}", .{mv});
+        if (obj.get("oauth")) |v| {
+            if (v != .bool and v != .null) e.config_error = try a.dupe(u8, "MCP oauth must be a boolean");
         }
+        if (e.oauth_required) {
+            if (!is_http) {
+                e.config_error = try a.dupe(u8, "OAuth requires an HTTP MCP server");
+            } else if (source != .user) {
+                e.config_error = try a.dupe(u8, "Project MCP servers cannot use user OAuth credentials");
+            } else for (e.headers.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.key, "authorization")) {
+                    e.config_error = try a.dupe(u8, "OAuth cannot be combined with an Authorization header");
+                    break;
+                }
+            }
+        }
+        if (obj.get("cwd")) |v| {
+            const dir = e.cwd orelse "";
+            if (e.config_error == null and v != .null and (is_http or std.mem.trim(u8, dir, &std.ascii.whitespace).len == 0 or std.mem.findScalar(u8, dir, 0) != null))
+                e.config_error = try a.dupe(u8, "MCP cwd must be a nonempty stdio directory path");
+        }
+        if (e.config_error == null) if (missing_var) |mv| {
+            e.config_error = try std.fmt.allocPrint(a, "missing environment variable: {s}", .{mv});
+        };
 
         if (source == .project) {
             const key = try std.fmt.allocPrint(a, "{s}::{s}", .{ self.workspace, name });
@@ -445,13 +496,40 @@ pub fn sameServerConfig(x: *const ServerEntry, y: *const ServerEntry) bool {
         x.trusted == y.trusted and
         x.timeout_ms == y.timeout_ms and
         optStrEq(x.command, y.command) and
+        optStrEq(x.cwd, y.cwd) and
         optStrEq(x.url, y.url) and
+        x.oauth_required == y.oauth_required and
         sliceStrEq(x.args.items, y.args.items) and
         keyValEq(x.env.items, y.env.items) and
         keyValEq(x.headers.items, y.headers.items) and
         sliceStrEq(x.always_allow.items, y.always_allow.items) and
+        x.restrict_tools == y.restrict_tools and
+        sliceStrEq(x.enabled_tools.items, y.enabled_tools.items) and
         sliceStrEq(x.disabled_tools.items, y.disabled_tools.items) and
         optStrEq(x.config_error, y.config_error);
+}
+
+test "MCP cwd invalidates project trust in both directions and OAuth changes reconnect" {
+    const a = std.testing.allocator;
+    var config: ServerEntry = .{ .name = try a.dupe(u8, "demo"), .source = .project, .transport = .stdio };
+    defer config.deinit(a);
+    config.raw_command = try a.dupe(u8, "server");
+    var grant: TrustEntry = .{ .command = try a.dupe(u8, "server") };
+    defer grant.deinit(a);
+    try std.testing.expect(trustMatches(grant, &config));
+    var changed = config;
+    const dir = try a.dupe(u8, "tools");
+    defer a.free(dir);
+    changed.cwd = dir;
+    try std.testing.expect(!trustMatches(grant, &changed));
+    try std.testing.expect(!sameServerConfig(&config, &changed));
+    grant.cwd = try a.dupe(u8, "tools");
+    try std.testing.expect(trustMatches(grant, &changed));
+    try std.testing.expect(!trustMatches(grant, &config));
+    config.transport = .http;
+    changed = config;
+    changed.oauth_required = true;
+    try std.testing.expect(!sameServerConfig(&config, &changed));
 }
 
 test "expandEnvVars expands ${VAR} and ${VAR:-default} and reports missing variables" {

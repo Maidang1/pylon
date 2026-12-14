@@ -1,6 +1,7 @@
 const std = @import("std");
 const ot = @import("opentui");
 const editing = @import("prompt_editor.zig");
+const bindings = @import("keybindings.zig");
 const media = @import("prompt_media.zig");
 const text_util = @import("../../core/text.zig");
 const paste_text = @import("prompt_paste.zig");
@@ -10,8 +11,9 @@ const Io = std.Io;
 pub const Key = editing.Key;
 pub const workspaceFiles = @import("../../core/workspace_files.zig").workspaceFiles;
 pub const Palette = enum { none, slash, slash_arg, file };
-pub const Option = struct { cmd: []const u8, desc: []const u8 = "", takes_args: bool = false, active: bool = false };
+pub const Option = struct { cmd: []const u8, desc: []const u8 = "", takes_args: bool = false, run_bare: bool = false, active: bool = false };
 pub const Context = struct {
+    keys: *const bindings.Bindings = &bindings.standard,
     commands: []const Option = &.{},
     args: []const Option = &.{},
     files: []const []const u8 = &.{},
@@ -29,7 +31,8 @@ pub const Chip = struct {
 
     pub fn label(self: Chip, a: Allocator) ![]const u8 {
         if (self.lines) |lines| return a.print("[Pasted #{d}: {d} lines, {d}B]", .{ self.id, lines, self.bytes });
-        return a.print("[Image #{d}: {d}B]", .{ self.id, self.bytes });
+        const kind: []const u8 = if (std.mem.startsWith(u8, self.image_url orelse "", "data:video/")) "Video" else "Image";
+        return a.print("[{s} #{d}: {d}B]", .{ kind, self.id, self.bytes });
     }
     fn deinit(self: Chip, a: Allocator) void {
         if (self.text) |v| a.free(v);
@@ -37,12 +40,12 @@ pub const Chip = struct {
     }
 };
 
-const Draft = struct {
+pub const Draft = struct {
     raw: []const u8 = "",
     shell: bool = false,
     chips: std.ArrayList(Chip) = .empty,
 
-    fn deinit(self: *Draft, a: Allocator) void {
+    pub fn deinit(self: *Draft, a: Allocator) void {
         a.free(self.raw);
         for (self.chips.items) |chip| chip.deinit(a);
         self.chips.deinit(a);
@@ -126,6 +129,9 @@ pub const Prompt = struct {
     pub fn selectedIndex(self: *const Prompt, matches: []const Option) usize {
         if (matches.len == 0) return 0;
         if (self.palette_index) |i| return @min(i, matches.len - 1);
+        if (self.palette == .slash) {
+            for (matches, 0..) |opt, i| if (std.mem.eql(u8, opt.cmd, self.text())) return i;
+        }
         for (matches, 0..) |opt, i| if (opt.active) return i;
         return 0;
     }
@@ -189,8 +195,7 @@ pub const Prompt = struct {
         if (index >= matches.len) return if (tab) .none else self.submitAction();
         const selected = matches[index];
         const was_palette = self.palette;
-        const run_bare = was_palette == .slash and std.mem.eql(u8, self.text(), selected.cmd) and
-            std.mem.eql(u8, selected.cmd, "/loop");
+        const run_bare = selected.run_bare and was_palette == .slash and std.mem.eql(u8, self.text(), selected.cmd);
         const run = !tab and (was_palette == .slash or was_palette == .slash_arg) and (!selected.takes_args or run_bare);
         const prefix = self.text()[0..self.query_start];
         const value = if (run) try a.print("{s}{s}", .{ prefix, selected.cmd }) else try a.print("{s}{s} ", .{ prefix, selected.cmd });
@@ -233,55 +238,56 @@ pub const Prompt = struct {
     }
 
     pub fn key(self: *Prompt, k: Key, ctx: Context) !Action {
-        if (!self.shell and k.ctrl and k.is("v")) return .clipboard_image;
+        const action = ctx.keys.find(.prompt, k);
+        if (!self.shell and action == .pasteImage) return .clipboard_image;
         const palette_open = self.hasMatches(ctx);
-        if (k.is("escape")) {
+        const choice = if (palette_open) ctx.keys.find(.select, k) else null;
+        if (action == .interrupt or choice == .selectCancel) {
             if (palette_open) self.palette = .none else if (self.shell) self.shell = false else return .interrupt;
             return .none;
         }
-        if (k.is("tab") and k.shift) return .unhandled;
-        const enter = k.is("return") or k.is("enter") or k.is("kpenter");
-        if ((enter and (k.shift or k.meta)) or k.is("linefeed") or (k.ctrl and k.is("j"))) {
+        if (action == .newLine) {
             try self.editor.insert("\n");
             self.changed();
             return .none;
         }
         if (palette_open) {
-            if (k.is("up") or k.is("down")) {
+            if (choice == .selectUp or choice == .selectDown) {
                 var temp = std.heap.ArenaAllocator.init(self.a);
                 defer temp.deinit();
                 const matches = try self.options(temp.allocator(), ctx);
                 const cur = self.selectedIndex(matches);
-                if (matches.len > 0) self.palette_index = (cur + if (k.is("up")) matches.len - 1 else @as(usize, 1)) % matches.len;
+                if (matches.len > 0) self.palette_index = (cur + if (choice == .selectUp) matches.len - 1 else @as(usize, 1)) % matches.len;
                 return .none;
             }
-            if (k.is("tab") or enter) return self.complete(ctx, self.palette_index, k.is("tab"));
+            if (action == .tab or action == .submit) return self.complete(ctx, self.palette_index, action == .tab);
+            if (choice == .selectConfirm) return self.complete(ctx, self.palette_index, true);
         }
-        if (enter and k.plain()) return self.submitAction();
-        const vertical = k.is("up") or k.is("down");
-        const history_arrow = vertical and k.plain() and !k.shift;
-        const shortcut = k.ctrl and (k.is("p") or k.is("n"));
+        if (action == .submit) return self.submitAction();
+        const history_arrow = action == .cursorUp or action == .cursorDown;
+        const vertical = history_arrow or action == .selectAbove or action == .selectBelow;
+        const shortcut = action == .older or action == .newer;
         if (vertical) {
             const vp = (try self.editor.native.raw().getEditorView(self.view)).view.getViewport();
             try self.editor.resize(ctx.width, if (vp) |v| v.height else 6);
         }
         if (!self.shell and !palette_open and self.chips.items.len == 0 and (history_arrow or shortcut)) {
-            const older = k.is("up") or k.is("p");
+            const older = action == .cursorUp or action == .older;
             const layout = try self.editor.layout();
             const row = layout.scroll + layout.row;
             const edge = if (older) row == 0 else row + 1 == layout.rows;
             if ((shortcut or edge) and try self.browse(older, ctx.history)) return .none;
         }
         if (self.text().len == 0) {
-            if (!self.shell and k.plain()) {
-                if (std.mem.eql(u8, k.text, "!")) {
+            if (!self.shell) {
+                if (action == .shell) {
                     self.shell = true;
                     self.palette = .none;
                     return .none;
                 }
-                if (std.mem.eql(u8, k.text, "?")) return .help;
+                if (action == .hotkeys) return .help;
             }
-            if (k.is("backspace")) {
+            if (action == .deleteCharBackward) {
                 if (self.shell) {
                     self.shell = false;
                     return .none;
@@ -292,7 +298,7 @@ pub const Prompt = struct {
                 }
             }
         }
-        switch (try self.editor.key(k)) {
+        switch (try self.editor.key(k, action)) {
             .edited => self.changed(),
             .moved => self.cursor = self.editor.byteCursor(),
             .unhandled => return .unhandled,
@@ -311,13 +317,33 @@ pub const Prompt = struct {
     }
 
     pub fn paste(self: *Prompt, io: Io, bytes: []const u8) !void {
+        return self.pasteWithTextChips(io, bytes, true);
+    }
+
+    // The side editor interprets a leading bang as a Bash command. Preserve
+    // insertion order there even when a paste spans more than four lines.
+    pub fn pasteInline(self: *Prompt, io: Io, bytes: []const u8) !void {
+        return self.pasteWithTextChips(io, bytes, false);
+    }
+
+    fn pasteWithTextChips(self: *Prompt, io: Io, bytes: []const u8, use_chips: bool) !void {
         if (!self.shell) {
             if (try media.imageFromPaste(self.a, io, bytes)) |img| return self.image(img);
         }
         var temp = std.heap.ArenaAllocator.init(self.a);
         defer temp.deinit();
+        if (!self.shell and std.mem.findScalar(u8, bytes, '\n') != null) {
+            // A file manager may paste a URI list. Only consume the group
+            // when every line is an image. Mixed prose remains editable text.
+            var files = std.mem.tokenizeAny(u8, bytes, "\r\n");
+            var images: std.ArrayList(media.Image) = .empty;
+            while (files.next()) |line| {
+                const img = try media.imageFromPaste(temp.allocator(), io, line) orelse break;
+                try images.append(temp.allocator(), img);
+            } else if (images.items.len > 0) return self.addImages(images.items);
+        }
         const value = try paste_text.clean(temp.allocator(), bytes);
-        if (!self.shell) {
+        if (!self.shell and use_chips) {
             const lines = std.mem.count(u8, value, "\n") + 1;
             if (lines > 4) return self.addChip(.{ .id = 0, .lines = lines, .bytes = value.len, .text = try self.a.dupe(u8, value) });
         }
@@ -333,10 +359,15 @@ pub const Prompt = struct {
     pub fn attachFile(self: *Prompt, io: Io, workspace: []const u8, arg: []const u8) !void {
         try self.image(try media.fileImage(self.a, io, workspace, arg));
     }
-    pub fn attachVideo(self: *Prompt, io: Io, workspace: []const u8, arg: []const u8) !void {
+    pub fn attachNativeVideo(self: *Prompt, io: Io, workspace: []const u8, arg: []const u8) !void {
+        try self.image(try media.fileVideo(self.a, io, workspace, arg));
+    }
+    pub fn attachVideo(self: *Prompt, io: Io, workspace: []const u8, arg: []const u8, count: u8) !void {
         var temp = std.heap.ArenaAllocator.init(self.a);
         defer temp.deinit();
-        const frames = try media.videoFrames(temp.allocator(), io, workspace, arg);
+        try self.addImages(try media.sampleVideo(temp.allocator(), io, workspace, arg, count));
+    }
+    fn addImages(self: *Prompt, frames: []const media.Image) !void {
         const initial = self.chips.items.len;
         errdefer while (self.chips.items.len > initial) self.chips.pop().?.deinit(self.a);
         for (frames) |frame| try self.image(.{ .url = try self.a.dupe(u8, frame.url), .bytes = frame.bytes });
@@ -344,7 +375,14 @@ pub const Prompt = struct {
 
     /// Text and URLs are borrowed until the draft changes. The joined text and lists use arena.
     pub fn submission(self: *const Prompt, arena: Allocator) !Submission {
-        const caption = text_util.trim(self.text());
+        return self.expanded(arena, text_util.trim(self.text()));
+    }
+
+    pub fn externalText(self: *const Prompt, arena: Allocator) ![]const u8 {
+        return (try self.expanded(arena, self.text())).text;
+    }
+
+    fn expanded(self: *const Prompt, arena: Allocator, caption: []const u8) !Submission {
         if (self.shell) return .{ .text = caption, .image_urls = &.{} };
         var parts: std.ArrayList([]const u8) = .empty;
         var urls: std.ArrayList([]const u8) = .empty;
@@ -354,6 +392,23 @@ pub const Prompt = struct {
         }
         if (caption.len != 0) try parts.append(arena, caption);
         return .{ .text = try std.mem.join(arena, "\n\n", parts.items), .image_urls = urls.items };
+    }
+
+    pub fn applyExternalEdit(self: *Prompt, value: []const u8) !void {
+        self.resetHistory();
+        try self.setText(value);
+        if (self.shell) return;
+        // Pasted text is now inline. Binary attachments never left the composer.
+        var kept: usize = 0;
+        for (self.chips.items) |chip| {
+            if (chip.text != null) {
+                chip.deinit(self.a);
+            } else {
+                self.chips.items[kept] = chip;
+                kept += 1;
+            }
+        }
+        self.chips.shrinkRetainingCapacity(kept);
     }
 
     pub fn skillArguments(self: *const Prompt, arena: Allocator, inline_args: []const u8) ![]const u8 {
@@ -366,7 +421,7 @@ pub const Prompt = struct {
         return std.mem.join(arena, "\n\n", parts.items);
     }
 
-    fn exchangeDraft(self: *Prompt, next: Draft) !Draft {
+    pub fn exchangeDraft(self: *Prompt, next: Draft) !Draft {
         const previous: Draft = .{ .raw = try self.a.dupe(u8, self.text()), .shell = self.shell, .chips = self.chips };
         errdefer self.a.free(previous.raw);
         try self.editor.setText(next.raw);
@@ -537,9 +592,11 @@ test "Tab completes slash commands without submitting until Enter" {
     defer prompt.deinit();
 
     const ctx: Context = .{ .commands = &.{
+        .{ .cmd = "/sessions", .takes_args = true },
+        .{ .cmd = "/session" },
         .{ .cmd = "/help" },
         .{ .cmd = "/model", .takes_args = true },
-        .{ .cmd = "/loop", .takes_args = true },
+        .{ .cmd = "/loop", .takes_args = true, .run_bare = true },
         .{ .cmd = "/theme", .takes_args = true },
     } };
     const cases = [_]struct { input: []const u8, completed: []const u8, palette: Palette }{
@@ -558,6 +615,14 @@ test "Tab completes slash commands without submitting until Enter" {
         try std.testing.expect(!prompt.hasMatches(ctx));
         try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));
     }
+
+    try prompt.setText("/session");
+    try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));
+    try std.testing.expectEqualStrings("/session", prompt.text());
+
+    try prompt.setText("/loop");
+    try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));
+    try std.testing.expectEqualStrings("/loop", prompt.text());
 
     try prompt.setText("/he");
     try std.testing.expectEqual(Action.submit, try prompt.key(.{ .name = "return" }, ctx));

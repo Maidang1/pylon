@@ -3,6 +3,7 @@
 const std = @import("std");
 const core = @import("../shared/client.zig");
 const wire = @import("../../core/protocol/wire.zig");
+const Image = @import("../../core/image_url.zig").Image;
 const A = std.mem.Allocator;
 const V = std.json.Value;
 const field = core.field;
@@ -128,7 +129,7 @@ fn systemPromptValid(p: V) bool {
 fn blockValid(b: V) bool {
     const kind = text(b, "type");
     if (eq(kind, "text")) return string(b, "text");
-    if (eq(kind, "image") or eq(kind, "audio")) return string(b, "mimeType") and string(b, "data");
+    if (eq(kind, "image") or eq(kind, "audio") or eq(kind, "video")) return string(b, "mimeType") and string(b, "data");
     if (eq(kind, "resource_link")) return string(b, "uri") and string(b, "name");
     if (eq(kind, "resource")) {
         const r = field(b, "resource");
@@ -142,9 +143,23 @@ pub fn prompt(a: A, blocks: V) !Prompt {
     var images: std.ArrayList([]const u8) = .empty;
     for (blocks.array.items) |b| {
         const kind = text(b, "type");
-        if (eq(kind, "text")) try texts.append(a, text(b, "text")) else if (eq(kind, "image")) try images.append(a, try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ text(b, "mimeType"), text(b, "data") })) else if (eq(kind, "resource") and string(field(b, "resource"), "text")) {
+        if (eq(kind, "text")) {
+            try texts.append(a, text(b, "text"));
+        } else if (eq(kind, "image")) {
+            const image = try Image.fromParts(text(b, "mimeType"), text(b, "data"));
+            try images.append(a, try image.urlAlloc(a));
+        } else if (eq(kind, "video")) {
+            return error.UnsupportedVideo;
+        } else if (eq(kind, "resource")) {
             const r = field(b, "resource");
-            try texts.append(a, try std.fmt.allocPrint(a, "{s}\n{s}", .{ text(r, "uri"), text(r, "text") }));
+            if (string(r, "text")) {
+                try texts.append(a, try a.print("{s}\n{s}", .{ text(r, "uri"), text(r, "text") }));
+            } else {
+                if (!string(r, "mimeType")) return error.UnsupportedPrompt;
+                const image = try Image.fromParts(text(r, "mimeType"), text(r, "blob"));
+                try images.append(a, try image.urlAlloc(a));
+                try texts.append(a, text(r, "uri"));
+            }
         } else if (eq(kind, "resource_link")) try texts.append(a, text(b, "uri")) else return error.UnsupportedPrompt;
     }
     const joined = try std.mem.join(a, "\n\n", texts.items);
@@ -209,6 +224,15 @@ fn optional(p: V, key: []const u8) ?V {
 pub fn update(a: A, ev: V, replay: bool) !?V {
     const kind = text(ev, "type");
     const p = field(ev, "payload");
+    if (!replay and eq(kind, "ptc.images")) {
+        const result = (try wire.decodeEvent(a, .@"ptc.images", p)).@"ptc.images";
+        const blocks = try a.alloc(V, result.images.len);
+        for (result.images, blocks) |url, *block| {
+            const image = try Image.parse(url);
+            block.* = try value(a, .{ .type = "content", .content = .{ .type = "image", .mimeType = image.mime, .data = image.data } });
+        }
+        return try value(a, .{ .sessionUpdate = "tool_call_update", .toolCallId = result.id, .content = blocks });
+    }
     if (replay and eq(kind, "review.result")) return reviewUpdate(a, p) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => if (field(p, "text") == .string) try value(a, .{ .sessionUpdate = "agent_message_chunk", .content = .{ .type = "text", .text = text(p, "text") } }) else null,
@@ -387,4 +411,27 @@ test "ACP replays structured-only and historical text reviews" {
     const old = try value(a, .{ .type = "review.result", .payload = .{ .text = "Old review", .findings = "older format" } });
     const replayed = (try update(a, old, true)).?;
     try std.testing.expectEqualStrings("Old review", text(field(replayed, "content"), "text"));
+}
+
+test "ACP embedded images and live Python image results keep the same content and call ID" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try prompt(a, try value(a, .{
+        .{ .type = "resource", .resource = .{ .uri = "file:///one.png", .mimeType = "image/png", .blob = "AAAA" } },
+        .{ .type = "image", .mimeType = "image/jpeg", .data = "YWJj" },
+    }));
+    try std.testing.expectEqualStrings("file:///one.png", result.text);
+    try std.testing.expectEqualStrings("data:image/png;base64,AAAA", result.images.?[0]);
+    try std.testing.expectEqualStrings("data:image/jpeg;base64,YWJj", result.images.?[1]);
+    const event = try value(a, .{ .type = "ptc.images", .payload = .{ .id = "python-1", .images = result.images.? } });
+    const out = (try update(a, event, false)).?;
+    try std.testing.expectEqualStrings("python-1", text(out, "toolCallId"));
+    try std.testing.expectEqualStrings("tool_call_update", text(out, "sessionUpdate"));
+    const contents = field(out, "content").array.items;
+    try std.testing.expectEqualStrings("image/png", text(field(contents[0], "content"), "mimeType"));
+    try std.testing.expectEqualStrings("YWJj", text(field(contents[1], "content"), "data"));
+    try std.testing.expect(try update(a, event, true) == null);
+    try std.testing.expectError(error.InvalidImage, prompt(a, try value(a, .{.{ .type = "image", .mimeType = "image/png", .data = "oops!" }})));
+    try std.testing.expectError(error.UnsupportedVideo, prompt(a, try value(a, .{.{ .type = "resource", .resource = .{ .uri = "file:///one.mp4", .mimeType = "video/mp4", .blob = "AAAA" } }})));
 }

@@ -2,6 +2,7 @@ const protocol = @import("../../../core/protocol/wire.zig");
 const std = @import("std");
 const json = @import("state_json.zig");
 const timeline = @import("state_timeline.zig");
+const launch = @import("new_session.zig");
 const sessions = @import("state_session.zig");
 pub const commands = @import("state_commands.zig");
 pub const panels_api = @import("state_panels.zig");
@@ -18,10 +19,18 @@ pub const State = struct {
     io: ?std.Io = null,
     arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
+    side: @import("../side_questions.zig").Conversation = .{},
     panels: panels_api.Panels,
     panel: Panel = .none,
+    tree_draft: ?[]const u8 = null,
     theme: @import("../theme.zig").Theme = .dark,
-    max_depth: u8 = 2,
+    themes: []const @import("../themes.zig").Definition = &.{},
+    theme_arena: ?std.heap.ArenaAllocator = null,
+    custom_theme: ?*const @import("../themes.zig").Definition = null,
+    theme_chosen: bool = false,
+    keybindings: @import("../keybindings.zig").Bindings = .{},
+    reload_terminal: bool = false,
+    max_depth: u32 = 2,
     vars_visible: bool = false,
     protocol_version: ?u16 = null,
     supports_review_target: bool = false,
@@ -33,6 +42,7 @@ pub const State = struct {
     web_search: bool = false,
     prepared_plan: ?[]const u8 = null,
     supports_gate: bool = false,
+    autonomous: @import("autonomous.zig").Mode = .{},
     mode: []const u8 = "ask",
     sandbox: []const u8 = "",
     title: []const u8 = "",
@@ -46,6 +56,23 @@ pub const State = struct {
     session_attached: bool = false,
     want_detach: bool = false,
     latest_speed: ?f64 = null,
+    show_speed: bool = false,
+    measured_tokens: u64 = 0,
+    measured_ms: u64 = 0,
+    new_session: ?launch.Pending = null,
+    paths: ?*const @import("../../shared/paths.zig").Paths = null,
+    update_job: ?@import("update.zig").Job = null,
+    plugin_ui: @import("plugin_actions.zig").Control = .{},
+    auth_job: ?*@import("provider_login.zig").Job = null,
+    launch_options: ?@import("../../../core/protocol/launch.zig").Options = null,
+    saved_launch: ?std.json.Parsed(@import("../../../core/protocol/launch.zig").Options) = null,
+    queued: @import("queued.zig").Browser = .{},
+    drafts: @import("../prompt_stash.zig").Store = .{},
+    launch_message: ?[]const u8 = null,
+    factory_enabled: bool = false,
+    factory_focus: ?[32]u8 = null,
+    factory_open_graph: bool = false,
+    factory_documents: ?std.json.Parsed(Val) = null,
     ctx_percent: u8 = 0,
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
@@ -58,6 +85,8 @@ pub const State = struct {
     mcp_ready: i64 = 0,
     mcp_enabled: i64 = 0,
     mcp_failed: i64 = 0,
+    mcp_ui: @import("mcp_connections.zig").Control = .{},
+    mcp_discover: ?@import("mcp_catalog.zig").Discover = null,
     pending_turn: bool = false,
     turn_accepted: bool = false,
     pending_echo_text: ?[]const u8 = null,
@@ -69,23 +98,43 @@ pub const State = struct {
     timeline_generation: usize = 0,
     show_context: bool = false,
     requested_tasks: bool = false,
+    requested_heartbeat: bool = false,
     awaiting_config_save: bool = false,
     share_pending: bool = false,
     clipboard: ?[]const u8 = null,
     task_state: ?std.json.Parsed(Val) = null,
     outbound: std.ArrayList(u8) = .empty,
+    outbound_has_token: bool = false,
     requested_session: ?[]const u8 = null,
+    startup_subagent_effort: ?@import("../../../core/protocol/frames.zig").SubagentEffort = null,
 
     pub fn init(allocator: Allocator) State {
         return .{ .allocator = allocator, .arena = .init(allocator), .panels = .init(allocator) };
     }
 
     pub fn deinit(s: *State) void {
+        if (s.saved_launch) |opts| opts.deinit();
+        s.drafts.deinit(s.allocator);
+        s.queued.deinit();
+        s.clearFactoryDocuments();
+        s.side.reset(s.allocator);
+        if (s.theme_arena) |*arena| arena.deinit();
+        if (s.update_job) |job| s.allocator.free(job.log);
+        if (s.plugin_ui.job) |job| job.output.close(s.io.?);
+        if (s.auth_job) |job| job.stop();
+        launch.clear(s);
         s.entries.deinit(s.allocator);
         s.panels.deinit();
+        s.mcp_ui.reset(s.allocator);
+        s.clearOutbound();
         s.outbound.deinit(s.allocator);
         if (s.task_state) |tasks| tasks.deinit();
         s.arena.deinit();
+    }
+
+    pub fn clearFactoryDocuments(s: *State) void {
+        if (s.factory_documents) |docs| docs.deinit();
+        s.factory_documents = null;
     }
 
     pub fn a(s: *State) Allocator {
@@ -104,10 +153,19 @@ pub const State = struct {
         try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.a().print(fmt, args) });
     }
 
+    pub fn clearOutbound(s: *State) void {
+        if (!s.outbound_has_token) return s.outbound.clearRetainingCapacity();
+        std.crypto.secureZero(u8, s.outbound.items);
+        s.outbound.items.len = 0;
+        s.outbound_has_token = false;
+    }
+
     /// Appends one complete frame atomically. Each payload is an object even when empty.
     pub fn request(s: *State, comptime event: []const u8, payload: anytype) !void {
         var out: std.Io.Writer.Allocating = .init(s.allocator);
         defer out.deinit();
+        const sensitive = comptime eq(u8, event, "mcp.set_static_token");
+        defer if (sensitive) std.crypto.secureZero(u8, out.written());
         // Commands can omit optional/defaulted fields. Preserve exactly the
         // supplied fields on the wire, including when talking to older daemons.
         const Schema = @FieldType(protocol.CommandPayload, event);
@@ -124,12 +182,28 @@ pub const State = struct {
         std.json.Stringify.value(.{ .type = event, .version = s.protocol_version, .payload = wire }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
         try out.writer.writeByte('\n');
         try s.outbound.appendSlice(s.allocator, out.written());
+        if (sensitive) s.outbound_has_token = true;
+        if (comptime eq(u8, event, "prompt.queue") or eq(u8, event, "prompt.steer")) s.drafts.sent(true);
     }
 
     pub fn refreshSessions(s: *State) !void {
         s.session_browser_error = "";
         if (s.show_archived) return s.request("session.list", .{ .scope = "workspace", .view = "manager", .archived = true });
         try s.request("session.list", .{ .scope = "workspace", .view = "manager" });
+    }
+
+    pub fn scopedModel(s: *State) bool {
+        if (json.flag(s.panels.config(), "session_only")) return true;
+        const opts = s.launch_options orelse return false;
+        return opts.provider != null or opts.model != null or opts.api_key != null or opts.thinking != null or opts.service_tier != null;
+    }
+
+    pub fn saveModel(s: *State, fields: anytype) !void {
+        if (!s.scopedModel()) return s.saveConfig(fields);
+        const Params = @FieldType(protocol.CommandPayload, "config.set");
+        var p: Params = .{ .session_only = true };
+        inline for (comptime std.meta.fieldNames(@TypeOf(fields))) |key| @field(p, key) = @field(fields, key);
+        try s.saveConfig(p);
     }
 
     pub fn saveConfig(s: *State, fields: anytype) !void {
@@ -146,12 +220,19 @@ pub const State = struct {
     pub fn selectWorkspace(s: *State, workspace: []const u8, resume_id: ?[]const u8) !void {
         s.workspace = try s.str(workspace);
         s.requested_session = if (s.session_id.len > 0) s.session_id else if (resume_id) |id| try s.str(id) else null;
-        try s.request("workspace.select", .{ .path = workspace });
+        try s.request("workspace.select", .{ .path = workspace, .launch = s.launch_options, .refinement_notices = true });
         s.connection = .selecting;
     }
 
     pub fn disconnected(s: *State) void {
+        s.mcp_ui.interrupt(s.allocator);
+        s.plugin_ui.reset();
+        if (s.panel == .plugins) s.panel = .none;
+        s.side.reset(s.allocator);
+        launch.clear(s);
         s.connection = .disconnected;
+        s.queued.cancelRequest();
+        s.drafts.resetAdmission();
         s.protocol_version = null;
         s.session_attached = false;
         s.panels.clearDecisions();
@@ -159,25 +240,44 @@ pub const State = struct {
         s.settled_status = .idle;
         s.busy = false;
         s.awaiting_config_save = false;
+        s.panels.setting_pending = null;
+        if (s.panel == .effort) s.panel = .none;
         s.pending_turn = false;
         s.pending_echo_text = null;
         s.requested_tasks = false;
         s.show_context = false;
         s.share_pending = false;
         if (s.panels.model_loading) {
+            s.panels.catalog.cycle_backward = null;
             s.panels.model_loading = false;
             s.panels.model_error = "Daemon disconnected · Ctrl+R to retry";
         }
         // Never resend an operation whose delivery is unknown after disconnect.
-        s.outbound.clearRetainingCapacity();
+        s.clearOutbound();
     }
 
     fn attach(s: *State, id: []const u8) !void {
+        s.mcp_ui.interrupt(s.allocator);
+        s.plugin_ui.reset();
+        if (!eq(u8, s.session_id, id)) s.side.reset(s.allocator);
+        if (s.session_id.len > 0 and !eq(u8, s.session_id, id)) s.autonomous = .{};
+        s.autonomous.last = null;
         var arena = std.heap.ArenaAllocator.init(s.allocator);
         errdefer arena.deinit();
         const new_id = try arena.allocator().dupe(u8, id);
         const workspace = try arena.allocator().dupe(u8, s.workspace);
+        // Leave a queue preview before the main loop parks the outgoing draft.
+        const original = if (s.queued.draft) |text| try arena.allocator().dupe(u8, text) else null;
         s.panels.clearSession();
+        s.queued.deinit();
+        s.queued.draft = original;
+        s.queued.restore = original != null;
+        s.drafts.resetAdmission();
+        s.clearFactoryDocuments();
+        if (s.panel == .plugins or s.panel == .resources) s.panel = .none;
+        if (s.panel == .tree or s.panel == .import_branches) s.panel = .none;
+        s.tree_draft = null;
+        if (s.panel == .traces or s.panel == .factory or s.panel == .factory_runs or s.panel == .heartbeats) s.panel = .none;
         s.entries.clearRetainingCapacity();
         if (s.task_state) |tasks| tasks.deinit();
         s.task_state = null;
@@ -209,6 +309,8 @@ pub const State = struct {
         s.sandbox = "";
         s.ctx_percent = 0;
         s.latest_speed = null;
+        s.measured_tokens = 0;
+        s.measured_ms = 0;
         s.total_input_tokens = 0;
         s.total_output_tokens = 0;
         s.total_cache_read_tokens = 0;
@@ -273,7 +375,11 @@ pub const State = struct {
             if (s.connection != .selecting) return false;
             s.protocol_version = if (parsed.value.object.contains("version")) protocol.version else null;
             s.supports_review_target = json.flag(p, "review_target");
-            if (s.requested_session) |id| try s.request("session.attach", .{ .session_id = id }) else try s.request("session.create", .{ .title = "New PTC Session" });
+            if (s.requested_session) |id| {
+                try s.request("session.attach", .{ .session_id = id });
+            } else {
+                try s.request("session.create", .{ .title = "New PTC Session", .subagent_effort = s.startup_subagent_effort });
+            }
             // Session-scoped requests on an unattached socket implicitly attach "latest".
             // Wait for the requested session's snapshot before querying its kernel.
             try s.request("config.get", .{});
@@ -283,9 +389,23 @@ pub const State = struct {
             const id = json.text(p, "session_id");
             if (id.len == 0) return false;
             try s.attach(id);
+            launch.attached(s);
             if (s.panel == .sessions) try s.refreshSessions();
         } else if ((requires_session or session_id.len != 0) and (!s.session_attached or !eq(u8, session_id, s.session_id))) {
             return false;
+        } else if (seq == 0 and try s.mcp_ui.receive(s, event, p)) {
+            return true;
+        } else if (seq == 0 and s.session_attached and std.mem.startsWith(u8, event, "consult.")) {
+            try s.side.receive(s, event, p);
+        } else if (eq(u8, event, "prompt.queue_state")) {
+            try s.queued.receive(s, p);
+        } else if (eq(u8, event, "prompt.queue_cleared")) {
+            const cleared = try std.json.parseFromValueLeaky(@import("../../../core/protocol/pending.zig").Cleared, s.a(), p, .{ .ignore_unknown_fields = true });
+            try s.noticeFmt("Queue cleared · {d} steering · {d} follow-up", .{ cleared.steering.len, cleared.followUp.len });
+        } else if (eq(u8, event, "prompt.queue_result")) {
+            try s.queued.result(s, json.text(p, "status"));
+        } else if (eq(u8, event, "factory.activity")) {
+            try @import("factory.zig").activity(s, p);
         } else if (eq(u8, event, "session.archive_changed")) {
             try s.noticeFmt("Session {s} {s}.", .{ json.text(p, "session_id"), if (json.flag(p, "archived")) "archived" else "restored" });
             if (s.panel == .sessions) try s.refreshSessions();
@@ -316,7 +436,7 @@ pub const State = struct {
             const visible = json.get(p, "skills_model_visible");
             if (visible == .integer) s.skills_count = visible.integer else if (json.get(p, "skills_count") == .integer) s.skills_count = json.int(p, "skills_count");
             const d = json.get(p, "max_depth");
-            if (d == .integer and d.integer >= 0 and d.integer <= 8) s.max_depth = @intCast(d.integer);
+            if (d == .integer) s.max_depth = std.math.cast(u32, d.integer) orelse s.max_depth;
             if (json.get(p, "busy") == .bool) {
                 const busy = json.flag(p, "busy");
                 if (busy and !s.busy) s.settled_status = .idle;
@@ -324,7 +444,15 @@ pub const State = struct {
                 s.terminal_status = if (busy) .working else s.settled_status;
             }
             if (json.flag(p, "kernel_alive")) try s.request("vars.request", .{});
+            try s.autonomous.ready(s, p);
+            if (s.launch_message) |message| {
+                s.launch_message = null;
+                if (s.autonomous.options != null) {
+                    if (s.busy or s.pending_turn) try s.notice("Session busy. Autonomous prompt was not sent.") else try s.autonomous.submit(s, message, &.{});
+                } else try s.request("prompt.submit", .{ .text = message, .literal = true });
+            }
             s.updateContext(p);
+            try launch.ready(s, p, false);
             if (s.show_context) {
                 s.show_context = false;
                 const sub_part = if (s.subagent_model.len > 0) try s.a().print(" · sub:{s}", .{s.subagent_model}) else "";
@@ -343,7 +471,9 @@ pub const State = struct {
                         "unknown";
                     break :blk try s.a().print("last input {s} / {d} tokens · history {d} bytes", .{ last, json.int(p, "compact_threshold_tokens"), json.int(p, "history_bytes") });
                 } else try s.a().print("history {d} / {d} bytes", .{ json.int(p, "history_bytes"), json.int(p, "compact_threshold") });
-                try s.noticeFmt("{s} · {s}{s} · {s}\n{d} tokens{s} · prefix: {s}\n{s} · {d} turns", .{
+                var scratch = std.heap.ArenaAllocator.init(s.allocator);
+                defer scratch.deinit();
+                try s.noticeFmt("{s} · {s}{s} · {s}\n{d} tokens{s} · prefix: {s}\n{s} · {d} turns{s}", .{
                     s.title,
                     s.model,
                     sub_part,
@@ -353,6 +483,7 @@ pub const State = struct {
                     prefix_part,
                     budget,
                     json.int(p, "turn_count"),
+                    try sessions.describeChildren(s, scratch.allocator(), p),
                 });
             }
         } else if (eq(u8, event, "mode.changed")) {
@@ -387,6 +518,7 @@ pub const State = struct {
                 }
             }
         } else if (eq(u8, event, "turn.finished")) {
+            s.autonomous.in_flight = false;
             const outcome = json.text(p, "outcome");
             s.settled_status = if (eq(u8, outcome, "completed"))
                 .done
@@ -410,14 +542,30 @@ pub const State = struct {
                 s.pending_echo_text = null;
             }
         } else if (eq(u8, event, "error")) {
+            if (seq == 0) s.drafts.resetAdmission();
             if (try panels_api.apply(s, event, p)) return true;
             const message = json.text(p, "message");
+            if (seq == 0 and (std.mem.startsWith(u8, message, "prompt.queue") or std.mem.startsWith(u8, message, "prompt.steer"))) s.queued.cancelRequest();
+            if (seq == 0 and s.panel == .shells and (std.mem.startsWith(u8, message, "Kernel ") or std.mem.startsWith(u8, message, "kernel.bash"))) s.panel = .none;
+            if (seq == 0 and s.panel == .plugins and (std.mem.startsWith(u8, message, "plugins.") or
+                std.mem.startsWith(u8, message, "Plugin '") or std.mem.startsWith(u8, message, "mcp.set_enabled failed") or
+                std.mem.startsWith(u8, message, "mcp.list failed") or std.mem.startsWith(u8, message, "workspace.reload failed")))
+            {
+                s.plugin_ui.message = try s.a().print("Error · {s}", .{message});
+                return true;
+            }
+            if (seq == 0 and s.new_session != null) launch.clear(s);
+            if (seq == 0 and (s.panel == .factory or s.panel == .factory_runs) and std.mem.startsWith(u8, message, "Factory:")) s.panel = .none;
+            if (seq == 0 and s.panel == .traces) s.panel = .none;
+            if (seq == 0 and s.panel == .heartbeats and std.mem.startsWith(u8, message, "heartbeat.")) s.panel = .none;
             if (seq == 0 and s.panel == .sessions and (std.mem.startsWith(u8, message, "session.list failed:") or std.mem.startsWith(u8, message, "session.rename failed:"))) {
                 s.session_browser_error = try s.str(message);
                 return true;
             }
             if (seq == 0) {
+                if (s.pending_turn) s.autonomous.in_flight = false;
                 s.awaiting_config_save = false;
+                s.panels.setting_pending = null;
                 panels_api.resolutionError(&s.panels, json.text(p, "message"));
             }
             s.pending_turn = false;
@@ -427,9 +575,20 @@ pub const State = struct {
             const msg = json.text(p, "message");
             if (seq == 0 and std.mem.startsWith(u8, msg, "session.transcript failed: ")) s.share_pending = false;
             try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(if (msg.len == 0) "Error" else msg), .tone = .@"error" });
-        } else if (try sessions.apply(s, event, p)) {} else if (try panels_api.apply(s, event, p)) {
+        } else if (try sessions.apply(s, event, p)) {
+            if (eq(u8, event, "session.renamed") and json.text(p, "session_id").len == 0) try launch.ready(s, p, true);
+        } else if (try panels_api.apply(s, event, p)) {
+            if (s.panel == .plugins and eq(u8, event, "mcp.state")) try @import("resources.zig").connectionsChanged(s);
             if (s.panel == .sessions and eq(u8, event, "rlm.tree_update")) try s.refreshSessions();
         } else if (try @import("../client_host.zig").apply(s, event, p)) {} else {
+            if (eq(u8, event, "turn.outcome")) try s.autonomous.observe(s, p);
+            if (seq == 0 and eq(u8, event, "prompt.received")) {
+                s.drafts.received();
+                if (s.queued.submitting) {
+                    s.queued.submitting = false;
+                    s.turn_accepted = true;
+                }
+            }
             const previous_count = s.entries.items.len;
             const changed = try timeline.apply(s, event, p, seq);
             if (changed and (eq(u8, event, "compact.summary") or eq(u8, event, "consult.cleared"))) s.timeline_generation +%= 1;
@@ -437,6 +596,11 @@ pub const State = struct {
             return changed;
         }
         return true;
+    }
+
+    pub fn averageSpeed(s: *const State) f64 {
+        if (s.measured_ms == 0) return 0;
+        return @as(f64, @floatFromInt(s.measured_tokens)) * 1000 / @as(f64, @floatFromInt(s.measured_ms));
     }
 
     pub fn updateContext(s: *State, p: Val) void {
@@ -562,6 +726,39 @@ test "transcript revision covers edits, empty completions, and replacements with
     try std.testing.expectEqual(6, s.transcript_revision);
 }
 
+test "new session waits for its own attach and rename, and only submits the initial prompt once" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.io = std.testing.io;
+    s.connection = .connected;
+    const opts = launch.Options{ .name = "Audit", .prompt = "!literal" };
+    try launch.begin(&s, opts);
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"unrelated\"}}");
+    try std.testing.expect(s.new_session == null);
+    try launch.begin(&s, opts);
+    _ = try s.applyLine("{\"type\":\"error\",\"payload\":{\"message\":\"session.create failed\"}}");
+    try std.testing.expect(s.new_session == null);
+
+    try launch.begin(&s, opts);
+    const id = s.new_session.?.id;
+    const attach = try std.testing.allocator.print("{{\"type\":\"session.attached\",\"payload\":{{\"session_id\":\"{s}\"}}}}", .{id});
+    defer std.testing.allocator.free(attach);
+    _ = try s.applyLine(attach);
+    s.outbound.clearRetainingCapacity();
+    const snap = try s.a().print("{{\"type\":\"session.snapshot\",\"session_id\":\"{s}\",\"payload\":{{}}}}", .{id});
+    _ = try s.applyLine(snap);
+    _ = try s.applyLine(snap);
+    try std.testing.expectEqualStrings("{\"type\":\"session.rename\",\"payload\":{\"title\":\"Audit\"}}\n", s.outbound.items);
+    s.outbound.clearRetainingCapacity();
+    _ = try s.applyLine("{\"type\":\"session.renamed\",\"session_id\":\"unrelated\",\"payload\":{\"title\":\"Audit\"}}");
+    try std.testing.expectEqual(0, s.outbound.items.len);
+    const rename = try s.a().print("{{\"type\":\"session.renamed\",\"session_id\":\"{s}\",\"payload\":{{\"title\":\"Audit\"}}}}", .{id});
+    _ = try s.applyLine(rename);
+    _ = try s.applyLine(rename);
+    try std.testing.expectEqualStrings("{\"type\":\"prompt.submit\",\"payload\":{\"text\":\"!literal\",\"literal\":true,\"web_search\":false}}\n", s.outbound.items);
+    try std.testing.expect(s.new_session == null);
+}
+
 test "turn.accepted displays optimistic user entry and reconciles with user.message" {
     var s = State.init(std.testing.allocator);
     defer s.deinit();
@@ -623,9 +820,34 @@ test "cache hit metrics, prefix_frozen, subagent_model and /context summary upda
     try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "sub:claude-haiku") != null);
     try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "cache 850 [85%]") != null);
     try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "prefix: frozen") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_notice, "cost unknown") != null);
 
     _ = try s.applyLine("{\"type\":\"llm.usage\",\"session_id\":\"s1\",\"payload\":{\"elapsed_ms\":100,\"output_tokens\":50,\"total_input_tokens\":2000,\"total_output_tokens\":250,\"total_cache_read_tokens\":1800,\"total_cache_creation_tokens\":100,\"cache_reported\":true,\"prefix_frozen\":true}}");
     try std.testing.expectEqual(@as(?u8, 90), s.cacheHitPercent());
+}
+
+test "/context sums each child once across a model switch and labels unknown costs" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine(
+        \\{"type":"session.attached","session_id":"root","payload":{"session_id":"root"}}
+    );
+    _ = try s.applyLine(
+        \\{"type":"rlm.tree_update","session_id":"root","payload":{"nodes":[{"name":"child","session_id":"c","parent_session_id":"root","status":"done","billing":{"own":{"input_tokens":100,"output_tokens":4,"requests":1,"known_cost_usd":{"total":0.02}},"by_model":[{"provider":"responses","model":"mo","usage":{"input_tokens":100,"output_tokens":4,"requests":1,"known_cost_usd":{"total":0.02}}}]}},{"name":"leaf","session_id":"d","parent_session_id":"c","status":"done","billing":{"own":{"input_tokens":10,"requests":1,"unpriced_requests":1},"by_model":[{"provider":"anthropic","model":"other","usage":{"input_tokens":10,"requests":1,"unpriced_requests":1}}]}}]}}
+    );
+    try s.submit("/usage");
+    _ = try s.applyLine(
+        \\{"type":"session.snapshot","session_id":"root","payload":{"session_id":"root","input_tokens":50,"output_tokens":2,"total_tokens":52,"billing":{"own":{"input_tokens":50,"output_tokens":2,"cache_read_tokens":12,"cache_creation_tokens":8,"requests":1,"known_cost_usd":{"total":0.1}},"by_model":[{"provider":"responses","model":"mo","usage":{"input_tokens":50,"output_tokens":2,"requests":1,"known_cost_usd":{"total":0.1}}}]}}}
+    );
+    const text = s.entries.getLast().text;
+    for ([_][]const u8{
+        "Uncached input 30 · cache read 12 · cache write 8 · output 2",
+        "child → leaf · done",
+        "Session tree · 166 tokens · est. $0.120000 known + 1 unpriced",
+        "responses/mo · 156 tokens · est. $0.120000",
+        "anthropic/other · 10 tokens · cost unknown",
+    }) |part| try std.testing.expect(std.mem.indexOf(u8, text, part) != null);
 }
 
 test {
@@ -634,4 +856,26 @@ test {
     _ = @import("state_session.zig");
     _ = @import("state_panels.zig");
     _ = @import("../client_host.zig");
+}
+
+test "autonomous startup uses the acknowledged root once and never crosses a session switch" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    s.autonomous.options = .{ .gates = &.{"test -f done"}, .max_turns = 2 };
+    s.launch_message = "!literal";
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"one\"}}");
+    const snapshot = "{\"type\":\"session.snapshot\",\"session_id\":\"one\",\"payload\":{\"turn_autonomous\":true}}";
+    _ = try s.applyLine(snapshot);
+    _ = try s.applyLine(snapshot);
+    try std.testing.expectEqual(1, std.mem.count(u8, s.outbound.items, "prompt.submit"));
+    try std.testing.expect(std.mem.indexOf(u8, s.outbound.items, "\"gates\":[\"test -f done\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.outbound.items, "\"literal\":true") != null);
+    try s.submit("/autonomous off");
+    try std.testing.expect(std.mem.indexOf(u8, s.outbound.items, "stream.interrupt") != null);
+    try std.testing.expect(s.autonomous.options == null);
+    try s.submit("/autonomous on");
+    try std.testing.expect(s.autonomous.options != null);
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"two\"}}");
+    try std.testing.expect(s.autonomous.options == null);
 }

@@ -69,6 +69,7 @@ const Session = struct {
     generation: usize = 0,
     busy: bool = false,
     sent_text: bool = false,
+    has_answer: bool = false,
     outcome: ?[]const u8 = null,
     failure: []const u8 = "",
     attempts: usize = 0,
@@ -78,6 +79,7 @@ const Session = struct {
     fn clearActive(self: *Session) void {
         self.prompt_id = null;
         self.sent_text = false;
+        self.has_answer = false;
         self.review = .none;
         self.outcome = null;
         self.failure = "";
@@ -228,6 +230,8 @@ const Bridge = struct {
         const blocks = field(p, "prompt");
         const prompt = wire.prompt(self.scratch.allocator(), blocks) catch |err| switch (err) {
             error.EmptyPrompt => return self.invalid(id, -32602, "Empty prompt"),
+            error.InvalidImage => return self.invalid(id, -32602, "Expected base64 PNG, JPEG, GIF or WebP data."),
+            error.UnsupportedVideo => return self.invalid(id, -32602, "Native video is unavailable. Send sampled frames as image blocks or use /attach-video in the TUI."),
             error.UnsupportedPrompt => return self.invalid(id, -32602, "Unsupported prompt content"),
             else => return err,
         };
@@ -312,7 +316,7 @@ const Bridge = struct {
             };
             s.phase = .selecting;
             s.deadline = self.now() + 5000;
-            s.connection.?.sendCommand(.{ .@"workspace.select" = .{ .path = s.ctx.paths.workspace, .questions = false } }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
+            s.connection.?.sendCommand(.{ .@"workspace.select" = .{ .path = s.ctx.paths.workspace, .questions = false, .tool_images = true } }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
             return true;
         }
         var progressed = false;
@@ -452,22 +456,40 @@ const Bridge = struct {
             if (eq(kind, "turn.finished")) s.outcome = try s.active.allocator().dupe(u8, text(p, "outcome"));
             if (eq(kind, "error")) s.failure = try s.active.allocator().dupe(u8, text(p, "message"));
             if (eq(kind, "approval.request")) try self.askPermission(s, p);
+            if (eq(kind, "system.notice") and core.boolean(p, "reset_stream")) {
+                // A discarded delta cannot suppress a snapshot-only retry answer.
+                s.sent_text = false;
+                s.has_answer = false;
+            }
+            if (eq(kind, "llm.usage") or eq(kind, "ptc.exec_start")) s.has_answer = false;
             const done = eq(kind, "llm.text_done");
             if (try wire.update(self.scratch.allocator(), ev, done and !s.sent_text)) |u| {
                 try self.notify(s.id.?, u);
                 if (eq(kind, "llm.text_delta") and text(p, "delta").len > 0) s.sent_text = true;
             }
-            if (done) s.sent_text = false;
+            if (done) {
+                s.sent_text = false;
+                s.has_answer = @import("../../core/text.zig").trim(text(p, "text")).len != 0;
+            }
         }
         if ((direct and eq(kind, "error")) or (status and (eq(state, "idle") or eq(state, "running")) and s.outcome != null)) {
             const request_id = s.prompt_id.?;
             s.prompt_id = null;
             defer s.clearActive();
             self.clearPermissions(s);
-            if (eq(kind, "error") or (s.outcome != null and eq(s.outcome.?, "failed"))) {
+            const outcome = s.outcome orelse "failed";
+            // V1 exposes a failed turn and a diagnostic, without a stop-reason
+            // field. Only the provider adapters' output-limit diagnostic maps
+            // to max_tokens. Unrelated failures must remain JSON-RPC errors.
+            if (s.review == .none and status and eq(outcome, "failed") and
+                std.mem.startsWith(u8, s.failure, "Model output was truncated at the output token limit ("))
+                return self.result(request_id, .{ .stopReason = "max_tokens" });
+            if (eq(kind, "error") or (!eq(outcome, "completed") and !eq(outcome, "interrupted"))) {
                 return self.internal(request_id, if (s.failure.len > 0) s.failure else if (text(p, "message").len > 0) text(p, "message") else "Prompt failed");
             }
-            return self.result(request_id, .{ .stopReason = if (s.outcome != null and eq(s.outcome.?, "interrupted")) "cancelled" else "end_turn" });
+            if (eq(outcome, "completed") and s.review == .none and !s.has_answer)
+                return self.internal(request_id, "The model ended its reply without a visible answer.");
+            return self.result(request_id, .{ .stopReason = if (eq(outcome, "interrupted")) "cancelled" else "end_turn" });
         }
     }
     fn lost(self: *Bridge, s: *Session, reason: []const u8) !void {
@@ -513,6 +535,10 @@ test {
 }
 test "ACP multiplexes prompts, permission responses, cancellation and close on real sockets" {
     try @import("acp_tests.zig").exercise(Bridge, Session);
+}
+
+test "ACP distinguishes empty replies, retry snapshots, output limits and unrelated errors" {
+    try @import("acp_tests.zig").incompleteReplies(Bridge, Session);
 }
 
 test "ACP loads replay only after workspace validation and isolates failed opens" {

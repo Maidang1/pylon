@@ -8,6 +8,37 @@ const steering = @import("../engine/agent/steering.zig");
 
 pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag: wire.Command, p: @FieldType(wire.CommandPayload, @tagName(tag)), raw: std.json.ObjectMap) !void {
     const rt = self.rt;
+    if (tag == .@"rlm.messages") {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const inbox = @import("../engine/agent/rlm/inbox.zig");
+        const selectors = @import("../engine/session/selectors.zig");
+        var result: inbox.Result = .{};
+        if (p.target) |target| {
+            const root = try selectors.resolve(a, rt, conn.workspace, target, true);
+            result = try inbox.control(root, a, p);
+        } else if (p.action == .clear) {
+            const current = self.attachedSession(conn) orelse return error.NoSession;
+            if (current.parent != null) return error.RootSessionRequired;
+            result = try inbox.control(current, a, p);
+        } else {
+            const roots = try selectors.catalog(a, rt, conn.workspace, true);
+            for (roots.values()) |row| {
+                if (row.archived) continue;
+                const status = try inbox.control(row.loaded.?, a, p);
+                if (result.sessions == 0) result.paused = status.paused;
+                result.sessions += 1;
+            }
+        }
+        return self.replyTyped(conn, null, .{ .@"rlm.messages_result" = result });
+    }
+    if (tag == .@"rlm.send") {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const receipt = try @import("../engine/agent/rlm/messaging.zig").fromClient(arena.allocator(), rt, conn.workspace, conn.id, p.from, p.parent_session_id, p.target, p.message, if (p.delivery_mode == .steer) .steer else .follow_up);
+        return self.replyTyped(conn, receipt.session_id, .{ .@"rlm.sent" = receipt });
+    }
     const s = if (tag == .@"plan.implement") self.attachedSession(conn) orelse return error.NoSession else self.targetSession(conn) orelse return error.NoSession;
     switch (tag) {
         .@"plan.implement" => {
@@ -24,37 +55,121 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             try rt.tasks.spawn(loop.runTurnThread, .{ target, prompt, null, true, null, false, null });
             return self.replyTyped(conn, target.id, .{ .@"turn.accepted" = .{} });
         },
+        .@"rlm.board" => {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const snapshot = try @import("../engine/agent/rlm/board.zig").snapshot(arena.allocator(), s, p.topic);
+            return self.replyTyped(conn, s.id, .{ .@"rlm.board_result" = snapshot });
+        },
+        .@"rlm.child_control" => {
+            const scheduler = schedulerFor(rt);
+            if (p.action == .cancel)
+                return self.replyTyped(conn, s.id, .{ .@"rlm.child_controlled" = .{ .changed = scheduler.cancelChild(s, p.child_id) } });
+            scheduler.deleteIdleChild(s, p.child_id) catch |err| switch (err) {
+                error.UnknownFamilyMember, error.ChildStillRunning => return self.replyTyped(conn, s.id, .{ .@"rlm.child_controlled" = .{
+                    .changed = false,
+                    .reason = if (err == error.ChildStillRunning) "running" else null,
+                } }),
+                else => return err,
+            };
+            return self.replyTyped(conn, s.id, .{ .@"rlm.child_controlled" = .{ .changed = true } });
+        },
         .@"rlm.depth" => {
-            if (p.depth) |depth| {
+            var global_error: ?[]const u8 = null;
+            if (p.depth) |raw_depth| {
+                const depth = std.math.cast(u32, raw_depth) orelse return error.RlmDepthOutOfRange;
                 try s.setMaxDepth(depth);
-            }
-            return self.replyTyped(conn, s.id, .{ .@"rlm.depth_result" = .{ .depth = s.maxDepth() } });
+                // Keep the journaled chat override even if the global config cannot be saved.
+                if (p.global) rt.saveRlmMaxDepth(depth) catch |err| {
+                    global_error = @errorName(err);
+                };
+            } else if (p.global) return error.MissingDepth;
+            const status = s.maxDepthStatus();
+            return self.replyTyped(conn, s.id, .{ .@"rlm.depth_result" = .{
+                .depth = status.depth,
+                .source = status.source,
+                .global_saved = p.global and global_error == null,
+                .global_error = global_error,
+            } });
+        },
+        .@"prompt.queue_clear" => {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const removed = try steering.clearPending(s, arena.allocator(), p.interrupt);
+            return self.replyTyped(conn, s.id, .{ .@"prompt.queue_cleared" = removed });
+        },
+        .@"prompt.queue_list", .@"prompt.queue_resume" => {
+            if (tag == .@"prompt.queue_resume") try steering.resumeQueue(s);
+            const json = (try steering.snapshot(s, false)).?;
+            defer s.allocator.free(json);
+            return self.reply(conn, s.id, "prompt.queue_state", json);
+        },
+        .@"prompt.queue_mutate" => {
+            const applied = try steering.mutate(s, p);
+            return self.replyTyped(conn, s.id, .{ .@"prompt.queue_result" = .{ .status = if (applied) "applied" else "rejected" } });
         },
         .@"prompt.queue", .@"prompt.steer" => {
-            const text = p.text;
-            const delivery = try steering.receive(s, text, tag == .@"prompt.steer");
+            const delivery = try steering.receivePrompt(s, p, tag == .@"prompt.steer");
             return self.replyTyped(conn, s.id, .{ .@"prompt.received" = .{ .delivery = @tagName(delivery) } });
         },
+        .@"prompt.abort_retry" => {
+            return self.replyTyped(conn, s.id, .{ .@"prompt.retry_aborted" = .{ .aborted = s.turn.cancel.abortRetry() } });
+        },
         .@"prompt.stop" => {
-            const json = try std.json.Stringify.valueAlloc(self.allocator, try steering.stop(s), .{});
+            const json = try std.json.Stringify.valueAlloc(self.allocator, try steering.stopWorker(s, p.preserve_schedules), .{});
             defer self.allocator.free(json);
             return self.reply(conn, s.id, "prompt.stopped", json);
         },
         .@"prompt.submit" => {
             const text = p.text;
             const trimmed = std.mem.trim(u8, text, " \r\n\t");
+            if (p.custom_message) |row| {
+                if (!p.literal or p.images != null)
+                    return self.replyError(conn, s.id, "A custom turn needs literal input with attachments inside content", .{});
+                if (@import("../core/custom_message.zig").invalid(row, "Invalid customMessage")) |reason|
+                    return self.replyError(conn, s.id, "{s}", .{reason});
+            }
             const direct_python = !p.literal and trimmed.len > 1 and trimmed[0] == '!' and p.images == null;
+            var videos: usize = 0;
+            if (p.images) |urls| {
+                for (urls) |url| {
+                    if (std.mem.startsWith(u8, url, "data:video/")) videos += 1;
+                }
+                if (videos > 0) {
+                    var settings = try rt.providerSettings(s.launchOptions() orelse .{}, false);
+                    defer settings.deinit(self.allocator);
+                    if (settings.provider != .google)
+                        return self.replyError(conn, s.id, "Native video requires Gemini. Use /attach-video --frames 6 FILE for this provider.", .{});
+                }
+            }
+            if (p.autonomous) |options| {
+                if (direct_python or s.parent != null or p.gate != null)
+                    return self.replyError(conn, s.id, "Autonomous mode needs a root model prompt. Use --autonomous-gate for its checks.", .{});
+                if (options.gates.len > 0 and s.policy().getMode() == .plan)
+                    return self.replyError(conn, s.id, "Leave plan mode before running autonomous gates.", .{});
+            }
             if (p.gate) |cmd| {
                 if (direct_python or s.parent != null or s.policy().getMode() == .plan or std.mem.trim(u8, cmd, " \t\r\n").len == 0)
                     return self.replyError(conn, s.id, "Verification needs a nonempty command and a normal root prompt outside plan mode.", .{});
             }
-            if (!s.tryBeginPrompt(!direct_python)) return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
+            if (!s.tryBeginPrompt(!direct_python)) {
+                // Preserve image parts as well as the caption. Options with no
+                // queue representation must stay on their original request.
+                if (s.parent == null and p.custom_message == null and !direct_python and videos == 0 and p.output_schema == null and p.gate == null and p.autonomous == null and !p.web_search and steering.acceptsModelInput(s)) {
+                    const delivery = try steering.receivePrompt(s, .{ .text = text, .images = p.images }, false);
+                    return self.replyTyped(conn, s.id, .{ .@"turn.accepted" = .{ .delivery = @tagName(delivery) } });
+                }
+                return self.replyError(conn, s.id, "A turn is already running in this session; wait or interrupt (Esc).", .{});
+            }
             errdefer s.end();
             const images = p.images;
             const image_item = if (images != null) try loop.imageMessageItem(self.allocator, text, raw.get("images").?) else null;
             errdefer if (image_item) |item| self.allocator.free(item);
             const owned = if (images) |v|
-                try std.fmt.allocPrint(self.allocator, "[Images: {d}] {s}", .{ v.len, text })
+                if (videos > 0)
+                    try self.allocator.print("[Videos: {d}, Images: {d}] {s}", .{ videos, v.len - videos, text })
+                else
+                    try std.fmt.allocPrint(self.allocator, "[Images: {d}] {s}", .{ v.len, text })
             else
                 try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(owned);
@@ -65,7 +180,14 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             errdefer if (schema) |bytes| self.allocator.free(bytes);
             const gate = if (p.gate) |cmd| try self.allocator.dupe(u8, cmd) else null;
             errdefer if (gate) |cmd| self.allocator.free(cmd);
-            try rt.tasks.spawn(loop.runTurnThread, .{ s, owned, image_item, p.literal, schema, p.web_search, gate });
+            if (p.autonomous) |options| s.turn.autonomous = try options.clone(s.allocator);
+            errdefer if (s.turn.autonomous) |options| {
+                options.deinit(s.allocator);
+                s.turn.autonomous = null;
+            };
+            const custom = if (p.custom_message) |row| try @import("dispatch_custom.zig").normalizedBytes(self.allocator, row, rt.nowMs()) else null;
+            errdefer if (custom) |bytes| self.allocator.free(bytes);
+            try rt.tasks.spawn(loop.runSubmittedThread, .{ s, owned, image_item, p.literal, schema, p.web_search, gate, custom });
             return self.replyTyped(conn, s.id, .{ .@"turn.accepted" = .{} });
         },
         .@"shell.exec" => {
@@ -128,13 +250,14 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             return;
         },
         .@"prompt.inspect" => {
-            if (try s.frozenInstructionsDup()) |frozen| {
-                defer self.allocator.free(frozen);
-                return self.replyTyped(conn, s.id, .{ .@"prompt.instructions" = .{ .text = frozen } });
-            }
             var result = try loop.instructions(s);
             defer result.deinit(self.allocator);
-            return self.replyTyped(conn, s.id, .{ .@"prompt.instructions" = .{ .text = result.text } });
+            return self.replyTyped(conn, s.id, .{ .@"prompt.instructions" = .{
+                .text = result.text,
+                .segments = result.breakdown.segments.items,
+                .cachedPrefixLen = result.breakdown.cached_prefix_len,
+                .diagnostics = result.diagnostics.items,
+            } });
         },
         else => @compileError("Unexpected turns command " ++ @tagName(tag)),
     }

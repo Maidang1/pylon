@@ -58,8 +58,26 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
         else => return false,
     };
     switch (ev) {
+        .@"session.custom_message" => |p| {
+            const v = @import("../../../core/values.zig");
+            const display = v.field(p.message, "display");
+            if (display == .bool and !display.bool) return false;
+            var out: std.Io.Writer.Allocating = .init(arena.allocator());
+            const body = try @import("../../../core/custom_message.zig").text(p.message, &out);
+            const label = v.text(p.message, "customType");
+            const line = if (label.len == 0) body else try arena.allocator().print("[{s}] {s}", .{ label, body });
+            const entry = try textEntry(s, .system, seq, line);
+            // turn.accepted may already have drawn the optimistic user row.
+            for (s.entries.items, 0..) |e, i| {
+                if (e.pending_echo) {
+                    try s.entries.insert(s.allocator, i, entry);
+                    return true;
+                }
+            }
+            try s.entries.append(s.allocator, entry);
+        },
         .@"user.message" => |p| {
-            const text = p.text orelse return false;
+            const text = try @import("../../shared/factory.zig").displayPrompt(arena.allocator(), p.text orelse return false);
             if (@hasField(@TypeOf(s.*), "pending_echo_text")) s.pending_echo_text = null;
             for (s.entries.items) |*e| {
                 if (e.kind == .user and e.pending_echo) {
@@ -79,6 +97,8 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             const elapsed = p.elapsed_ms;
             if (elapsed > 0 and p.output_tokens != null) {
                 const tokens: f64 = @floatFromInt(p.output_tokens.?);
+                s.measured_ms += @intCast(elapsed);
+                s.measured_tokens += @intCast(@max(0, p.output_tokens.?));
                 s.latest_speed = tokens * 1000 / @as(f64, @floatFromInt(elapsed));
             }
             const token_budget = p.compact_threshold_tokens != null;
@@ -125,7 +145,8 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             s.entries.clearRetainingCapacity();
             s.entries.appendAssumeCapacity(e);
         },
-        .@"search.activity", .@"prompt.instructions", .@"system.notice" => |p| {
+        .@"prompt.instructions" => |p| try s.notice(p.text),
+        .@"search.activity", .@"system.notice" => |p| {
             if (p.reset_stream orelse false) {
                 var i = s.entries.items.len;
                 while (i > 0) {
@@ -144,7 +165,15 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             }
             const bytes = p.text orelse return false;
             if (bytes.len == 0) return false;
-            try s.notice(bytes);
+            const kind = p.custom_type orelse "";
+            if (std.mem.eql(u8, kind, "python_skills_unavailable")) {
+                const names = if (p.details) |d| try std.mem.join(s.a(), ", ", d.skills) else "";
+                const label = if (names.len > 62 and std.unicode.utf8ValidateSlice(names[0..59])) try s.a().print("{s}...", .{names[0..59]}) else names;
+                const body = std.mem.trimStart(u8, std.mem.cutPrefix(u8, bytes, "[python-skills-unavailable]") orelse bytes, "\n");
+                try system(s, try s.a().print("Python skills unavailable{s}{s}\n{s}", .{ if (label.len > 0) " · " else "", label, body }), .warn);
+            } else if (std.mem.eql(u8, kind, "skill_problems")) {
+                try system(s, try s.str(bytes), .warn);
+            } else try s.notice(bytes);
         },
         .@"prompt.received" => |p| try system(s, try s.a().print("Message delivery: {s}", .{p.delivery}), .info),
         .@"review.result" => |p| try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(p.text), .complete = true }),
@@ -355,6 +384,8 @@ const TestState = struct {
     arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
     entries: std.ArrayList(Entry) = .empty,
     latest_speed: ?f64 = null,
+    measured_ms: u64 = 0,
+    measured_tokens: u64 = 0,
     ctx_percent: u8 = 0,
 
     fn a(s: *TestState) std.mem.Allocator {
@@ -384,6 +415,24 @@ const TestState = struct {
         try std.testing.expect(try s.receive(event, seq, payload));
     }
 };
+
+test "custom timeline respects display and keeps restored blocks before optimistic prompt" {
+    var s: TestState = .{};
+    defer s.deinit();
+    try s.entries.append(s.allocator, .{ .kind = .user, .pending_echo = true });
+    try std.testing.expect(!try s.receive("session.custom_message", 1,
+        \\{"message":{"customType":"note","display":false,"content":"hidden"}}
+    ));
+    try s.emit("session.custom_message", 2,
+        \\{"restored":true,"message":{"customType":"note","content":[{"type":"text","text":"Hello"},{"type":"image","data":"secret"}]}}
+    );
+    try s.emit("user.message", 3,
+        \\{"text":"Go"}
+    );
+    try std.testing.expectEqual(2, s.entries.items.len);
+    try std.testing.expectEqualStrings("[note] Hello\n[image]", s.entries.items[0].text);
+    try std.testing.expectEqualStrings("Go", s.entries.items[1].text);
+}
 
 test "assistant and reasoning rows coalesce adjacent deltas and accept replayed completions" {
     var s: TestState = .{};
@@ -460,6 +509,24 @@ test "MCP results preserve call metadata and can reconstruct an absent start" {
     try std.testing.expect(call.read_only and !call.ok.? and call.duration_ms == 90);
     try std.testing.expectEqualStrings("write", s.entries.items[1].tool);
     try std.testing.expect(s.entries.items[1].ok.?);
+}
+
+test "typed skill notices warn without treating ordinary quoted markers as diagnostics" {
+    var s: TestState = .{};
+    defer s.deinit();
+    try s.emit("system.notice", 1,
+        \\{"text":"Some skills did not load","custom_type":"skill_problems"}
+    );
+    try std.testing.expectEqual(Tone.warn, s.entries.getLast().tone);
+    try s.emit("system.notice", 2,
+        \\{"custom_type":"python_skills_unavailable","text":"[python-skills-unavailable]\n\nmissing package","details":{"skills":["one","two"]}}
+    );
+    try std.testing.expectEqual(Tone.warn, s.entries.getLast().tone);
+    try std.testing.expectEqualStrings("Python skills unavailable · one, two\nmissing package", s.entries.getLast().text);
+    try s.emit("system.notice", 3,
+        \\{"text":"[python-skills-unavailable]"}
+    );
+    try std.testing.expectEqual(Tone.info, s.entries.getLast().tone);
 }
 
 test "private consult clear retains public answers and compaction replaces the timeline" {

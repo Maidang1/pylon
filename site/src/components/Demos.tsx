@@ -103,14 +103,14 @@ export function RoundTrips() {
 type ModeId = "plan" | "ask" | "auto_edit" | "auto" | "full_access"
 
 const MODES: { id: ModeId; sandbox: string; cell: string; inWs: string; outWs: string; escalate: string; note: string }[] = [
-  { id: "plan", sandbox: "只读，仅 /tmp 可写", cell: "直接运行", inWs: "deny", outWs: "deny", escalate: "deny", note: "只读调研：先看清楚，再给出计划，等你切换模式。" },
-  { id: "ask", sandbox: "工作区可写，.git 只读", cell: "直接运行", inWs: "ask", outWs: "ask", escalate: "ask", note: "默认模式：沙箱里随便跑，每个修改都给你看 diff，出沙箱要你点头。" },
-  { id: "auto_edit", sandbox: "工作区可写，.git 只读", cell: "直接运行", inWs: "allow", outWs: "ask", escalate: "ask", note: "和 ask 一样，只是工作区内的修改不再问。" },
-  { id: "auto", sandbox: "无", cell: "审查模型逐个批准", inWs: "allow", outWs: "allow", escalate: "allow", note: "没有沙箱；每个 cell 先给一个只看你原话的审查模型看，连拦 3 次转给你。" },
+  { id: "plan", sandbox: "只读，允许临时与快照目录", cell: "沙箱内直接运行", inWs: "deny", outWs: "deny", escalate: "deny", note: "用于调研和规划，SDK 写入与越出只读沙箱的命令会被拒绝。" },
+  { id: "ask", sandbox: "工作区可写，.git 只读", cell: "沙箱内直接运行", inWs: "ask", outWs: "ask", escalate: "ask", note: "默认模式。SDK 文件修改先展示 diff 请求批准，越出沙箱的命令也需要批准。" },
+  { id: "auto_edit", sandbox: "工作区可写，.git 只读", cell: "沙箱内直接运行", inWs: "allow", outWs: "ask", escalate: "ask", note: "自动允许 SDK 修改普通工作区文件，受保护路径和沙箱外命令仍需批准。" },
+  { id: "auto", sandbox: "工作区可写，.git 只读", cell: "沙箱内直接运行", inWs: "allow", outWs: "review", escalate: "review", note: "沙箱内直接执行，越界动作由模型结合用户原话与待执行动作审查。连续拦截 3 次后转交用户。" },
   { id: "full_access", sandbox: "无", cell: "直接运行", inWs: "allow", outWs: "allow", escalate: "allow", note: "没有沙箱，也没人拦。完全信任它的时候用。" },
 ]
 
-const VERDICT_TEXT: Record<string, string> = { allow: "直接允许", ask: "问你", deny: "拒绝" }
+const VERDICT_TEXT: Record<string, string> = { allow: "直接允许", ask: "问你", deny: "拒绝", review: "模型审查" }
 
 export function ModeExplorer() {
   const [id, setId] = useState<ModeId>("ask")
@@ -142,6 +142,7 @@ export function ModeExplorer() {
             </div>
           ))}
         </dl>
+        <p className="demo-foot">表格描述沙箱可用时的行为。沙箱不可用时会报告状态，auto 先审查 Python cell，其他非 full_access 模式请求用户批准。直接 Python 写入由操作系统沙箱限制，SDK 文件工具另走审批。<a href="#tech/workflows/workspace">查看完整权限流程</a></p>
       </div>
     </div>
   )

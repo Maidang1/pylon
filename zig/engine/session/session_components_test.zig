@@ -3,6 +3,78 @@ const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("session.zig").Session;
 const CancelToken = @import("../../core/process.zig").CancelToken;
 
+test "subagent effort descends the tree, survives reopening and respects the depth cap" {
+    const Effort = @import("../../core/protocol/frames.zig").SubagentEffort;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var rt: Runtime = undefined;
+    const init = @import("../composition.zig").init;
+    const child_id = blk: {
+        try init(&rt, a, io, .{ .home_dir = path, .workspace = path, .python_script = "" }, .{ .base_url = "", .api_key = "", .model = "" });
+        defer rt.deinit();
+        const ws = try rt.workspace(path);
+        const plain = try rt.sessions.create(ws, "plain", "", .ask);
+        try std.testing.expect((try rt.sessions.createChild(plain, "worker")).subagentEffort() == null);
+        const root = try rt.sessions.createRootWithOptions(ws, "effort", "", .ask, .{ .subagent_effort = .high });
+        try root.setMaxDepth(10);
+        var current = root;
+        const levels = [_]Effort{ .high, .medium, .low };
+        for (0..11) |depth| {
+            if (depth > 0) current = try rt.sessions.createChild(current, "worker");
+            const expected: Effort = if (depth < levels.len) levels[depth] else .off;
+            try std.testing.expectEqual(expected, current.subagentEffort().?);
+            try current.ensureDurable();
+        }
+        try std.testing.expectError(error.MaxSubagentDepth, rt.sessions.createChild(current, "blocked"));
+        try root.setMaxDepth(0);
+        break :blk try a.dupe(u8, current.id);
+    };
+    defer a.free(child_id);
+
+    try init(&rt, a, io, .{ .home_dir = path, .workspace = path, .python_script = "" }, .{ .base_url = "", .api_key = "", .model = "" });
+    defer rt.deinit();
+    const child = rt.sessions.get(child_id) orelse return error.MissingChild;
+    try std.testing.expectEqual(.high, child.root().subagentEffort().?);
+    try std.testing.expectEqual(.off, child.subagentEffort().?);
+    try std.testing.expectEqual(10, child.depth);
+    try std.testing.expectEqual(10, child.maxDepth());
+    try std.testing.expectEqual(0, child.root().maxDepth());
+    try std.testing.expectError(error.MaxSubagentDepth, rt.sessions.createChild(child, "blocked"));
+}
+
+test "subagent effort appends one prompt section only when configured and allowed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var harness = try @import("../extensibility/harness/harness.zig").HarnessManager.init(a, io, path, path, null);
+    defer harness.deinit();
+    var legacy = try harness.buildInstructions(true, .ask, .workspace_write, &.{}, "", null);
+    defer legacy.deinit(a);
+    var unset = try harness.buildInstructions(true, .ask, .workspace_write, &.{}, "", .{});
+    defer unset.deinit(a);
+    try std.testing.expectEqualStrings(legacy.text, unset.text);
+    try std.testing.expect(std.mem.indexOf(u8, unset.text, "## Subagent effort") == null);
+    inline for (.{ .off, .low, .medium, .high }, .{ "explicitly asks", "one or two", "two or more", "2-4 workers" }) |level, marker| {
+        var configured = try harness.buildInstructions(true, .ask, .workspace_write, &.{}, "", .{ .subagent_effort = level });
+        defer configured.deinit(a);
+        try std.testing.expect(std.mem.startsWith(u8, configured.text, legacy.text));
+        const extra = configured.text[legacy.text.len..];
+        try std.testing.expect(std.mem.startsWith(u8, extra, "\n\n## Subagent effort: " ++ @tagName(level) ++ "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, extra, marker) != null);
+    }
+    var limited = try harness.buildInstructions(false, .ask, .workspace_write, &.{}, "", .{ .subagent_effort = .high });
+    defer limited.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, limited.text, "Maximum subagent depth reached") != null);
+    try std.testing.expect(std.mem.indexOf(u8, limited.text, "## Subagent effort") == null);
+}
+
 test "a child approval is pending on the root and only its decision enters replay" {
     const a = std.testing.allocator;
     const io = std.testing.io;

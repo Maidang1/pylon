@@ -50,6 +50,10 @@ pub const Counts = struct {
 };
 
 pub const ToolCallMeta = struct {
+    // Retired entries stay alive until registry shutdown. A name alone can
+    // point to a different endpoint after a reload during user approval.
+    entry: *const ServerEntry,
+    generation: u64,
     server: []u8,
     tool: []u8,
     description: []u8,
@@ -68,12 +72,14 @@ pub const TrustDetails = struct {
     source: ServerSource,
     command: ?[]u8,
     args: [][]u8,
+    cwd: ?[]u8,
     url: ?[]u8,
 
     pub fn deinit(self: *TrustDetails, a: Allocator) void {
         if (self.command) |c| a.free(c);
         for (self.args) |arg| a.free(arg);
         a.free(self.args);
+        if (self.cwd) |dir| a.free(dir);
         if (self.url) |u| a.free(u);
         self.* = undefined;
     }
@@ -99,6 +105,49 @@ pub const McpRegistry = struct {
     diagnostics: std.ArrayList([]u8) = .empty,
     next_artifact_seq: std.atomic.Value(u64) = .init(1),
     shutting_down: bool = false,
+    // A session registry owns only its ACP entries. Workspace transports stay
+    // shared, and are never started a second time for the session.
+    base: ?*McpRegistry = null,
+    owner: ?[]u8 = null,
+
+    pub fn session(base: *McpRegistry, tasks: *TaskGroup) McpRegistry {
+        return .{
+            .base = base,
+            .allocator = base.allocator,
+            .io = base.io,
+            .workspace = base.workspace,
+            .home_dir = base.home_dir,
+            .base_env = base.base_env,
+            .env_lookup = base.env_lookup,
+            .tasks = tasks,
+        };
+    }
+
+    pub fn forServer(self: *McpRegistry, name: []const u8) *McpRegistry {
+        const base = self.base orelse return self;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return if (self.findServerLocked(name) != null) self else base;
+    }
+
+    pub fn lockCatalog(self: *McpRegistry, a: Allocator) ![]const *ServerEntry {
+        self.mutex.lockUncancelable(self.io);
+        const base = self.base orelse return self.servers.items;
+        base.mutex.lockUncancelable(self.io);
+        errdefer self.unlockCatalog();
+        if (self.servers.items.len == 0) return base.servers.items;
+        var entries: std.ArrayList(*ServerEntry) = .empty;
+        try entries.appendSlice(a, self.servers.items);
+        for (base.servers.items) |e| {
+            if (self.findServerLocked(e.name) == null) try entries.append(a, e);
+        }
+        return entries.items;
+    }
+
+    pub fn unlockCatalog(self: *McpRegistry) void {
+        if (self.base) |base| base.mutex.unlock(self.io);
+        self.mutex.unlock(self.io);
+    }
 
     pub fn init(
         allocator: Allocator,
@@ -141,6 +190,10 @@ pub const McpRegistry = struct {
 
     pub fn deinit(self: *McpRegistry) void {
         self.shutdown();
+        if (self.base != null) {
+            self.tasks.close();
+            self.tasks.wait();
+        }
         for (self.servers.items) |e| {
             RegisteredServer.destroy(e, self.allocator);
         }
@@ -151,6 +204,8 @@ pub const McpRegistry = struct {
         self.retired_servers.deinit(self.allocator);
         for (self.diagnostics.items) |d| self.allocator.free(d);
         self.diagnostics.deinit(self.allocator);
+        if (self.owner) |owner| self.allocator.free(owner);
+        if (self.base != null) return;
         self.allocator.free(self.workspace);
         self.allocator.free(self.home_dir);
         self.allocator.destroy(self);
@@ -263,6 +318,50 @@ pub const McpRegistry = struct {
             parsed_diags.deinit(a);
         }
         try self.collectConfiguredServers(&parsed_servers, &parsed_diags);
+        try self.swapServers(parsed_servers, parsed_diags);
+    }
+
+    /// Called under the session's turn-admission lock. Validate an entire
+    /// candidate before swapping, so a bad entry cannot launch a partial set.
+    pub fn replaceAcp(self: *McpRegistry, owner: []const u8, servers: []const std.json.Value) !void {
+        const a = self.allocator;
+        if (owner.len == 0) return error.MissingAcpOwner;
+        if (self.owner == null or !std.mem.eql(u8, self.owner.?, owner)) {
+            if (servers.len == 0) return;
+            if (self.owner != null) return error.OtherAcpOwner;
+        }
+        var next: std.ArrayList(*ServerEntry) = .empty;
+        errdefer {
+            for (next.items) |e| RegisteredServer.destroy(e, a);
+            next.deinit(a);
+        }
+        try next.ensureTotalCapacity(a, servers.len);
+        for (servers) |spec| {
+            const item = try a.create(RegisteredServer);
+            item.registry = self;
+            item.entry = @import("acp.zig").parse(a, self.io, self.workspace, self.home_dir, spec) catch |err| {
+                a.destroy(item);
+                return err;
+            };
+            const duplicate = findServerInList(next.items, item.entry.name) != null;
+            next.appendAssumeCapacity(&item.entry);
+            if (duplicate) return error.DuplicateAcpServer;
+            const base = self.base.?;
+            base.mutex.lockUncancelable(self.io);
+            defer base.mutex.unlock(self.io);
+            if (base.findServerLocked(item.entry.name) != null) return error.ConfiguredServerConflict;
+        }
+        const next_owner = if (servers.len != 0) try a.dupe(u8, owner) else null;
+        errdefer if (next_owner) |v| a.free(v);
+        try self.swapServers(next, .empty);
+        if (self.owner) |v| a.free(v);
+        self.owner = next_owner;
+    }
+
+    fn swapServers(self: *McpRegistry, servers: std.ArrayList(*ServerEntry), diagnostics: std.ArrayList([]u8)) !void {
+        const a = self.allocator;
+        var parsed_servers = servers;
+        var parsed_diags = diagnostics;
 
         var to_close: std.ArrayList(*McpClient) = .empty;
         defer to_close.deinit(a);
@@ -377,7 +476,8 @@ pub const McpRegistry = struct {
         }
         e.status = .failed;
         if (e.last_error) |old| self.allocator.free(old);
-        e.last_error = self.allocator.dupe(u8, msg) catch null;
+        const safe = if (self.base != null) "ACP MCP handshake failed" else if (e.transport == .http) @import("connections.zig").category(msg) else msg;
+        e.last_error = self.allocator.dupe(u8, safe) catch null;
         const client = detachClientLocked(e, "connect failed");
         self.mutex.unlock(self.io);
         if (client) |c| self.drainAndDestroy(c);
@@ -393,7 +493,11 @@ pub const McpRegistry = struct {
                 for (e.args.items, argv[1..]) |arg, *slot| slot.* = arg;
                 const env = try arena.alloc(stdio_mod.EnvPair, e.env.items.len);
                 for (e.env.items, env) |kv, *pair| pair.* = .{ .key = kv.key, .value = kv.value };
-                return .{ .stdio = .{ .argv = argv, .env = env, .cwd = self.workspace, .base_env = self.base_env } };
+                const cwd = if (e.cwd) |dir|
+                    (if (std.fs.path.isAbsolute(dir)) dir else try std.fs.path.join(arena, &.{ self.workspace, dir }))
+                else
+                    self.workspace;
+                return .{ .stdio = .{ .argv = argv, .env = env, .cwd = cwd, .base_env = self.base_env } };
             },
             .http => {
                 const headers = try arena.alloc(http_mod.Header, e.headers.items.len);
@@ -401,7 +505,8 @@ pub const McpRegistry = struct {
                 return .{ .http = .{
                     .url = e.url.?,
                     .headers = headers,
-                    .oauth_path = if (e.source == .user) try @import("oauth.zig").credentialPath(arena, self.home_dir, e.name) else null,
+                    .oauth_required = e.oauth_required,
+                    .oauth_path = if (self.base == null and e.source == .user) try @import("oauth.zig").credentialPath(arena, self.home_dir, e.name) else null,
                 } };
             },
         }
@@ -498,7 +603,7 @@ pub const McpRegistry = struct {
         const e: *ServerEntry = @ptrCast(@alignCast(ctx.entry));
         const reg = RegisteredServer.owner(e).registry;
         reg.mutex.lockUncancelable(reg.io);
-        if (!reg.shutting_down and e.generation == ctx.generation) e.appendLog(reg.allocator, line);
+        if (reg.base == null and e.transport == .stdio and !reg.shutting_down and e.generation == ctx.generation) e.appendLog(reg.allocator, line);
         reg.mutex.unlock(reg.io);
     }
 
@@ -512,8 +617,8 @@ pub const McpRegistry = struct {
             reg.mutex.unlock(reg.io);
             return;
         }
-        const tr = std.mem.trim(u8, stderr_tail, " \r\n\t");
-        if (stderr_tail.len > 0) e.appendLog(a, stderr_tail);
+        const tr = if (reg.base == null) std.mem.trim(u8, stderr_tail, " \r\n\t") else "";
+        if (reg.base == null and stderr_tail.len > 0) e.appendLog(a, stderr_tail);
         // Leave ownership on the entry. Reconnect, disable, reload or shutdown
         // detaches and joins this client outside its own reader thread.
         e.status = .failed;
@@ -535,6 +640,51 @@ pub const McpRegistry = struct {
     }
 
     // -------------------------------------------------------- control ops
+
+    pub fn staticEndpoint(self: *McpRegistry, a: Allocator, name: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const e = self.findServerLocked(name) orelse return error.UnknownServer;
+        if (e.source != .user or !e.trusted) return error.ServerUntrusted;
+        if (!e.enabled) return error.ServerDisabled;
+        if (e.transport != .http or e.config_error != null or e.url == null) return error.InvalidMcpEndpoint;
+        for (e.headers.items) |h| if (std.ascii.eqlIgnoreCase(h.key, "Authorization")) return error.ConfiguredAuthorization;
+        // The RPC response must not disclose a URL resolved from environment secrets.
+        if (!std.mem.eql(u8, e.raw_url orelse "", e.url.?)) return error.DynamicMcpEndpoint;
+        return a.dupe(u8, e.url.?);
+    }
+
+    const Verification = struct { count: ?u64 = null, failure: ?[]const u8 = null };
+
+    pub fn verifyGrant(self: *McpRegistry, name: []const u8, url: []const u8) !Verification {
+        const changed = Verification{ .failure = "credential-changed" };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const e = self.findServerLocked(name) orelse return changed;
+        if (!e.enabled or !e.trusted or e.source != .user or e.config_error != null or !std.mem.eql(u8, url, e.url orelse "")) return changed;
+        self.scheduleConnectLocked(e);
+        const generation = e.generation;
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 10000;
+        while (e.generation == generation and e.status == .connecting) {
+            if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) return .{ .failure = "verification-timeout" };
+            self.cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+        }
+        if (e.generation != generation) return changed;
+        if (e.status == .ready) return .{ .count = e.tools.items.len };
+        const why = e.last_error orelse "";
+        inline for (.{ "http-unauthorized", "http-error", "verification-timeout", "network-unreachable" }) |key| {
+            if (std.mem.eql(u8, why, key)) return .{ .failure = key };
+        }
+        return .{ .failure = "server-rejected-handshake" };
+    }
+
+    pub fn invalidateGrant(self: *McpRegistry, name: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const e = self.findServerLocked(name) orelse return;
+        if (e.enabled and e.trusted and e.source == .user and e.transport == .http and e.config_error == null)
+            self.scheduleConnectLocked(e);
+    }
 
     pub fn setEnabled(self: *McpRegistry, server_name: []const u8, enabled: bool) !ServerSource {
         var old_client: ?*McpClient = null;
@@ -584,7 +734,11 @@ pub const McpRegistry = struct {
             self.mutex.unlock(self.io);
             return error.ServerConfigError;
         }
-        self.scheduleConnectLocked(e);
+        // A refresh token can be single-use. Let the connecting client save
+        // its replacement before retiring it. A stuck HTTP handshake can
+        // still be superseded, as can an explicit credential replacement.
+        const refreshing = if (e.connecting_client) |c| c.refreshing_grant.load(.acquire) else false;
+        if (!refreshing) self.scheduleConnectLocked(e);
         self.mutex.unlock(self.io);
         self.broadcastState();
     }
@@ -617,11 +771,15 @@ pub const McpRegistry = struct {
                 }
                 const cmd_dup = if (e.raw_command) |c| try a.dupe(u8, c) else null;
                 errdefer if (cmd_dup) |c| a.free(c);
+                const cwd_dup = if (e.cwd) |dir| try a.dupe(u8, dir) else null;
+                errdefer if (cwd_dup) |dir| a.free(dir);
                 const url_dup = if (e.raw_url) |u| try a.dupe(u8, u) else null;
+                errdefer if (url_dup) |u| a.free(u);
                 details = .{
                     .source = e.source,
                     .command = cmd_dup,
                     .args = args_dup,
+                    .cwd = cwd_dup,
                     .url = url_dup,
                 };
                 if (!e.enabled) {
@@ -694,6 +852,8 @@ pub const McpRegistry = struct {
                     const tool_dup = try a.dupe(u8, tool.name);
                     errdefer a.free(tool_dup);
                     return .{
+                        .entry = e,
+                        .generation = e.generation,
                         .server = name,
                         .tool = tool_dup,
                         .description = try a.dupe(u8, tool.description),
@@ -715,13 +875,14 @@ pub const McpRegistry = struct {
 
     pub fn callTool(
         self: *McpRegistry,
-        server_name: []const u8,
-        tool_name: []const u8,
+        prepared: *const ToolCallMeta,
         args_json: []const u8,
         artifact_dir: []const u8,
         cancel_token: ?*shell.CancelToken,
     ) !MappedResult {
         const a = self.allocator;
+        const server_name = prepared.server;
+        const tool_name = prepared.tool;
         var retry_entry: ?*ServerEntry = null;
         var retry_generation: u64 = 0;
         while (true) {
@@ -733,13 +894,19 @@ pub const McpRegistry = struct {
                 if (retry_entry) |original| {
                     if (original != e or e.generation != retry_generation)
                         return .{ .mcp_err = try a.dupe(u8, "MCP connection changed during session recovery") };
-                }
+                } else if (prepared.entry != e or prepared.generation != e.generation)
+                    return .{ .mcp_err = try a.dupe(u8, "MCP connection changed during approval. Discover the tool again.") };
                 if (e.status != .ready or e.client == null) {
                     const reason = e.last_error orelse e.status.toString();
                     return .{ .mcp_err = try std.fmt.allocPrint(a, "MCP server '{s}' is not ready ({s})", .{ server_name, reason }) };
                 }
                 if (e.isToolDisabled(tool_name))
                     return .{ .mcp_err = try std.fmt.allocPrint(a, "MCP tool '{s}.{s}' is disabled", .{ server_name, tool_name }) };
+                const current = for (e.tools.items) |*t| {
+                    if (std.mem.eql(u8, t.name, tool_name)) break t;
+                } else return .{ .mcp_err = try a.dupe(u8, "MCP tool is no longer available") };
+                if (prepared.read_only != current.read_only or !std.mem.eql(u8, prepared.description, current.description))
+                    return .{ .mcp_err = try a.dupe(u8, "MCP tool changed during approval. Discover the tool again.") };
                 const client = e.client.?;
                 client.active_calls += 1;
                 break :blk .{ .entry = e, .generation = e.generation, .client = client, .timeout_ms = e.timeout_ms };
@@ -787,7 +954,7 @@ pub const McpRegistry = struct {
     pub fn counts(self: *McpRegistry) Counts {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var c: Counts = .{ .ready = 0, .enabled = 0, .failed = 0 };
+        var c: Counts = if (self.base) |base| base.counts() else .{ .ready = 0, .enabled = 0, .failed = 0 };
         for (self.servers.items) |e| {
             if (e.enabled) c.enabled += 1;
             if (e.status == .ready) c.ready += 1;
@@ -817,15 +984,19 @@ pub const McpRegistry = struct {
     }
 
     pub fn formatPromptIndex(self: *McpRegistry, a: Allocator) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return catalog.formatPromptIndex(a, self.servers.items);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const entries = try self.lockCatalog(arena.allocator());
+        defer self.unlockCatalog();
+        return catalog.formatPromptIndex(a, entries);
     }
 
     pub fn serversJson(self: *McpRegistry, a: Allocator) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return catalog.serversJson(a, self.servers.items);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const entries = try self.lockCatalog(arena.allocator());
+        defer self.unlockCatalog();
+        return catalog.serversJson(a, entries);
     }
 
     pub fn toolsJson(self: *McpRegistry, a: Allocator, server_name: []const u8) ![]u8 {
@@ -858,15 +1029,19 @@ pub const McpRegistry = struct {
     }
 
     pub fn searchJson(self: *McpRegistry, a: Allocator, query: []const u8) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return catalog.searchJson(a, self.servers.items, query);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const entries = try self.lockCatalog(arena.allocator());
+        defer self.unlockCatalog();
+        return catalog.searchJson(a, entries, query);
     }
 
     pub fn stateJson(self: *McpRegistry, a: Allocator) ![]u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return catalog.stateJson(a, self.servers.items, self.diagnostics.items);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const entries = try self.lockCatalog(arena.allocator());
+        defer self.unlockCatalog();
+        return catalog.stateJson(a, entries, (self.base orelse self).diagnostics.items);
     }
 
     fn broadcastState(self: *McpRegistry) void {
@@ -888,6 +1063,7 @@ fn formatTrustRequestJson(a: Allocator, e: *const ServerEntry) ![]u8 {
         try o.str("command", cmd_line);
     }
     if (e.raw_url) |u| try o.str("url", u);
+    if (e.cwd) |dir| try o.str("cwd", dir);
     return o.finish();
 }
 
@@ -1069,4 +1245,54 @@ test "McpRegistry loads plugin .mcp.json with CLAUDE_PLUGIN_ROOT and reload upda
     _ = try plugins.setEnabled(a, io, ws, home, "toolpack", .user, true);
     try reg.reload();
     try std.testing.expect(reg.findServerLocked("plugsrv") != null);
+}
+
+test "MCP discovery honors empty allowlists, disabled precedence and catalog paging on the host" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"mcpServers":{
+        \\  "none":{"command":"never-start","enabledTools":[]},
+        \\  "some":{"command":"never-start","enabled_tools":["read","write"],"disabledTools":["write"]},
+        \\  "off":{"command":"never-start","enabled":false,"args":["secret"]}
+        \\}}
+    });
+    var group = TaskGroup.init(io);
+    const no_env = struct {
+        fn get(_: ?*const anyopaque, _: []const u8) ?[]const u8 {
+            return null;
+        }
+    };
+    const reg = try McpRegistry.init(a, io, &group, base, base, null, .{ .get_fn = no_env.get }, null, null);
+    defer reg.deinit();
+    defer {
+        group.close();
+        group.wait();
+    }
+    try std.testing.expect(reg.findServerLocked("none").?.isToolDisabled("read"));
+    const some = reg.findServerLocked("some").?;
+    try std.testing.expect(!some.isToolDisabled("read"));
+    try std.testing.expect(some.isToolDisabled("write"));
+    try std.testing.expect(some.isToolDisabled("other"));
+
+    var args: std.json.ObjectMap = .empty;
+    defer args.deinit(a);
+    var token: shell.CancelToken = .{};
+    const discovery = @import("discovery.zig");
+    try args.put(a, "cursor", .{ .string = "1" });
+    try args.put(a, "limit", .{ .integer = 1 });
+    const body = try discovery.run(reg, a, &token, "mcp.list_plugins", args);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"nextCursor\":\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "never-start") == null);
+    try args.put(a, "cursor", .{ .string = "-1" });
+    try std.testing.expectError(error.InvalidCursor, discovery.run(reg, a, &token, "mcp.list_plugins", args));
+    try args.put(a, "limit", .{ .bool = true });
+    try std.testing.expectError(error.InvalidLimit, discovery.run(reg, a, &token, "mcp.list_plugins", args));
+    try args.put(a, "connectionId", .{ .string = "off" });
+    try std.testing.expectError(error.ServerDisabled, discovery.run(reg, a, &token, "mcp.list_tools", args));
 }

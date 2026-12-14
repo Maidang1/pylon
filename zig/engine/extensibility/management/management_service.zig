@@ -7,3 +7,7 @@ pub const service = api.Service{
     .package = .{ .help = package.help, .run = package.run },
     .plugin = .{ .help = plugin.help, .run = plugin.run },
 };
+
+test {
+    _ = mcp;
+}

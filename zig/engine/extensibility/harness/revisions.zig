@@ -4,6 +4,9 @@ const Session = @import("../../session/session.zig").Session;
 const harness = @import("harness.zig");
 const fs = @import("../../../core/fs.zig");
 const Allocator = std.mem.Allocator;
+const state = @import("continual.zig");
+const review = @import("review.zig");
+const S = []const u8;
 
 const Revision = struct {
     id: []const u8,
@@ -21,10 +24,24 @@ fn pathFor(a: Allocator, s: *Session, id: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/refinements/{s}.json", .{ s.artifact_dir, id });
 }
 
-pub fn apply(a: Allocator, s: *Session, p: *const harness.RefineProposal) !void {
+pub fn apply(a: Allocator, s: *Session, proposal: review.Proposal) !S {
     // Personal memory can be edited by sessions in different workspaces.
     s.rt.config_mutex.lockUncancelable(s.rt.io);
     defer s.rt.config_mutex.unlock(s.rt.io);
+    const p = switch (proposal) {
+        .entry => |parsed| {
+            const plan = parsed.value;
+            if (plan.automatic) {
+                const settings = try @import("../../session/auto_refine.zig").load(a, s.rt.io, s.rt.paths.home_dir);
+                if (!settings.allows() or plan.scope != .local or s.policy().getMode() == .plan)
+                    return error.AutoRefineDisabled;
+            }
+            const store = try state.Store.forSession(a, s, plan.scope);
+            try store.apply(plan);
+            return plan.target(a);
+        },
+        .file => |*file| file,
+    };
     var random: [8]u8 = undefined;
     s.rt.io.random(&random);
     const id = std.fmt.bytesToHex(random, .lower);
@@ -33,6 +50,7 @@ pub fn apply(a: Allocator, s: *Session, p: *const harness.RefineProposal) !void 
     try fs.atomicCreateFile(a, s.rt.io, path, try std.json.Stringify.valueAlloc(a, revision, .{}), .fromMode(0o600));
     errdefer std.Io.Dir.cwd().deleteFile(s.rt.io, path) catch {};
     try s.workspace.harness.applyProposal(p);
+    return p.target;
 }
 
 fn load(a: Allocator, s: *Session, path: []const u8) !Revision {
@@ -40,33 +58,107 @@ fn load(a: Allocator, s: *Session, path: []const u8) !Revision {
     return std.json.parseFromSliceLeaky(Revision, a, raw, .{});
 }
 
-/// All temporary allocations are owned by the caller's command arena.
-pub fn list(a: Allocator, s: *Session) ![]const u8 {
+const Summary = struct {
+    id: S,
+    ts_ms: i64,
+    target: S,
+    reason: S,
+    restored: bool,
+    kind: S,
+    scope: S,
+    action: ?S = null,
+    entry_id: ?S = null,
+    summary: ?S = null,
+    rationale: ?S = null,
+    expectedOutcome: ?S = null,
+    rollbackOf: ?S = null,
+    automatic: ?bool = null,
+};
+
+fn files(a: Allocator, s: *Session, rows: *std.ArrayList(Summary)) !void {
     const path = try std.fs.path.join(a, &.{ s.artifact_dir, "refinements" });
     var dir = std.Io.Dir.cwd().openDir(s.rt.io, path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return "{\"revisions\":[]}",
+        error.FileNotFound => return,
         else => return err,
     };
     defer dir.close(s.rt.io);
-    const Summary = struct { id: []const u8, ts_ms: i64, target: []const u8, reason: []const u8, restored: bool };
-    var rows: std.ArrayList(Summary) = .empty;
     var it = dir.iterate();
     while (try it.next(s.rt.io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         const r = try load(a, s, try std.fs.path.join(a, &.{ path, entry.name }));
-        try rows.append(a, .{ .id = r.id, .ts_ms = r.ts_ms, .target = r.target, .reason = r.reason, .restored = r.restored });
+        try rows.append(a, .{ .id = r.id, .ts_ms = r.ts_ms, .target = r.target, .reason = r.reason, .restored = r.restored, .kind = @tagName(r.kind), .scope = "file" });
+    }
+}
+
+pub fn list(a: Allocator, s: *Session) !S {
+    var rows: std.ArrayList(Summary) = .empty;
+    try files(a, s, &rows);
+    for ([_]state.Scope{ .local, .global }) |scope| {
+        const store = try state.Store.forSession(a, s, scope);
+        const records = try store.history();
+        var restored: std.StringHashMapUnmanaged(void) = .empty;
+        for (records) |r| if (r.rollbackOf) |id| {
+            try restored.put(a, id, {});
+        };
+        for (records) |r| {
+            const change = r.appliedEdits[0];
+            try rows.append(a, .{
+                .id = r.id,
+                .ts_ms = r.ts_ms,
+                .kind = @tagName(change.kind),
+                .scope = @tagName(scope),
+                .action = @tagName(change.action),
+                .target = try a.print("{s}/{s}/{s}", .{ @tagName(scope), @tagName(change.kind), change.id }),
+                .reason = change.reason,
+                .restored = restored.contains(r.id),
+                .entry_id = change.id,
+                .summary = r.summary,
+                .rationale = r.rationale,
+                .expectedOutcome = r.expectedOutcome,
+                .rollbackOf = r.rollbackOf,
+                .automatic = if (r.automatic) true else null,
+            });
+        }
     }
     std.mem.sort(Summary, rows.items, {}, struct {
         fn newer(_: void, x: Summary, y: Summary) bool {
             return x.ts_ms > y.ts_ms;
         }
     }.newer);
-    return std.json.Stringify.valueAlloc(a, .{ .revisions = rows.items }, .{});
+    return std.json.Stringify.valueAlloc(a, .{ .revisions = rows.items }, .{ .emit_null_optional_fields = false });
+}
+
+pub fn inverse(a: Allocator, s: *Session, id: S) !state.Plan {
+    for ([_]state.Scope{ .local, .global }) |scope| {
+        const store = try state.Store.forSession(a, s, scope);
+        if (try store.inverse(id)) |plan| return plan;
+    }
+    return error.UnknownRevision;
+}
+
+pub fn preview(a: Allocator, s: *Session, id: S) !S {
+    const plan = try inverse(a, s, id);
+    var props: std.ArrayList(review.Proposal) = .empty;
+    try props.ensureTotalCapacity(s.allocator, 1);
+    errdefer {
+        for (props.items) |*prop| prop.deinit(s.allocator);
+        props.deinit(s.allocator);
+    }
+    props.appendAssumeCapacity(try review.Proposal.owned(s.allocator, plan));
+    const data = try review.json(a, props.items);
+    s.storeProposals(props);
+    return data;
 }
 
 pub fn rollback(a: Allocator, s: *Session, id: []const u8) ![]const u8 {
     s.rt.config_mutex.lockUncancelable(s.rt.io);
     defer s.rt.config_mutex.unlock(s.rt.io);
+    if (std.mem.startsWith(u8, id, "refine_")) {
+        const plan = try inverse(a, s, id);
+        const store = try state.Store.forSession(a, s, plan.scope);
+        try store.apply(plan);
+        return plan.target(a);
+    }
     const path = try pathFor(a, s, id);
     var rev = try load(a, s, path);
     if (rev.restored) return error.AlreadyRestored;

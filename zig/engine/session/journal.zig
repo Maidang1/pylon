@@ -12,14 +12,33 @@ pub const Kind = enum {
     event,
     turn,
     compaction,
+    branch_summary,
     undo,
     redo,
     session_info,
+    semantic,
     usage,
 
     pub fn parse(s: []const u8) ?Kind {
         return std.meta.stringToEnum(Kind, s);
     }
+};
+
+/// Carried across a branch move as additional context. Unlike compaction, it
+/// does not replace the prefix shared with the destination branch.
+pub const BranchSummary = struct {
+    summary: []const u8,
+    source_session_id: []const u8,
+    from_id: u64,
+    common_ancestor_id: ?u64,
+    details: struct {
+        readFiles: []const []const u8,
+        modifiedFiles: []const []const u8,
+    },
+    provider: []const u8,
+    model: []const u8,
+    summary_input_tokens: ?u64 = null,
+    summary_output_tokens: ?u64 = null,
 };
 
 /// In-memory index entry for one line of the session file. Kind-specific
@@ -36,10 +55,12 @@ pub const Node = struct {
     files_to: ?[]u8 = null, // effective workspace after an undo, including later user edits
     flag: bool = false,
     label: ?[]u8 = null,
+    /// Private request provenance, also retained for memory-only sessions.
+    semantic: ?[]u8 = null,
 
     fn transparentToRedo(self: Node) bool {
         return switch (self.kind) {
-            .redo, .session_info, .usage => true,
+            .redo, .session_info, .usage, .semantic => true,
             .event => self.flag,
             else => false,
         };
@@ -49,6 +70,8 @@ pub const Node = struct {
         if (self.sha) |s| a.free(s);
         if (self.files_to) |f| a.free(f);
         if (self.label) |l| a.free(l);
+        if (self.semantic) |data| a.free(data);
+        self.semantic = null;
         self.sha = null;
         self.label = null;
     }
@@ -75,6 +98,8 @@ pub const Header = struct {
     workspace: []u8,
     parent_id: ?[]u8,
     rlm_depth: i64,
+    inherited_max_depth: ?u32 = null,
+    subagent_effort: ?frames.SubagentEffort = null,
 
     pub fn deinit(self: *Header, a: Allocator) void {
         a.free(self.id);
@@ -87,20 +112,19 @@ pub const Header = struct {
 /// Values folded over the whole file in write order; undo does not change them.
 pub const Meta = struct {
     max_span_id: u64 = 0,
-    max_depth: u8 = 2,
+    // Absent in older journals and in sessions without an explicit override.
+    max_depth: ?u32 = null,
     title: ?[]u8 = null,
     archived: bool = false,
     title_auto: bool = true,
     first_prompt: ?[]u8 = null,
     mode: ?frames.PermissionMode = null,
     skill_visibility: std.StringHashMapUnmanaged(skills_mod.Visibility) = .empty,
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
-    cache_read_tokens: u64 = 0,
-    cache_creation_tokens: u64 = 0,
+    usage: @import("usage.zig").Ledger = .{},
     updated_at_ms: i64 = 0,
 
     pub fn deinit(self: *Meta, a: Allocator) void {
+        self.usage.deinit(a);
         if (self.title) |t| a.free(t);
         if (self.first_prompt) |f| a.free(f);
         var it = self.skill_visibility.keyIterator();
@@ -377,7 +401,7 @@ pub const Journal = struct {
             },
             .session_info => {
                 if (frames.getIntField(obj, "max_depth")) |n| {
-                    if (n >= 0 and n <= 8) meta.max_depth = @intCast(n);
+                    if (std.math.cast(u32, n)) |depth| meta.max_depth = depth;
                 }
                 if (frames.getStringField(obj, "title")) |t| {
                     if (meta.title) |old| a.free(old);
@@ -407,12 +431,7 @@ pub const Journal = struct {
                     }
                 }
             },
-            .usage => {
-                meta.input_tokens += @intCast(@max(frames.getIntField(obj, "input_tokens") orelse 0, 0));
-                meta.output_tokens += @intCast(@max(frames.getIntField(obj, "output_tokens") orelse 0, 0));
-                meta.cache_read_tokens += @intCast(@max(frames.getIntField(obj, "cache_read_tokens") orelse 0, 0));
-                meta.cache_creation_tokens += @intCast(@max(frames.getIntField(obj, "cache_creation_tokens") orelse 0, 0));
-            },
+            .usage => try meta.usage.replay(a, obj),
             else => {},
         }
         try self.add(node);
@@ -573,6 +592,8 @@ fn parseHeader(a: Allocator, obj: std.json.ObjectMap) !Header {
         .workspace = ws,
         .parent_id = parent,
         .rlm_depth = frames.getIntField(obj, "rlm_depth") orelse 0,
+        .inherited_max_depth = std.math.cast(u32, frames.getIntField(obj, "inherited_max_depth") orelse -1),
+        .subagent_effort = if (frames.getStringField(obj, "subagent_effort")) |level| std.meta.stringToEnum(frames.SubagentEffort, level) else null,
     };
 }
 
@@ -617,6 +638,9 @@ fn parseNode(a: Allocator, obj: std.json.ObjectMap, kind: Kind) !Node {
     };
     errdefer node.deinit(a);
     switch (kind) {
+        .semantic => if (obj.get("record")) |record| {
+            node.semantic = try frames.stringifyValue(a, record);
+        },
         .event => node.flag = isTransparentEvent(obj),
         .turn => {
             if (frames.getStringField(obj, "files")) |s| node.sha = try a.dupe(u8, s);
@@ -668,26 +692,8 @@ fn readHeaderFrom(a: Allocator, reader: *std.Io.Reader) !Header {
     return parseHeader(a, obj);
 }
 
-/// Canonicalizes a workspace path for deduplication and matching, falling back
-/// to lexical resolution when the directory cannot be opened.
-pub fn canonicalWorkspace(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) {
-        if (std.Io.Dir.realPathFileAbsoluteAlloc(io, path, a)) |real| {
-            defer a.free(real);
-            return a.dupe(u8, real);
-        } else |_| {}
-    }
-    return std.fs.path.resolve(a, &.{path});
-}
-
-pub fn sameWorkspace(a: Allocator, io: std.Io, a_path: []const u8, b_path: []const u8) bool {
-    if (std.mem.eql(u8, a_path, b_path)) return true;
-    const ca = canonicalWorkspace(a, io, a_path) catch return false;
-    defer a.free(ca);
-    const cb = canonicalWorkspace(a, io, b_path) catch return false;
-    defer a.free(cb);
-    return std.mem.eql(u8, ca, cb);
-}
+pub const canonicalWorkspace = @import("../../core/fs.zig").canonicalWorkspace;
+pub const sameWorkspace = @import("../../core/fs.zig").sameWorkspace;
 
 /// Reads a root journal in append order, including entries off the active branch.
 pub fn traceJson(a: Allocator, io: std.Io, reader: *std.Io.Reader, id: []const u8, workspace: []const u8, max_bytes: usize) ![]u8 {
@@ -748,7 +754,7 @@ pub fn traceJson(a: Allocator, io: std.Io, reader: *std.Io.Reader, id: []const u
                 try out.write(parsed.value);
                 continue;
             },
-            .turn, .event => {
+            .turn, .event, .branch_summary => {
                 try out.print("{s}", .{bytes});
                 continue;
             },
@@ -884,8 +890,10 @@ test "Journal.load folds metadata, sums usage, and truncates torn last line" {
     try std.testing.expectEqualStrings("sess-1", loaded.header.id);
     try std.testing.expectEqualStrings("first", loaded.meta.title.?);
     try std.testing.expectEqualStrings("hello", loaded.meta.first_prompt.?);
-    try std.testing.expectEqual(@as(u64, 30), loaded.meta.input_tokens);
-    try std.testing.expectEqual(@as(u64, 20), loaded.meta.output_tokens);
+    try std.testing.expectEqual(@as(u64, 30), loaded.meta.usage.own.input_tokens);
+    try std.testing.expectEqual(@as(u64, 20), loaded.meta.usage.own.output_tokens);
+    try std.testing.expectEqual(2, loaded.meta.usage.own.unpriced_requests);
+    try std.testing.expectEqualStrings("unknown", loaded.meta.usage.models.items[0].model);
     try std.testing.expectEqual(@as(?u64, 3), j2.leaf());
 
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));

@@ -685,9 +685,9 @@ fn setKernelState(s: *Session, src: ?u64) bool {
     return has;
 }
 
-/// Keeps the snapshots of the newest turns on the path and of undo entries a
-/// redo can still reach; deletes the rest (§7.5). A redo also restores files
-/// from the undone turn, so that turn's ref is kept too.
+/// Keep the active path's undo window and the same window of recent turns
+/// across the tree. Leaving a branch for one turn must not immediately prune
+/// its undo checkpoints. A redo also needs the undone turn's file ref.
 fn pruneSnapshots(s: *Session) void {
     const a = s.allocator;
     var keep_kernel: journal_mod.IdSet = .empty;
@@ -702,6 +702,15 @@ fn pruneSnapshots(s: *Session) void {
         defer a.free(turns);
         for (turns[0..@min(turns.len, KEEP_KERNEL_TURNS)]) |id| keep_kernel.put(a, id, {}) catch return;
         for (turns[0..@min(turns.len, KEEP_FILE_TURNS)]) |id| keep_files.put(a, id, {}) catch return;
+        var recent: usize = 0;
+        var nodes = std.mem.reverseIterator(s.event_log.journal.nodes.items);
+        while (nodes.next()) |node| {
+            if (node.kind != .turn) continue;
+            if (recent < KEEP_KERNEL_TURNS) keep_kernel.put(a, node.id, {}) catch return;
+            if (recent < KEEP_FILE_TURNS) keep_files.put(a, node.id, {}) catch return;
+            recent += 1;
+            if (recent == @max(KEEP_KERNEL_TURNS, KEEP_FILE_TURNS)) break;
+        }
         var chain = s.event_log.journal.redoChain(a) catch return;
         defer chain.deinit(a);
         var it = chain.keyIterator();

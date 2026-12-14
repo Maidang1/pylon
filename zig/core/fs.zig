@@ -54,3 +54,24 @@ pub fn canonical(a: std.mem.Allocator, io: std.Io, path: []const u8) anyerror![]
         else => return err,
     };
 }
+
+/// Canonicalizes a workspace path for deduplication and matching, falling back
+/// to lexical resolution when the directory cannot be opened.
+pub fn canonicalWorkspace(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        if (std.Io.Dir.realPathFileAbsoluteAlloc(io, path, a)) |real| {
+            defer a.free(real);
+            return a.dupe(u8, real);
+        } else |_| {}
+    }
+    return std.fs.path.resolve(a, &.{path});
+}
+
+pub fn sameWorkspace(a: Allocator, io: std.Io, a_path: []const u8, b_path: []const u8) bool {
+    if (std.mem.eql(u8, a_path, b_path)) return true;
+    const ca = canonicalWorkspace(a, io, a_path) catch return false;
+    defer a.free(ca);
+    const cb = canonicalWorkspace(a, io, b_path) catch return false;
+    defer a.free(cb);
+    return std.mem.eql(u8, ca, cb);
+}

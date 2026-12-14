@@ -47,6 +47,8 @@ export interface McpServerInfo {
   trust_pending: boolean
   error: string | null
   command: string | null
+  cwd?: string
+  oauth?: boolean
   url: string | null
   stderr: string
   logs: string

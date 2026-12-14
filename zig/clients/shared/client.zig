@@ -4,6 +4,7 @@ const wire = @import("../../core/protocol/wire.zig");
 const std = @import("std");
 const process = @import("../../core/process.zig");
 pub const Paths = @import("paths.zig").Paths;
+pub const SubagentEffort = @import("../../core/protocol/frames.zig").SubagentEffort;
 pub const Value = std.json.Value;
 const values = @import("../../core/values.zig");
 pub const field = values.field;
@@ -17,12 +18,20 @@ pub const eq = values.eq;
 
 pub const Context = struct {
     private_daemon: bool = false,
+    no_session: bool = false,
+    verbose: bool = false,
+    session_dir: ?[]const u8 = null,
+    launch_options: ?@import("../../core/protocol/launch.zig").Options = null,
     allocator: std.mem.Allocator,
     io: std.Io,
     env: *std.process.Environ.Map,
     paths: Paths,
     session_id: ?[]const u8 = null,
+    subagent_effort: ?SubagentEffort = null,
+    autonomous: ?@import("../../core/protocol/autonomous.zig").Config = null,
     open_tui: bool = false,
+    browse_sessions: bool = false,
+    workspace_override: bool = false,
     version: []const u8 = "dev",
     changelog: []const u8 = "",
     tui_binary: []const u8 = "",
@@ -78,11 +87,12 @@ pub const Context = struct {
                 continue;
             };
             errdefer conn.deinit();
-            try conn.sendCommand(.{ .@"workspace.select" = .{ .path = self.paths.workspace } });
+            try conn.sendCommand(.{ .@"workspace.select" = .{ .path = self.paths.workspace, .launch = self.launch_options } });
             const selected = try conn.waitTyped(.@"workspace.selected");
             conn.supports_review_target = selected.review_target;
             conn.supports_session_trace = selected.session_trace;
             conn.supports_long_tasks_result = selected.long_tasks_result;
+            conn.supports_schedule_catalog = selected.schedule_catalog;
             return conn;
         }
         unreachable;
@@ -120,6 +130,7 @@ pub const Connection = struct {
     supports_review_target: bool = false,
     supports_session_trace: bool = false,
     supports_long_tasks_result: bool = false,
+    supports_schedule_catalog: bool = false,
 
     /// No spawning or workspace mutation: also used by `daemon status`.
     pub fn open(ctx: *Context) !Connection {
@@ -250,7 +261,12 @@ pub const Connection = struct {
         if (id) |session| {
             try self.sendCommand(.{ .@"session.attach" = .{ .session_id = session } });
         } else {
-            try self.sendCommand(.{ .@"session.create" = .{ .session_id = try uuid(self.ctx), .title = if (factory) "Factory run" else "Headless session", .factory_cli = factory } });
+            try self.sendCommand(.{ .@"session.create" = .{
+                .session_id = try uuid(self.ctx),
+                .title = if (factory) "Factory run" else "Headless session",
+                .factory_cli = factory,
+                .subagent_effort = self.ctx.subagent_effort,
+            } });
         }
         return self.waitEvent("session.snapshot");
     }

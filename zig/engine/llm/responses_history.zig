@@ -2,7 +2,6 @@
 //! Only the producing backend can consume encrypted Responses items.
 const std = @import("std");
 const llm = @import("responses.zig");
-const anthropic = @import("anthropic.zig");
 const frames = @import("../../core/protocol/frames.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -28,7 +27,8 @@ fn messageText(a: Allocator, item: Map) ![]const u8 {
     if (frames.getStringField(item, "content")) |s| return s;
     var text: std.ArrayList(u8) = .empty;
     for (parts(item, "content")) |part| {
-        if (part == .object) try text.appendSlice(a, str(part.object, "text"));
+        if (part != .object) continue;
+        try text.appendSlice(a, frames.getStringField(part.object, "text") orelse str(part.object, "refusal"));
     }
     return text.items;
 }
@@ -43,7 +43,11 @@ const Text = struct {
     }
 
     fn portable(self: *const Text) []const u8 {
-        return if (self.answer.items.len != 0) self.answer.items else self.commentary.items;
+        return if (self.commentaryOnly()) self.commentary.items else self.answer.items;
+    }
+
+    fn commentaryOnly(self: *const Text) bool {
+        return self.commentary.items.len != 0 and @import("../../core/text.zig").trim(self.answer.items).len == 0;
     }
 };
 
@@ -67,7 +71,7 @@ pub fn writeInput(w: *std.Io.Writer, cfg: llm.Config, items: []const []const u8)
     while (i < items.len) {
         const raw = items[i];
         i += 1;
-        if (anthropic.isNativeHistory(raw)) continue;
+        if (!isResponses(raw) and llm.isNativeHistory(raw)) continue;
         if (!isResponses(raw)) {
             if (comma) try w.writeByte(',');
             try w.writeAll(raw);
@@ -216,6 +220,7 @@ pub const Output = struct {
             if (eql(u8, str(item.*, "status"), "in_progress")) try item.put(a, "status", .{ .string = "completed" });
             switch (s.kind) {
                 .message => {
+                    if (eql(u8, str(item.*, "status"), "incomplete")) return error.IncompleteMessage;
                     const full = try messageText(a, item.*);
                     const content = if (full.len != 0) full else s.delta.items;
                     try text.append(a, item.*, content);
@@ -235,6 +240,8 @@ pub const Output = struct {
                     try item.put(a, "type", .{ .string = "message" });
                 },
                 .function_call => {
+                    result.tool_activity = true;
+                    if (eql(u8, str(item.*, "status"), "incomplete")) return error.IncompleteToolCall;
                     const name = str(item.*, "name");
                     if (name.len == 0) continue;
                     const id = frames.getStringField(item.*, "call_id") orelse s.id;
@@ -262,13 +269,16 @@ pub const Output = struct {
                     }
                     if (str(item.*, "encrypted_content").len == 0) continue;
                 },
-                .web_search_call => if (!s.done) continue,
+                .web_search_call => {
+                    result.tool_activity = true;
+                    if (!s.done) continue;
+                },
             }
             try native.append(a, .{ .object = item.* });
         }
         if (summary.items.len != 0) result.reasoning = try allocator.dupe(u8, summary.items);
         result.text = try allocator.dupe(u8, text.portable());
-        result.commentary_only = text.answer.items.len == 0 and text.commentary.items.len != 0;
+        result.commentary_only = text.commentaryOnly();
         if (native.items.len != 0) result.native_history = try std.json.Stringify.valueAlloc(allocator, .{
             .type = marker,
             .model = cfg.model,

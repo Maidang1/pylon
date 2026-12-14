@@ -8,8 +8,8 @@ const eq = core.eq;
 
 pub const help =
     \\Usage:
-    \\  pylon-agent mcp add <name> [--force] [--env CHILD=SOURCE] -- <command> [args...]
-    \\  pylon-agent mcp add <name> [--force] --url <http(s)://...> [--bearer-token-env-var NAME] [--header 'Name: value']
+    \\  pylon-agent mcp add <name> [--force] [--cwd DIR] [--env CHILD=SOURCE] -- <command> [args...]
+    \\  pylon-agent mcp add <name> [--force] --url <http(s)://...> [--bearer-token-env-var NAME | --oauth] [--header 'Name: value']
     \\  pylon-agent mcp login <name> [--scopes SCOPES] [--client-id ID] [--port PORT] [--no-browser]
     \\  pylon-agent mcp logout <name>
     \\  pylon-agent mcp list
@@ -17,6 +17,9 @@ pub const help =
     \\  pylon-agent mcp remove <name>
     \\
     \\Repeat --env or --header to set multiple values. SOURCE and the bearer token are read from the daemon environment.
+    \\--cwd sets the stdio process directory. Relative paths start at the active workspace.
+    \\--oauth requires a matching login. Run 'pylon-agent mcp login <name>' after registration.
+    \\Adding, replacing or removing a server clears any stored OAuth grant for that name.
     \\Names must match [a-z0-9_-]{1,32}. --force replaces the whole server definition.
 ;
 const reload_hint = "Restart pylond with 'pylon-agent daemon restart' to apply this change to already-open workspaces.";
@@ -176,6 +179,8 @@ fn addOptions(ctx: *core.Context, args: []const []const u8) !Add {
     var env = store.object();
     var headers = store.object();
     var url: ?[]const u8 = null;
+    var cwd: ?[]const u8 = null;
+    var oauth = false;
     var force = false;
     var i: usize = 0;
     while (i < options.len) : (i += 1) {
@@ -186,12 +191,19 @@ fn addOptions(ctx: *core.Context, args: []const []const u8) !Add {
             force = true;
             continue;
         }
-        if (!eq(flag, "--env") and !eq(flag, "--header") and !eq(flag, "--bearer-token-env-var") and !eq(flag, "--url"))
+        if (eq(flag, "--oauth")) {
+            oauth = true;
+            continue;
+        }
+        if (!eq(flag, "--env") and !eq(flag, "--header") and !eq(flag, "--bearer-token-env-var") and !eq(flag, "--url") and !eq(flag, "--cwd"))
             return store.fail(ctx, "Unknown MCP add option: {s}. See 'pylon-agent mcp --help'.", .{flag});
         i += 1;
         if (i >= options.len or options[i].len == 0 or std.mem.startsWith(u8, options[i], "--")) return store.fail(ctx, "{s} requires a value.", .{flag});
         const value = options[i];
-        if (eq(flag, "--url")) {
+        if (eq(flag, "--cwd")) {
+            if (trim(value).len == 0) return ctx.fail("--cwd requires a value.");
+            cwd = value;
+        } else if (eq(flag, "--url")) {
             if (!try validUrl(ctx, value)) return ctx.fail(url_error);
             url = value;
         } else if (eq(flag, "--bearer-token-env-var")) {
@@ -213,17 +225,24 @@ fn addOptions(ctx: *core.Context, args: []const []const u8) !Add {
     var config = store.object();
     if (command) |argv| {
         if (argv.len == 0 or trim(argv[0]).len == 0) return ctx.fail("A stdio command is required after --.");
+        if (oauth) return ctx.fail("--oauth requires an HTTP server with --url.");
         if (url != null or headers.object.count() > 0) return ctx.fail("Use --url and header options only for HTTP servers.");
         try store.put(ctx, &config, "type", store.string("stdio"));
         try store.put(ctx, &config, "command", store.string(argv[0]));
         var child_args: std.array_list.Managed(Value) = .init(ctx.allocator);
         for (argv[1..]) |arg| try child_args.append(store.string(arg));
         try store.put(ctx, &config, "args", .{ .array = child_args });
+        if (cwd) |dir| try store.put(ctx, &config, "cwd", store.string(dir));
         if (env.object.count() > 0) try store.put(ctx, &config, "env", env);
     } else {
+        if (cwd != null) return ctx.fail("--cwd requires a stdio command after --.");
+        if (oauth and url == null) return ctx.fail("--oauth requires an HTTP server with --url.");
+        if (oauth and seen.contains("--bearer-token-env-var")) return ctx.fail("--oauth and --bearer-token-env-var cannot be combined.");
+        if (oauth and headers.object.contains("authorization")) return ctx.fail("--oauth cannot be combined with an Authorization header.");
         if (url == null or env.object.count() > 0) return ctx.fail("Use --url for HTTP, or [--env CHILD=SOURCE] -- <command> [args...] for stdio.");
         try store.put(ctx, &config, "type", store.string("http"));
         try store.put(ctx, &config, "url", store.string(url.?));
+        if (oauth) try store.put(ctx, &config, "oauth", .{ .bool = true });
         if (headers.object.count() > 0) try store.put(ctx, &config, "headers", headers);
     }
     return .{ .force = force, .config = config };
@@ -321,7 +340,13 @@ pub fn run(ctx: *core.Context, args: []const []const u8) ![]const u8 {
     };
     try store.put(ctx, &data.config, "mcpServers", data.servers);
     try store.writeObject(ctx, path, data.config);
-    return std.fmt.allocPrint(ctx.allocator, "{s} user MCP server \"{s}\".\n{s}", .{ verb, name, reload_hint });
+    @import("../../../core/oauth_helper.zig").discardGrant(ctx.allocator, ctx.io, ctx.paths.home, name) catch |err|
+        return store.fail(ctx, "MCP configuration saved, but clearing the old grant failed ({s}). Run 'pylon-agent mcp logout {s}'.", .{ @errorName(err), name });
+    const login_hint = if (add != null and add.?.config.object.contains("oauth"))
+        try ctx.allocator.print("Run 'pylon-agent mcp login {s}' to authorize this server.\n", .{name})
+    else
+        "";
+    return ctx.allocator.print("{s} user MCP server \"{s}\".\n{s}{s}", .{ verb, name, login_hint, reload_hint });
 }
 
 fn testContext(a: std.mem.Allocator) core.Context {
@@ -353,12 +378,32 @@ test "MCP parser normalizes headers but preserves URL and bearer reference" {
     try std.testing.expect(!minimal.config.object.contains("headers"));
 }
 
+test "MCP registration preserves a relative cwd, child flags and an explicit OAuth requirement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = testContext(arena.allocator());
+    const local = try addOptions(&ctx, &.{ "--cwd", "dir with spaces", "--env", "API=SOURCE", "--", "node", "--cwd", "child", "--oauth" });
+    try std.testing.expectEqualStrings("dir with spaces", core.text(local.config, "cwd"));
+    try std.testing.expectEqualStrings("[\"--cwd\",\"child\",\"--oauth\"]", try store.json(&ctx, core.field(local.config, "args"), false));
+    const remote = try addOptions(&ctx, &.{ "--url", "https://example.org/mcp", "--oauth", "--header", "X-Team: docs" });
+    try std.testing.expect(core.field(remote.config, "oauth").bool);
+    try std.testing.expect(!remote.config.object.contains("cwd"));
+    try std.testing.expect(!core.field(remote.config, "headers").object.contains("authorization"));
+}
+
 test "MCP parser errors retain their specific diagnostics" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var ctx = testContext(arena.allocator());
     const Case = struct { args: []const []const u8, message: []const u8 };
     for ([_]Case{
+        .{ .args = &.{ "--cwd", "--", "node" }, .message = "--cwd requires a value." },
+        .{ .args = &.{ "--cwd", "a", "--cwd", "b", "--", "node" }, .message = "Duplicate option: --cwd" },
+        .{ .args = &.{ "--cwd", "a", "--url", "https://test" }, .message = "--cwd requires a stdio command after --." },
+        .{ .args = &.{ "--oauth", "--oauth" }, .message = "Duplicate option: --oauth" },
+        .{ .args = &.{ "--oauth", "--", "node" }, .message = "--oauth requires an HTTP server with --url." },
+        .{ .args = &.{ "--oauth", "--url", "https://test", "--bearer-token-env-var", "TOKEN" }, .message = "--oauth and --bearer-token-env-var cannot be combined." },
+        .{ .args = &.{ "--header", "Authorization: key", "--url", "https://test", "--oauth" }, .message = "--oauth cannot be combined with an Authorization header." },
         .{ .args = &.{ "--force", "--force" }, .message = "Duplicate option: --force" },
         .{ .args = &.{ "--url", "https://test", "--url", "https://test" }, .message = "Duplicate option: --url" },
         .{ .args = &.{ "--bearer-token-env-var", "X", "--bearer-token-env-var", "Y" }, .message = "Duplicate option: --bearer-token-env-var" },

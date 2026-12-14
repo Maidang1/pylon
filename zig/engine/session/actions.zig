@@ -4,6 +4,7 @@ const archive = @import("archive.zig");
 const frames = @import("../../core/protocol/frames.zig");
 const fs = @import("../../core/fs.zig");
 const tree = @import("tree.zig");
+const session_file = @import("session_file.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Command = enum { fork, tree, rename, @"export", import, copy, info, transcript };
@@ -23,7 +24,7 @@ fn reply(a: Allocator, event: []const u8, value: anytype) !Result {
     return .{ .reply = .{ .event = event, .payload = try std.json.Stringify.valueAlloc(a, value, .{}) } };
 }
 
-fn validateTitle(raw: []const u8) ![]const u8 {
+pub fn validateTitle(raw: []const u8) ![]const u8 {
     const title = std.mem.trim(u8, raw, " \r\n\t");
     if (title.len == 0 or std.mem.indexOfAny(u8, title, "\r\n") != null) return error.ExpectedSingleLineTitle;
     return title;
@@ -33,6 +34,42 @@ pub fn rename(s: *Session, p: std.json.ObjectMap) ![]const u8 {
     const title = try validateTitle(frames.getStringField(p, "title") orelse return error.MissingTitle);
     try s.rename(title);
     return title;
+}
+
+fn importFile(a: Allocator, s: *Session, path: []const u8, p: std.json.ObjectMap) !*Session {
+    const resuming = frames.getBoolField(p, "resume") orelse false;
+    const title = frames.getStringField(p, "title");
+    const branch_id = frames.getStringField(p, "branch_id");
+    if (frames.getBoolField(p, "all_branches") orelse false) {
+        if (resuming or branch_id != null) return error.AllBranchesOnlyForFreshCopy;
+        const doc = try session_file.readAllBranches(a, s.rt.io, path);
+        return archive.openCopy(a, s, doc, try validateTitle(title orelse doc.title));
+    }
+    if (resuming and branch_id != null) return error.BranchOnlyForCopy;
+    if (!resuming) {
+        const doc = try session_file.readBranch(a, s.rt.io, path, branch_id);
+        return archive.openCopy(a, s, doc, try validateTitle(title orelse doc.title));
+    }
+    if (title != null) return error.TitleOnlyForCopy;
+    const canonical = try std.Io.Dir.cwd().realPathFileAlloc(s.rt.io, path, a);
+    const stem = std.fs.path.stem(canonical);
+    if (frames.isValidSessionId(stem)) {
+        const managed = try s.rt.store.rootFile(stem);
+        defer s.rt.allocator.free(managed);
+        if (std.mem.eql(u8, canonical, try fs.canonical(a, s.rt.io, managed)))
+            return s.rt.sessions.get(stem) orelse error.UnknownSession;
+    }
+    // Continue a managed copy on subsequent opens. Never append Pylon rows
+    // to a foreign journal, even if its header ID matches a local session.
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(try fs.canonical(a, s.rt.io, s.workspace.path));
+    hash.update("\x00");
+    hash.update(canonical);
+    const digest = hash.finalResult();
+    const id = "import-" ++ std.fmt.bytesToHex(digest[0..12].*, .lower);
+    if (s.rt.sessions.get(id)) |existing| return existing;
+    const doc = try session_file.read(a, s.rt.io, canonical);
+    return archive.openAs(a, s, doc, try validateTitle(doc.title), id);
 }
 
 pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Result {
@@ -52,8 +89,11 @@ pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Resu
             if (cmd == .tree and id == null)
                 return .{ .reply = .{ .event = "session.tree_result", .payload = try tree.list(a, s) } };
             const point: tree.Point = if (id) |n| (if (cmd == .tree) .{ .after = n } else .{ .before = n }) else .current;
-            const raw = try archive.capture(a, s, point, true);
-            const doc = try archive.decode(a, raw);
+            // A CLI fork by ID can copy a different project's history into
+            // the selected workspace without attaching to the source.
+            const selector = if (cmd == .fork) frames.getStringField(p, "source_session_id") else null;
+            const source = if (selector) |name| try s.rt.sessions.bySelector(s.workspace, name) else s;
+            const doc = try archive.captureFork(a, source, point, true);
             const title = if (frames.getStringField(p, "title")) |value|
                 try validateTitle(value)
             else if (id) |n|
@@ -84,9 +124,12 @@ pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Resu
             const html = cmd == .@"export" and std.ascii.eqlIgnoreCase(ext, ".html");
             if (!md and !html and !std.ascii.eqlIgnoreCase(ext, ".jsonl")) return error.ExpectedMarkdownOrJsonl;
             if (cmd == .import) {
-                const raw = try std.Io.Dir.cwd().readFileAlloc(s.rt.io, path, a, .unlimited);
-                const doc = if (md) try archive.readMarkdown(a, raw, std.fs.path.stem(path)) else try archive.decode(a, raw);
-                return .{ .attach = try archive.openCopy(a, s, doc, try validateTitle(doc.title)) };
+                if (frames.getBoolField(p, "list_branches") orelse false) {
+                    if (frames.getStringField(p, "branch_id") != null or (frames.getBoolField(p, "resume") orelse false) or (frames.getBoolField(p, "all_branches") orelse false))
+                        return error.ListBranchesOnly;
+                    return reply(a, "session.import_branches", .{ .path = path, .branches = try session_file.listBranches(a, s.rt.io, path) });
+                }
+                return .{ .attach = try importFile(a, s, path, p) };
             }
             const raw = try archive.capture(a, s, .current, true);
             const content = if (html) try archive.html(a, try archive.decode(a, raw)) else if (md) try archive.markdown(a, try archive.decode(a, raw)) else raw;

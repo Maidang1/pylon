@@ -119,8 +119,16 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
 
     const model_name = std.fs.path.basename(s.model);
     const effort_raw = @import("../state/state_json.zig").text(s.panels.config(), "reasoning_effort");
-    const effort = if (effort_raw.len > 0 and !std.mem.eql(u8, effort_raw, "default")) try a.print(" {s}", .{effort_raw}) else "";
-    const model_str = if (model_name.len > 0) try a.print("{s}{s}", .{ model_name, effort }) else "";
+    const models = @import("../state/model_catalog.zig");
+    const caps = @import("../../shared/model_capabilities.zig");
+    const level = @import("../../../core/protocol/launch.zig").thinkingLevel(effort_raw) orelse "default";
+    const effort = if (std.mem.eql(u8, level, "default")) "" else blk: {
+        const levels = try models.declaredLevels(s, a, try models.currentRow(s, a));
+        break :blk try a.print(" {s}{s}", .{ level, if (levels != null and caps.contains(levels.?, level)) "" else "?" });
+    };
+    const tier = @import("../state/state_json.zig").text(s.panels.config(), "service_tier");
+    const badge = if (!caps.contains(models.activeTarget(s).tiers(), tier)) "" else if (std.mem.eql(u8, tier, "priority")) " fast" else if (std.mem.eql(u8, tier, "flex")) " flex" else "";
+    const model_str = if (model_name.len > 0) try a.print("{s}{s}{s}", .{ model_name, effort, badge }) else "";
     const display_path = if (s.workspace.len > 0) try t.displayWorkspace(a, s.workspace) else "";
     const base_name = if (display_path.len > 0) std.fs.path.basename(display_path) else "";
     const base_path = if (base_name.len > 0) base_name else display_path;
@@ -150,6 +158,11 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
         .selecting => .{ .text = "连接中", .color = t.colors.amber },
     };
 
+    const speed = if (!s.show_speed) "" else if (s.latest_speed) |latest|
+        try a.print("{d:.1} tok/s · avg {d:.1}", .{ latest, s.averageSpeed() })
+    else
+        "— tok/s";
+    const speed_w = if (speed.len > 0) (try text_utils.countLineCells(speed)) + 3 else 0;
     const full_path_w = if (display_path.len > 0) try text_utils.countLineCells(display_path) else 0;
     const base_path_w = if (base_path.len > 0) try text_utils.countLineCells(base_path) else 0;
     const model_w = if (model_str.len > 0) try text_utils.countLineCells(model_str) else 0;
@@ -161,7 +174,7 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
     const show_model = model_w > 0 and (conn_tok.text.len == 0 or essential_w + model_w + 3 <= right_edge);
     const used_before_path = essential_w + (if (show_model) model_w + 3 else 0);
     const path_text = if (display_path.len > 0) blk: {
-        const avail = right_edge -| used_before_path;
+        const avail = right_edge -| used_before_path -| speed_w -| 3;
         if (full_path_w <= avail) break :blk display_path;
         if (base_path_w <= avail) break :blk base_path;
         break :blk "";
@@ -187,6 +200,7 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
         .{ .text = "", .color = t.colors.muted };
 
     const opt_tokens = [_]Token{
+        .{ .text = speed, .color = t.colors.green },
         cache_tok,
         sub_tok,
         .{ .text = if (s.mcp_enabled > 0 or s.mcp_failed > 0) try a.print("{d}/{d} MCP", .{ s.mcp_ready, s.mcp_enabled }) else "", .color = if (s.mcp_failed > 0) t.colors.red else t.colors.muted },

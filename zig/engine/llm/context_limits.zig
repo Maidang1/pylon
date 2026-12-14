@@ -12,6 +12,7 @@ pub const Limits = struct {
 
 fn defaults(cfg: llm.Config) Limits {
     const model = std.fs.path.basename(cfg.model);
+    if (cfg.provider == .google and (starts(u8, model, "gemini-2.5") or starts(u8, model, "gemini-3"))) return .{ .window = 1_048_576, .output = 65_536 };
     if (cfg.provider == .anthropic) {
         // Messages requests currently cap generation at 8192.
         const extended = starts(u8, model, "claude-sonnet-4-6") or starts(u8, model, "claude-opus-4-6") or

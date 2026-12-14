@@ -3,22 +3,8 @@ const ot = @import("opentui");
 const Handle = ot.context.Handle;
 const Allocator = std.mem.Allocator;
 
-pub const Key = struct {
-    name: []const u8 = "",
-    text: []const u8 = "",
-    ctrl: bool = false,
-    shift: bool = false,
-    meta: bool = false,
-    super: bool = false,
-
-    pub fn is(self: Key, name: []const u8) bool {
-        return std.mem.eql(u8, self.name, name);
-    }
-    pub fn plain(self: Key) bool {
-        return !self.ctrl and !self.meta and !self.super;
-    }
-};
-
+const bindings = @import("keybindings.zig");
+pub const Key = bindings.Key;
 const Motion = enum { left, right, up, down, prev_word, next_word, line_home, line_end, visual_home, visual_end, home, end };
 const Delete = enum { back, forward, prev_word, next_word, line, to_home, to_end };
 
@@ -83,7 +69,7 @@ pub const Editor = struct {
         try self.native.editCommand(self.edit, .{ .cursor_offset = pos.offset });
     }
 
-    fn clearSelection(self: *Editor) !void {
+    pub fn clearSelection(self: *Editor) !void {
         self.anchor = null;
         _ = try self.native.editorSelect(self.view, .{ .operation = .reset });
     }
@@ -172,24 +158,27 @@ pub const Editor = struct {
     }
 
     pub const Result = enum { unhandled, moved, edited };
-    pub fn key(self: *Editor, k: Key) !Result {
-        if (movement(k)) |motion| {
-            try self.move(motion, k.shift);
+    pub fn key(self: *Editor, k: Key, action: ?bindings.Action) !Result {
+        if (movement(action)) |motion| {
+            try self.move(motion, switch (action.?) {
+                .selectLeft, .selectRight, .selectAbove, .selectBelow, .selectWordLeft, .selectWordRight, .selectLineStart, .selectLineEnd, .selectDocStart, .selectDocEnd, .selectVisualStart, .selectVisualEnd => true,
+                else => false,
+            });
             return .moved;
         }
-        if (deletion(k)) |op| {
+        if (deletion(action)) |op| {
             try self.erase(op);
             return .edited;
         }
-        if (k.super and k.is("a")) {
+        if (action == .selectAll) {
             try self.clearSelection();
             try self.native.editSetCursor(self.edit, 0, 0);
             try self.move(.end, true);
             return .moved;
         }
-        if ((k.ctrl and (k.is("-") or k.is("."))) or (k.super and k.is("z"))) {
+        if (action == .undo or action == .redo) {
             try self.clearSelection();
-            _ = try self.native.editHistory(self.edit, k.is(".") or k.shift);
+            _ = try self.native.editHistory(self.edit, action == .redo);
             try self.refresh();
             return .edited;
         }
@@ -201,36 +190,33 @@ pub const Editor = struct {
     }
 };
 
-fn movement(k: Key) ?Motion {
-    if (k.super) {
-        if (k.is("left")) return .visual_home;
-        if (k.is("right")) return .visual_end;
-        if (k.is("up")) return .home;
-        if (k.is("down")) return .end;
-    } else if (k.meta or k.ctrl) {
-        if (k.is("left") or (k.meta and k.is("b"))) return .prev_word;
-        if (k.is("right") or (k.meta and k.is("f"))) return .next_word;
-        if (k.is("a")) return if (k.meta) .visual_home else .line_home;
-        if (k.is("e")) return if (k.meta) .visual_end else .line_end;
-        if (k.ctrl and k.is("f")) return .right;
-        if (k.ctrl and k.is("b")) return .left;
-    } else {
-        inline for (.{ Motion.left, .right, .up, .down, .home, .end }) |motion| {
-            if (k.is(@tagName(motion))) return motion;
-        }
-    }
-    return null;
+fn movement(action: ?bindings.Action) ?Motion {
+    return switch (action orelse return null) {
+        .cursorLeft, .selectLeft => .left,
+        .cursorRight, .selectRight => .right,
+        .cursorUp, .selectAbove => .up,
+        .cursorDown, .selectBelow => .down,
+        .cursorDocStart, .selectDocStart => .home,
+        .cursorDocEnd, .selectDocEnd => .end,
+        .cursorWordLeft, .selectWordLeft => .prev_word,
+        .cursorWordRight, .selectWordRight => .next_word,
+        .cursorLineStart, .selectLineStart => .line_home,
+        .cursorLineEnd, .selectLineEnd => .line_end,
+        .visualStart, .selectVisualStart => .visual_home,
+        .visualEnd, .selectVisualEnd => .visual_end,
+        else => null,
+    };
 }
 
-fn deletion(k: Key) ?Delete {
-    if (k.is("backspace")) return if (k.super) .to_home else if (k.ctrl or k.meta) .prev_word else .back;
-    if (k.is("delete")) return if (k.ctrl or k.meta) .next_word else .forward;
-    if (k.ctrl) {
-        if (k.is("w")) return .prev_word;
-        if (k.is("d")) return if (k.shift) .line else .forward;
-        if (k.is("k")) return .to_end;
-        if (k.is("u")) return .to_home;
-    }
-    if (k.meta and k.is("d")) return .next_word;
-    return null;
+fn deletion(action: ?bindings.Action) ?Delete {
+    return switch (action orelse return null) {
+        .deleteCharBackward => .back,
+        .deleteCharForward => .forward,
+        .deleteWordBackward => .prev_word,
+        .deleteWordForward => .next_word,
+        .deleteLine => .line,
+        .deleteToLineStart => .to_home,
+        .deleteToLineEnd => .to_end,
+        else => null,
+    };
 }

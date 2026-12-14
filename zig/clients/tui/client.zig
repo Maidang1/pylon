@@ -58,7 +58,7 @@ pub const Client = struct {
                 else => |err| return std.posix.unexpectedErrno(err),
             }
         }
-        state.outbound.clearRetainingCapacity();
+        state.clearOutbound();
         self.written = 0;
     }
 
@@ -113,7 +113,7 @@ test "workspace selection and reconnect wait for the requested session before qu
     var state = State.init(a);
     defer state.deinit();
     try state.selectWorkspace("/workspace", "initial");
-    try std.testing.expectEqualStrings("{\"type\":\"workspace.select\",\"payload\":{\"path\":\"/workspace\"}}\n", state.outbound.items);
+    try std.testing.expectEqualStrings("{\"type\":\"workspace.select\",\"payload\":{\"path\":\"/workspace\",\"refinement_notices\":true}}\n", state.outbound.items);
     state.outbound.clearRetainingCapacity();
     try std.testing.expect(try client.feed(&state, "{\"type\":\"workspace.selected\",\"payload\":{}}\n"));
     try std.testing.expectEqualStrings("{\"type\":\"session.attach\",\"payload\":{\"session_id\":\"initial\"}}\n" ++

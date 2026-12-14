@@ -115,12 +115,14 @@ const Ctx = struct {
 };
 
 fn shouldRunToolHooks(tool: []const u8) bool {
+    if (@import("remote_services.zig").handles(tool)) return true;
     const hooked = [_][]const u8{
-        "fs.read",     "fs.list",       "fs.exists",
-        "fs.write",    "edit.create",   "edit.replace",
-        "search.glob", "search.rg",     "sh.run",
-        "sh.bg",       "mcp.call",      "rlm.spawn",
-        "rlm.gather",  "skills.invoke", "sh.start",
+        "fs.read",            "fs.list",       "fs.exists",
+        "fs.write",           "edit.create",   "edit.replace",
+        "search.glob",        "search.rg",     "sh.run",
+        "sh.bg",              "mcp.call",      "rlm.spawn",
+        "rlm.gather",         "skills.invoke", "sh.start",
+        "rlm.create_session", "harness.edit",
     };
     for (hooked) |h| if (std.mem.eql(u8, tool, h)) return true;
     return false;
@@ -187,17 +189,49 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "edit.replace")) return editReplace(c);
     if (eql(u8, tool, "search.glob")) return searchGlob(c);
     if (eql(u8, tool, "search.rg")) return searchRg(c);
+    const remote = @import("remote_services.zig");
+    if (remote.handles(tool)) return remote.run(c.s, c.token, tool, c.args);
     if (eql(u8, tool, "sh.run")) return shRun(c);
     if (eql(u8, tool, "sh.start")) return authorizeTerminal(c);
     if (eql(u8, tool, "sh.bg")) return shBg(c);
     if (eql(u8, tool, "sh.bg_status")) return .{ .ok = try schedulerFor(c.s.rt).statusJson(c.s, try c.need("id")) };
+    if (std.mem.startsWith(u8, tool, "rlm.bash.")) return .{ .ok = try @import("bash_notices.zig").call(c.s, tool["rlm.bash.".len..], c.args) };
+    if (eql(u8, tool, "compact.run") or eql(u8, tool, "compact.status")) return .{ .ok = try @import("../agent/compaction.zig").kernelCall(c.s, tool, c.args) };
+    if (std.mem.startsWith(u8, tool, "goal.") or std.mem.startsWith(u8, tool, "rlm_heartbeat.")) return .{ .ok = try @import("../agent/task_sdk.zig").call(c.s, tool, c.args) };
+    const controls = @import("../agent/rlm/session_controls.zig");
+    if (eql(u8, tool, "rlm.end_turn")) {
+        c.s.turn.end_cell.store(true, .release);
+        return .{ .ok = try c.a.dupe(u8, "{\"ended\":true}") };
+    }
+    if (eql(u8, tool, "rlm.create_session")) {
+        if (c.s.parent != null or c.s.factory_cli or c.s.rt.paths.temporary_state != null) return error.ResidentRootRequired;
+        var rp = try c.resolve(try optionalStringArg(c, "cwd") orelse ".");
+        defer rp.deinit(c.a);
+        if (!rp.inside or rp.protected_git) {
+            if (try c.gate(.{ .effect = .write, .inside = rp.inside, .protected = rp.protected_git, .kind = "rlm.create_session", .path = c.approvalPath(&rp), .escalate = c.escapesSandbox(&rp), .justification = "Allow a resident session to work in this directory" })) |msg| return .{ .err = msg };
+        }
+        return .{ .ok = try controls.create(c.s, rp.real, c.args) };
+    }
+    if (eql(u8, tool, "rlm.find_models")) return .{ .ok = try controls.findModels(c.s, c.str("query") orelse "", try integerArg(c, "limit", 8)) };
+    if (eql(u8, tool, "rlm.progress.note")) return .{ .ok = try schedulerFor(c.s.rt).progressNote(c.s, try c.need("message")) };
+    if (eql(u8, tool, "rlm.rename")) return .{ .ok = try schedulerFor(c.s.rt).renameSession(c.s, try optionalStringArg(c, "session_id"), try c.need("name")) };
+    const factory_runs = @import("../agent/factory_runs.zig");
+    if (eql(u8, tool, "rlm.factory.control")) return .{ .ok = try factory_runs.fromKernel(c.s, c.args) };
+    if (eql(u8, tool, "rlm.factory.restore")) return .{ .ok = try factory_runs.restore(c.s) };
+    if (eql(u8, tool, "rlm.factory.progress")) {
+        try factory_runs.progress(c.s, c.args);
+        return .{ .ok = try c.a.dupe(u8, "null") };
+    }
     if (eql(u8, tool, "rlm.factory.report")) {
         if (!c.s.factory_cli or c.s.parent != null) return error.NotFactoryDriver;
         const report = c.args.get("report") orelse return error.MissingArgument;
         if (report != .object) return error.ExpectedObject;
         const json = try std.json.Stringify.valueAlloc(c.a, report, .{});
         defer c.a.free(json);
-        c.s.emitJson(.@"factory.report", json, false);
+        const status = frames.getStringField(report.object, "status") orelse return error.MissingArgument;
+        try factory_runs.finish(c.s, report);
+        c.s.turn.factory_failed.store(!eql(u8, status, "done"), .release);
+        c.s.emitJson(.@"factory.report", json, true);
         return .{ .ok = try c.a.dupe(u8, "null") };
     }
     if (eql(u8, tool, "rlm.factory.context")) return .{ .ok = try schedulerFor(c.s.rt).factoryContext(c.s) };
@@ -208,9 +242,32 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
         try schedulerFor(c.s.rt).factoryEmit(c.s, values.object);
         return .{ .ok = try c.a.dupe(u8, "null") };
     }
-    if (eql(u8, tool, "rlm.agents")) return .{ .ok = try schedulerFor(c.s.rt).agents(c.s) };
-    if (eql(u8, tool, "rlm.send")) return .{ .ok = try schedulerFor(c.s.rt).send(c.s, try c.need("target"), try c.need("message")) };
-    if (eql(u8, tool, "rlm.inbox")) return .{ .ok = try schedulerFor(c.s.rt).readInbox(c.s) };
+    const family = @import("../agent/rlm/family.zig");
+    if (eql(u8, tool, "rlm.session.messages")) return .{ .ok = try family.sessionMessages(c.s, null, c.args) };
+    if (eql(u8, tool, "agent_observe.session_messages")) return .{ .ok = try family.sessionMessages(c.s, try c.need("target"), c.args) };
+    if (eql(u8, tool, "agent_observe.list")) return .{ .ok = try family.observe(c.s, null, 0, 800) };
+    if (eql(u8, tool, "agent_observe.get")) return .{ .ok = try family.observe(c.s, try c.need("target"), 0, 800) };
+    if (eql(u8, tool, "agent_observe.recent")) {
+        const limit = try integerArg(c, "limit", 8);
+        if (limit < 1) return error.InvalidPreviewBounds;
+        return .{ .ok = try family.observe(c.s, try c.need("target"), limit, try integerArg(c, "max_chars", 800)) };
+    }
+    if (eql(u8, tool, "agent_message.send")) return .{ .ok = try family.send(c.s, c.args) };
+    if (eql(u8, tool, "rlm.list_subagents")) return .{ .ok = try family.list(c.s) };
+    if (eql(u8, tool, "rlm.delete_subagent")) return .{ .ok = try schedulerFor(c.s.rt).deleteSubagent(c.s, try c.need("target")) };
+    if (eql(u8, tool, "rlm.agents")) return .{ .ok = try schedulerFor(c.s.rt).agents(c.s, c.flag("include_external") orelse false, c.flag("include_status") orelse false) };
+    if (eql(u8, tool, "rlm.send")) {
+        const lane = std.meta.stringToEnum(@import("../agent/rlm/inbox.zig").Lane, c.str("delivery_mode") orelse "steer") orelse return error.InvalidDeliveryMode;
+        return .{ .ok = try schedulerFor(c.s.rt).send(c.s, try c.need("target"), try c.need("message"), lane) };
+    }
+    const inbox = @import("../agent/rlm/inbox.zig");
+    if (eql(u8, tool, "rlm.inbox")) return .{ .ok = try inbox.call(c.s, c.token, .legacy, c.args) };
+    if (eql(u8, tool, "rlm.inbox.count")) return .{ .ok = try inbox.call(c.s, c.token, .count, c.args) };
+    if (eql(u8, tool, "rlm.inbox.read")) return .{ .ok = try inbox.call(c.s, c.token, .read, c.args) };
+    if (std.mem.startsWith(u8, tool, "rlm.board.")) {
+        const board = @import("../agent/rlm/board.zig");
+        return .{ .ok = try board.call(c.s, c.token, tool["rlm.board.".len..], c.args) };
+    }
     if (eql(u8, tool, "rlm.collect")) return rlmCollect(c);
     if (eql(u8, tool, "rlm.messages")) return rlmMessages(c);
     if (eql(u8, tool, "rlm.gather")) return rlmGather(c);
@@ -218,13 +275,40 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "rlm.wait")) return .{ .ok = try schedulerFor(c.s.rt).wait(c.s, try c.need("id")) };
     if (eql(u8, tool, "skills.list")) return skillsList(c);
     if (eql(u8, tool, "skills.invoke")) return skillsInvoke(c);
-    if (eql(u8, tool, "mcp.servers")) return .{ .ok = try c.s.workspace.mcp.serversJson(c.a) };
+    if (eql(u8, tool, "mcp.servers")) return .{ .ok = try c.s.mcp.serversJson(c.a) };
+    const discovery = @import("../mcp/discovery.zig");
+    if (discovery.handles(tool)) return .{ .ok = try discovery.run(&c.s.mcp, c.a, c.token, tool, c.args) };
     if (eql(u8, tool, "mcp.tools")) return mcpTools(c);
     if (eql(u8, tool, "mcp.describe")) return mcpDescribe(c);
-    if (eql(u8, tool, "mcp.search")) return .{ .ok = try c.s.workspace.mcp.searchJson(c.a, c.str("query") orelse "") };
+    if (eql(u8, tool, "mcp.search")) return .{ .ok = try c.s.mcp.searchJson(c.a, c.str("query") orelse "") };
     if (eql(u8, tool, "mcp.call")) return mcpCall(c);
+    if (eql(u8, tool, "harness.snapshot") or eql(u8, tool, "harness.edit")) {
+        const registry = @import("harness_state.zig");
+        var arena = std.heap.ArenaAllocator.init(c.a);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args: std.json.Value = .{ .object = c.args };
+        const store = try registry.select(a, c.s, args);
+        if (eql(u8, tool, "harness.snapshot")) return .{ .ok = try registry.snapshot(c.a, store, c.s) };
+        const mutation = registry.Mutation.prepare(store, args) catch |err| {
+            if (err == error.EntryNotFound and eql(u8, c.str("action") orelse "", "delete")) return .{ .ok = try c.a.dupe(u8, "false") };
+            return err;
+        };
+        var rp = try c.resolve(store.path);
+        defer rp.deinit(c.a);
+        if (try c.gate(.{
+            .effect = .write,
+            .inside = rp.inside,
+            .protected = rp.protected_git,
+            .kind = tool,
+            .path = c.approvalPath(&rp),
+            .escalate = c.escapesSandbox(&rp),
+            .diff = try mutation.diff(a),
+        })) |msg| return .{ .err = msg };
+        return .{ .ok = try mutation.apply(c.a, c.s, store) };
+    }
     if (eql(u8, tool, "harness.instructions_for")) {
-        const instructions = try c.s.workspace.harness.instructionsFor(try c.need("directory"));
+        const instructions = try c.s.harness().instructionsFor(try c.need("directory"));
         defer c.a.free(instructions);
         return .{ .ok = try c.jsonString(instructions) };
     }
@@ -247,7 +331,7 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
 
 fn gateRead(c: Ctx, kind: []const u8, rp: *const policy.ResolvedPath) !?Outcome {
     const sandboxed = c.s.rt.sandboxProfile(c.s.policy().getMode()) != .none;
-    const skill_root = if (!rp.inside) c.s.workspace.harness.isInsideSkillDir(rp.real) else false;
+    const skill_root = if (!rp.inside) c.s.harness().isInsideSkillDir(rp.real) else false;
     if (try c.gate(.{ .effect = .read, .inside = rp.inside, .skill_root = skill_root, .kind = kind, .path = c.approvalPath(rp), .sandboxed = sandboxed })) |msg| return .{ .err = msg };
     return null;
 }
@@ -477,32 +561,7 @@ fn isSkippedDir(name: []const u8) bool {
     return false;
 }
 
-/// Glob matching on '/'-separated paths: `**` spans directories, `*` and `?`
-/// stay within one path segment.
-pub fn globMatch(pat: []const u8, str: []const u8) bool {
-    if (pat.len == 0) return str.len == 0;
-    if (std.mem.startsWith(u8, pat, "**")) {
-        var rest = pat[2..];
-        if (rest.len > 0 and rest[0] == '/') rest = rest[1..];
-        if (globMatch(rest, str)) return true;
-        var i: usize = 0;
-        while (i < str.len) : (i += 1) {
-            if (str[i] == '/' and globMatch(rest, str[i + 1 ..])) return true;
-        }
-        return rest.len == 0;
-    }
-    switch (pat[0]) {
-        '*' => {
-            var i: usize = 0;
-            while (true) : (i += 1) {
-                if (globMatch(pat[1..], str[i..])) return true;
-                if (i >= str.len or str[i] == '/') return false;
-            }
-        },
-        '?' => return str.len > 0 and str[0] != '/' and globMatch(pat[1..], str[1..]),
-        else => return str.len > 0 and str[0] == pat[0] and globMatch(pat[1..], str[1..]),
-    }
-}
+pub const globMatch = @import("../../core/path_glob.zig").globMatch;
 
 fn relativeToWorkspace(ws_path: []const u8, full: []const u8) []const u8 {
     const ws = std.mem.trimEnd(u8, ws_path, "/");
@@ -725,7 +784,9 @@ fn rlmCollect(c: Ctx) !Outcome {
     };
     const timeout = try integerArg(c, "timeout_ms", 0);
     if (timeout < 0) return error.InvalidTimeout;
-    return .{ .ok = try schedulerFor(c.s.rt).collect(c.s, targets, timeout, c.token) };
+    const wait_any = c.args.get("wait_any") orelse std.json.Value{ .bool = false };
+    if (wait_any != .bool) return error.ExpectedBoolean;
+    return .{ .ok = try schedulerFor(c.s.rt).collect(c.s, targets, timeout, wait_any.bool, c.token) };
 }
 
 fn rlmMessages(c: Ctx) !Outcome {
@@ -782,7 +843,7 @@ fn freeRules(a: Allocator, rules: []skills_mod.VisibilityRule) void {
 fn skillsList(c: Ctx) !Outcome {
     const rules = try c.s.copySkillVisibility(c.a);
     defer freeRules(c.a, rules);
-    var disc = try c.s.workspace.harness.discoverSkills(rules);
+    var disc = try c.s.harness().discoverSkills(rules);
     defer disc.deinit(c.a);
 
     var aw: std.Io.Writer.Allocating = .init(c.a);
@@ -813,7 +874,7 @@ fn skillsInvoke(c: Ctx) !Outcome {
 
     const rules = try c.s.copySkillVisibility(c.a);
     defer freeRules(c.a, rules);
-    var disc = try c.s.workspace.harness.discoverSkills(rules);
+    var disc = try c.s.harness().discoverSkills(rules);
     defer disc.deinit(c.a);
 
     const sk = disc.findActive(name) orelse return fail(c, "Skill '{s}' not found", .{name});
@@ -867,10 +928,11 @@ fn skillsInvoke(c: Ctx) !Outcome {
 
 fn mcpTools(c: Ctx) !Outcome {
     const server = try c.need("server");
-    const json = c.s.workspace.mcp.toolsJson(c.a, server) catch |err| switch (err) {
+    const registry = c.s.mcp.forServer(server);
+    const json = registry.toolsJson(c.a, server) catch |err| switch (err) {
         error.UnknownServer => return fail(c, "Unknown MCP server '{s}'", .{server}),
         error.ServerNotReady => {
-            const err_s = try c.s.workspace.mcp.lastErrorDup(server);
+            const err_s = try registry.lastErrorDup(server);
             defer c.a.free(err_s);
             return fail(c, "MCP server '{s}' is not ready: {s}", .{ server, err_s });
         },
@@ -882,10 +944,11 @@ fn mcpTools(c: Ctx) !Outcome {
 fn mcpDescribe(c: Ctx) !Outcome {
     const server = try c.need("server");
     const tool = try c.need("tool");
-    const json = c.s.workspace.mcp.describeJson(c.a, server, tool) catch |err| switch (err) {
+    const registry = c.s.mcp.forServer(server);
+    const json = registry.describeJson(c.a, server, tool) catch |err| switch (err) {
         error.UnknownServer => return fail(c, "Unknown MCP server '{s}'", .{server}),
         error.ServerNotReady => {
-            const err_s = try c.s.workspace.mcp.lastErrorDup(server);
+            const err_s = try registry.lastErrorDup(server);
             defer c.a.free(err_s);
             return fail(c, "MCP server '{s}' is not ready: {s}", .{ server, err_s });
         },
@@ -913,7 +976,8 @@ fn mcpCall(c: Ctx) !Outcome {
     } else try c.a.dupe(u8, "{}");
     defer c.a.free(pretty_args);
 
-    var meta = c.s.workspace.mcp.prepareCall(server, tool, c.token) catch |err| switch (err) {
+    const registry = c.s.mcp.forServer(server);
+    var meta = registry.prepareCall(server, tool, c.token) catch |err| switch (err) {
         error.Interrupted => return error.Interrupted,
         error.UnknownServer => return fail(c, "Unknown MCP server '{s}'", .{server}),
         error.ServerDisabled => return fail(c, "MCP server '{s}' is disabled", .{server}),
@@ -921,7 +985,7 @@ fn mcpCall(c: Ctx) !Outcome {
         error.ToolDisabled => return fail(c, "MCP tool '{s}.{s}' is disabled", .{ server, tool }),
         error.UnknownTool => return fail(c, "Unknown MCP tool '{s}.{s}'", .{ server, tool }),
         error.ServerFailed => {
-            const err_s = try c.s.workspace.mcp.lastErrorDup(server);
+            const err_s = try registry.lastErrorDup(server);
             defer c.a.free(err_s);
             return fail(c, "MCP server '{s}' failed: {s}", .{ server, err_s });
         },
@@ -966,7 +1030,7 @@ fn mcpCall(c: Ctx) !Outcome {
     try emitMcp(c, .@"mcp.call_start", event);
 
     const start = std.Io.Clock.awake.now(c.io);
-    var mapped = c.s.workspace.mcp.callTool(meta.server, meta.tool, min_args, c.s.root().artifact_dir, c.token) catch |err| blk: {
+    var mapped = registry.callTool(&meta, min_args, c.s.root().artifact_dir, c.token) catch |err| blk: {
         const msg = try std.fmt.allocPrint(c.a, "MCP call failed: {s}", .{@errorName(err)});
         break :blk @import("../mcp/registry.zig").MappedResult{ .mcp_err = msg };
     };

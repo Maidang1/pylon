@@ -35,12 +35,12 @@ pub const Content = struct {
     chunks: std.ArrayList(ot.context.StyledTextChunk) = .empty,
     owners: std.ArrayList(view.Hit) = .empty,
 
-    fn span(c: *Content, bytes: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32) !void {
+    pub fn span(c: *Content, bytes: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32) !void {
         if (bytes.len == 0) return;
         try c.text.appendSlice(c.a, bytes);
         try c.chunks.append(c.a, .{ .byte_count = @intCast(bytes.len), .foreground = color, .background = bg_color, .attributes = attrs });
     }
-    fn lineStyled(c: *Content, source: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32, entry: usize) !void {
+    pub fn lineStyled(c: *Content, source: []const u8, color: ot.RGBA, bg_color: ?ot.RGBA, attrs: u32, entry: usize) !void {
         const bytes = try text_utils.normalized(c.a, source);
         try c.text.appendSlice(c.a, bytes);
         try c.text.append(c.a, '\n');
@@ -50,7 +50,7 @@ pub const Content = struct {
     pub fn line(c: *Content, source: []const u8, color: ot.RGBA, bold: bool, entry: usize) !void {
         try c.lineStyled(source, color, null, if (bold) Attr.BOLD else 0, entry);
     }
-    fn preview(c: *Content, t: Context, source: []const u8, width: u32, limit: u32, tail: bool, color: ot.RGBA, bg_color: ?ot.RGBA, entry: usize) !void {
+    pub fn preview(c: *Content, t: Context, source: []const u8, width: u32, limit: u32, tail: bool, color: ot.RGBA, bg_color: ?ot.RGBA, entry: usize) !void {
         const bytes = std.mem.trimEnd(u8, try text_utils.normalized(c.a, source), "\n");
         if (bytes.len == 0) return;
         if (limit == 0) return c.lineStyled(bytes, color, bg_color, 0, entry);
@@ -73,7 +73,7 @@ pub const Content = struct {
         try c.lineStyled(if (tail) bytes[byte..] else std.mem.trimEnd(u8, bytes[0..byte], " \n"), color, bg_color, 0, entry);
         if (!tail) try c.line(note, t.colors.dim, false, entry);
     }
-    fn markdown(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, bullet: bool) !void {
+    pub fn markdown(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, bullet: bool) !void {
         const slot = &t.replies[i];
         if (slot.* == null) slot.* = .{ .arena = .init(t.a) };
         const reply = &slot.*.?;

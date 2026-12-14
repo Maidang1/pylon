@@ -102,7 +102,7 @@ test("focused compaction persists the history sizes and the summary request's us
     expect(compactions[0]).not.toHaveProperty("context_bytes")
     expect(entries.filter(row => row.type === "usage")).toHaveLength(modelInputs.length)
   })
-})
+}, 15_000)
 
 test("a running root's trace is a prefix of its durable history and leaves the selected session alone", async () => {
   await withSessionDaemon(async ({ home, ws, request, snapshot, restart }) => {

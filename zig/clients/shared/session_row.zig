@@ -2,6 +2,12 @@ const std = @import("std");
 const values = @import("../../core/values.zig");
 const Row = @import("../../core/protocol/events.zig").SessionRow;
 
+pub fn isPath(selector: []const u8) bool {
+    const ext = std.fs.path.extension(selector);
+    return std.mem.indexOfScalar(u8, selector, '/') != null or
+        std.ascii.eqlIgnoreCase(ext, ".jsonl") or std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown");
+}
+
 /// Session-list consumers display the root row even if an older daemon
 /// supplied only part of a nested child record.
 pub fn sessionSummary(a: std.mem.Allocator, value: std.json.Value) !Row {

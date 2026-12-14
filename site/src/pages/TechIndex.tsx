@@ -13,6 +13,8 @@ export function TechIndex() {
       </section>
 
       <section className="section">
+        <h2>配置与操作手册</h2>
+        <p><a href="#tech/configuration">打开可搜索的配置字典 →</a> 逐项查看文件位置、默认值、字段含义、生效时机和实现入口。</p>
         <h2>工作流实现</h2>
         <WorkflowList />
       </section>

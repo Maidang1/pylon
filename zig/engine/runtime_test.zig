@@ -34,7 +34,7 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4", null, null);
     try rt.updateProviderConfig(null, null, null, "claude-haiku-4-5", null, null, null);
     try rt.setSkillVisibilityConfig(.user, ws, "deploy", "manual");
-    try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, null);
+    try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, "server dir", null);
     try rt.setMcpServerEnabledConfig(.user, ws, "sqlite", false);
 
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(64 * 1024));
@@ -75,7 +75,7 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     const trust = frames.getObjectField(obj, "mcp_trust").?;
     const trust_key = try std.fmt.allocPrint(a, "{s}::proj", .{ws});
     defer a.free(trust_key);
-    try std.testing.expect(frames.getObjectField(trust, trust_key) != null);
+    try std.testing.expectEqualStrings("server dir", frames.getStringField(frames.getObjectField(trust, trust_key).?, "cwd").?);
 }
 
 test "Runtime.workspace canonicalizes equivalent workspace paths" {

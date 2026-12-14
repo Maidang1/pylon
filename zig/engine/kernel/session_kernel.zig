@@ -14,6 +14,8 @@ const ops: Kernel.Ops = .{
     .dirty = dirty,
     .snapshot = snapshot,
     .inspect = inspect,
+    .bash_activity = bashActivity,
+    .load_skills = loadSkills,
     .exec = exec,
 };
 
@@ -49,6 +51,13 @@ fn snapshot(ptr: *anyopaque) !void {
 fn inspect(ptr: *anyopaque) ![]u8 {
     return bridge(ptr).inspectVars();
 }
-fn exec(ptr: *anyopaque, code: []const u8, span_id: ?u64) ![]u8 {
+fn bashActivity(ptr: *anyopaque, request: @import("../../core/protocol/commands.zig").KernelBash) ![]u8 {
+    return bridge(ptr).bashActivity(request);
+}
+fn loadSkills(ptr: *anyopaque, packages: []const u8) ![]u8 {
+    return bridge(ptr).loadSkills(packages);
+}
+fn exec(ptr: *anyopaque, code: []const u8, span_id: ?u64, native_video: ?bool) ![]u8 {
+    if (native_video) |enabled| return bridge(ptr).execWithMedia(code, span_id, enabled);
     return bridge(ptr).execWithSpan(code, span_id);
 }

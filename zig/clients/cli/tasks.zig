@@ -15,14 +15,19 @@ pub const help =
     \\  pylon-agent goal [--json] ID [BUDGET] OBJECTIVE [--gate COMMAND]
     \\  pylon-agent goal [--json] ID resume [BUDGET] [--gate COMMAND]
     \\                           BUDGET: --turns N --tokens N --seconds N --max-gate N --gate-timeout N
-    \\  pylon-agent schedule [--json] list ID
-    \\  pylon-agent schedule [--json] add ID <in|at|every> TIME [--] PROMPT
-    \\  pylon-agent schedule [--json] add ID cron "MIN HOUR DAY MONTH WEEKDAY" [--] PROMPT (UTC)
-    \\  pylon-agent schedule [--json] pause|resume|cancel ID JOB_ID
+    \\  pylon-agent schedule list [-a|--all] [AGENT] [--json]
+    \\  pylon-agent schedule [--json] add AGENT <in|at|every|each> TIME -- PROMPT
+    \\  pylon-agent schedule [--json] add AGENT [cron] "MIN HOUR DAY MONTH WEEKDAY" -- PROMPT (UTC)
+    \\  pylon-agent schedule [--json] add AGENT @hourly|@daily|@weekly|@monthly -- PROMPT
+    \\  pylon-agent schedule cancel [AGENT] JOB_ID [--json]
+    \\  pylon-agent schedule [--json] pause|resume AGENT JOB_ID
     \\                           TIME: 30s, 5m, 2h or 1d; "at" takes a future ISO timestamp.
     \\  pylon-agent loop [--json] ID [INTERVAL] [PROMPT]   Add a loop (default instructions if empty)
     \\  pylon-agent loop [--json] ID "PROMPT every N minutes"
-    \\  pylon-agent heartbeat [--json] ID [every] INTERVAL PROMPT
+    \\  pylon-agent heartbeat [--json] ID [--steer|--follow-up] [[--every] INTERVAL] [--] PROMPT
+    \\                           Steer at the next safe model step (default) or follow up when idle. Default interval 5m.
+    \\  pylon-agent heartbeat [--json] ID list
+    \\  pylon-agent heartbeat [--json] ID pause|resume|stop|clear [JOB_ID]
     \\  pylon-agent autonomous [--json] ID [GOAL_ARGS]   Alias for goal; "off" pauses
     \\                           ID may be "latest". Goal status and schedule list also accept trailing --json.
 ;
@@ -39,8 +44,64 @@ const Invocation = struct {
     session: []const u8,
     args: []const u8,
     json: bool,
+    include_inactive: bool = false,
+    cancel_id: ?[]const u8 = null,
 };
 const Parsed = union(enum) { help, command: Invocation };
+
+fn parseSchedule(a: std.mem.Allocator, args: []const []const u8, as_json: bool) !Parsed {
+    const action = if (args.len == 0) "list" else args[0];
+    const tail = args[@min(args.len, 1)..];
+    var spec: Invocation = .{ .command = .schedule, .args = "", .session = "", .json = as_json };
+    const list = eq(action, "list");
+    const cancel = eq(action, "cancel") or eq(action, "delete") or eq(action, "remove");
+    if (list or cancel or eq(action, "pause") or eq(action, "resume")) {
+        var pos: std.ArrayList([]const u8) = .empty;
+        for (tail) |arg| {
+            if (eq(arg, "--json")) {
+                spec.json = true;
+            } else if (list and (eq(arg, "--all") or eq(arg, "-a"))) {
+                spec.include_inactive = true;
+            } else if (arg.len == 0 or arg[0] == '-') {
+                return error.TaskUsage;
+            } else try pos.append(a, arg);
+        }
+        const n = pos.items.len;
+        if (list) {
+            if (n > 1) return error.TaskUsage;
+            if (n == 1) spec.session = pos.items[0];
+            spec.args = "list";
+        } else {
+            if (n != 2 and !(cancel and n == 1)) return error.TaskUsage;
+            if (n == 2) spec.session = pos.items[0];
+            if (cancel) spec.cancel_id = pos.items[n - 1];
+            spec.args = try std.fmt.allocPrint(a, "{s} {s}", .{ if (cancel) "cancel" else action, pos.items[n - 1] });
+        }
+    } else if (eq(action, "add") or eq(action, "schedule")) {
+        var input: std.ArrayList([]const u8) = .empty;
+        const split: ?usize = for (tail, 0..) |arg, i| {
+            if (eq(arg, "--")) break i;
+        } else null;
+        for (tail[0 .. split orelse tail.len]) |arg| {
+            if (eq(arg, "--json") and (input.items.len == 0 or split != null)) {
+                spec.json = true;
+                continue;
+            }
+            try input.append(a, arg);
+        }
+        if (input.items.len < 2 or input.items[0].len == 0) return error.TaskUsage;
+        spec.session = input.items[0];
+        const rest = input.items[1..];
+        const expr = if (split != null) rest else if (rest.len >= 3) rest[0..2] else return error.TaskUsage;
+        const prompt = if (split) |i| tail[i + 1 ..] else rest[2..];
+        const body = trim(try std.mem.join(a, " ", prompt));
+        if (body.len == 0) return error.TaskUsage;
+        const normalized = try parser.scheduleExpression(a, try std.mem.join(a, " ", expr));
+        spec.args = try std.fmt.allocPrint(a, "{s} {s}", .{ normalized, body });
+    } else return error.TaskUsage;
+    return .{ .command = spec };
+}
+
 fn parse(a: std.mem.Allocator, argv: []const []const u8) !Parsed {
     if (argv.len == 0) return error.TaskUsage;
     const command = std.meta.stringToEnum(parser.Command, argv[0]) orelse return error.TaskUsage;
@@ -51,6 +112,7 @@ fn parse(a: std.mem.Allocator, argv: []const []const u8) !Parsed {
     // objective/prompt/gate text and must reach the daemon without alteration.
     if (args.len > 0 and eq(args[args.len - 1], "--json") and
         ((command == .schedule and eq(args[0], "list")) or
+            (command == .heartbeat and args.len == 3 and (eq(args[1], "status") or eq(args[1], "list"))) or
             (command == .goal and (args.len == 2 or (args.len > 1 and eq(args[1], "status"))))))
     {
         args = args[0 .. args.len - 1];
@@ -58,27 +120,19 @@ fn parse(a: std.mem.Allocator, argv: []const []const u8) !Parsed {
     }
     const schedule = command == .schedule;
     for (args) |arg| {
-        if (schedule and eq(arg, "--")) break;
+        if ((schedule or command == .heartbeat) and eq(arg, "--")) break;
         if (eq(arg, "--help")) return .help;
     }
-    if (args.len < @as(usize, if (schedule) 2 else 1)) return error.TaskUsage;
-    const session = args[if (schedule) @as(usize, 1) else 0];
+    if (schedule) return parseSchedule(a, args, json);
+    if (args.len == 0) return error.TaskUsage;
+    const leading_mode = command == .heartbeat and @import("../shared/heartbeat.zig").mode(args[0]) != null;
+    if (leading_mode and args.len < 2) return error.TaskUsage;
+    const session = args[if (leading_mode) @as(usize, 1) else 0];
     if (session.len == 0) return error.TaskUsage;
     var words: std.ArrayList([]const u8) = .empty;
-    if (schedule) {
-        const action = args[0];
-        const rest = args[2..];
-        if (eq(action, "list") and rest.len == 0) {
-            try words.append(a, "list");
-        } else if ((eq(action, "pause") or eq(action, "resume") or eq(action, "cancel")) and rest.len == 1) {
-            try words.append(a, action);
-            try words.appendSlice(a, rest);
-        } else if (eq(action, "add") and rest.len >= 3 and
-            (eq(rest[0], "in") or eq(rest[0], "at") or eq(rest[0], "every") or eq(rest[0], "cron")))
-        {
-            try words.appendSlice(a, rest[0..2]);
-            try words.appendSlice(a, rest[if (eq(rest[2], "--")) @as(usize, 3) else 2..]);
-        } else return error.TaskUsage;
+    if (leading_mode) {
+        try words.append(a, args[0]);
+        try words.appendSlice(a, args[2..]);
     } else try words.appendSlice(a, args[1..]);
     return .{ .command = .{ .command = command, .session = session, .args = try std.mem.join(a, " ", words.items), .json = json } };
 }
@@ -112,6 +166,7 @@ pub fn run(ctx: *core.Context, argv: []const []const u8) !u8 {
     }
     const parsed = parse(ctx.allocator, argv) catch |err| switch (err) {
         error.TaskUsage => return ctx.fail(help),
+        error.IntervalTooShort => return ctx.fail("Recurring interval must be at least 10 seconds."),
         else => return err,
     };
     if (parsed == .help) {
@@ -121,7 +176,25 @@ pub fn run(ctx: *core.Context, argv: []const []const u8) !u8 {
     const command = parsed.command;
     var conn = try ctx.connectOptions(.{ .restart_stale = false });
     defer conn.deinit();
-    _ = try taskSnapshot(&conn, command.session);
+    if (command.command == .schedule and (eq(command.args, "list") or command.cancel_id != null)) {
+        const owner = if (command.session.len > 0) command.session else null;
+        if (conn.supports_schedule_catalog) {
+            if (command.cancel_id) |job| {
+                try conn.sendCommand(.{ .@"schedule.cancel" = .{ .id = job, .session_id = owner } });
+                const payload = field(try conn.waitEvent("schedule.cancelled"), "payload");
+                if (command.json) {
+                    try ctx.print("{s}\n", .{try core.stringify(ctx.allocator, payload)});
+                } else try ctx.print("Cancelled {s}\n", .{text(field(payload, "job"), "id")});
+            } else {
+                try conn.sendCommand(.{ .@"schedule.list" = .{ .session_id = owner, .include_inactive = command.include_inactive } });
+                const payload = field(try conn.waitEvent("schedule.list_result"), "payload");
+                try ctx.print("{s}\n", .{if (command.json) try core.stringify(ctx.allocator, payload) else try describe(ctx.allocator, payload)});
+            }
+            return 0;
+        }
+        if (owner == null or command.include_inactive) return ctx.fail("Restart pylond to use the schedule catalog.");
+    }
+    const owner = try taskSnapshot(&conn, command.session);
     const id = try core.uuid(ctx);
     const result = try parser.parse(ctx.io, command.command, command.args, id);
     const frame = switch (result) {
@@ -129,7 +202,19 @@ pub fn run(ctx: *core.Context, argv: []const []const u8) !u8 {
         .frame => |frame| frame,
     };
     try conn.sendCommand(frame);
-    const state = try wait(ctx, &conn, id);
+    var state = try wait(ctx, &conn, id);
+    if (frame == .@"schedule.add") {
+        const list = field(state, "schedules");
+        if (list == .array and list.array.items.len > 0) {
+            // The daemon returns the state committed by this request. Keep
+            // the original state fields for clients consuming schedules[].
+            var job = list.array.items[list.array.items.len - 1];
+            if (job != .object) return ctx.fail("Daemon returned an invalid scheduled job");
+            job.object = try job.object.clone(ctx.allocator);
+            try job.object.put(ctx.allocator, "session_id", .{ .string = owner.session_id });
+            try state.object.put(ctx.allocator, "job", job);
+        }
+    }
     try ctx.print("{s}\n", .{if (command.json) try core.stringify(ctx.allocator, state) else try describe(ctx.allocator, state)});
     return 0;
 }
@@ -175,8 +260,8 @@ pub fn describe(a: std.mem.Allocator, state: std.json.Value) ![]const u8 {
             });
             try lines.append(a, try std.fmt.allocPrint(a, "Gate ({d}/{d}): {s}{s}", .{ core.integer(goal, "gate_attempts"), core.integer(goal, "max_gate"), gate, evidence }));
         }
-    } else try lines.append(a, "No goal set.");
-    const schedules = field(state, "schedules");
+    } else if (field(state, "jobs") == .null) try lines.append(a, "No goal set.");
+    const schedules = if (field(state, "jobs") == .array) field(state, "jobs") else field(state, "schedules");
     if (schedules == .array and schedules.array.items.len > 0) {
         for (schedules.array.items) |job| {
             const cron = text(job, "cron");
@@ -186,10 +271,20 @@ pub fn describe(a: std.mem.Allocator, state: std.json.Value) ![]const u8 {
             else if (core.integer(job, "loop_expires_at_ms") != 0) "self-paced" else "once";
             var buffer: [128]u8 = undefined;
             const next = parser.localScheduleTime(&buffer, core.integer(job, "next_at_ms"));
+            const mode = text(job, "delivery_mode");
+            const label = if (eq(mode, "follow_up")) " · follow-up" else if (eq(mode, "steer")) " · steer" else "";
             const prompt = text(job, "prompt");
             const reason = text(job, "reason");
-            try lines.append(a, try std.fmt.allocPrint(a, "{s} · {s} · {s} · {s}\n{s}{s}{s}", .{
-                text(job, "id"),                  text(job, "status"), cadence, next, if (prompt.len > 0) prompt else "Default loop instructions",
+            if (text(job, "session_id").len != 0) {
+                var last: [128]u8 = undefined;
+                try lines.append(a, try std.fmt.allocPrint(a, "{s} ({s}) · {s} · {s} · {s}{s}\nnext={s}  last={s}  runs={d}\n{s}{s}{s}", .{
+                    text(job, "session_id"), text(job, "title"),                                                   text(job, "id"),                text(job, "status"), cadence,                          label,
+                    next,                    parser.localScheduleTime(&last, core.integer(job, "last_run_at_ms")), core.integer(job, "run_count"), prompt,              if (reason.len > 0) "\n" else "", reason,
+                }));
+                continue;
+            }
+            try lines.append(a, try std.fmt.allocPrint(a, "{s} · {s} · {s}{s} · {s}\n{s}{s}{s}", .{
+                text(job, "id"),                  text(job, "status"), cadence, label, next, if (prompt.len > 0) prompt else "Default loop instructions",
                 if (reason.len > 0) "\n" else "", reason,
             }));
         }

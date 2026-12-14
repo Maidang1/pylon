@@ -1,3 +1,4 @@
+import { ProductShowcase } from "../showcase/ProductShowcase"
 import { WorkflowList } from "./Workflows"
 import { ModeExplorer, RoundTrips } from "../components/Demos"
 import { Reveal, stagger } from "../components/Motion"
@@ -16,7 +17,7 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
     tag: "Shift+Tab",
     title: "五档权限模式",
     body: "plan、ask、auto_edit、auto、full_access 五档，从只读调研到完全放开。所有有副作用的 host 调用都经过同一个权限门。",
-    detail: "auto 模式下由一个独立的审查模型逐个批准 Python cell，它只看用户自己的消息和待执行代码。",
+    detail: "auto 保留工作区沙箱，越界动作交给独立审查模型。沙箱不可用时审查完整 Python cell，连续拦截三次后交给用户。",
   },
   {
     tag: "bwrap · Seatbelt",
@@ -57,7 +58,7 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
   {
     tag: "/compact",
     title: "上下文压缩",
-    body: "对话历史由 daemon 自己维护，可以真正压缩。超过 400KB 时自动压缩，也可以随时 /compact。压缩只动对话，Python 变量原样保留。",
+    body: "daemon 按模型上下文窗口、输出预留和输入 token 用量决定自动压缩，也可以随时 /compact。压缩只动对话，Python 变量原样保留。",
     detail: "压缩是往会话文件里追加一条 entry，撤销跨过它时能拿回压缩前的完整上下文。",
   },
 ]
@@ -85,7 +86,7 @@ const COMMANDS: [string, string][] = [
 const KEYS: [string, string][] = [
   ["Shift+Tab", "切换权限模式"],
   ["Esc", "中断当前 turn（同时打断内核和 shell）"],
-  ["Ctrl+O", "切换 Python 步骤视图：列表 / 代码 / 摘要"],
+  ["Ctrl+O", "切换 Python 步骤的列表、代码和摘要视图"],
   ["Ctrl+T", "展开或折叠思考过程"],
   ["Ctrl+B", "后台任务与子 Agent 面板"],
   ["Shift+Enter", "输入框换行"],
@@ -96,16 +97,17 @@ const KEYS: [string, string][] = [
 export function Features() {
   return (
     <>
-      <section className="hero">
+      <ProductShowcase />
+      <section className="hero" id="demo">
         <div className="hero-copy">
           <p className="hero-kicker" style={stagger(0)}>
             <Icon name="terminal" /> PTC-first 编程 Agent
           </p>
-          <h1 style={stagger(1)}>
+          <h2 style={stagger(1)}>
             在本地改代码，
             <br />
             用测试验收结果<span className="hero-caret" aria-hidden="true" />
-          </h1>
+          </h2>
           <p className="hero-lede" style={stagger(2)}>
             在终端或 ACP 编辑器里，交给 pylon 一个任务。它用常驻 Python 内核搜索代码、修改文件、运行测试。你可以逐项审批 diff，也可以用 <code>/goal</code> 让它跟进失败的测试。
           </p>
@@ -193,14 +195,15 @@ export function Features() {
 pylon-agent doctor
 pylon-agent`}</code></pre>
         <p>
-          首次打开 TUI，用 <code>/config</code> 配置 Responses 或 Anthropic Messages 的端点和密钥，
+          首次打开 TUI，用 <code>/config</code> 配置模型，支持 Responses、Anthropic Messages、Chat Completions、Google 和 Bedrock 协议，
           再用 <code>/models</code> 选择模型。在 Git 仓库里可以先输入 <code>/diff</code> 查看当前改动，再用 <code>/review</code> 发起审查。
         </p>
+        <p><a href="#tech/configuration">查看完整配置手册</a>，了解账号、MCP、任务预算和快捷键的配置位置、字段和实现流程。</p>
         <h3>从源码运行</h3>
         <p>要体验当前分支的功能，在源码仓库根目录使用 Bun 1.3.14+、Zig 0.17.1 和 Python 3.12。</p>
         <pre className="code">
           <code>{`bun install          # 安装依赖
-bun run build:zig    # 构建 pylond
+bun run build:zig    # 构建原生 CLI、TUI 和 pylond
 bun dev              # 启动 TUI`}</code>
         </pre>
       </section>

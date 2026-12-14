@@ -598,7 +598,7 @@ export const ep02: Episode = {
     "zig/engine/kernel/tools.zig（planShell、writeFile）",
     "zig/engine/kernel/bridge.zig（applyProfile）",
     "zig/engine/extensibility/harness/harness.zig（writeModeInstructions）",
-    "src/components/DiffApprovalModal.tsx",
+    "zig/clients/tui/panel_ui.zig（Approval 与 Diff 面板）",
   ],
   Transcript,
 }

@@ -3,15 +3,42 @@
 const std = @import("std");
 const S = []const u8;
 const Strings = []const S;
-const Text = struct { text: ?S = null, reset_stream: ?bool = null };
+pub const PromptSegment = struct { name: S, kind: S, source: S, chars: usize };
+pub const TreeEntry = struct {
+    id: u64,
+    parent_id: ?u64,
+    turn_id: ?u64,
+    kind: S,
+    text: S,
+    active: bool,
+    label: ?S = null,
+    label_ts_ms: ?i64 = null,
+};
+const Text = struct {
+    text: ?S = null,
+    reset_stream: ?bool = null,
+    custom_type: ?S = null,
+    details: ?struct { skills: Strings } = null,
+};
+pub const RetryProgress = struct {
+    attempt: usize,
+    phase: enum { waiting, succeeded, failed, cancelled },
+    max_attempts: ?usize = null,
+    delay_ms: ?u32 = null,
+    error_message: ?S = null,
+    backup_model: ?S = null,
+    restored_model: ?S = null,
+};
 const Delta = struct { delta: S = "" };
 const Chunk = struct { id: S = "", chunk: S = "", stream: S = "", type: ?S = null };
 const Empty = struct {};
 const SessionId = struct { session_id: S };
 const tool = @import("tool_events.zig");
 const approval = @import("approval.zig");
+const usage = @import("usage.zig");
 
 pub const Capabilities = struct {
+    schedule_catalog: bool = false,
     session_trace: bool = false,
     long_tasks_result: bool = false,
     review_target: bool = false,
@@ -22,12 +49,14 @@ pub const Snapshot = struct {
     title: S = "",
     parent_id: ?S = null,
     max_depth: ?i64 = null,
+    subagent_effort: ?@import("frames.zig").SubagentEffort = null,
     mode: S = "",
     model: S = "",
     subagent_model: S = "",
     sandbox: S = "",
     turn_options: bool = false,
     turn_gate: bool = false,
+    turn_autonomous: bool = false,
     long_tasks_result: bool = false,
     factory_cli: bool = false,
     skills_count: i64 = 0,
@@ -39,6 +68,7 @@ pub const Snapshot = struct {
     busy: bool = false,
     kernel_alive: bool = false,
     total_tokens: i64 = 0,
+    billing: ?usage.Billing = null,
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,
     cache_read_tokens: ?i64 = null,
@@ -63,6 +93,8 @@ pub const SessionChild = struct {
 };
 pub const SessionRow = struct {
     id: S,
+    source: ?S = null,
+    loaded: ?bool = null,
     title: S = "",
     workspace: ?S = null,
     first_prompt: S = "",
@@ -77,6 +109,13 @@ pub const SessionRow = struct {
     children: []const SessionChild = &.{},
 };
 pub const Usage = struct {
+    provider: ?S = null,
+    model: ?S = null,
+    service_tier: ?S = null,
+    price_source: ?S = null,
+    cost_usd: ?usage.Cost = null,
+    billing: ?usage.Billing = null,
+    cache_write_1h_tokens: ?i64 = null,
     input_tokens: ?i64 = null,
     output_tokens: ?i64 = null,
     elapsed_ms: i64 = 0,
@@ -96,6 +135,7 @@ pub const Usage = struct {
 };
 pub const Outcome = struct {
     outcome: ?S = null,
+    autonomous: ?@import("autonomous.zig").Status = null,
     model_steps: ?i64 = null,
     verification: ?S = null,
     verification_attempts: ?i64 = null,
@@ -129,6 +169,11 @@ const TreeNode = struct {
     result: S = "",
     duration: S = "",
     tokens: S = "",
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    cache_read_tokens: ?u64 = null,
+    cache_creation_tokens: ?u64 = null,
+    billing: ?usage.Billing = null,
     model: ?S = null,
     logs: Strings = &.{},
     updated_at_ms: ?i64 = null,
@@ -160,9 +205,19 @@ const Goal = struct {
     last_gate: ?GateResult = null,
     token_baseline: ?u64 = null,
 };
-const Schedule = struct {
+pub const Schedule = struct {
+    agent_owned: bool = false,
+    label: ?S = null,
+    created_at_ms: ?i64 = null,
+    updated_at_ms: ?i64 = null,
+    session_id: ?S = null,
+    title: ?S = null,
+    workspace: ?S = null,
+    run_count: u64 = 0,
+    last_run_at_ms: ?i64 = null,
     id: S,
     prompt: S,
+    delivery_mode: ?@import("commands.zig").HeartbeatDelivery = null,
     every_seconds: ?i64 = null,
     cron: ?S = null,
     timezone: S = "UTC",
@@ -173,9 +228,69 @@ const Schedule = struct {
     reason: S = "",
 };
 const Tasks = struct { goal: ?Goal = null, schedules: []const Schedule = &.{} };
-const Proposal = struct { id: S, kind: S, target: S, reason: S, diff: S, new_content: S };
+pub const Heartbeat = struct {
+    agent_owned: bool = false,
+    label: ?S = null,
+    session_id: S,
+    title: S,
+    workspace: S,
+    id: S,
+    status: S,
+    prompt: S,
+    delivery_mode: @import("commands.zig").HeartbeatDelivery,
+    every_seconds: ?i64 = null,
+    cron: ?S = null,
+    last_run_at_ms: ?i64 = null,
+    run_count: u64 = 0,
+    next_at_ms: ?i64 = null,
+    reason: S,
+
+    // Preserve the original interval row before its first run, including
+    // explicit nulls for the label and next fire time.
+    pub fn jsonStringify(row: Heartbeat, out: *std.json.Stringify) std.json.Stringify.Error!void {
+        try out.beginObject();
+        inline for (comptime std.meta.fieldNames(Heartbeat)) |name| {
+            const omit = if (comptime std.mem.eql(u8, name, "cron")) row.cron == null else if (comptime std.mem.eql(u8, name, "run_count") or std.mem.eql(u8, name, "last_run_at_ms")) row.run_count == 0 and row.last_run_at_ms == null else false;
+            if (!omit) {
+                try out.objectField(name);
+                try out.write(@field(row, name));
+            }
+        }
+        try out.endObject();
+    }
+};
+const Proposal = struct {
+    id: S,
+    kind: S,
+    target: S,
+    reason: S,
+    diff: S,
+    new_content: S,
+    scope: ?S = null,
+    action: ?S = null,
+    entry_id: ?S = null,
+    summary: ?S = null,
+    rationale: ?S = null,
+    expectedOutcome: ?S = null,
+    rollbackOf: ?S = null,
+};
 const Proposals = struct { proposals: []const Proposal };
-const Revision = struct { id: S, ts_ms: i64, target: S, reason: S, restored: bool };
+const Revision = struct {
+    id: S,
+    ts_ms: i64,
+    target: S,
+    reason: S,
+    restored: bool,
+    kind: ?S = null,
+    scope: ?S = null,
+    action: ?S = null,
+    entry_id: ?S = null,
+    summary: ?S = null,
+    rationale: ?S = null,
+    expectedOutcome: ?S = null,
+    rollbackOf: ?S = null,
+};
+const PluginSourceReview = struct { kind: S, label: S, digest: S };
 const Plugin = struct {
     name: S,
     version: S,
@@ -184,6 +299,7 @@ const Plugin = struct {
     enabled: bool,
     source: S,
     marketplace: ?S = null,
+    source_review: ?PluginSourceReview = null,
     root_dir: S,
     components: struct {
         skills: u64,
@@ -226,6 +342,8 @@ const McpServer = struct {
     trust_pending: bool,
     @"error": ?S = null,
     command: ?S = null,
+    cwd: ?S = null,
+    oauth: ?bool = null,
     url: ?S = null,
     stderr: S,
     logs: S,
@@ -234,6 +352,16 @@ const McpServer = struct {
 };
 const MachineState = struct {
     status: S,
+    foreach: ?struct { over: S, max: usize, total: usize, truncated: usize } = null,
+    instances: ?[]const struct {
+        index: usize,
+        status: S,
+        id: ?S = null,
+        session_id: ?S = null,
+        result: ?S = null,
+        @"error": ?S = null,
+        outputs: ?std.json.ArrayHashMap(std.json.Value) = null,
+    } = null,
     id: ?S = null,
     session_id: ?S = null,
     result: ?S = null,
@@ -272,7 +400,11 @@ pub const Event = union(enum) {
         reasoning_levels: std.json.ArrayHashMap(Strings) = .{},
         @"error": ?S = null,
     },
+    @"config.transport": struct { transport: S },
     @"config.snapshot": struct {
+        session_only: bool = false,
+        launch_key: bool = false,
+        provider_id: ?S = null,
         provider: ?S = null,
         base_url: S,
         model: S,
@@ -283,11 +415,30 @@ pub const Event = union(enum) {
         api_key_masked: S,
     },
     @"consult.answer": Text,
+    @"consult.delta": Text,
+    @"consult.retry": Text,
+    @"consult.bash.approval": struct { call_id: u64, text: S },
+    @"consult.bash.start": Text,
+    @"consult.bash.delta": Text,
+    @"consult.bash.end": struct { text: S, exit_code: i64, truncated: bool },
     @"consult.cancelled": Text,
     @"consult.cleared": Text,
     @"consult.error": Text,
     @"daemon.status": struct { state: S },
     @"error": struct { message: S },
+    @"factory.activity": struct { runs: []const std.json.Value, enabled: bool, action: S },
+    @"session.custom_result": struct {},
+    @"session.custom_message": struct { message: std.json.Value, restored: bool = false },
+    @"session.anthropic_warning_shown": struct {},
+    @"kernel.bash_result": struct {
+        action: S,
+        activity_id: ?S = null,
+        activities: ?[]const std.json.Value = null,
+        tail: ?S = null,
+        killed: ?bool = null,
+        count: ?usize = null,
+        @"error": ?S = null,
+    },
     @"factory.report": struct {
         name: S,
         status: S,
@@ -297,6 +448,7 @@ pub const Event = union(enum) {
         states: std.json.ArrayHashMap(MachineState),
     },
     @"harness.refine_proposal": Proposals,
+    @"heartbeat.list_result": struct { heartbeats: []const Heartbeat },
     @"hook.executed": struct {
         event: S,
         tool: ?S = null,
@@ -311,32 +463,72 @@ pub const Event = union(enum) {
     },
     @"hooks.state": struct { hooks: []const Hook, diagnostics: Strings },
     @"host.call": tool.HostCall,
+    @"llm.retry": RetryProgress,
     @"llm.reasoning_delta": Delta,
     @"llm.reasoning_done": Text,
     @"llm.text_delta": Delta,
     @"llm.text_done": Text,
     @"llm.usage": Usage,
     @"long_tasks.result": struct { request_id: S, state: ?Tasks = null, @"error": ?S = null },
+    @"session.semantic_edges_result": struct { edges: []const @import("semantic.zig").Edge },
     @"long_tasks.state": Tasks,
+    @"schedule.list_result": struct { jobs: []const Schedule },
+    @"schedule.cancelled": struct { job: Schedule },
     @"mcp.call_end": tool.McpCall,
     @"mcp.call_start": tool.McpCall,
+    @"mcp.token_result": struct { server: S, endpoint: S, verified: bool, toolCount: ?u64 = null, @"error": ?S = null },
+    @"mcp.removed": struct { server: S, removed: bool },
+    @"mcp.acp_replaced": struct {},
     @"mcp.state": struct { ready: u64, enabled: u64, failed: u64, diagnostics: Strings, servers: []const McpServer },
-    @"mcp.trust_request": struct { server: S, transport: S, command: ?S = null, url: ?S = null },
+    @"mcp.trust_request": struct { server: S, transport: S, command: ?S = null, cwd: ?S = null, url: ?S = null },
     @"mode.changed": struct { mode: S },
     @"plan.ready": Empty,
-    @"plugins.state": struct { plugins: []const Plugin, diagnostics: Strings },
-    @"prompt.instructions": Text,
+    @"plugins.state": struct {
+        plugins: []const Plugin,
+        diagnostics: Strings,
+        search: ?S = null,
+        catalog: []const struct { name: S, marketplace: S, version: S, category: S, description: S, source_kind: ?S = null, source_path: ?S = null, source_review: ?PluginSourceReview = null } = &.{},
+        marketplaces: []const struct { name: S, market_review: PluginSourceReview } = &.{},
+    },
+    @"prompt.instructions": struct { text: S, segments: []const PromptSegment = &.{}, cachedPrefixLen: usize = 0, diagnostics: Strings = &.{} },
     @"prompt.received": struct { delivery: S },
+    @"prompt.queue_cleared": @import("pending.zig").Cleared,
+    @"prompt.queue_state": @import("pending.zig").Snapshot,
+    @"prompt.queue_result": struct { status: S },
+    @"prompt.retry_aborted": struct { aborted: bool },
     @"prompt.stopped": struct { was_busy: bool, discarded: u64 },
     @"ptc.exec_end": tool.CellResult,
     @"ptc.exec_start": tool.ExecStart,
+    @"ptc.images": struct { id: S, images: Strings },
     @"ptc.kernel_started": Kernel,
     @"ptc.stdout_delta": Chunk,
     @"refine.proposals": Proposals,
     @"refine.revisions": struct { revisions: []const Revision },
     @"review.result": struct { text: S, summary: ?S = null, diff: ?S = null, findings: []const struct { priority: S, path: S, line: u32, message: S } = &.{} },
+    @"rlm.board_result": @import("board.zig").Snapshot,
+    @"rlm.child_controlled": struct { changed: bool, reason: ?S = null },
     @"rlm.child_event": struct { session_id: S, worker: S, line: S },
-    @"rlm.depth_result": struct { depth: i64 },
+    @"rlm.depth_result": struct { depth: i64, global_saved: bool = false, source: ?S = null, global_error: ?S = null },
+    @"rlm.messages_result": struct {
+        paused: bool = false,
+        sessions: usize = 0,
+        steering: Strings = &.{},
+        followUp: Strings = &.{},
+        maxMessageChars: usize = 16_384,
+        maxPendingPerSession: usize = 20,
+        rateLimitCapacity: usize = 3,
+        rateLimitRefillMs: usize = 1000,
+    },
+    @"rlm.sent": struct {
+        id: S,
+        session_id: S,
+        sender_session_id: S,
+        delivery: S,
+        delivery_mode: S,
+        delivery_status: S,
+        arrived_at_ms: i64,
+        wake_error: ?S = null,
+    },
     @"rlm.task_state": TreeNode,
     @"rlm.tree_update": struct { nodes: []const TreeNode },
     @"rpc.flushed": struct { request_id: S },
@@ -345,15 +537,35 @@ pub const Event = union(enum) {
     @"session.attached": SessionId,
     @"session.copied": struct { scope: S, text: S },
     @"session.exported": struct { path: S },
+    @"session.import_branches": struct { path: S, branches: []const std.json.Value },
     @"session.info_result": Snapshot,
     @"session.list_result": struct { sessions: []const SessionRow },
+    @"session.closed": struct { reason: S },
     @"session.paths_result": struct { journal: S, artifacts: S },
+    @"session.deleted": struct { ok: bool, method: ?S = null, @"error": ?S = null },
     @"session.renamed": struct { session_id: ?S = null, title: S },
     @"session.restore_result": Restore,
     @"session.snapshot": Snapshot,
     @"session.trace_result": struct { entries: []const @import("trace_entry.zig").Entry },
+    @"telemetry.result": @import("reporting.zig").Result,
     @"session.transcript": Text,
-    @"session.tree_result": struct { session_id: S, current_turn_id: ?u64 = null, turns: []const struct { id: u64, parent_turn_id: ?u64 = null, label: S, active: bool } },
+    @"session.tree_result": struct {
+        session_id: S,
+        current_turn_id: ?u64 = null,
+        turns: []const struct { id: u64, parent_turn_id: ?u64 = null, label: S, active: bool },
+        entries: []const TreeEntry = &.{},
+        label_entry_id: ?u64 = null,
+    },
+    @"session.tree_switched": struct {
+        summarized: bool = false,
+        cancelled: bool = false,
+        turn_id: u64,
+        current_turn_id: ?u64 = null,
+        changed: bool,
+        editor_text: ?S = null,
+        kernel_reset: bool = false,
+        files_restored: bool = false,
+    },
     @"shell.exec_end": tool.ShellResult,
     @"shell.exec_start": struct { id: S = "", command: S = "", cwd: ?S = null },
     @"shell.output_delta": Chunk,
@@ -378,7 +590,7 @@ pub const Event = union(enum) {
     },
     @"trace.span_start": @import("spans.zig").Start,
     @"trace.span_end": @import("spans.zig").End,
-    @"turn.accepted": Empty,
+    @"turn.accepted": struct { delivery: ?[]const u8 = null },
     @"turn.finished": struct { outcome: S },
     @"turn.list_result": struct { leaf: ?u64 = null, redo_available: bool, items: []const struct { id: u64, label: S, has_files: bool, has_kernel: bool } },
     @"turn.outcome": Outcome,

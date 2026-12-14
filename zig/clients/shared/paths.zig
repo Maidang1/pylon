@@ -32,13 +32,18 @@ pub const Paths = struct {
     }
 
     pub fn spawnChild(paths: Paths, io: Io) !std.process.Child {
+        const log = @import("logs.zig").daemon(io, paths) catch |err| blk: {
+            std.log.warn("Cannot open daemon log ({s})", .{@errorName(err)});
+            break :blk null;
+        };
+        defer if (log) |file| file.close(io);
         return std.process.spawn(io, .{
             .argv = &.{ paths.binary, "--socket", paths.socket, "--home", paths.home, "--python-script", paths.python, "--workspace", paths.workspace },
             .cwd = .{ .path = paths.workspace },
             .environ_map = paths.environ_map,
             .stdin = .ignore,
             .stdout = .ignore,
-            .stderr = .ignore,
+            .stderr = if (log) |file| .{ .file = file } else .ignore,
             .pgid = 0,
         });
     }

@@ -23,6 +23,7 @@ pub const EventLog = struct {
     journal: Journal,
     seq: u64 = 0,
     degraded: std.atomic.Value(bool) = .init(false),
+    semantic_disabled: std.atomic.Value(bool) = .init(false),
     updated_at_ms: i64,
     initial_mode: frames.PermissionMode,
 
@@ -101,6 +102,8 @@ pub const EventLog = struct {
         try o.str("workspace", s.workspace.path);
         try o.optStr("parent_id", if (s.parent) |p| p.id else null);
         try o.int("rlm_depth", s.depth);
+        if (s.parent != null) try o.int("inherited_max_depth", s.maxDepth());
+        if (s.root_subagent_effort) |level| try o.str("subagent_effort", @tagName(level));
         const line = try o.finish();
         defer self.journal.allocator.free(line);
         try self.journal.appendLine(line);
@@ -216,10 +219,10 @@ pub const EventLog = struct {
                 defer a.free(payload);
                 return try frames.formatEnvelope(a, "compact.summary", session_id, id, payload);
             },
-            .undo, .redo => {
+            .undo, .redo, .branch_summary => {
                 var o = try frames.JsonObject.init(a);
                 defer o.deinit();
-                try o.str("text", frames.getStringField(obj, "notice") orelse "");
+                try o.str("text", frames.getStringField(obj, if (kind == .branch_summary) "summary" else "notice") orelse "");
                 const payload = try o.finish();
                 defer a.free(payload);
                 return try frames.formatEnvelope(a, "system.notice", session_id, id, payload);
@@ -242,7 +245,7 @@ pub const EventLog = struct {
             return event.span_id;
         };
         defer a.free(json);
-        self.publishEventLocked(s, "trace.span_start", json, true) catch |err|
+        self.publishEventLocked(s, "trace.span_start", json, true, &.{}) catch |err|
             std.log.warn("unable to publish span {d}: {s}", .{ event.span_id, @errorName(err) });
         return event.span_id;
     }
@@ -250,12 +253,16 @@ pub const EventLog = struct {
     /// Assigns the next seq, optionally records the event as an entry of the
     /// session file (its id is the seq), and publishes to subscribed clients.
     pub fn publishEvent(self: *EventLog, s: *Session, event_type: []const u8, payload_json: []const u8, persist: bool) !void {
-        self.mutex.lockUncancelable(self.journal.io);
-        defer self.mutex.unlock(self.journal.io);
-        return self.publishEventLocked(s, event_type, payload_json, persist);
+        return self.publishEventWithImages(s, event_type, payload_json, persist, &.{});
     }
 
-    fn publishEventLocked(self: *EventLog, s: *Session, event_type: []const u8, payload_json: []const u8, persist: bool) !void {
+    pub fn publishEventWithImages(self: *EventLog, s: *Session, event_type: []const u8, payload_json: []const u8, persist: bool, images: []const std.json.Value) !void {
+        self.mutex.lockUncancelable(self.journal.io);
+        defer self.mutex.unlock(self.journal.io);
+        return self.publishEventLocked(s, event_type, payload_json, persist, images);
+    }
+
+    fn publishEventLocked(self: *EventLog, s: *Session, event_type: []const u8, payload_json: []const u8, persist: bool, images: []const std.json.Value) !void {
         var seq: u64 = undefined;
         var write_err: ?anyerror = null;
         if (persist) {
@@ -265,6 +272,12 @@ pub const EventLog = struct {
                 self.seq += 1;
                 break :blk self.seq;
             };
+            // Attach captures the path under this lock. An image belongs to
+            // this exact journal entry, even across branches and replay batches.
+            if (images.len != 0 and write_err == null and s.rt.paths.temporary_state == null) {
+                @import("image_replay.zig").save(s, seq, images) catch |err|
+                    std.log.warn("Could not save images for event {d}: {s}", .{ seq, @errorName(err) });
+            }
         } else {
             self.seq += 1;
             seq = self.seq;
@@ -291,6 +304,17 @@ pub const EventLog = struct {
         const err_frame = frames.formatEnvelope(self.journal.allocator, "error", s.id, self.seq, payload) catch return;
         defer self.journal.allocator.free(err_frame);
         s.rt.publish(s.id, err_frame);
+    }
+
+    /// Session mutations acknowledge the write itself. Do not publish an
+    /// uncommitted row on a journal error as the best-effort stream does.
+    pub fn commitEvent(self: *EventLog, s: *Session, name: []const u8, payload: []const u8) !void {
+        self.mutex.lockUncancelable(self.journal.io);
+        defer self.mutex.unlock(self.journal.io);
+        const seq = try self.appendEventLocked(s, name, payload);
+        const frame = try frames.formatEnvelope(self.journal.allocator, name, s.id, seq, payload);
+        defer self.journal.allocator.free(frame);
+        s.rt.publish(s.id, frame);
     }
 
     fn appendEventLocked(self: *EventLog, s: *Session, event_type: []const u8, payload_json: []const u8) !u64 {

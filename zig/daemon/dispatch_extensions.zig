@@ -13,13 +13,27 @@ const eql = std.mem.eql;
 pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag: wire.Command, p: @FieldType(wire.CommandPayload, @tagName(tag))) !void {
     const rt = self.rt;
     const s = self.targetSession(conn) orelse return error.NoSession;
+    if (comptime tag != .@"refine.auto" and std.mem.startsWith(u8, @tagName(tag), "refine.")) {
+        var check = std.heap.ArenaAllocator.init(self.allocator);
+        defer check.deinit();
+        if (!try @import("../engine/extensibility/harness/continual.zig").enabled(check.allocator(), rt.io, rt.paths.home_dir))
+            return self.replyError(conn, s.id, "Harness refinements are disabled in user settings.", .{});
+    }
     switch (tag) {
+        .@"refine.auto" => {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            if (p.enabled == true and (s.parent != null or s.policy().getMode() == .plan))
+                return self.replyError(conn, s.id, "Enable automatic refinement from a writable root session.", .{});
+            const text = try @import("../engine/agent/auto_refine.zig").configure(s, arena.allocator(), p.enabled);
+            return self.replyTyped(conn, s.id, .{ .@"system.notice" = .{ .text = text } });
+        },
         .@"refine.run" => {
             if (!s.tryBegin()) return self.replyError(conn, s.id, "Cannot refine while a turn is running.", .{});
-            rt.tasks.spawn(loop.refineThread, .{s}) catch |err| {
-                s.end();
-                return err;
-            };
+            errdefer s.end();
+            const instructions = try s.allocator.dupe(u8, std.mem.trim(u8, p.instructions, " \r\n\t"));
+            errdefer s.allocator.free(instructions);
+            try rt.tasks.spawn(loop.refineThread, .{ s, p.global, instructions });
             return;
         },
         .@"refine.history", .@"refine.rollback" => {
@@ -28,24 +42,33 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
             const a = arena.allocator();
             const revisions = @import("../engine/extensibility/harness/revisions.zig");
             if (tag == .@"refine.rollback") {
+                if (p.preview) {
+                    if (!std.mem.startsWith(u8, p.id, "refine_")) return self.replyError(conn, s.id, "File revisions do not support rollback previews.", .{});
+                    return self.reply(conn, s.id, "harness.refine_proposal", try revisions.preview(a, s, p.id));
+                }
                 const target = try revisions.rollback(a, s, p.id);
                 const state = try self.buildSkillsStateJson(s, target);
                 defer self.allocator.free(state);
-                rt.publishWorkspace(s.workspace.path, "skills.state", state);
+                if (std.mem.startsWith(u8, p.id, "refine_")) {
+                    self.reply(conn, s.id, "skills.state", state);
+                } else rt.publishWorkspace(s.workspace.path, "skills.state", state);
                 self.emitSnapshot(s);
             }
             return self.reply(conn, s.id, "refine.revisions", try revisions.list(a, s));
         },
-        .@"refine.apply" => {
+        .@"refine.apply", .@"refine.reject" => {
             const id = p.id;
             var prop = s.takeProposal(id) orelse return self.replyError(conn, s.id, "Unknown or already applied proposal {s}", .{id});
             defer prop.deinit(self.allocator);
+            if (tag == .@"refine.reject") return self.replyTyped(conn, s.id, .{ .@"system.notice" = .{ .text = "Refinement proposal rejected." } });
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            try @import("../engine/extensibility/harness/revisions.zig").apply(arena.allocator(), s, &prop);
-            const json = try self.buildSkillsStateJson(s, prop.target);
+            const target = try @import("../engine/extensibility/harness/revisions.zig").apply(arena.allocator(), s, prop);
+            const json = try self.buildSkillsStateJson(s, target);
             defer self.allocator.free(json);
-            rt.publishWorkspace(s.workspace.path, "skills.state", json);
+            if (prop == .entry) {
+                self.reply(conn, s.id, "skills.state", json);
+            } else rt.publishWorkspace(s.workspace.path, "skills.state", json);
             self.emitSnapshot(s);
             return;
         },
@@ -111,7 +134,7 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
             return self.replyTyped(conn, s.id, .{ .@"turn.accepted" = .{} });
         },
         .@"mcp.list" => {
-            const json = try s.workspace.mcp.stateJson(self.allocator);
+            const json = try s.mcp.stateJson(self.allocator);
             defer self.allocator.free(json);
             return self.reply(conn, s.id, "mcp.state", json);
         },
@@ -126,7 +149,7 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
         },
         .@"mcp.reconnect" => {
             const server = p.server;
-            try s.workspace.mcp.reconnect(server);
+            try s.mcp.forServer(server).reconnect(server);
             return;
         },
         .@"mcp.trust" => {
@@ -136,7 +159,7 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
             if (try s.workspace.mcp.resolveTrust(server, allow)) |*details| {
                 var d = details.*;
                 defer d.deinit(self.allocator);
-                try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.url);
+                try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.cwd, d.url);
                 s.workspace.mcp.connectTrusted(server);
             }
             self.emitSnapshot(s);
@@ -150,6 +173,12 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
         .@"plugins.list" => {
             const json = try plugins_mod.stateJson(self.allocator, rt.io, s.workspace.path, rt.paths.home_dir);
             defer self.allocator.free(json);
+            if (p.search) |query| {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                const catalog = @import("../engine/extensibility/plugins/catalog.zig");
+                return self.reply(conn, s.id, "plugins.state", try catalog.state(arena.allocator(), rt.io, rt.paths.home_dir, query, json));
+            }
             return self.reply(conn, s.id, "plugins.state", json);
         },
         .@"plugins.set_enabled" => {
@@ -164,7 +193,7 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
                 error.PluginNotFound => return self.replyError(conn, s.id, "Plugin '{s}' is not installed.", .{name}),
                 else => return err,
             };
-            s.workspace.mcp.reload() catch {};
+            try s.workspace.mcp.reload();
             const sk_json = try self.buildSkillsStateJson(s, null);
             defer self.allocator.free(sk_json);
             rt.publishWorkspace(s.workspace.path, "skills.state", sk_json);
@@ -174,7 +203,7 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
             return self.reply(conn, s.id, "plugins.state", plug_json);
         },
         .@"workspace.reload" => {
-            s.workspace.mcp.reload() catch {};
+            try s.workspace.mcp.reload();
             const sk_json = try self.buildSkillsStateJson(s, null);
             defer self.allocator.free(sk_json);
             rt.publishWorkspace(s.workspace.path, "skills.state", sk_json);

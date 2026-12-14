@@ -1,4 +1,4 @@
-//! Local capability package installation, with reversible snapshot/link reconciliation.
+//! Capability package installation, with reversible snapshot/link reconciliation.
 const std = @import("std");
 const core = @import("../../../core/protocol/management.zig");
 const store = @import("manage_store.zig");
@@ -9,18 +9,30 @@ const cwd = std.Io.Dir.cwd();
 const Strings = std.ArrayList([]const u8);
 pub const help =
     \\Usage:
-    \\  pylon-agent package install <local-path> [--local]
-    \\  pylon-agent package list [--local]
-    \\  pylon-agent package update [local-path] [--local]
-    \\  pylon-agent package remove <local-path> [--local]
+    \\  pylon-agent package install <source> [--local]
+    \\  pylon-agent package list [--local] [--json]
+    \\  pylon-agent package update [source] [--local]
+    \\  pylon-agent package remove|uninstall <source> [--local]
     \\
     \\Use --local to manage packages in the current workspace's .pylon directory.
-    \\Without --local these commands manage user packages under PYLON_HOME.
-    \\Install a directory containing skills/<name>/SKILL.md or prompts/<name>.md.
-    \\A single skill directory or Markdown prompt file also works. Update copies fresh content
-    \\from the original local path. List shows the paths to use for update and remove.
+    \\Sources: local path, npm:[@scope/]name[@version], git:host/org/repo[@ref] or Git URL.
+    \\List and update include both scopes unless --local is used. Install and remove
+    \\default to PYLON_HOME. Pinned sources are skipped during updates.
+    \\Supports skills, prompts and themes, including package.json pi entries.
 ;
-const Resource = struct { path: []const u8, source: []const u8 };
+const sources = @import("package_source.zig");
+const remotePath = sources.remotePath;
+const discovery = @import("package_resources.zig");
+const Resource = discovery.Resource;
+const validResource = discovery.validResource;
+const Listing = struct {
+    source: []const u8,
+    scope: []const u8,
+    kind: []const u8,
+    pinned: bool,
+    path: []const u8,
+    resources: []const []const u8,
+};
 const Receipt = struct { source: []const u8, resources: []const []const u8, hashes: Value };
 const Action = enum { install, update, remove };
 
@@ -43,79 +55,109 @@ const Manager = struct {
         const a = ctx.allocator;
         var args: Strings = .empty;
         var local = false;
+        var json_out = false;
         for (argv) |arg| {
             if (core.eq(arg, "--local")) {
                 if (local) return self.fail("{s}", .{help});
                 local = true;
+            } else if (core.eq(arg, "--json")) {
+                json_out = true;
             } else try args.append(a, arg);
         }
         if (args.items.len == 0) return self.fail("{s}", .{help});
         const action = args.items[0];
-        const project: ?[]const u8 = if (local) try store.canonical(ctx, ctx.paths.workspace) else null;
+        const listing = core.eq(action, "list");
+        const updating = core.eq(action, "update");
+        if ((json_out and !listing) or args.items.len > 2 or
+            (listing and args.items.len != 1) or (!listing and !updating and args.items.len != 2))
+            return self.fail("{s}", .{help});
+        const input = if (args.items.len == 2) args.items[1] else null;
+        if (input) |arg| if (arg.len == 0 or arg[0] == '-') return self.fail("{s}", .{help});
+        const operation = if (listing) null else if (core.eq(action, "uninstall")) Action.remove else std.meta.stringToEnum(Action, action) orelse return self.fail("{s}", .{help});
+        const workspace = try store.canonical(ctx, ctx.paths.workspace);
         const user_home = try store.canonical(ctx, try std.fs.path.resolve(a, &.{ ctx.paths.workspace, ctx.paths.home }));
-        const home = if (project) |p| try store.join(ctx, &.{ p, ".pylon" }) else user_home;
-        if (project != null) {
-            if (core.eq(home, user_home)) return self.fail("The project .pylon directory is also PYLON_HOME. Use a separate workspace.", .{});
-            for ([_][]const u8{ "", "packages", "skills", "prompts" }) |part| {
-                const dir = if (part.len == 0) home else try store.join(ctx, &.{ home, part });
-                // realpath cannot distinguish a missing directory from a dangling link.
-                // Inspect the entry itself before any lock or package mutation.
-                if (try store.stat(ctx, dir, false)) |info| {
-                    if (info.kind == .sym_link) return self.fail("Project package directory must not be a symlink: {s}", .{dir});
+        const project_home = try store.join(ctx, &.{ workspace, ".pylon" });
+        const remote = if (input) |arg| try sources.parse(ctx, arg) else null;
+        var messages: Strings = .empty;
+        var errors: Strings = .empty;
+        var records: std.ArrayList(Listing) = .empty;
+        for ([_]bool{ false, true }) |is_project| {
+            if (!is_project and local) continue;
+            const project: ?[]const u8 = if (is_project) workspace else null;
+            const home = if (is_project) project_home else user_home;
+            if (is_project) {
+                if (!local and (!(listing or updating) or core.eq(home, user_home) or
+                    try store.stat(ctx, try store.join(ctx, &.{ home, "packages" }), false) == null)) continue;
+                if (core.eq(home, user_home)) return self.fail("The project .pylon directory is also PYLON_HOME. Use a separate workspace.", .{});
+                for ([_][]const u8{ "", "packages", "skills", "prompts", "themes" }) |part| {
+                    const dir = if (part.len == 0) home else try store.join(ctx, &.{ home, part });
+                    if (try store.stat(ctx, dir, false)) |info| {
+                        if (info.kind == .sym_link) return self.fail("Project package directory must not be a symlink: {s}", .{dir});
+                    }
                 }
             }
-        }
-        if (core.eq(action, "list") and args.items.len == 1) {
-            var lines: Strings = .empty;
+            const lock = if (listing) null else try store.lock(ctx, home);
+            defer if (lock) |l| l.deinit();
+            const requested = if (input) |arg| (if (remote != null) arg else try self.localSource(arg, project)) else null;
+            if (!listing and !updating and remote == null) return self.change(home, requested.?, operation.?, project);
             for (try self.list(home)) |item| {
-                try lines.append(a, item.source);
-                for (item.resources) |path| try lines.append(a, try std.fmt.allocPrint(a, "  {s}", .{path}));
-            }
-            return if (lines.items.len == 0) "No installed capability packages." else try std.mem.join(a, "\n", lines.items);
-        }
-        if (core.eq(action, "update") and args.items.len == 1) {
-            const lock = try store.lock(ctx, home);
-            defer lock.deinit();
-            var messages: Strings = .empty;
-            var errors: Strings = .empty;
-            for (try self.list(home)) |item| {
+                const origin = try sources.parse(ctx, item.source);
+                if (listing) {
+                    const pinned = origin != null and origin.?.ref != null;
+                    const scope = if (is_project) @as([]const u8, "project") else "user";
+                    if (json_out) {
+                        try records.append(a, .{
+                            .source = item.source,
+                            .scope = scope,
+                            .kind = if (origin) |r| @tagName(r.kind) else "local",
+                            .pinned = pinned,
+                            .resources = item.resources,
+                            .path = try snap.packageDir(ctx, home, item.source),
+                        });
+                    } else {
+                        try messages.append(a, try std.fmt.allocPrint(a, "{s}{s}{s}", .{ item.source, if (is_project and !local) " [project]" else "", if (pinned) " (pinned)" else "" }));
+                        for (item.resources) |path| try messages.append(a, try std.fmt.allocPrint(a, "  {s}", .{path}));
+                    }
+                    continue;
+                }
+                if (remote) |r| {
+                    if (origin == null or !r.matches(origin.?)) continue;
+                } else if (requested) |path| {
+                    if (!core.eq(path, item.source)) continue;
+                }
+                if (!updating) return self.change(home, item.source, operation.?, project);
                 ctx.last_error = null;
-                const outcome = blk: {
-                    const was_muted = ctx.mute_errors;
-                    ctx.mute_errors = true;
-                    defer ctx.mute_errors = was_muted;
-                    break :blk self.change(home, item.source, .update, project);
-                };
-                const result = outcome catch |err| {
-                    const store_message = if (err == error.CommandFailed) ctx.last_error else null;
-                    const message = self.message orelse store_message orelse @errorName(err);
+                const was_muted = ctx.mute_errors;
+                ctx.mute_errors = true;
+                defer ctx.mute_errors = was_muted;
+                const result = self.change(home, item.source, .update, project) catch |err| {
+                    const message = self.message orelse ctx.last_error orelse @errorName(err);
                     try errors.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ item.source, message }));
                     self.message = null;
                     continue;
                 };
                 try messages.append(a, result);
             }
-            if (errors.items.len > 0) {
-                try messages.appendSlice(a, errors.items);
-                return self.fail("{s}", .{try std.mem.join(a, "\n", messages.items)});
-            }
-            return if (messages.items.len == 0) "No installed capability packages." else try std.mem.join(a, "\n", messages.items);
+            if (!listing and !updating) return self.change(home, requested.?, operation.?, project);
         }
-        if (args.items.len != 2 or args.items[1].len == 0 or args.items[1][0] == '-') return self.fail("{s}", .{help});
-        const operation = std.meta.stringToEnum(Action, action) orelse return self.fail("{s}", .{help});
-        const input = args.items[1];
-        if (remotePath(input)) return self.fail("Provide a local filesystem path for this package.", .{});
+        if (json_out) return store.json(ctx, .{ .packages = records.items }, false);
+        if (errors.items.len > 0) {
+            try messages.appendSlice(a, errors.items);
+            return self.fail("{s}", .{try std.mem.join(a, "\n", messages.items)});
+        }
+        if (messages.items.len == 0 and input != null) return self.fail("Package is not installed: {s}", .{input.?});
+        return if (messages.items.len == 0) "No installed capability packages." else try std.mem.join(a, "\n", messages.items);
+    }
+    fn localSource(self: *Manager, input: []const u8, project: ?[]const u8) ![]const u8 {
+        const ctx = self.ctx;
+        const a = ctx.allocator;
         const absolute = try store.canonical(ctx, try std.fs.path.resolve(a, &.{ ctx.paths.workspace, input }));
-        var source = absolute;
         if (project) |p| {
             const rel = try std.fs.path.relativeAlloc(a, ctx.paths.workspace, ctx.env, p, absolute);
-            if (!core.eq(rel, "..") and !std.mem.startsWith(u8, rel, "../") and !std.fs.path.isAbsolute(rel)) {
-                source = if (rel.len == 0) "." else try std.fmt.allocPrint(a, "./{s}", .{rel});
-            }
+            if (!core.eq(rel, "..") and !std.mem.startsWith(u8, rel, "../") and !std.fs.path.isAbsolute(rel))
+                return if (rel.len == 0) "." else try std.fmt.allocPrint(a, "./{s}", .{rel});
         }
-        const lock = try store.lock(ctx, home);
-        defer lock.deinit();
-        return self.change(home, source, operation, project);
+        return absolute;
     }
     fn receipt(self: *Manager, directory: []const u8) !Receipt {
         const ctx = self.ctx;
@@ -148,42 +190,6 @@ const Manager = struct {
         }.less);
         return result.items;
     }
-    fn add(self: *Manager, resources: *std.ArrayList(Resource), kind: []const u8, source: []const u8) !void {
-        const path = try store.join(self.ctx, &.{ kind, std.fs.path.basename(source) });
-        if (!validResource(path)) return self.fail("Unsupported capability filename: {s}", .{source});
-        try resources.append(self.ctx.allocator, .{ .path = path, .source = source });
-    }
-    fn isFile(self: *Manager, path: []const u8) !bool {
-        const info = (try store.stat(self.ctx, path, true)) orelse return false;
-        return info.kind == .file;
-    }
-    fn collect(self: *Manager, source: []const u8) ![]Resource {
-        const ctx = self.ctx;
-        const info = (try store.stat(ctx, source, true)) orelse return self.fail("Local package source was not found: {s}", .{source});
-        var resources: std.ArrayList(Resource) = .empty;
-        if (info.kind == .file and std.mem.endsWith(u8, source, ".md")) {
-            if (core.eq(std.fs.path.basename(source), "SKILL.md")) try self.add(&resources, "skills", std.fs.path.dirname(source).?) else try self.add(&resources, "prompts", source);
-        } else if (info.kind == .directory) {
-            if (try self.isFile(try store.join(ctx, &.{ source, "SKILL.md" }))) {
-                try self.add(&resources, "skills", source);
-            } else {
-                for ([_][]const u8{ "skills", "prompts" }) |kind| {
-                    const root = try store.join(ctx, &.{ source, kind });
-                    if (try store.stat(ctx, root, true) == null) continue;
-                    for (try store.names(ctx, root)) |name| {
-                        const path = try store.join(ctx, &.{ root, name });
-                        const file = cwd.statFile(ctx.io, path, .{}) catch |err|
-                            return store.fail(ctx, "Could not inspect package entry {s}: {s}", .{ path, @errorName(err) });
-                        if (core.eq(kind, "prompts") and file.kind == .file and std.mem.endsWith(u8, name, ".md")) try self.add(&resources, kind, path);
-                        if (core.eq(kind, "skills") and file.kind == .directory and try self.isFile(try store.join(ctx, &.{ path, "SKILL.md" }))) try self.add(&resources, kind, path);
-                    }
-                }
-            }
-        }
-        if (resources.items.len == 0) return self.fail("No supported skills or Markdown prompts in {s}", .{source});
-        return resources.items;
-    }
-
     fn change(self: *Manager, home: []const u8, source: []const u8, action: Action, project: ?[]const u8) anyerror![]const u8 {
         const ctx = self.ctx;
         const a = ctx.allocator;
@@ -191,7 +197,13 @@ const Manager = struct {
         const previous: ?Receipt = if (try store.stat(ctx, installed, true) != null) try self.receipt(installed) else null;
         if (previous != null and action == .install) return self.fail("Already installed: {s}. Use 'pylon-agent package update{s}'.", .{ source, if (project != null) " --local" else "" });
         if (previous == null and action != .install) return self.fail("Package is not installed: {s}", .{source});
-        const resources: []const Resource = if (action == .remove) &.{} else try self.collect(if (project) |p| try std.fs.path.resolve(a, &.{ p, source }) else source);
+        const remote = try sources.parse(ctx, source);
+        if (action == .update and remote != null and remote.?.ref != null)
+            return std.fmt.allocPrint(a, "Skipped pinned package {s}", .{source});
+        const checkout = if (action != .remove and remote != null) try sources.fetch(ctx, remote.?, std.fs.path.dirname(installed).?) else null;
+        defer if (checkout) |c| c.deinit(ctx);
+        const root = if (checkout) |c| c.dir else if (project) |p| try std.fs.path.resolve(a, &.{ p, source }) else source;
+        const resources: []const Resource = if (action == .remove) &.{} else try discovery.collect(ctx, root);
         var next: Strings = .empty;
         for (resources) |resource| try next.append(a, resource.path);
         const old: []const []const u8 = if (previous) |p| p.resources else &.{};
@@ -264,7 +276,10 @@ const Manager = struct {
             for (resources) |resource| {
                 const destination = try store.join(ctx, &.{ stage, resource.path });
                 try cwd.createDirPath(ctx.io, std.fs.path.dirname(destination).?);
-                try snap.copy(ctx, resource.source, destination, project);
+                if (std.mem.startsWith(u8, resource.path, "skills/") and (try store.stat(ctx, resource.source, true)).?.kind == .file) {
+                    try cwd.createDirPath(ctx.io, destination);
+                    try snap.copy(ctx, resource.source, try store.join(ctx, &.{ destination, "SKILL.md" }), project);
+                } else try snap.copy(ctx, resource.source, destination, project);
                 if (project != null) try store.put(ctx, &hashes, resource.path, store.string(try snap.contentHash(ctx, destination)));
             }
             const receipt_path = try store.join(ctx, &.{ stage, "receipt.json" });
@@ -316,23 +331,9 @@ fn truthy(value: Value) bool {
         else => true,
     };
 }
-fn validResource(path: []const u8) bool {
-    var iter = std.mem.splitScalar(u8, path, '/');
-    const kind = iter.next() orelse return false;
-    const name = iter.next() orelse return false;
-    if (name.len == 0 or core.eq(name, ".") or core.eq(name, "..") or iter.next() != null) return false;
-    return core.eq(kind, "skills") or (core.eq(kind, "prompts") and std.mem.endsWith(u8, name, ".md"));
-}
 fn packageId(name: []const u8) bool {
     if (name.len != 64) return false;
     for (name) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
-    return true;
-}
-fn remotePath(path: []const u8) bool {
-    for ([_][]const u8{ "npm:", "git:", "git@" }) |prefix| if (std.ascii.startsWithIgnoreCase(path, prefix)) return true;
-    const colon = std.mem.indexOf(u8, path, "://") orelse return false;
-    if (colon == 0) return false;
-    for (path[0..colon]) |c| if (!std.ascii.isAlphabetic(c)) return false;
     return true;
 }
 test "package resource and source validation" {

@@ -207,6 +207,8 @@ async function handleMessage(msg: JsonRpcRequest): Promise<void> {
             resolve()
           }, delayMs)
           activeTimers.set(msg.id!, { timer, resolve })
+          const logPath = process.env.MOCK_MCP_CANCEL_LOG
+          if (logPath) writeFileSync(`${logPath}.started`, JSON.stringify(msg.id))
         })
         break
       }

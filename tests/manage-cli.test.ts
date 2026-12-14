@@ -225,8 +225,12 @@ test("daemon connects to stdio and authenticated HTTP servers and discovers pack
   try {
     await client.connect()
     const snapshot = client.waitForEvent(event => event.type === "session.snapshot" && event.session_id === "manage-test")
+    // Attachment sends the initial skill list after the session snapshot.
+    // A concurrent MCP readiness event need not wait for that list.
+    const initialSkills = client.waitForEvent(event => event.type === "skills.state" && event.session_id === "manage-test")
     client.createSession("management", "manage-test")
-    await snapshot
+    const [, initial] = await Promise.all([snapshot, initialSkills])
+    expect((initial.payload.skills as SkillSummary[]).map(item => item.name)).not.toContain("summarize")
     const ready = client.waitForEvent(event => {
       if (event.type !== "mcp.state") return false
       const servers = event.payload.servers as McpServerInfo[]

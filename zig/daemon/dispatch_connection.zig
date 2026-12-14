@@ -16,12 +16,18 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
             dir.close(rt.io);
             const ws = try rt.workspace(path);
+            try @import("../engine/agent/rlm/messaging.zig").restore(rt, ws);
+            const launch = if (p.launch) |opts| try opts.own(self.allocator) else null;
+            if (conn.launch) |old| old.deinit();
+            conn.launch = launch;
             // publishWorkspaceHook reads `workspace` from other threads.
             self.clients_mutex.lockUncancelable(rt.io);
             conn.workspace = ws;
             conn.questions = p.questions orelse true;
+            conn.refinement_notices = p.refinement_notices and conn.questions;
+            conn.tool_images = p.tool_images orelse false;
             self.clients_mutex.unlock(rt.io);
-            return self.replyTyped(conn, null, .{ .@"workspace.selected" = .{ .session_trace = true, .long_tasks_result = true, .review_target = true } });
+            return self.replyTyped(conn, null, .{ .@"workspace.selected" = .{ .session_trace = true, .long_tasks_result = true, .review_target = true, .schedule_catalog = true } });
         },
         .@"config.models.list" => {
             const request_id = p.request_id;
@@ -31,13 +37,40 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             return;
         },
         .@"config.get" => {
-            const json = try rt.configSnapshotJson();
+            const json = try rt.providerSnapshotJson(if (conn.launch) |opts| opts.value else .{});
             defer self.allocator.free(json);
             return self.reply(conn, null, "config.snapshot", json);
         },
         .@"config.set" => {
             if (p.reasoning_effort) |effort| {
                 if (std.mem.trim(u8, effort, " \r\n\t").len == 0) return error.InvalidReasoningEffort;
+            }
+            if (p.session_only) {
+                // Keep the request-local key on its original provider. Changing
+                // providers must re-resolve credentials for the new endpoint.
+                if (p.base_url != null or p.api_key != null or p.subagent_model != null) return error.InvalidLaunchSetting;
+                var opts = if (conn.launch) |prev| prev.value else @import("../core/protocol/launch.zig").Options{};
+                if (p.provider) |id| {
+                    opts.provider = id;
+                    opts.api_key = null;
+                    opts.model = null;
+                    opts.thinking = null;
+                    opts.service_tier = null;
+                }
+                if (p.model) |model| {
+                    if (std.mem.trim(u8, model, " \r\t\n").len == 0) return error.MissingModel;
+                    opts.model = model;
+                }
+                if (p.reasoning_effort) |level| opts.thinking = level;
+                if (p.service_tier) |level| opts.service_tier = level;
+                const json = try rt.providerSnapshotJson(opts);
+                defer self.allocator.free(json);
+                const owned = try opts.own(self.allocator);
+                errdefer owned.deinit();
+                if (self.attachedSession(conn)) |s| try s.applyLaunch(opts);
+                if (conn.launch) |old| old.deinit();
+                conn.launch = owned;
+                return self.reply(conn, null, "config.snapshot", json);
             }
             try rt.updateProviderConfig(
                 p.base_url,

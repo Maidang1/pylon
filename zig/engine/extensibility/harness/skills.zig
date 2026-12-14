@@ -10,7 +10,10 @@ pub const MAX_DESC_BYTES = 1024;
 pub const MAX_INDEX_DESC_CHARS = 250;
 pub const MAX_INDEX_BYTES = 8 * 1024;
 
+const Resources = @import("../../../core/protocol/launch.zig").Resources;
+
 pub const Source = enum {
+    explicit,
     user,
     claude_user,
     plugin_user,
@@ -27,6 +30,7 @@ pub const Source = enum {
 
     pub fn label(self: Source) []const u8 {
         return switch (self) {
+            .explicit => "explicit path",
             .user => "user (~/.pylon/skills)",
             .claude_user => "claude_user (~/.claude/skills)",
             .plugin_user => "plugin (user)",
@@ -736,6 +740,10 @@ pub fn discover(
     claude_home: ?[]const u8,
     session_rules: []const VisibilityRule,
 ) !DiscoveryResult {
+    return discoverConfigured(a, io, workspace, home_dir, claude_home, session_rules, .{});
+}
+
+pub fn discoverConfigured(a: Allocator, io: std.Io, workspace: []const u8, home_dir: []const u8, claude_home: ?[]const u8, session_rules: []const VisibilityRule, resources: Resources) !DiscoveryResult {
     var res: DiscoveryResult = .{};
     errdefer res.deinit(a);
 
@@ -767,7 +775,14 @@ pub fn discover(
         try res.diagnostics.append(a, try a.dupe(u8, d));
     }
 
+    var settings_arena = std.heap.ArenaAllocator.init(a);
+    defer settings_arena.deinit();
+    const settings = resource_settings.Settings.load(settings_arena.allocator(), io, home_dir, workspace) catch |err| blk: {
+        try res.diagnostics.append(a, try a.print("Unable to read resources.json: {s}", .{@errorName(err)}));
+        break :blk resource_settings.Settings{ .user = .{}, .project = .{} };
+    };
     var catalog = Catalog{
+        .settings = settings,
         .a = a,
         .io = io,
         .home = home_dir,
@@ -777,6 +792,10 @@ pub fn discover(
         .session_rules = session_rules,
     };
     defer catalog.winners.deinit(a);
+    // Explicit paths are additive and still work with discovery disabled.
+    for (resources.skills) |path| try scanExplicit(a, io, workspace, &res, &catalog, path, .skill);
+    for (resources.templates) |path| try scanExplicit(a, io, workspace, &res, &catalog, path, .prompt);
+    catalog.resources = resources;
 
     // 1. Personal roots
     const personal_roots = [_]ScanRoot{
@@ -820,13 +839,15 @@ pub fn discover(
         try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .command, p.root_dir, p.manifest.commands_dir, false, p.name, p.root_dir);
     }
 
-    inline for (.{ "skill-creator", "review-evidence" }) |name| {
-        const dir = try a.dupe(u8, "builtin://skills/" ++ name);
-        errdefer a.free(dir);
-        const path = try a.dupe(u8, "builtin://skills/" ++ name ++ "/SKILL.md");
-        errdefer a.free(path);
-        const content = @embedFile("bundled/" ++ name ++ "/SKILL.md");
-        try catalog.add(.bundled, .skill, dir, path, name, parseSkillDocument(a, name, content, .{ .require_frontmatter = true }), null, null);
+    inline for (resource_settings.bundled) |name| {
+        if (!resources.no_skills and settings.enabled("builtin", "skills", name)) {
+            const dir = try a.dupe(u8, "builtin://skills/" ++ name);
+            errdefer a.free(dir);
+            const path = try a.dupe(u8, "builtin://skills/" ++ name ++ "/SKILL.md");
+            errdefer a.free(path);
+            const content = @embedFile("bundled/" ++ name ++ "/SKILL.md");
+            try catalog.add(.bundled, .skill, dir, path, name, parseSkillDocument(a, name, content, .{ .require_frontmatter = true }), null, null);
+        }
     }
 
     std.mem.sort(SkillRecord, res.skills.items, {}, struct {
@@ -840,6 +861,23 @@ pub fn discover(
     }.lt);
 
     return res;
+}
+
+fn scanExplicit(a: Allocator, io: std.Io, workspace: []const u8, res: *DiscoveryResult, catalog: *Catalog, raw: []const u8, kind: Kind) !void {
+    const stat = try std.Io.Dir.cwd().statFile(io, raw, .{});
+    const single = if (stat.kind == .directory and kind == .skill) try std.fs.path.join(a, &.{ raw, "SKILL.md" }) else null;
+    defer if (single) |p| a.free(p);
+    if (stat.kind == .directory and (single == null or !@import("../../../core/fs.zig").fileExists(io, single.?))) {
+        return scanDirectory(a, io, workspace, res, catalog, .explicit, kind, raw, ".", false, null, null);
+    }
+    const path = try a.dupe(u8, single orelse raw);
+    errdefer a.free(path);
+    const dir = try a.dupe(u8, std.fs.path.dirname(path) orelse ".");
+    errdefer a.free(dir);
+    const name = if (kind == .skill and std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) std.fs.path.basename(dir) else std.fs.path.stem(path);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(MAX_SKILL_BYTES));
+    defer a.free(content);
+    try catalog.add(.explicit, kind, dir, path, name, parseSkillDocument(a, name, content, .{}), null, null);
 }
 
 fn scanDirectory(
@@ -856,6 +894,7 @@ fn scanDirectory(
     plugin_name: ?[]const u8,
     plugin_root: ?[]const u8,
 ) !void {
+    if (if (kind == .skill) catalog.resources.no_skills else catalog.resources.no_templates) return;
     var root = try policy.resolvePath(a, io, base, directory);
     defer root.deinit(a);
     if (project and !root.inside) return;
@@ -869,6 +908,8 @@ fn scanDirectory(
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
+        if ((source == .user or source == .project) and
+            !catalog.settings.enabled(@tagName(source), std.fs.path.basename(directory), entry.name)) continue;
         const flat = kind != .skill;
         if (flat) {
             if (entry.kind != .file and entry.kind != .sym_link) continue;
@@ -904,11 +945,14 @@ fn scanDirectory(
     }
 }
 
+const resource_settings = @import("../../../core/resource_settings.zig");
 const Catalog = struct {
+    settings: resource_settings.Settings,
     a: Allocator,
     io: std.Io,
     home: []const u8,
     records: *std.ArrayList(SkillRecord),
+    resources: Resources = .{},
     winners: std.StringHashMapUnmanaged(Source) = .empty,
     user_rules: []const VisibilityRule,
     project_rules: []const VisibilityRule,
@@ -1003,6 +1047,9 @@ pub fn isInsideDiscoveredSkillDir(
 ) bool {
     var disc = discover(a, io, workspace, home_dir, claude_home, &.{}) catch return false;
     defer disc.deinit(a);
+    return isInsideActiveDir(a, io, &disc, real_path);
+}
+pub fn isInsideActiveDir(a: Allocator, io: std.Io, disc: *const DiscoveryResult, real_path: []const u8) bool {
     for (disc.skills.items) |sk| {
         if (!sk.valid or sk.source == .bundled or sk.kind != .skill) continue;
         if (sk.shadowed_by != null and sk.plugin_name == null) continue;
@@ -1563,7 +1610,7 @@ test "discover handles multi-source precedence, symlinks outside workspace, and 
     defer disc.deinit(a);
 
     // escape symlink outside workspace was skipped; shared (user), shared (project shadowed), claude-only remain
-    try std.testing.expectEqual(@as(usize, 5), disc.skills.items.len);
+    try std.testing.expectEqual(resource_settings.bundled.len + 3, disc.skills.items.len);
     const active_shared = disc.findActive("shared").?;
     try std.testing.expectEqual(Source.user, active_shared.source);
     try std.testing.expectEqualStrings("user wins", active_shared.description);
@@ -1619,14 +1666,14 @@ test "flat commands share visibility and shadowing but never authorize their who
     defer a.free(home);
     var disc = try discover(a, io, ws, home, null, &.{});
     defer disc.deinit(a);
-    try std.testing.expectEqual(@as(usize, 5), disc.skills.items.len);
+    try std.testing.expectEqual(resource_settings.bundled.len + 3, disc.skills.items.len);
     try std.testing.expectEqual(Kind.prompt, disc.findActive("greet").?.kind);
     try std.testing.expectEqual(Visibility.manual, disc.findActive("ask").?.visibility);
     try std.testing.expect(!isInsideDiscoveredSkillDir(a, io, ws, home, null, disc.findActive("ask").?.dir));
     try tmp.dir.writeFile(io, .{ .sub_path = "ws/.pylon/settings.json", .data = "{\"skills\":{\"claude_compat\":false}}" });
     var refreshed = try discover(a, io, ws, home, null, &.{});
     defer refreshed.deinit(a);
-    try std.testing.expectEqual(@as(usize, 4), refreshed.skills.items.len);
+    try std.testing.expectEqual(resource_settings.bundled.len + 2, refreshed.skills.items.len);
 }
 
 test "bundled Markdown skills are usable without files and yield to local overrides" {
@@ -1644,6 +1691,11 @@ test "bundled Markdown skills are usable without files and yield to local overri
     const rules = [_]VisibilityRule{.{ .pattern = @constCast("review-evidence"), .value = .manual }};
     var disc = try discover(a, io, ws, home, null, &rules);
     defer disc.deinit(a);
+    for (resource_settings.bundled) |name| {
+        const item = disc.findActive(name) orelse return error.MissingBundledSkill;
+        try std.testing.expect(item.valid);
+        try std.testing.expect(item.description.len > 0);
+    }
     const local = disc.findActive("skill-creator").?;
     try std.testing.expectEqual(Source.project, local.source);
     const review = disc.findActive("review-evidence").?;

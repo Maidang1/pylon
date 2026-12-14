@@ -69,7 +69,9 @@ pub fn run(ctx: *core.Context, args: []const []const u8) !u8 {
     defer conn.deinit();
     if (is_model) {
         const id = try core.uuid(ctx);
-        try conn.sendCommand(.{ .@"config.models.list" = .{ .request_id = id } });
+        const launch = ctx.launch_options orelse @import("../../core/protocol/launch.zig").Options{};
+        if (launch.offline) return ctx.fail("Model discovery is unavailable offline");
+        try conn.sendCommand(.{ .@"config.models.list" = .{ .request_id = id, .provider = launch.provider, .api_key = launch.api_key } });
         const result = try wait(ctx, &conn, .@"config.models.result", id, 60_000, false);
         const message = text(result, "error");
         if (message.len > 0) return ctx.fail(message);
@@ -88,6 +90,8 @@ pub fn run(ctx: *core.Context, args: []const []const u8) !u8 {
         if (!conn.supports_review_target) return ctx.fail(wire.ReviewRequest.restart);
         try conn.sendCommand(.{ .@"session.create" = .{ .title = "Review", .session_id = try core.uuid(ctx) } });
         _ = try conn.waitEvent("session.snapshot");
+    } else if (ctx.launch_options != null) {
+        _ = try conn.snapshot(null, false);
     } else {
         // Direct latest attachment is intentional: inspection can initialize the
         // first session, while an explicit resume requires an existing session.
@@ -111,7 +115,24 @@ pub fn run(ctx: *core.Context, args: []const []const u8) !u8 {
         try conn.sendCommand(.{ .@"review.run" = selection.? });
     } else try conn.sendCommand(.{ .@"prompt.inspect" = .{} });
     const result = try wait(ctx, &conn, if (review) .@"review.result" else .@"prompt.instructions", null, if (review) 600_000 else 5000, review);
-    if (opts.json) try printJson(ctx, result) else try ctx.print("{s}\n", .{text(result, "text")});
+    if (opts.json) {
+        var json = result;
+        if (!review) try json.object.put(ctx.allocator, "prompt", field(result, "text"));
+        try printJson(ctx, json);
+    } else {
+        if (!review) {
+            const segments = field(result, "segments");
+            if (segments == .array) for (segments.array.items) |item| {
+                try ctx.print("{s:<8} {s:<12} {s:<26} {d:>7} chars\n", .{ text(item, "kind"), text(item, "name"), text(item, "source"), core.integer(item, "chars") });
+            };
+            const diagnostics = field(result, "diagnostics");
+            if (diagnostics == .array) for (diagnostics.array.items) |diag| {
+                if (diag == .string) try ctx.err(try ctx.allocator.print("Warning: {s}\n", .{diag.string}));
+            };
+            try ctx.print("Cached prefix: {d} bytes\n\n", .{core.integer(result, "cachedPrefixLen")});
+        }
+        try ctx.print("{s}\n", .{text(result, "text")});
+    }
     return 0;
 }
 

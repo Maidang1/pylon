@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, Coroutine, Optional
 
 from ptc_worker.rpc import McpToolError
+from ptc_worker.sdk.mcp_discovery import McpDiscovery, _name
 
 
 class _McpServerProxy:
@@ -40,7 +41,7 @@ class _McpServerProxy:
         return _invoke
 
 
-class McpSDK:
+class McpSDK(McpDiscovery):
     McpToolError = McpToolError
 
     def __init__(self, rpc: Any) -> None:
@@ -57,6 +58,12 @@ class McpSDK:
 
     def search(self, query: str) -> list[dict[str, Any]]:
         return self._rpc.host_call_sync("mcp.search", {"query": query})
+
+    async def call_tool(self, server: str, tool: str, arguments: Optional[dict[str, Any]] = None) -> Any:
+        """Use the same approval, cancellation and result path as mcp.call."""
+        if arguments is not None and not isinstance(arguments, dict):
+            raise TypeError("arguments must be a dict or None")
+        return await self.call(_name(server, "connection"), _name(tool, "tool"), arguments)
 
     async def call(self, server: str, tool: str, arguments: Optional[dict[str, Any]] = None) -> Any:
         return await self._rpc.host_call_async(

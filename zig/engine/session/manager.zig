@@ -19,6 +19,14 @@ pub const SessionManager = struct {
         return .{ .rt = rt };
     }
 
+    /// Session pointers remain valid until shutdown. Release the manager lock
+    /// before reading session state or taking an individual task lock.
+    pub fn loadedSnapshot(self: *SessionManager, a: Allocator) ![]*Session {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return a.dupe(*Session, self.sessions.items);
+    }
+
     pub fn stopKernels(self: *SessionManager) void {
         self.mutex.lockUncancelable(self.rt.io);
         const snapshot = self.rt.allocator.dupe(*Session, self.sessions.items) catch {
@@ -49,28 +57,70 @@ pub const SessionManager = struct {
         return null;
     }
 
+    /// Session pointers are borrowed until daemon shutdown. Keep get/create
+    /// excluded from preflight through unlink, and never hydrate the target.
+    pub fn deleteSaved(self: *SessionManager, workspace: *Workspace, path: []const u8) !void {
+        const deletion = @import("deletion.zig");
+        const store = &self.rt.store;
+        if (self.rt.paths.temporary_state != null) return error.InvalidSessionPath;
+        const id = try deletion.rootId(store, path);
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        if (self.findLocked(id)) |loaded| {
+            if (loaded.workspace != workspace) return error.InvalidSessionJournal;
+            return error.ActiveSession;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
+        defer arena.deinit();
+        const tree = try deletion.inspect(arena.allocator(), store, workspace.path, id, path);
+        for (tree) |node| {
+            if (self.findLocked(node.id) != null) return error.ActiveSession;
+        }
+        try store.deleteRoot(id, path, tree);
+    }
+
     /// Returns a loaded session or loads it from disk (null if unknown).
     pub fn get(self: *SessionManager, id: []const u8) ?*Session {
         if (!frames.isValidSessionId(id)) return null;
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
-        return self.getLocked(id, 0);
+        if (self.findLocked(id)) |s| return s;
+        // Reopen ancestors first. A later, lower spawn limit must not hide
+        // existing descendants, and a cyclic journal must still terminate.
+        const a = self.rt.allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var paths: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+        var next = id;
+        var parent = while (true) {
+            if (paths.contains(next)) return null;
+            const path = (self.rt.store.findSessionFile(next) catch return null) orelse return null;
+            defer a.free(path);
+            const header = journal_mod.readHeader(scratch, self.rt.io, path) catch return null;
+            paths.put(scratch, next, scratch.dupe(u8, path) catch return null) catch return null;
+            next = header.parent_id orelse break @as(?*Session, null);
+            if (self.findLocked(next)) |s| break s;
+        };
+        while (paths.pop()) |entry| {
+            parent = self.openLocked(entry.key, entry.value, parent) orelse return null;
+        }
+        return parent;
     }
 
-    fn getLocked(self: *SessionManager, id: []const u8, depth: u8) ?*Session {
-        if (self.findLocked(id)) |s| return s;
-        if (depth > 8) return null;
+    fn openLocked(self: *SessionManager, id: []const u8, path: []const u8, parent: ?*Session) ?*Session {
         const a = self.rt.allocator;
-        const path = (self.rt.store.findSessionFile(id) catch return null) orelse return null;
-        defer a.free(path);
-        var header = journal_mod.readHeader(a, self.rt.io, path) catch return null;
-        defer header.deinit(a);
-        var parent: ?*Session = null;
-        if (header.parent_id) |pid| parent = self.getLocked(pid, depth + 1) orelse return null;
         const s = Session.open(self.rt, path, parent) catch |err| {
             std.log.warn("cannot open session {s}: {s}", .{ id, @errorName(err) });
             return null;
         };
+        if (parent == null) {
+            s.turn.steering.restore(a, self.rt.io, s.artifact_dir) catch |err| {
+                std.log.warn("Could not restore pending messages for {s}: {s}", .{ id, @errorName(err) });
+                if (s.recovery_notice == null) s.recovery_notice = "Could not recover pending messages. Inspect queued-prompts.json.";
+            };
+        }
         self.sessions.append(self.rt.allocator, s) catch {
             s.destroy();
             return null;
@@ -85,6 +135,13 @@ pub const SessionManager = struct {
     }
 
     pub fn createRoot(self: *SessionManager, workspace: *Workspace, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode, factory_cli: bool) !*Session {
+        return self.createRootWithOptions(workspace, id_opt, title, mode, .{ .factory_cli = factory_cli });
+    }
+
+    pub fn createRootWithOptions(self: *SessionManager, workspace: *Workspace, id_opt: ?[]const u8, title: []const u8, mode: frames.PermissionMode, options: struct {
+        factory_cli: bool = false,
+        subagent_effort: ?frames.SubagentEffort = null,
+    }) !*Session {
         const now = self.rt.nowMs();
         var id_buf: [64]u8 = undefined;
         const id = id_opt orelse try std.fmt.bufPrint(&id_buf, "sess-{x}", .{@as(u64, @intCast(@max(now, 1)))});
@@ -93,7 +150,15 @@ pub const SessionManager = struct {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         if (self.findLocked(id) != null or self.rt.store.exists(id)) return error.SessionExists;
-        const s = try Session.create(self.rt, .{ .workspace = workspace, .id = id, .title = title, .mode = mode, .created_at_ms = now, .factory_cli = factory_cli });
+        const s = try Session.create(self.rt, .{
+            .workspace = workspace,
+            .id = id,
+            .title = title,
+            .mode = mode,
+            .created_at_ms = now,
+            .factory_cli = options.factory_cli,
+            .subagent_effort = options.subagent_effort,
+        });
         errdefer s.destroy();
         try self.sessions.append(self.rt.allocator, s);
         return s;
@@ -126,9 +191,8 @@ pub const SessionManager = struct {
         return s;
     }
 
-    /// Resolves "latest": the most recently updated root session of this
-    /// workspace, creating a default one when none exists.
-    pub fn latest(self: *SessionManager, workspace: *Workspace) !*Session {
+    /// Catalog queries cannot create a default conversation as a side effect.
+    pub fn latestExisting(self: *SessionManager, workspace: *Workspace) !?*Session {
         const a = self.rt.allocator;
         var best_id: ?[]u8 = null;
         defer if (best_id) |b| a.free(b);
@@ -146,9 +210,11 @@ pub const SessionManager = struct {
                 }
             }
         }
-        if (best_id) |id| {
-            if (self.get(id)) |s| return s;
-        }
+        return if (best_id) |id| self.get(id) else null;
+    }
+
+    pub fn latest(self: *SessionManager, workspace: *Workspace) !*Session {
+        if (try self.latestExisting(workspace)) |s| return s;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(workspace.path, &digest, .{});
         const id = "sess-" ++ std.fmt.bytesToHex(digest[0..12].*, .lower);
@@ -168,8 +234,7 @@ pub const SessionManager = struct {
         self.mutex.unlock(self.rt.io);
         defer self.rt.allocator.free(snapshot);
         for (snapshot) |s| {
-            s.turn.cancel.trigger();
-            s.turn.shell_cancel.cancel();
+            s.turn.interrupt();
             s.kernel.interrupt();
             const r = s.root();
             r.mutex.lockUncancelable(self.rt.io);
@@ -235,6 +300,79 @@ pub const SessionManager = struct {
 
     pub const ListScope = enum { workspace, all };
 
+    /// Resolve a human selector without creating a session. Keep direct
+    /// session IDs (including child journals) valid for existing clients.
+    pub fn bySelector(self: *SessionManager, workspace: *Workspace, selector: []const u8) !*Session {
+        if (self.get(selector)) |s| return s;
+        var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
+        defer arena.deinit();
+        return @import("selectors.zig").resolve(arena.allocator(), self.rt, workspace, selector, false);
+    }
+
+    /// Live roots may not have a journal yet. Listing a saved row must not
+    /// load its conversation or turn it into an active entry on the next list.
+    pub fn agentListJson(self: *SessionManager, workspace: *Workspace, scope: ListScope, archived: bool, active_only: bool) ![]u8 {
+        const Row = @import("../../core/protocol/events.zig").SessionRow;
+        const a = self.rt.allocator;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var rows: std.ArrayList(Row) = .empty;
+        var loaded: std.StringHashMapUnmanaged(void) = .empty;
+        for (try self.loadedSnapshot(arena)) |s| {
+            if (s.parent != null or (scope == .workspace and s.workspace != workspace)) continue;
+            try loaded.put(arena, s.id, {});
+            if (s.archived.load(.acquire) != archived) continue;
+            const title = try s.titleDup();
+            defer a.free(title);
+            const first = try s.firstPromptDup();
+            defer a.free(first);
+            try rows.append(arena, .{
+                .id = s.id,
+                .title = try arena.dupe(u8, title),
+                .first_prompt = try arena.dupe(u8, first),
+                .workspace = s.workspace.path,
+                .mode = s.policy().getMode().toString(),
+                .turn_count = @intCast(s.turnCount()),
+                .created_at_ms = s.created_at_ms,
+                .updated_at_ms = @max(s.created_at_ms, s.updatedAtMs()),
+                .archived = archived,
+                .loaded = true,
+                .source = "active",
+                .status = if (s.isBusy()) "running" else "idle",
+            });
+        }
+        if (!active_only) {
+            var index = try self.rt.store.indexSnapshot();
+            defer store_mod.freeIndexList(a, &index);
+            for (index.items) |entry| {
+                if (entry.archived != archived or loaded.contains(entry.id)) continue;
+                if (scope == .workspace and !journal_mod.sameWorkspace(a, self.rt.io, workspace.path, entry.workspace)) continue;
+                try rows.append(arena, .{
+                    .id = try arena.dupe(u8, entry.id),
+                    .title = try arena.dupe(u8, entry.title),
+                    .workspace = try arena.dupe(u8, entry.workspace),
+                    .first_prompt = try arena.dupe(u8, entry.first_prompt),
+                    .mode = entry.mode.toString(),
+                    .turn_count = @intCast(entry.turn_count),
+                    .created_at_ms = entry.created_at_ms,
+                    .updated_at_ms = entry.updated_at_ms,
+                    .archived = archived,
+                    .loaded = false,
+                    .source = "saved",
+                    .status = "inactive",
+                });
+            }
+        }
+        std.mem.sort(Row, rows.items, {}, struct {
+            fn newer(_: void, left: Row, right: Row) bool {
+                if (left.updated_at_ms == right.updated_at_ms) return std.mem.lessThan(u8, left.id, right.id);
+                return left.updated_at_ms.? > right.updated_at_ms.?;
+            }
+        }.newer);
+        return std.json.Stringify.valueAlloc(a, .{ .sessions = rows.items }, .{ .emit_null_optional_fields = false });
+    }
+
     pub fn managementJson(self: *SessionManager, workspace: *Workspace, archived: bool) ![]u8 {
         const a = self.rt.allocator;
         var scratch = std.heap.ArenaAllocator.init(a);
@@ -255,11 +393,7 @@ pub const SessionManager = struct {
         };
         var rows: std.ArrayList(Row) = .empty;
         var loaded_ids: std.StringHashMapUnmanaged(void) = .empty;
-        const loaded = blk: {
-            self.mutex.lockUncancelable(self.rt.io);
-            defer self.mutex.unlock(self.rt.io);
-            break :blk try arena.dupe(*Session, self.sessions.items);
-        };
+        const loaded = try self.loadedSnapshot(arena);
         var config = try self.rt.llmSnapshot();
         defer config.deinit(a);
         for (loaded) |root| {

@@ -4,7 +4,10 @@ const never = std.math.maxInt(i64);
 
 pub const Active = struct {
     schedule_id: ?[]const u8 = null,
+    heartbeat: bool = false,
+    quota_wait: bool = false,
     superseded: bool = false,
+    goal_complete: std.atomic.Value(bool) = .init(false),
     gate_timed_out: bool = false,
 };
 

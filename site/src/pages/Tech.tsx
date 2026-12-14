@@ -1,65 +1,82 @@
 import type { ReactNode } from "react"
 import { ArchDiagram } from "../components/ArchDiagram"
+import { WorkflowList } from "./Workflows"
+import { sourceUrl } from "../configuration/types"
 
 const SECTIONS = [
   ["overview", "进程结构"],
+  ["workflows", "能力入口"],
   ["source", "源码地图"],
+  ["configuration", "配置如何生效"],
+  ["providers", "模型与连接"],
   ["loop", "Agent Loop"],
   ["hostcall", "一次 host call"],
-  ["protocol", "协议"],
+  ["protocol", "协议与回放"],
   ["kernel", "Python 内核"],
   ["permission", "权限与沙箱"],
   ["persistence", "持久化"],
   ["undo", "撤销与重做"],
   ["rlm", "子 Agent"],
-  ["limits", "关键上限"],
-  ["tests", "测试"],
+  ["limits", "预算与上限"],
+  ["tests", "验证入口"],
 ] as const
 
-const SOURCE: { path: string; role: string }[] = [
-  { path: "zig/engine/agent/long_tasks.zig · quality_gate.zig · cron.zig", role: "目标预算、完成检查、定时提示" },
-  { path: "zig/engine/agent/steering.zig · consult.zig", role: "回合内投递、后续队列与连接内的旁问" },
-  { path: "zig/engine/session/journal.zig · messages.zig · archive.zig", role: "树形会话文件、跨压缩历史检索、导入导出会话" },
-  { path: "python/ptc_worker/sdk/factory.py · factory_machine.py", role: "任务图校验、子任务调度、输入输出绑定" },
-  { path: "zig/engine/extensibility/harness/context.zig · skills.zig · revisions.zig", role: "项目指令、技能发现、提案历史和回滚" },
-  { path: "src/client/acp.ts · rpc-cli.ts · headless-cli.ts", role: "编辑器、协议转发和单回合脚本入口" },
-  { path: "zig/engine/llm/anthropic.zig", role: "Messages 请求构造（含 ephemeral cache_control 断点）、流式内容与缓存用量解析" },
-  { path: "zig/main.zig", role: "入口：参数、信号（TERM / INT / HUP 优雅退出）、有序关机" },
-  { path: "zig/engine/runtime.zig", role: "进程级共享状态：配置（0600 落盘）、TaskGroup、各子系统" },
-  { path: "zig/daemon/server.zig", role: "Unix socket、单实例检查、每连接有界发送队列 + writer 线程、命令路由" },
-  { path: "zig/core/protocol/frames.zig", role: "NDJSON 信封、JsonObject 构建器、session id 校验" },
-  { path: "zig/engine/session/session.zig", role: "Session：history、内核、取消令牌、seq、审批队列、事件发布" },
-  { path: "zig/engine/session/journal.zig", role: "树形会话文件：解析、路径、追加、尾行修复" },
-  { path: "zig/engine/session/rewind.zig", role: "turn、撤销 / 重做、pending.json 前滚" },
-  { path: "zig/engine/session/shadow_git.zig", role: "工作区文件快照（独立 bare 仓库）" },
-  { path: "zig/engine/session/store.zig · manager.zig", role: "目录布局、index.json；加载、创建、子会话、级联中断" },
-  { path: "zig/engine/agent/loop.zig", role: "Agent loop、自动 / 手动 compact、/refine" },
-  { path: "zig/engine/agent/reviewer.zig", role: "auto 模式的审查模型" },
-  { path: "zig/engine/llm/responses.zig · sse.zig", role: "Responses API 流式客户端：按 call_id 收集并行调用、usage、可中断" },
-  { path: "zig/engine/policy/policy.zig", role: "权限判定 + workspace 路径解析（含符号链接）" },
-  { path: "zig/engine/policy/sandbox/sandbox.zig", role: "沙箱探测与 bwrap / Seatbelt 参数" },
-  { path: "zig/engine/kernel/bridge.zig", role: "Python 内核进程管理与 RPC：崩溃重启、SIGINT 中断、快照与 revive" },
-  { path: "zig/engine/kernel/tools.zig · shell.zig · diff.zig", role: "Host tool 实现、进程组 + 超时 + 输出上限的命令执行、unified diff" },
-  { path: "zig/engine/agent/rlm/scheduler.zig", role: "子 Agent 与后台 shell 任务" },
-  { path: "zig/engine/extensibility/harness/harness.zig", role: "system prompt、AGENTS.md / Memory / Skills、refine 提案" },
-  { path: "python/ptc_worker/", role: "runtime.py（async REPL）、rpc.py、state.py（dill 快照）、sdk/" },
-  { path: "src/", role: "OpenTUI 客户端：daemon-client、Timeline、审批弹窗、各类面板" },
+const SOURCE: { paths: string[]; role: string }[] = [
+  { paths: ["zig/cli_main.zig", "zig/clients/cli/main.zig", "zig/clients/cli/launch.zig"], role: "原生启动器、命令分派、单次启动参数，安装包从 embedded.zig 提取运行资产" },
+  { paths: ["zig/tui_main.zig", "zig/clients/tui/main.zig", "zig/clients/tui/state/state.zig", "zig/clients/tui/view.zig"], role: "native OpenTUI 输入与渲染循环、客户端状态和面板，Zig 构建在 zig/build.zig 引入 opentui 模块" },
+  { paths: ["zig/clients/cli/streaming.zig", "zig/clients/acp/acp.zig", "zig/clients/cli/rpc.zig", "zig/clients/rpc/prime.zig", "zig/clients/a2a/a2a.zig", "zig/clients/trace/trace.zig"], role: "headless、ACP、原生 NDJSON / 兼容 RPC、A2A 和本地 trace 查看入口" },
+  { paths: ["zig/clients/shared/client.zig", "zig/clients/shared/paths.zig", "zig/clients/shared/private_daemon.zig"], role: "客户端连接、安装包或源码目录中的 daemon 路径，以及临时会话使用的私有 daemon" },
+  { paths: ["zig/main.zig", "zig/daemon/main.zig", "zig/daemon/server.zig", "zig/daemon/dispatch_turns.zig", "zig/daemon/dispatch_sessions.zig"], role: "daemon 启停、Unix socket、连接队列、回放和命令路由" },
+  { paths: ["zig/engine/composition.zig", "zig/engine/runtime.zig"], role: "组装运行时，管理工作区资源、会话、调度器、MCP、配置和 TaskGroup" },
+  { paths: ["zig/engine/session/session.zig", "zig/engine/session/turn_controller.zig", "zig/engine/session/task_control.zig"], role: "Session 聚合状态，TurnController 管理忙闲、取消、steering，task_control 协调目标和定时任务" },
+  { paths: ["zig/engine/session/event_log.zig", "zig/engine/session/context_window.zig", "zig/engine/session/approval_gate.zig", "zig/engine/session/kernel.zig"], role: "分别管理日志与序号、模型上下文、根会话审批、内核接口，Session 对外协调这些组件" },
+  { paths: ["zig/core/protocol/frames.zig", "zig/core/protocol/commands.zig", "zig/core/protocol/events.zig", "zig/core/protocol/spans.zig"], role: "NDJSON 信封、类型化命令与事件、turn / step / tool 的执行关联" },
+  { paths: ["zig/engine/agent/loop.zig", "zig/engine/agent/model_io.zig", "zig/engine/agent/context_budget.zig", "zig/engine/agent/compaction.zig"], role: "模型循环、请求与流式输出、token 预算、自动和手动压缩" },
+  { paths: ["zig/engine/agent/long_tasks.zig", "zig/engine/agent/quality_gate.zig", "zig/engine/agent/cron.zig", "zig/engine/agent/autonomous.zig"], role: "持久目标、验收命令、定时与 heartbeat，以及单轮自主执行预算" },
+  { paths: ["zig/engine/agent/steering.zig", "zig/engine/agent/consult.zig", "zig/clients/tui/state/queued.zig"], role: "回合内指引、后续消息队列、旁问及其客户端入口" },
+  { paths: ["zig/core/provider_auth.zig", "zig/core/provider_transport.zig", "zig/engine/llm/responses.zig", "zig/engine/llm/context_limits.zig"], role: "provider 协议与凭据、云端传输、统一流式请求入口、模型预算默认值" },
+  { paths: ["zig/engine/llm/anthropic.zig", "zig/engine/llm/chat_completions.zig", "zig/engine/llm/google.zig", "zig/engine/llm/bedrock.zig", "zig/engine/llm/mistral.zig"], role: "Messages、Chat Completions、Gemini、Bedrock 适配，以及 Mistral 特有请求处理" },
+  { paths: ["zig/engine/agent/model_routing.zig", "zig/engine/llm/failover.zig", "zig/engine/llm/codex_websocket.zig"], role: "图片与辅助模型路由、显式备用 profile、Codex WebSocket 传输" },
+  { paths: ["zig/engine/kernel/bridge.zig", "zig/engine/kernel/tools.zig", "zig/core/process.zig", "zig/core/diff.zig"], role: "Python 子进程与 RPC、host tool 分派、进程组超时与输出收集、unified diff" },
+  { paths: ["zig/engine/policy/policy.zig", "zig/engine/policy/sandbox/sandbox.zig", "zig/engine/agent/reviewer.zig"], role: "Policy.check(Query)、规范化路径、OS 沙箱配置、auto 审查模型" },
+  { paths: ["zig/engine/mcp/config.zig", "zig/engine/mcp/registry.zig", "zig/engine/mcp/discovery.zig", "zig/engine/mcp/acp.zig"], role: "MCP 配置与信任、工作区注册表和会话覆盖、工具发现、ACP 注入的连接" },
+  { paths: ["zig/engine/extensibility/harness/harness.zig", "zig/engine/extensibility/harness/skills.zig", "zig/engine/extensibility/hooks/tool_use.zig", "zig/core/resource_settings.zig"], role: "AGENTS.md / Memory / Skills、工具前后 hooks、用户与项目资源启停" },
+  { paths: ["zig/engine/session/journal.zig", "zig/engine/session/store.zig", "zig/engine/session/manager.zig", "zig/engine/session/archive.zig"], role: "树形 JSONL、目录与索引、会话加载、导入导出" },
+  { paths: ["zig/engine/session/rewind.zig", "zig/engine/session/shadow_git.zig", "python/ptc_worker/rewind.py"], role: "撤销 / 重做、pending 恢复、文件快照及写入归属记录" },
+  { paths: ["zig/engine/agent/rlm/scheduler.zig", "zig/engine/agent/rlm/child_options.zig", "python/ptc_worker/sdk/rlm.py"], role: "子会话并发、委派参数、模型继承、Python handles 与汇合 API" },
+  { paths: ["python/ptc_worker/runtime.py", "python/ptc_worker/rpc.py", "python/ptc_worker/state.py", "python/ptc_worker/sdk/factory.py", "python/ptc_worker/sdk/factory_machine.py"], role: "Python 3.12 async REPL、RPC、dill 快照、Factory 任务图与运行控制" },
 ]
 
-const LIMITS: [string, string, string][] = [
-  ["AUTO_COMPACT_BYTES", "400 KB", "超过即自动压缩上下文"],
-  ["MAX_TOOL_OUTPUT", "24 KB", "单次 function_call_output 上限"],
-  ["MAX_STREAM_BYTES", "16 KB", "每个 cell 每路输出回传给模型的上限"],
-  ["MAX_HOST_CALLS", "16", "每个内核同时进行的 host call 线程"],
-  ["MAX_PARALLEL_SUBAGENTS", "4", "全局并行子 Agent 数"],
-  ["/rlm-max-depth", "0–8", "根会话共享的派生深度，默认 2"],
-  ["MAX_REVIEW_BLOCKS", "3", "auto 模式连续拦截后改为询问用户"],
-  ["MAX_QUEUE_BYTES", "64 MB", "单个客户端发送积压上限，超出即断开"],
-  ["快照上限", "16 MB / 256 MB", "单变量 / 单次内核快照"],
-  ["KEEP_KERNEL_TURNS", "20", "保留内核快照的最近 turn 数"],
-  ["KEEP_FILE_TURNS", "50", "保留 shadow git ref 的最近 turn 数"],
-  ["首次文件快照", "20,000 个 / 1 GB", "超过即对该工作区关闭文件快照"],
-  ["MAX_SNAPSHOT_FILE_BYTES", "50 MB", "更大的文件写入 info/exclude"],
+const CONFIG: [string, string, string, string][] = [
+  ["位置与进程", "PYLON_HOME / PYLON_SOCK / --cwd / --daemon-socket", "默认 ~/.pylon 和其中的 pylond.sock。--cwd 选择工作区，socket 选择连接的 daemon。", "zig/clients/shared/paths.zig"],
+  ["临时与独立会话", "--no-session / --session-dir", "--no-session 使用临时状态与私有 daemon。--session-dir 使用指定会话目录及其中的 socket，两者互斥。", "zig/clients/cli/launch.zig"],
+  ["启动覆盖", "--provider / --model / --api-key / --thinking", "随连接的 launch options 传给 daemon，在会话请求中生效，不写入 config.json 或会话 header。", "zig/core/protocol/launch.zig"],
+  ["持久模型默认值", "config.json · provider / base_url / model / reasoning_effort / subagent_model", "daemon 先取 provider 环境默认值，再读已保存配置。config.set 默认持久化，session_only=true 只调整目标会话。", "zig/engine/runtime.zig"],
+  ["登录与自定义 provider", "providers.json / provider-auth.json", "前者定义 provider profiles，后者保存所选登录与凭据。请求由 providerSettings / Store.resolve 选择，显式启动参数再覆盖对应字段。", "zig/core/provider_auth.zig"],
+  ["资源与提示词", "resources.json / .pylon/resources.json / --skill / --no-context-files", "资源启停按用户或项目作用域保存。启动参数可补充 skill、模板、system prompt，或关闭本次上下文文件加载。", "zig/core/resource_settings.zig"],
+  ["上下文预算", "PYLON_CONTEXT_WINDOW / PYLON_MAX_OUTPUT_TOKENS / PYLON_AUTO_COMPACT_TOKENS", "从 daemon 启动环境读取。共同决定本地压缩阈值，预算公式见下方。", "zig/engine/llm/context_limits.zig"],
+  ["委派深度", "RLM_MAX_DEPTH / config.json 的 rlm_max_depth / /rlm-max-depth", "新根会话按全局保存值、环境值、默认 2 选择。会话命令可覆盖，--global 同时保存后续默认值，子会话创建时继承。", "zig/engine/session/session.zig"],
+  ["沙箱", "PYLON_SANDBOX=off / mode.set", "前者在 daemon 启动时关闭沙箱探测，后者设置会话权限模式。模式决定请求的沙箱 profile，平台探测决定是否可用。", "zig/engine/policy/sandbox/sandbox.zig"],
+]
+
+const LIMITS: [string, string, string, string][] = [
+  ["自动压缩阈值", "token 预算", "由窗口、输出预留和环境覆盖计算。AUTO_COMPACT_BYTES 的 400 KiB 仅保留为旧客户端 / trace 参考值。", "zig/engine/llm/context_limits.zig"],
+  ["MAX_TOOL_OUTPUT", "24 KiB + 提示", "模型可见的工具输出按 24 KiB 预算保留头尾，再附截断与恢复提示，最终字符串可略大于预算。", "zig/engine/agent/loop.zig"],
+  ["MAX_STREAM_BYTES / MAX_OVERFLOW_BYTES", "16 KiB / 2 MiB", "每个 cell 每路 Python 输出的流式部分与溢出保留量。溢出可从 _last_overflow_output 读取。", "python/ptc_worker/runtime.py"],
+  ["MAX_CHILD_OUTPUT_BYTES", "16 KiB", "每个 cell 收集的子进程原始输出上限。", "zig/engine/kernel/bridge.zig"],
+  ["MAX_HOST_CALLS", "16", "每个内核同时处理的 host call 数。", "zig/engine/kernel/bridge.zig"],
+  ["MAX_PARALLEL_SUBAGENTS", "4", "同一 daemon 调度器中的运行名额。spawn_many 的提交并发参数不会增加该上限。", "zig/engine/agent/rlm/scheduler.zig"],
+  ["MAX_SUBAGENT_RESULT_BYTES", "16 KiB + 提示", "子 Agent 返回文本按头尾裁剪，历史仍可通过 rlm.messages 查询。", "zig/engine/agent/rlm/scheduler.zig"],
+  ["MAX_REVIEW_BLOCKS", "3", "auto 连续拦截到达此数后，后续需审查动作交给用户。允许后重置。", "zig/engine/policy/policy.zig"],
+  ["审查输入", "动作 16 KiB", "command 或 diff 超限转人工。最多 6 条用户消息，每条最多 2,000 字节，超出条数保留首条和最近 5 条。", "zig/engine/agent/reviewer.zig"],
+  ["MAX_QUEUE_BYTES", "64 MiB", "每个客户端发送积压上限，超出后断开该连接。", "zig/daemon/server.zig"],
+  ["内核快照", "16 MiB / 256 MiB", "单变量 / 单次快照预算，无法序列化或超限的变量写入 skipped。", "python/ptc_worker/state.py"],
+  ["KEEP_KERNEL_TURNS / KEEP_FILE_TURNS", "20 / 50", "分别保留当前路径和整棵树最近 turn 的窗口，并保留 redo 链需要的快照，总数可能更多。", "zig/engine/session/rewind.zig"],
+  ["首次文件快照", "20,000 文件 / 1 GiB", "首次扫描超过限制时关闭该工作区的文件快照，并报告原因。", "zig/engine/session/shadow_git.zig"],
+  ["MAX_SNAPSHOT_FILE_BYTES", "50 MiB", "超限文件加入 shadow 仓库的 info/exclude。", "zig/engine/session/shadow_git.zig"],
+  ["MCP timeout_ms", "默认 120,000 ms", "配置值夹在 1,000–1,800,000 ms，按调用预算执行。", "zig/engine/mcp/config.zig"],
+  ["MCP MAX_RESULT_BYTES", "8 MiB", "MCP 工具原始结果上限，与模型可见工具输出预算分开。", "zig/engine/mcp/client.zig"],
+  ["Goal 默认预算", "8 轮 / 100,000 tokens / 1,800 秒", "max_turns、max_tokens、max_seconds 可修改。gate 默认最多 3 次，每次 120 秒。", "zig/engine/agent/long_tasks.zig"],
 ]
 
 function scrollTo(id: string) {
@@ -68,412 +85,328 @@ function scrollTo(id: string) {
 }
 
 function Section({ id, eyebrow, title, children }: { id: string; eyebrow: string; title: string; children: ReactNode }) {
-  return (
-    <section id={id} className="doc-section">
-      <p className="eyebrow">{eyebrow}</p>
-      <h2>{title}</h2>
-      {children}
-    </section>
-  )
+  return <section id={id} className="doc-section">
+    <p className="eyebrow">{eyebrow}</p>
+    <h2>{title}</h2>
+    {children}
+  </section>
 }
 
 function Code({ children }: { children: string }) {
-  return (
-    <pre className="code">
-      <code>{children}</code>
-    </pre>
-  )
+  return <pre className="code"><code>{children}</code></pre>
+}
+
+function Sources({ paths }: { paths: string[] }) {
+  return <details>
+    <summary>核对源码</summary>
+    <ul className="bullets">{paths.map(path => <li key={path}><a href={sourceUrl(path)} target="_blank" rel="noreferrer"><code>{path}</code></a></li>)}</ul>
+  </details>
 }
 
 export function Tech() {
   return (
     <div className="wrap doc">
       <header className="doc-head">
-        <a className="back-link" href="#tech">
-          ← 技术实现
-        </a>
+        <a className="back-link" href="#tech">← 技术实现</a>
         <p className="eyebrow">技术速查</p>
         <h1>pylon 是怎么搭起来的</h1>
         <p className="lede">
-          三个进程各管一层：TUI 只负责显示和输入；Zig 写的 <code>pylond</code> 持有会话、调用模型、执行权限判定；
-          每个会话一个常驻 Python 内核，模型写的代码在里面运行，所有副作用经 RPC 回到 daemon 执行。
-          脚本和编辑器也能连接同一个 daemon。各入口的执行过程见<a href="#tech/workflows/clients">脚本与编辑器接入</a>。
+          原生 Zig CLI 和 OpenTUI 客户端连接 <code>pylond</code>，daemon 内的 engine 管理会话、模型请求、审批与持久化。
+          每个需要执行代码的会话惰性启动一个 Python 3.12 常驻内核。Host SDK 通过 RPC 调用 daemon，
+          Python 自身的文件与子进程操作受当前 OS 沙箱约束。安装后的命令不依赖 Bun，TypeScript 用于开发测试、构建工具与本站。
         </p>
+        <p>下面按当前仓库实现解释入口、状态归属和失败边界。参数逐项说明见<a href="#tech/configuration">配置字典</a>。</p>
+        <p className="muted">源码链接指向 GitHub main，尚未同步的本地改动请查看工作区同名文件。</p>
       </header>
 
       <div className="doc-grid">
         <nav className="toc" aria-label="本页目录">
           <p className="toc-title">本页目录</p>
-          <ol>
-            {SECTIONS.map(([id, label]) => (
-              <li key={id}>
-                <button type="button" onClick={() => scrollTo(id)}>
-                  {label}
-                </button>
-              </li>
-            ))}
-          </ol>
+          <ol>{SECTIONS.map(([id, label]) => <li key={id}><button type="button" onClick={() => scrollTo(id)}>{label}</button></li>)}</ol>
         </nav>
-
         <div className="doc-body">
           <Section id="overview" eyebrow="01 · 总览" title="进程结构">
             <ArchDiagram />
             <ul className="bullets">
-              <li>
-                <strong>每个会话一个 Python 内核</strong>，进程组独立：终端里的 ^C 不会波及它，停止时整组 kill。内核惰性启动，崩溃后下次执行自动重启，并发出 <code>ptc.kernel_started{"{restarted:true}"}</code>，stderr 尾部附在失败结果里。
-              </li>
-              <li>
-                <strong>线程模型</strong>：每个连接一个 reader 线程和一个 writer 线程，每个 turn 一个线程，每个 host call 一个线程（每个内核最多 16 个），全部由 <code>TaskGroup</code> 追踪，关机时统一 join。广播只把帧放进客户端队列，不在锁内做网络 I/O。
-              </li>
-              <li>
-                <strong>关机顺序</strong>：停止 accept → 断开客户端 → 中断所有会话（中止 LLM 流、拒绝待审批、取消 host call）→ kill 后台任务 → 停止内核 → join 所有线程 → 释放。
-              </li>
-              <li>
-                <strong>单实例</strong>：<code>~/.pylon/pylond.sock</code>（0600）上已有存活的 daemon 时拒绝启动；TUI 连不上时会自己拉起 <code>zig-out/bin/pylond</code>。
-              </li>
+              <li><strong>客户端</strong>由 Zig 0.17.1 构建。<code>zig/cli_main.zig</code> 分派 CLI、headless、ACP、RPC、A2A 与 trace 命令，<code>zig/tui_main.zig</code> 启动 native OpenTUI。TUI 保存显示状态，daemon 持有执行与会话状态。</li>
+              <li><strong>daemon</strong>按 socket 做单实例检查，默认监听 <code>$PYLON_HOME/pylond.sock</code>。共享客户端代码负责连接与拉起 daemon，路径来自安装包提取结果、同目录二进制或显式环境覆盖。</li>
+              <li><strong>Python 内核</strong>使用独立进程组、持久命名空间和 async REPL。bridge 实际启动 PATH 中的 <code>python3</code>，开发环境应配置为项目要求的 Python 3.12，并安装快照所需的 dill。崩溃后的下一次执行会重启内核并报告状态。</li>
+              <li><strong>线程与退出</strong>由 TaskGroup 追踪连接 reader / writer、回合与 host call 等工作。广播先入队。关闭时停止接入与客户端，取消会话、后台任务和 MCP，停止内核，等待线程结束后释放资源。</li>
             </ul>
+            <h3>会话内部如何分工</h3>
+            <p><code>Session</code> 组合 <code>TurnController</code>、<code>EventLog</code>、<code>ContextWindow</code>、<code>ApprovalGate</code> 和 <code>Kernel</code>。它们分别管理回合互斥与取消、日志序号、模型上下文、根会话审批和内核生命周期。工作区级 Harness、ShadowGit 与 MCP 由 Runtime 管理。</p>
           </Section>
 
-          <Section id="source" eyebrow="02 · 代码" title="源码地图">
-            <div className="table-scroll">
-              <table className="data">
-                <thead>
-                  <tr>
-                    <th>路径</th>
-                    <th>职责</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {SOURCE.map((s) => (
-                    <tr key={s.path}>
-                      <td className="mono nowrap">{s.path}</td>
-                      <td>{s.role}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+          <Section id="workflows" eyebrow="02 · 能力入口" title="从操作走到实现">
+            <p>六篇工作流按用户操作串起配置、执行步骤和源码。配置字典集中说明默认值、作用域与参数关系。</p>
+            <WorkflowList />
+            <p><a href="#tech/configuration">阅读配置字典 →</a></p>
           </Section>
 
-          <Section id="loop" eyebrow="03 · agent/loop.zig" title="Agent Loop">
-            <p>
-              模型 → <code>python_repl</code> 调用 → 执行结果作为 <code>function_call_output</code> 回传 → 模型 ……
-              直到模型不再调用工具。对话历史由 daemon 自己维护。使用 Responses 时，请求带 <code>store:false</code>，不依赖{" "}
-              <code>previous_response_id</code>，所以能真正压缩和撤销。
-            </p>
+          <Section id="source" eyebrow="03 · 代码" title="源码地图">
+            <p>以下路径均从仓库根目录开始。客户端位于 <code>zig/clients/</code>，daemon 位于 <code>zig/daemon/</code>，执行逻辑位于 <code>zig/engine/</code>，公共协议与 I/O 位于 <code>zig/core/</code>。</p>
+            <div className="table-scroll"><table className="data">
+              <thead><tr><th>路径</th><th>职责</th></tr></thead>
+              <tbody>{SOURCE.map(s => <tr key={s.paths[0]}><td>{s.paths.map(path => <div key={path}><a href={sourceUrl(path)}><code>{path}</code></a></div>)}</td><td>{s.role}</td></tr>)}</tbody>
+            </table></div>
+          </Section>
+
+          <Section id="configuration" eyebrow="04 · 配置" title="配置如何生效">
+            <p>先区分 daemon 启动环境、用户持久配置、项目资源和会话覆盖。每个子系统读取自己的配置，不能用一条全局覆盖顺序概括所有参数。修改 shell 环境不会改变已经运行的 daemon 环境。</p>
+            <div className="table-scroll"><table className="data">
+              <thead><tr><th>用途</th><th>配置入口</th><th>作用域与关系</th></tr></thead>
+              <tbody>{CONFIG.map(([name, entry, description, source]) => <tr key={name}><td>{name}</td><td><code>{entry}</code></td><td>{description}<div><a href={sourceUrl(source)}><code>{source}</code></a></div></td></tr>)}</tbody>
+            </table></div>
+            <Code>{`# 本次启动选择模型与推理级别，保留已有用户配置
+pylon-agent --provider anthropic --model claude-sonnet-4-6 --thinking high
+
+# 查看本地已配置的 provider 与运行环境
+pylon-agent auth list
+pylon-agent doctor`}</Code>
+            <p><code>--thinking</code> 映射到请求的 <code>reasoning_effort</code>，可接受值还受 provider 和具体模型能力约束。<code>subagent_model</code> 是子 Agent 与压缩辅助模型的默认选择，显式子任务 model 或会话覆盖会影响最终请求。完整字段和示例见<a href="#tech/configuration">配置字典</a>。</p>
+          </Section>
+
+          <Section id="providers" eyebrow="05 · providers / MCP" title="模型与连接">
+            <h3>模型 provider</h3>
+            <p><code>provider_auth.Protocol</code> 定义 <code>responses</code>、<code>anthropic</code>、<code>chat_completions</code>、<code>google</code>、<code>bedrock</code> 五种协议。对应适配器处理请求、流式内容、工具调用与用量。Mistral 使用 Chat Completions 的专门处理，Azure、Vertex 与 Codex 登录由 profile 和传输逻辑接入。</p>
+            <p><code>/provider</code>、<code>/models</code>、<code>/effort</code>、<code>/login</code> 和 CLI 的 <code>auth</code> 提供配置入口。<code>providers.json</code> 定义连接，<code>provider-auth.json</code> 保存登录状态。Responses 的普通请求使用 <code>store:false</code>，上下文历史由本地会话提供。Codex 另有 HTTP / WebSocket 传输选择。</p>
+            <p>图片与辅助模型路由读取用户目录的 <code>config.json</code>，再读取 <code>settings.json</code> 中的 <code>imageModel</code>、<code>auxiliaryModel</code>、<code>allowedModels</code> 和 <code>images.blockImages</code>。<code>retry.failover</code> 默认关闭，启用后按显式 profiles 为同名模型选择备用连接，已看到工具调用的失败不会自动重试该请求。</p>
+            <h3>MCP 从发现到调用</h3>
+            <p>工作区注册表加载用户 <code>config.json</code> 中的 <code>mcpServers</code>、项目 <code>.mcp.json</code> 和已启用插件的 MCP 定义。会话还可以挂载 ACP 提供的服务器。支持 stdio 与 HTTP 传输，项目服务器在信任确认前保持 untrusted，启动信任与每次工具调用审批分别处理。</p>
+            <Code>{`mcp.servers()
+mcp.tools("server_name")
+mcp.describe("server_name", "tool_name")
+await mcp.call("server_name", "tool_name", {"query": "example"})`}</Code>
+            <p>调用经过 SDK、host tool 和 MCP registry，随后由 daemon 驱动外部服务器。MCP 服务器运行在 Python 沙箱之外。工具的 <code>readOnlyHint</code>、服务器 <code>always_allow</code>、会话授权和权限模式共同参与判定。<code>timeout_ms</code> 控制调用预算，<code>enabled_tools</code> / <code>disabled_tools</code> 控制工具可用范围。</p>
+            <p>模型配置细节见<a href="#tech/workflows/models">模型与上下文工作流</a>，资源与扩展见<a href="#tech/workflows/workspace">工作区工作流</a>。</p>
+            <Sources paths={["zig/core/provider_auth.zig", "zig/core/provider_transport.zig", "zig/engine/llm/responses.zig", "zig/engine/llm/failover.zig", "zig/engine/agent/model_routing.zig", "zig/engine/mcp/config.zig", "zig/engine/mcp/registry.zig", "python/ptc_worker/sdk/mcp.py"]} />
+          </Section>
+
+          <Section id="loop" eyebrow="06 · agent/loop.zig" title="一次模型回合">
+            <Code>{`TUI / CLI / ACP / RPC
+  → prompt.submit
+  → daemon/dispatch_turns.zig
+  → Session.tryBeginPrompt → TurnController
+  → agent/loop.zig · runSubmittedThread
+  → modelLoop → modelStep → provider adapter
+  → executeCall → CellExecutor → Kernel.execWithMedia
+  → Python exec_result → 工具结果 → 下一次模型请求
+  → 回合结果、用量、快照与客户端事件`}</Code>
             <ol className="numbered">
-              <li>写入 <code>user.message</code> 事件，把 user item 追加到 history。</li>
-              <li>history 超过 400KB 时先自动 compact（摘要置顶活跃约束，早期原文可用 <code>harness.search_history</code> 检索）。</li>
-              <li>
-                首次组装出 AGENTS.md + Memory + Skills/Agents/MCP 索引 + 权限模式说明后，在当前压缩窗口内冻结前缀以保住提示词缓存；窗口中途变化追加为尾部{" "}
-                <code>developer</code> 通知，发起流式请求（Responses 使用 <code>parallel_tool_calls:true</code>）。
-              </li>
-              <li>文本和推理增量实时推送；最终文本写入 history，发出 <code>llm.text_done</code> 和 <code>llm.usage</code>。</li>
-              <li>
-                所有 function call 先写入 history，再逐个执行并写入对应输出。中断时剩余调用写入“未执行”输出，保证每个调用都有配对。
-              </li>
-              <li>本步还有工具调用就回到第 2 步。模型结束工具调用、用户中断或请求失败时，本轮结束。</li>
+              <li>申请会话执行槽，建立 turn 与文件 / 内核检查点，处理用户提示和 hooks，再追加用户历史与事件。</li>
+              <li>请求前由 <code>context_budget.shouldCompact</code> 判断 token 预算。已有 provider 输入用量作为前缀测量值，只估计之后新增内容。</li>
+              <li>组装项目指令、Memory、Skills / Agents / MCP 索引和权限说明。同一压缩窗口冻结前缀，变化以尾部通知进入上下文。</li>
+              <li>流式文本、推理与用量推送给客户端，provider 原生内容和可移植历史由对应适配器保存。</li>
+              <li>先记录工具调用，再逐个处理本步调用。<code>python_repl</code> 经工具 hooks 和 cell 权限门进入内核，结果写回模型历史。取消或预算耗尽时，为未执行调用写入对应结果。</li>
+              <li>根据回答、工具调用、provider continuation、失败或中断推进循环。启用 goal、autonomous 或验收 gate 时，还要满足相应预算和验收状态，最终文字本身不代表验收通过。</li>
             </ol>
-            <h3>中断（Esc / stream.interrupt）</h3>
-            <p>
-              触发取消令牌（shutdown LLM socket）→ 向内核发 SIGINT，变成 <code>KeyboardInterrupt</code>，同步 host call
-              在等待时也能被打断 → 取消该内核所有进行中的 host call，kill 其 shell 进程组 → 唤醒审批等待 → 级联到前台子 Agent。
-              同一会话同一时刻只允许一个 turn、compact 或 refine（<code>Session.tryBegin</code>）。
-            </p>
+            <h3>中断与回合互斥</h3>
+            <p><code>stream.interrupt</code> 触发 TurnController 的模型与 shell 取消令牌，内核接收 SIGINT 和带 exec id 的 interrupt 帧，进行中的 host call、审批等待及前台子任务随之取消。<code>Session.tryBegin</code> / <code>tryBeginPrompt</code> 限制同一会话同时执行的主操作。回合中的新消息由 steering / follow-up 队列处理。</p>
+            <Sources paths={["zig/daemon/dispatch_turns.zig", "zig/engine/agent/loop.zig", "zig/engine/session/turn_controller.zig", "zig/engine/agent/steering.zig", "zig/engine/agent/context_budget.zig"]} />
           </Section>
 
-          <Section id="hostcall" eyebrow="04 · ptc/" title="一次 host call 的路径">
-            <p>以 ask 模式下模型调用 <code>edit.replace(...)</code> 为例：</p>
+          <Section id="hostcall" eyebrow="07 · kernel / SDK" title="一次 host call 的路径">
+            <p>以 ask 模式的 <code>edit.replace(path, old, new)</code> 为例，假定当前 Python cell 已通过权限门。</p>
             <ol className="numbered">
-              <li>模型返回 <code>python_repl</code> 调用，daemon 把代码作为 <code>exec</code> 帧发给内核。</li>
-              <li>内核执行到 <code>edit.replace</code>，SDK 发出上行 <code>host_call</code> 帧并阻塞当前 cell。</li>
-              <li>
-                <code>bridge.zig</code> 为这次调用起一个线程，交给 <code>tools.zig</code>：先做 workspace 路径解析，再走{" "}
-                <code>Policy.check(effect, inside_workspace, command)</code>。
-              </li>
-              <li>判定为 ask：计算 unified diff，发 <code>approval.request</code> 给所有 attach 的 TUI，线程等待。</li>
-              <li>
-                用户选择后收到 <code>approval.resolve</code>。拒绝时理由作为 <code>HostCallError</code> 抛回 Python；允许时检查文件在审批期间是否被改过，再用临时文件 + rename 原子写入。
-              </li>
-              <li>
-                结果以 <code>host_result</code> 帧回到内核，cell 继续运行；cell 结束后 <code>exec_result</code> 变成{" "}
-                <code>function_call_output</code>。
-              </li>
+              <li><code>python/ptc_worker/sdk/edit.py</code> 调用 <code>host_call_sync("edit.replace", ...)</code>，发送 host_call，等待 host_result。</li>
+              <li><code>PtcBridge</code> 接收请求并分配 host call 工作线程，<code>tools.dispatch</code> 进入 PreToolUse / PostToolUse 管线。</li>
+              <li><code>editReplace</code> 解析并规范化路径，检查委派的 <code>owned_paths</code>、匹配文本与替换次数，生成 diff。</li>
+              <li><code>ApprovalGate.requestApproval</code> 调用 <code>Policy.check(Query)</code>。Query 包含 effect、inside、protected、sandboxed、escalate 等事实。需要用户时向根会话客户端发出 <code>approval.request</code>。</li>
+              <li>收到 <code>approval.resolve</code> 后，拒绝理由回到 Python。允许时重新比较审批前后的文件内容，发生变化就要求重新读取，否则以临时文件与 rename 写入，并记录文件写入证据。</li>
+              <li><code>host_result</code> 让 SDK 返回或抛出 HostCallError。cell 完成后发出 <code>exec_result</code>，daemon 格式化、裁剪后作为工具结果交回模型。</li>
             </ol>
+            <p>新的 <code>await edit(path, old_str, new_str)</code> 入口还要求先通过 <code>fs.read</code> 或已记录的文件读取取得当前版本，并检查 mtime 与大小。同步 <code>edit.replace</code> 仍然可用。</p>
+            <Sources paths={["python/ptc_worker/sdk/edit.py", "python/ptc_worker/rpc.py", "zig/engine/kernel/bridge.zig", "zig/engine/kernel/tools.zig", "zig/engine/session/approval_gate.zig"]} />
           </Section>
 
-          <Section id="protocol" eyebrow="05 · protocol/frames.zig" title="协议">
-            <p>
-              TUI 与 daemon 之间、daemon 与 Python 内核之间都是换行分隔的 JSON。客户端帧格式统一为{" "}
-              <code>{"{type, session_id, seq, payload}"}</code>。<code>seq</code> 按会话递增，落盘事件的 seq 就是它在会话文件里的
-              entry id；不属于事件流的直接回复使用 <code>seq: 0</code>。
-            </p>
+          <Section id="protocol" eyebrow="08 · core/protocol" title="协议与回放">
+            <p>本地客户端与 daemon 使用 Unix socket 上的 NDJSON，信封为 <code>{"{type, session_id, seq, payload}"}</code>。会话事件序号递增，持久事件关联 journal entry id，直接回复使用 <code>seq: 0</code>。daemon 与 Python 也使用 NDJSON，但采用 exec、host_call 等内核专用帧格式。ACP、兼容 RPC 和 A2A 在各自适配层转换协议。</p>
             <div className="split">
-              <div>
-                <h3>命令（TUI → daemon）</h3>
-                <Code>{`session.create / attach / list
-session.undo / redo · turn.list
-prompt.submit {text}
-stream.interrupt
-approval.resolve {call_id, decision, feedback?}
-mode.set {mode}
-vars.request · bg.list · bg.kill
-compact.run · refine.run · refine.apply {id}
-config.get · config.set`}</Code>
-              </div>
-              <div>
-                <h3>事件（daemon → TUI）</h3>
-                <Code>{`session.attached → 回放 → session.snapshot
-user.message
-llm.reasoning_delta/done · llm.text_delta/done
-llm.usage
-ptc.exec_start · ptc.stdout_delta · ptc.exec_end
+              <div><h3>客户端命令</h3><Code>{`session.create / session.attach / session.list
+session.undo / session.redo / turn.list
+prompt.submit / stream.interrupt
+approval.resolve / mode.set
+compact.run / refine.run / refine.apply
+config.get / config.set / config.models.list
+goal.set / loop.add / factory.control
+vars.request / bg.list / bg.kill`}</Code></div>
+              <div><h3>daemon 事件</h3><Code>{`session.attached → 历史回放 → session.snapshot
+user.message / prompt.queue_state
+llm.text_delta / llm.text_done / llm.usage
+ptc.exec_start / ptc.stdout_delta / ptc.exec_end
 ptc.kernel_started
-approval.request / resolved
-rlm.tree_update · rlm.child_event
-bg.task_update / done
-compact.summary · mode.changed · system.notice`}</Code>
-              </div>
+approval.request / approval.resolved
+rlm.tree_update / rlm.child_event
+session.restore_result / system.notice`}</Code></div>
             </div>
-            <p>
-              <strong>Attach 语义</strong>：在会话事件锁内完成“订阅 + 回放当前路径上的事件”，客户端恰好收到每个事件一次且按序；之后补发快照、仍待处理的审批、子 Agent 树和后台任务。审批请求不落盘，所以不会回放出过期弹窗。
-            </p>
+            <p>Attach 时在 EventLog 锁内登记订阅并捕获回放边界，把 replay job 放入客户端 writer 队列。writer 分批读取历史，同一连接的实时帧排在回放之后。随后补充快照、消息队列、待审批和任务状态。待审批请求不作为旧弹窗回放，尚未解决的审批单独补发。</p>
+            <Sources paths={["zig/daemon/server.zig", "zig/core/protocol/commands.zig", "zig/core/protocol/events.zig", "zig/engine/session/event_log.zig"]} />
           </Section>
 
-          <Section id="kernel" eyebrow="06 · python/ptc_worker" title="Python 内核">
+          <Section id="kernel" eyebrow="09 · python/ptc_worker" title="Python 内核">
             <ul className="bullets">
-              <li>
-                <strong>协议隔离</strong>：启动时把协议管道 dup 到私有 fd，fd 0 指向 <code>/dev/null</code>，fd 1 重定向到 fd 2。用户代码或子进程写 stdout 不会破坏协议帧，读 stdin 也不会抢走帧。子进程写到 fd 2 的输出每个 cell 最多保留 16KB，作为 <code>subprocess_output</code> 返回。
-              </li>
-              <li>
-                <strong>RPC</strong>：下行 <code>exec</code> / <code>interrupt</code> / <code>inspect_vars</code> / <code>shutdown</code> /{" "}
-                <code>host_result</code>；上行 <code>ready</code> / <code>stream</code> / <code>exec_result</code> /{" "}
-                <code>vars_snapshot</code> / <code>host_call</code> / <code>host_cancel</code>。
-              </li>
-              <li>
-                <strong>中断</strong>：daemon 先发 SIGINT，再发带 exec id 的 <code>interrupt</code> 帧。内核空闲时 SIGINT 会被忽略，这个帧保证排队中的 cell 被跳过、信号丢失时重发。
-              </li>
-              <li>
-                <strong>Host SDK</strong>：预导入到命名空间，同步方法用 <code>host_call_sync</code>，<code>rlm.*</code> 是 async。
-              </li>
+              <li><strong>持久命名空间</strong>支持跨 cell 变量和顶层 await。同步 SDK 等待 RPC，async SDK 可以在一个 cell 中组织并发调用。</li>
+              <li><strong>协议管道</strong>启动时复制到私有 fd，stdin 指向 <code>/dev/null</code>，原始 stdout 重定向到 stderr，避免用户代码或子进程破坏 RPC 帧。</li>
+              <li><strong>输出</strong>Python stdout / stderr 分路限额，超限内容有界保留在 <code>_last_overflow_output</code>。原始子进程输出由 bridge 收集为 <code>subprocess_output</code>。</li>
+              <li><strong>执行边界</strong><code>fs</code>、<code>edit</code>、<code>sh.run</code>、<code>mcp</code> 等 Host SDK 请求由 daemon 处理。Python <code>open</code> 与 subprocess 也可在内核中执行，<code>sh.start</code> 经 host 批准后在内核启动交互 shell，它们遵守内核进程的沙箱 profile。</li>
+              <li><strong>恢复</strong>变量快照只恢复成功保存的对象。dill 缺失、变量跳过、快照被裁剪或内核重启失败都会影响可恢复状态，不能依靠重新执行历史代码补回。</li>
             </ul>
-            <Code>{`fs.read(path, start_line=None, end_line=None) · fs.list · fs.exists · fs.write
-edit.replace(path, old, new, replace_all=False) · edit.create(path, content)
-search.glob(pattern) · search.rg(query, path=".")
-sh.run(cmd, cwd=None, timeout=120, escalate=False, justification=None)
-sh.bg(cmd, ...) · sh.bg_status(id)
-await rlm.gather([task, ...]) · await rlm.spawn(task, background=True) · await rlm.wait(id)
-harness.list_skills() · harness.load_skill(name) · harness.read_memory()`}</Code>
+            <Code>{`# 在 python_repl 中执行的 Host SDK 示例
+text = fs.read("README.md", start_line=1, end_line=30)
+print(text)
+files = search.glob("**/*.zig")
+result = sh.run("git status --short", timeout=120)
+print(result)
+
+# async 委派返回结果或可等待的 handle
+child = await rlm.spawn(task="阅读 README 并总结", background=True)
+result = await rlm.wait(child)
+print(result)`}</Code>
+            <p>Shell、媒体、子 Agent 和 Factory SDK 的具体使用分别见<a href="#tech/workflows/workspace">工作区操作</a>与<a href="#tech/workflows/factory">任务拆分工作流</a>。</p>
           </Section>
 
-          <Section id="permission" eyebrow="07 · policy / sandbox / reviewer" title="权限与沙箱">
+          <Section id="permission" eyebrow="10 · policy / sandbox / reviewer" title="权限与沙箱">
+            <p>权限门决定 Host SDK 的动作是否执行，OS 沙箱约束 Python 与受沙箱包装的 shell。沙箱允许读取宿主文件，主要限制写入位置与网络。工作区写沙箱内的 Python 原生写入可直接发生，ask 对 SDK 编辑的审批不能覆盖所有 Python 原生 I/O。</p>
+            <div className="table-scroll"><table className="data">
+              <thead><tr><th>模式</th><th>可用沙箱 profile</th><th>Host 动作与回退</th></tr></thead>
+              <tbody>
+                <tr><td><code>plan</code></td><td><code>read_only</code></td><td>拒绝 SDK 写入、沙箱外 shell 和非只读 MCP。无沙箱时 cell 需要用户审批。</td></tr>
+                <tr><td><code>ask</code></td><td><code>workspace_write</code></td><td>SDK 写入询问用户，沙箱内 cell / shell 可执行。沙箱外 shell 或无沙箱 cell 需要审批。</td></tr>
+                <tr><td><code>auto_edit</code></td><td><code>workspace_write</code></td><td>放行普通工作区 SDK 编辑，工作区外或受保护 .git 写入仍询问。无沙箱 cell 需要审批。</td></tr>
+                <tr><td><code>auto</code></td><td><code>workspace_write</code></td><td>沙箱内 cell / shell 可执行。越过沙箱的编辑、命令和非只读 MCP 进入审查模型。无沙箱时审查整个 cell。</td></tr>
+                <tr><td><code>full_access</code></td><td><code>none</code></td><td>Policy 放行动作，不使用 OS 沙箱。</td></tr>
+              </tbody>
+            </table></div>
             <ul className="bullets">
-              <li>
-                <strong>Linux · bubblewrap</strong>：<code>--ro-bind / /</code>、<code>--unshare-net</code>，/tmp 与工作区 <code>--bind</code>，
-                <code>.git</code> 再 <code>--ro-bind</code>。挂载顺序保证后者覆盖前者，工作区在 /tmp 下也成立。
-              </li>
-              <li>
-                <strong>macOS · sandbox-exec</strong>：Seatbelt 规则先 <code>deny file-write*</code>，再放行 /tmp 和工作区，再拒绝 <code>.git</code>；
-                <code>deny network*</code>。
-              </li>
-              <li>
-                可写根只取自 daemon 的工作区，从不取自模型传入的 <code>cwd</code>；<code>cwd</code> 在工作区外的命令按沙箱外处理。内核的快照目录{" "}
-                <code>session-artifacts/&lt;id&gt;/</code> 额外可写。
-              </li>
-              <li>
-                启动时探测一次沙箱（<code>PYLON_SANDBOX=off</code> 视为不可用）。不可用时 plan / ask / auto_edit 下每个 cell 都要用户批准，system prompt 也如实告诉模型。
-              </li>
-              <li>
-                切换模式导致沙箱配置变化时，内核在下一个 cell 前重启：先写快照，再以新配置启动并恢复变量。
-              </li>
-              <li>
-                <strong>路径 jail</strong>：先按词法解析，再对最深的已存在祖先目录做 <code>realpath</code>，防止通过工作区内的符号链接逃逸。
-              </li>
-              <li>
-                <strong>审查模型（auto）</strong>：只看到用户自己最近的消息和待执行的 cell，不看 assistant 文字和工具输出，避免被说服或被注入。返回{" "}
-                <code>{`{"decision":"allow"|"block","reason"}`}</code>；拦截理由作为 cell 结果交回模型。连续 3 次拦截，或审查调用失败、回复无法解析时，改为询问用户。
-              </li>
+              <li>Linux 使用 bubblewrap 的只读根挂载与 <code>--unshare-net</code>，按 profile 放行 /tmp、工作区和快照目录，工作区 .git 保持只读。macOS 用 Seatbelt 表达相应写入和网络限制。</li>
+              <li>可写工作区取自 Session 的真实工作区。Host 路径按词法规范化，再解析最深已存在祖先的符号链接，判断 inside 和 protected_git。模型传入的 cwd 不会增加可写根。</li>
+              <li>启动探测失败或 <code>PYLON_SANDBOX=off</code> 时，实际 profile 为 none。上述人工审批可以由该会话中的“始终允许 cell”授权放行，auto 仍使用审查路径。模式切换需要不同 profile 时，内核在后续执行前保存快照、重启并恢复变量。</li>
+              <li>auto 审查模型只接收选取的根用户消息和待执行动作，无工具权限。连续 3 次拦截后的动作、审查失败或动作超限转人工，允许动作会重置拦截计数。</li>
+              <li>MCP 的只读标记由服务器声明。非只读调用在 plan 中拒绝，其他模式会结合 <code>always_allow</code>、已授权工具和 auto 审查判断。MCP 副作用无法由本地快照撤销。</li>
             </ul>
+            <Sources paths={["zig/engine/policy/policy.zig", "zig/engine/policy/sandbox/sandbox.zig", "zig/engine/agent/reviewer.zig", "zig/engine/session/approval_gate.zig", "zig/engine/kernel/bridge.zig"]} />
           </Section>
 
-          <Section id="persistence" eyebrow="08 · session/" title="持久化">
-            <p>
-              原则：<strong>日志负责“发生了什么”，快照负责“能回到哪里”。</strong>LLM 输出不确定、工具有副作用，所以永远不靠重放代码恢复状态。存储结构参考
-              prime-agent：每个会话一个树形、只追加的 JSONL 文件。
-            </p>
-            <Code>{`~/.pylon/                              0700
+          <Section id="persistence" eyebrow="11 · session / state.py" title="持久化">
+            <p>会话 JSONL 保存历史与事件，内核快照和 Shadow git 保存恢复所需的状态。加载历史会重建模型上下文与客户端时间线，恢复过程不重新执行历史工具调用。</p>
+            <Code>{`$PYLON_HOME/                         默认 ~/.pylon
 ├── pylond.sock · pylond.sock.pid
-├── config.json                        0600  base_url / api_key / model
-├── memory.md                          用户级 Memory
+├── config.json                      模型默认值、MCP、部分运行设置
+├── providers.json                   provider profile 定义
+├── provider-auth.json               登录状态与凭据
+├── resources.json                   用户 / 内置资源启停
+├── memory.md                        用户级 Memory
 ├── sessions/
-│   ├── <id>.jsonl                     树形会话文件
-│   └── index.json                     根会话索引，可从会话文件重建
+│   ├── <id>.jsonl                   树形会话文件
+│   └── index.json                   根会话索引
 ├── session-artifacts/<id>/
-│   ├── kernel-state.dill · .json      最新内核快照，revive 读它
-│   ├── kernel/<entry>.dill · .json    turn 开始时保留的快照
-│   ├── long-tasks.json                目标预算、调度和验收结果
-│   ├── refinements/<id>.json          已批准的提案修订
-│   ├── pending.json                   进行中的撤销 / 重做
-│   ├── rlm/<child>.jsonl              子会话文件
-│   └── bg-N.log                       后台 shell 输出
-└── shadow/<sha256(ws)[0..16]>.git     工作区文件快照`}</Code>
-            <h3>会话文件</h3>
-            <p>
-              首行 header，之后每行一个带 <code>id</code> / <code>parent_id</code> 的 entry，构成一棵树。leaf 是文件最后一条 entry，新 entry 总是挂在 leaf 下。
-              路径 = 从 leaf 沿 <code>parent_id</code> 回到根；因为父节点总比子节点先写，顺序读一遍文件就能得到有序路径。
-            </p>
-            <div className="table-scroll">
-              <table className="data">
-                <thead>
-                  <tr>
-                    <th>type</th>
-                    <th>内容</th>
-                    <th>进入模型上下文</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td className="mono">item</td>
-                    <td>模型历史条目，可包含 Messages 原生内容块</td>
-                    <td>是</td>
-                  </tr>
-                  <tr>
-                    <td className="mono">event</td>
-                    <td>UI 帧，attach 时回放</td>
-                    <td>否</td>
-                  </tr>
-                  <tr>
-                    <td className="mono">turn</td>
-                    <td>一轮的起点：shadow git commit、是否有内核快照</td>
-                    <td>否</td>
-                  </tr>
-                  <tr>
-                    <td className="mono">compaction</td>
-                    <td>摘要，替换此前的全部内容</td>
-                    <td>以摘要形式</td>
-                  </tr>
-                  <tr>
-                    <td className="mono">undo · redo</td>
-                    <td>目标 turn、来源 leaf、文件快照、给模型的说明</td>
-                    <td>说明作为一条消息</td>
-                  </tr>
-                  <tr>
-                    <td className="mono">session_info · usage</td>
-                    <td>标题、模式；token 用量</td>
-                    <td>否</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <p>
-              每条 entry 一次 <code>write</code>，不 fsync；daemon 崩溃最多丢正在写的那一行，加载时截掉不完整的尾行。这是唯一会改写会话文件的情况。
-            </p>
+│   ├── kernel-state.dill · .json    最新内核快照与清单
+│   ├── kernel/<entry>.dill · .json  检查点快照
+│   ├── long-tasks.json              目标、调度和验收状态
+│   ├── refinements/<id>.json        提案修订记录
+│   ├── pending.json                未完成的恢复操作
+│   ├── rlm/<child>.jsonl            子会话文件
+│   └── bg-N.log                     后台 shell 输出
+└── shadow/<workspace hash>.git      独立工作区快照仓库`}</Code>
+            <p>这是默认持久会话布局，目录会按需生成。<code>--session-dir</code> 可以改变会话存放位置，<code>--no-session</code> 使用临时状态。配置与会话文件按 owner-only 权限写入。</p>
+            <h3>树形会话文件</h3>
+            <p>首行为 header，后续 entry 用 <code>id</code> / <code>parent_id</code> 连成树，当前 leaf 确定活跃路径。撤销与分支切换追加指向目标路径的记录，旧分支仍可被查询。</p>
+            <div className="table-scroll"><table className="data">
+              <thead><tr><th>entry 类型</th><th>保存内容与读取方式</th></tr></thead>
+              <tbody>
+                <tr><td><code>item</code></td><td>模型历史，包含适配器保存的原生内容。ContextWindow 按当前路径重建请求。</td></tr>
+                <tr><td><code>event</code></td><td>客户端事件，attach 时按回放规则投影成界面。</td></tr>
+                <tr><td><code>turn</code></td><td>回合起点、文件 commit 和内核快照是否存在。</td></tr>
+                <tr><td><code>compaction</code></td><td>压缩后的上下文，早期原文仍可用历史检索读取。</td></tr>
+                <tr><td><code>undo / redo</code></td><td>目标、来源 leaf、文件状态和恢复说明。</td></tr>
+                <tr><td><code>session_info / usage / semantic</code></td><td>会话元数据、用量、请求来源与执行关联。</td></tr>
+              </tbody>
+            </table></div>
+            <p><code>Journal.appendLine</code> 追加并 flush 缓冲写入，没有每条 fsync 的持久性保证。加载时修复不完整尾行，不能据此保证异常断电时最多只丢一行。EventLog 记录落盘降级状态。</p>
             <h3>内核快照</h3>
             <ul className="bullets">
-              <li>
-                格式：magic 头，之后每个变量一条记录 <code>u32 名字长度 · 名字 · u64 blob 长度 · dill blob</code>，流式写入，<code>dill.settings["recurse"] = True</code>。
-              </li>
-              <li>逐变量序列化，失败或超限只跳过自己并记入清单的 <code>skipped</code>；下划线开头的名字和 SDK 对象不参与。</li>
-              <li>payload 与清单各写一个临时文件，两个都写完后才依次 <code>os.replace</code>。</li>
-              <li>
-                turn 结束且本轮执行过 Python 时异步拍快照；turn 开始时把 <code>kernel-state.*</code> 硬链接为 <code>kernel/&lt;turn_id&gt;.*</code>，不复制数据。
-              </li>
-              <li>恢复时文件句柄还原成占位对象，避免 dill 以 "w" 重新打开而清空用户文件。同一快照连续恢复失败 2 次后放弃并告知。</li>
+              <li>使用 magic 头与逐变量 dill 记录。下划线开头的名字、SDK 对象和无法保存的变量不进入可恢复集合，清单记录 skipped。</li>
+              <li>payload 与清单分别写临时文件后替换。回合结束时按内核状态拍快照，开始下一轮时把最新快照硬链接为 turn 检查点。</li>
+              <li>文件句柄恢复为占位对象，避免重新以写模式打开文件。同一快照连续恢复失败 2 次后停止尝试并报告。</li>
             </ul>
             <h3>Shadow git</h3>
-            <p>
-              每个工作区一个 bare 仓库，每个会话一个独立 index。只用 plumbing 命令，不动 HEAD，不触发 hooks，显式隔离用户的 git 配置：
-            </p>
-            <Code>{`GIT_DIR=<shadow>.git GIT_WORK_TREE=<workspace> GIT_INDEX_FILE=<shadow>.git/index-<session>
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+            <p>每个工作区使用独立 bare 仓库，每个会话使用独立 index，隔离用户 Git 配置、HEAD 与 hooks。通过 plumbing 命令建立快照及 turn 变更记录，后者保存写入归属，供默认撤销选择可恢复内容。</p>
+            <Code>{`GIT_DIR=<shadow>.git
+GIT_WORK_TREE=<workspace>
+GIT_INDEX_FILE=<shadow>.git/index-<session>
+GIT_CONFIG_NOSYSTEM=1
+GIT_CONFIG_GLOBAL=/dev/null
+GIT_TERMINAL_PROMPT=0
 
+# 实现使用的核心操作
 git add -A
-tree=$(git write-tree)
-commit=$(git commit-tree $tree -m "pylon <session_id> <entry_id>")
-git update-ref refs/pylon/<session_id>/<entry_id> $commit`}</Code>
-            <p>
-              commit 不带父节点，每个快照只靠自己的 ref 可达，删掉 ref 后 gc 才能真正回收。gc 用 <code>--auto --prune=1.hour.ago</code>，绝不 <code>--prune=now</code>，避免删掉其他会话刚写入、尚未建 ref 的对象。
-            </p>
+git write-tree
+git commit-tree <tree> -m "pylon snapshot"
+git update-ref refs/pylon/<session>/<entry> <commit>`}</Code>
+            <Sources paths={["zig/engine/session/store.zig", "zig/engine/session/journal.zig", "zig/engine/session/event_log.zig", "zig/engine/session/rewind.zig", "zig/engine/session/shadow_git.zig", "python/ptc_worker/state.py"]} />
           </Section>
 
-          <Section id="undo" eyebrow="09 · session/rewind.zig" title="撤销与重做">
-            <p>
-              原子单元是 turn。一次撤销把对话、时间线、内核、文件一起移到目标 turn 开始之前；某一部分做不到时在结果里报告，不静默。
-            </p>
+          <Section id="undo" eyebrow="12 · session/rewind.zig" title="撤销与重做">
+            <p>撤销以根会话的 turn 为单位。运行中的主回合需要先中断，后台任务需要先停止，或在请求中显式设置 <code>kill_bg</code>。默认 <code>restore_files=true</code>、<code>include_unattributed=false</code>，只反向应用有记录的 Agent 写入，保留无法归属的改动。</p>
             <ol className="numbered">
-              <li>
-                <strong>保存现场</strong>：预分配 undo entry 的 id U；shadow git 快照得到 commit C；内核补拍快照并保留为{" "}
-                <code>kernel/&lt;U&gt;.*</code>。
-              </li>
-              <li>
-                <strong>写意图</strong>：原子写 <code>pending.json</code>。
-              </li>
-              <li>
-                <strong>提交</strong>：追加 undo entry，挂在目标 turn T 的父节点下，记下 <code>from_leaf</code>。它成为新的 leaf。
-              </li>
-              <li>
-                <strong>恢复</strong>：文件只恢复 <code>git diff --name-only T.files C</code> 列出的路径；内核停止，用 <code>kernel/&lt;T&gt;.*</code>{" "}
-                覆盖 <code>kernel-state.*</code>，下次执行时惰性 revive。
-              </li>
-              <li>
-                <strong>收尾</strong>：删除 <code>pending.json</code>，重建上下文，向所有客户端重放。
-              </li>
+              <li>保存当前文件状态与可用内核快照，为 redo 留下恢复点。</li>
+              <li>根据所选 turn 的变更记录计算文件目标，检查是否能恢复。<code>include_unattributed=true</code> 会纳入所选回合快照中的全部改动，<code>restore_files=false</code> 保留磁盘文件。</li>
+              <li>原子写 pending.json，再追加挂在目标 turn 父节点下的 undo entry，记录 from_leaf 与恢复元数据。</li>
+              <li>执行文件恢复，停止当前内核，把目标快照放到 kernel-state，下次执行惰性 revive。缺少目标快照时内核从空状态开始。</li>
+              <li>完成恢复收尾、重建上下文和客户端回放，发出 <code>session.restore_result</code>，分别报告 restored / deleted 路径、文件说明、has_snapshot 与 MCP 副作用。</li>
             </ol>
-            <p>
-              重做不需要单独的栈：从 leaf 往上跳过 redo entry，遇到 undo entry 就能重做到它的 <code>from_leaf</code>。新的 prompt 挂在 undo 之下，重做自然失效。
-              daemon 在提交之后、恢复完成之前崩溃时，下次加载看到 <code>pending.json</code> 且 leaf 正是它记录的 entry，就重新执行恢复步骤；文件按 commit checkout、快照整份覆盖，重复执行结果不变。
-            </p>
+            <p>Redo 根据 undo 的 <code>from_leaf</code> 恢复。撤销后出现新的提示会形成新分支，使原来的重做路径失效。提交恢复记录后意外退出，加载时可通过 pending.json 继续相应恢复步骤。</p>
+            <p>网络请求、MCP 调用以及工作区外写入无法随本地恢复撤销。文件恢复失败会报告，并向模型追加磁盘状态可能不一致的说明。会话分支、历史检索和导入导出见<a href="#tech/workflows/sessions">会话工作流</a>。</p>
+            <Sources paths={["zig/core/protocol/commands.zig", "zig/daemon/dispatch_sessions.zig", "zig/engine/session/rewind.zig", "zig/engine/session/shadow_git.zig"]} />
           </Section>
 
-          <Section id="rlm" eyebrow="10 · rlm/scheduler.zig" title="子 Agent 与后台任务">
+          <Section id="rlm" eyebrow="13 · agent/rlm" title="子 Agent 与后台任务">
             <ul className="bullets">
-              <li>每个子 Agent 是一个子会话（id 形如 <code>&lt;root&gt;-subXXXX</code>），运行完整的 agent loop，结果为其最终回答；结束后停止其内核。</li>
-              <li>全局最多 4 个子 Agent 并行。根会话的递归深度默认为 2，可用 <code>/rlm-max-depth</code> 在 0 到 8 之间调整。子 Agent 共享根会话的 policy 和审批队列，审批弹窗出现在根会话。</li>
-              <li>
-                <code>rlm.gather</code> 阻塞等待全部完成；<code>rlm.spawn(background=True)</code> 立即返回，<code>rlm.wait(id)</code> 取结果，完成时发出{" "}
-                <code>bg.task_done</code>。
-              </li>
-              <li>
-                可通过 <code>/subagent-model</code>、Agent frontmatter 的 <code>model</code> 或 <code>rlm.spawn(..., model=...)</code> 把子任务和后台压缩路由到轻模型；超长返回采用头尾截断并提示通过 <code>rlm.messages</code> 取回全文。
-              </li>
-              <li>
-                <code>bg.kill</code>：子 Agent → 中断子会话；shell → kill 进程组。子会话文件写在父会话的 <code>session-artifacts/&lt;parent&gt;/rlm/</code> 下。
-              </li>
+              <li>子 Agent 是有独立历史和内核的子会话，执行完整模型循环，共享根会话的 Policy 与审批队列。调度器在同一 daemon 内提供 4 个运行名额。</li>
+              <li>默认递归深度为 2。<code>/rlm-max-depth N</code> 修改当前会话，<code>--global</code> 同时保存新会话默认值。深度控制可否继续委派，与运行并发数分别生效。</li>
+              <li><code>await rlm.gather(tasks)</code> 等待整组结果，<code>await rlm.spawn(..., background=True)</code> 返回 handle，再用 <code>rlm.wait</code> 取结果。<code>spawn_many(max_concurrency=8)</code> 控制并发提交请求，实际执行仍由调度器安排。</li>
+              <li>任务可提供 contract、constraints、owned_paths、success_criteria 与 verify。相互覆盖的 owned_paths 会影响兄弟任务调度，SDK 写入检查其范围。结果中的 <code>ok</code> 与 <code>verification.passed</code> 用于判断执行和验收是否成功。</li>
+              <li>显式 spawn model、Agent 定义与 <code>subagent_model</code> 参与子任务模型选择，thinking 和 subagent_effort 也可传递。<code>bg.kill</code> 分别中断子会话或终止 shell 进程组。</li>
             </ul>
+            <p>Factory 的图定义、参数绑定、运行记录与恢复入口见<a href="#tech/workflows/factory">任务拆分与协作</a>。持续目标、loop、schedule 与 heartbeat 见<a href="#tech/workflows/goals">目标与定时执行</a>。</p>
+            <Sources paths={["zig/engine/agent/rlm/scheduler.zig", "zig/engine/agent/rlm/child_options.zig", "python/ptc_worker/sdk/rlm.py", "python/ptc_worker/sdk/agent_family.py"]} />
           </Section>
 
-          <Section id="limits" eyebrow="11 · 常量" title="关键上限">
-            <div className="table-scroll">
-              <table className="data">
-                <thead>
-                  <tr>
-                    <th>名称</th>
-                    <th className="num">值</th>
-                    <th>作用</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {LIMITS.map(([k, v, d]) => (
-                    <tr key={k}>
-                      <td className="mono nowrap">{k}</td>
-                      <td className="num nowrap">{v}</td>
-                      <td>{d}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+          <Section id="limits" eyebrow="14 · 预算与常量" title="预算与上限">
+            <p>下表使用 KiB / MiB / GiB 表示二进制容量。环境变量、会话参数和固定常量分别标明，表中未提供配置入口的常量需要修改实现才能改变。</p>
+            <h3>自动压缩的实际计算</h3>
+            <p>从 provider 与模型取得 window 和 output 默认值，再读取三个正整数环境覆盖值。若请求的 output 大于等于 window，改用默认 output 与半个 window 中较小的值。</p>
+            <Code>{`usable = max(1, window - output)
+default_threshold = usable - floor(usable / 10)
+threshold = min(usable, PYLON_AUTO_COMPACT_TOKENS 或 default_threshold)
+
+# 例子，均为 daemon 启动环境
+PYLON_CONTEXT_WINDOW=12000
+PYLON_MAX_OUTPUT_TOKENS=2000
+# 未设置 PYLON_AUTO_COMPACT_TOKENS 时，threshold = 9000
+# 设置为 7000 时，threshold = 7000
+# 设置为 18000 时，threshold 被限制为 10000`}</Code>
+            <p>当估计的请求输入 tokens 达到 threshold 时触发压缩。<code>PYLON_MAX_OUTPUT_TOKENS</code> 在这里参与本地预算预留，实际请求字段还取决于 provider 适配器。例如 Messages 当前请求生成上限固定为 8192。</p>
+            <div className="table-scroll"><table className="data">
+              <thead><tr><th>名称</th><th>值 / 默认值</th><th>实际作用与来源</th></tr></thead>
+              <tbody>{LIMITS.map(([name, value, description, source]) => <tr key={name}><td><code>{name}</code></td><td>{value}</td><td>{description}<div><a href={sourceUrl(source)}><code>{source}</code></a></div></td></tr>)}</tbody>
+            </table></div>
+            <p>模型窗口默认值是仓库的本地预算策略，可通过上述环境变量适配部署。更多配置示例见<a href="#tech/configuration">配置字典</a>。</p>
           </Section>
 
-          <Section id="tests" eyebrow="12 · 验证" title="测试">
-            <Code>{`bun run build:zig   # 先构建 zig/zig-out/bin/pylond
-bun run test:zig    # Zig 单元测试：diff、policy、glob、store、SSE 收集器、进程组超时
-bun run test:py     # Python 内核：REPL 回显、SIGINT 中断、host call 取消、变量快照
-bun test            # 端到端 + UI 布局
-bun run typecheck`}</Code>
-            <p>
-              端到端测试用 <code>Bun.serve</code> 模拟 Responses API 和 Anthropic Messages，覆盖 agent loop、多轮历史、并行调用、中断、审批与权限、RLM、会话隔离、内核崩溃恢复、compact、refine、clear、单实例检查和 SIGTERM 关机。
-            </p>
+          <Section id="tests" eyebrow="15 · 验证" title="验证入口">
+            <p>以下是项目开发检查入口，执行端到端测试前需要先重建本地原生二进制。页面中的源码说明与测试入口不代表每次文档更新都执行了这些检查。</p>
+            <Code>{`bun run build:zig   # 构建原生 CLI、OpenTUI 与 daemon
+bun run test:zig    # Zig 单元测试
+bun run test:py     # Python 内核与 SDK 测试
+bun test            # 端到端与客户端测试
+bun run typecheck  # 开发工具的 TypeScript 检查
+
+# 单独构建文档站
+cd site
+npm run build`}</Code>
+            <p>可按能力阅读对应的测试文件，核对命令、协议和实际断言。provider 测试包含本地模拟服务，不能作为外部账号与真实云端服务的连通性证明。</p>
+            <Sources paths={["tests/native-launcher.test.ts", "tests/native-tui.test.ts", "tests/e2e_daemon.test.ts", "tests/launch_options.test.ts", "tests/provider_login.test.ts", "tests/mcp_registration.test.ts", "tests/session_actions.test.ts", "tests/turn_harness.test.ts", "python/tests/test_rlm_handles.py", "package.json", "site/package.json"]} />
           </Section>
         </div>
       </div>

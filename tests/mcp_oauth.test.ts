@@ -11,6 +11,7 @@ test("MCP browser consent uses PKCE and the daemon refreshes the token for the c
   const env = { ...process.env, HOME: root, PYLON_HOME: home, PYLON_SOCK: socket }
   let challenge = "", verifier = "", audience = "", observed = "", refreshes = 0
   let holdRefresh = false, holdDelete = false
+  const releaseRefresh = Promise.withResolvers<void>()
   let receivedToolCall = false, cancelGrant = "", cancelAttempts = 0
   const deletes: Array<[string | null, string | null]> = []
   const mock = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
@@ -34,6 +35,7 @@ test("MCP browser consent uses PKCE and the daemon refreshes the token for the c
         if (params.get("grant_type") === "refresh_token") {
           if (params.get("refresh_token") !== "fixture-refresh") return new Response(null, { status: 400 })
           refreshes++
+          if (refreshes === 1) await releaseRefresh.promise
           if (holdRefresh) return new Promise<Response>(() => {})
           return Response.json({ token_type: "Bearer", access_token: "fixture-access", expires_in: 3600 })
         }
@@ -65,7 +67,7 @@ test("MCP browser consent uses PKCE and the daemon refreshes the token for the c
     }
   } })
   const spawn = (...args: string[]) => Bun.spawn([cliBinary, ...args], { env, cwd: ws, stderr: "pipe", stdout: "pipe" })
-  const daemon = Bun.spawn([join(cliBinary, "../pylond"), "--home", home, "--workspace", ws, "--socket", socket], { env, stderr: "ignore", stdout: "ignore" })
+  const daemon = Bun.spawn([process.env.PYLON_DAEMON_BIN ?? join(cliBinary, "../pylond"), "--home", home, "--workspace", ws, "--socket", socket], { env, stderr: "ignore", stdout: "ignore" })
   let lastState: unknown
   const client = new DaemonClient({ onEvent(e) { if (e.type === "mcp.state") lastState = e.payload.servers }, socketPath: socket, homeDir: home, workspace: ws, autoSpawn: false })
   try {
@@ -94,7 +96,15 @@ test("MCP browser consent uses PKCE and the daemon refreshes the token for the c
     client.send("session.create", { session_id: "oauth-test" })
     client.send("workspace.reload", {})
     client.send("mcp.reconnect", { server: "oauth" })
+    // Reconnect while the provider has consumed the grant but hasn't
+    // returned its replacement yet. Wait for the daemon to process both.
+    for (let i = 0; i < 200 && !refreshes; i++) await Bun.sleep(20)
+    expect(refreshes).toBe(1)
+    const ack = client.waitForEvent(e => e.type === "mcp.state" && e.seq === 0, 4000)
+    client.send("mcp.reconnect", { server: "oauth" })
     client.send("mcp.list", {})
+    await ack
+    releaseRefresh.resolve()
     await ready.catch(err => { throw Error(String(err) + " " + JSON.stringify(lastState) + " refreshes=" + refreshes) })
     expect(observed).toBe("Bearer fixture-access")
     expect(refreshes).toBe(1)
@@ -143,6 +153,7 @@ test("MCP browser consent uses PKCE and the daemon refreshes the token for the c
     expect(await spawn("mcp", "logout", "oauth").exited).toBe(0)
     expect(readdirSync(join(home, "mcp-oauth"))).toEqual([])
   } finally {
+    releaseRefresh.resolve()
     client.close(); if (daemon.exitCode === null) daemon.kill("SIGKILL"); await daemon.exited; mock.stop(true)
     rmSync(root, { recursive: true, force: true })
   }

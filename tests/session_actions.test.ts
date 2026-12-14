@@ -81,7 +81,7 @@ test("default HTML export escapes transcript text and the subagent depth survive
     const html = readFileSync(join(ws, "settings.html"), "utf8")
     expect(html).toContain("&lt;b&gt;release &amp; main&lt;/b&gt;")
     expect(html).not.toContain("<b>release")
-    expect((await request("rlm.depth", { depth: 9 }, "error")).payload.message).toContain("DepthMustBeZeroToEight")
+    expect((await request("rlm.depth", { depth: 9 }, "rlm.depth_result")).payload.depth).toBe(9)
     await request("rlm.depth", { depth: 0 }, "rlm.depth_result")
     await restart()
     expect((await snapshot("session.attach", { session_id: "settings" })).payload.max_depth).toBe(0)

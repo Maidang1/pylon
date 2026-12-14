@@ -10,12 +10,16 @@ const loop = @import("loop.zig");
 const Cron = @import("cron.zig").Cron;
 const policy = @import("../policy/policy.zig");
 const quality_gate = @import("quality_gate.zig");
+const commands = @import("../../core/protocol/commands.zig");
+const HeartbeatDelivery = commands.HeartbeatDelivery;
+const Heartbeat = @import("../../core/protocol/events.zig").Heartbeat;
+const Job = @import("../../core/protocol/events.zig").Schedule;
 
 const Allocator = std.mem.Allocator;
 const never = std.math.maxInt(i64);
 const eql = std.mem.eql;
 
-const Goal = struct {
+pub const Goal = struct {
     objective: []const u8,
     status: enum { active, paused, completed, exhausted, failed } = .active,
     reason: []const u8 = "",
@@ -45,53 +49,119 @@ const Goal = struct {
         return null;
     }
 
-    fn settleUsage(g: *Goal, s: *Session) void {
+    pub fn settleUsage(g: *Goal, s: *Session) void {
         if (g.token_baseline) |base| g.tokens_used += s.totalTokens() -| base;
         g.token_baseline = null;
     }
 };
 
-const Schedule = struct {
+pub const Schedule = struct {
+    agent_owned: bool = false,
+    current_heartbeat: bool = false,
+    label: ?[]const u8 = null,
+    created_at_ms: ?i64 = null,
+    updated_at_ms: ?i64 = null,
     id: []const u8,
     prompt: []const u8,
+    delivery_mode: ?HeartbeatDelivery = null,
     every_seconds: ?i64,
     cron: ?[]const u8 = null,
+    prime_cron: bool = false,
     timezone: []const u8 = "UTC",
     at_ms: ?i64 = null,
     next_at_ms: ?i64,
     loop_expires_at_ms: ?i64 = null,
-    status: enum { scheduled, running, completed, paused, failed } = .scheduled,
+    status: enum { scheduled, running, completed, paused, failed, cancelled } = .scheduled,
+    run_count: u64 = 0,
+    last_run_at_ms: ?i64 = null,
     reason: []const u8 = "",
 
-    fn nextRecurrence(task: Schedule, now: i64) !?i64 {
-        if (task.cron) |expr| return try (try Cron.parse(expr)).nextAfter(now);
+    fn isHeartbeat(task: Schedule) bool {
+        return task.status != .cancelled and task.delivery_mode != null and (task.every_seconds != null or task.cron != null) and task.loop_expires_at_ms == null;
+    }
+
+    fn job(task: Schedule, s: *Session, title: []const u8) Job {
+        return .{
+            .agent_owned = task.agent_owned,
+            .label = task.label,
+            .created_at_ms = task.created_at_ms,
+            .updated_at_ms = task.updated_at_ms,
+            .session_id = s.id,
+            .title = title,
+            .workspace = s.workspace.path,
+            .id = task.id,
+            .prompt = task.prompt,
+            .status = @tagName(task.status),
+            .delivery_mode = task.delivery_mode,
+            .every_seconds = task.every_seconds,
+            .cron = task.cron,
+            .timezone = task.timezone,
+            .at_ms = task.at_ms,
+            .next_at_ms = task.next_at_ms,
+            .loop_expires_at_ms = task.loop_expires_at_ms,
+            .reason = task.reason,
+            .run_count = task.run_count,
+            .last_run_at_ms = task.last_run_at_ms,
+        };
+    }
+
+    fn recordRun(task: *Schedule, now: i64) void {
+        task.run_count += 1;
+        task.last_run_at_ms = now;
+    }
+
+    pub fn nextRecurrence(task: Schedule, now: i64) !?i64 {
+        if (task.cron) |expr| return try (try Cron.parseWithRules(expr, task.prime_cron)).nextAfter(now);
         if (task.every_seconds) |seconds| return @min(now +| seconds *| 1000, task.loop_expires_at_ms orelse never);
         return null;
     }
+
+    fn rearmAfterRun(task: *Schedule, now: i64) !void {
+        task.next_at_ms = task.nextRecurrence(now) catch |err| switch (err) {
+            error.NoMatchingCronDate => {
+                task.status = .failed;
+                task.reason = "No matching cron date in the next year";
+                task.next_at_ms = null;
+                return;
+            },
+            else => return err,
+        };
+        task.status = if (task.next_at_ms == null) .completed else .scheduled;
+        task.reason = "";
+    }
 };
 
-const State = struct {
+pub const State = struct {
+    quota: ?@import("provider_park.zig").Pending = null,
     goal: ?Goal = null,
     schedules: []Schedule = &.{},
 
-    fn findSchedule(st: State, id: []const u8) !*Schedule {
-        for (st.schedules) |*item| if (eql(u8, item.id, id)) return item;
-        return error.UnknownSchedule;
+    pub fn jsonStringify(st: State, out: *std.json.Stringify) std.json.Stringify.Error!void {
+        if (st.quota) |p| return out.write(.{ .goal = st.goal, .schedules = st.schedules, .quota = p });
+        return out.write(.{ .goal = st.goal, .schedules = st.schedules });
     }
 
     fn next(st: State) i64 {
         var due: i64 = never;
         if (st.goal) |g| {
-            if (g.status == .active) due = if (g.token_baseline == null) 0 else g.deadline();
+            if (g.status == .active) {
+                due = if (g.token_baseline == null) 0 else g.deadline();
+                if (st.quota) |p| if (p.job == null) {
+                    due = @min(p.at_ms, g.deadline());
+                };
+            }
         }
         for (st.schedules) |task| {
+            // A heartbeat claimed by the turn owner has no worker of its own.
+            // Re-arm it on the first idle tick, never inside the same turn.
+            if (task.delivery_mode == .steer and task.status == .running) return 0;
             if (task.next_at_ms) |at| due = @min(due, at);
         }
         return due;
     }
 };
 
-fn load(s: *Session, a: Allocator) !State {
+pub fn load(s: *Session, a: Allocator) !State {
     const path = try std.fmt.allocPrint(a, "{s}/long-tasks.json", .{s.artifact_dir});
     const bytes = std.Io.Dir.cwd().readFileAlloc(s.rt.io, path, a, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -101,7 +171,7 @@ fn load(s: *Session, a: Allocator) !State {
 }
 
 /// Caller holds the task mutex. Publish only after the atomic write succeeds.
-fn save(s: *Session, a: Allocator, st: State) !void {
+pub fn save(s: *Session, a: Allocator, st: State) !void {
     const json = try std.json.Stringify.valueAlloc(a, st, .{});
     const path = try std.fmt.allocPrint(a, "{s}/long-tasks.json", .{s.artifact_dir});
     try s.ensureDurable();
@@ -110,14 +180,14 @@ fn save(s: *Session, a: Allocator, st: State) !void {
     s.emitJson(.@"long_tasks.state", json, false);
 }
 
-fn positive(p: std.json.ObjectMap, field: []const u8) !?i64 {
+pub fn positive(p: std.json.ObjectMap, field: []const u8) !?i64 {
     if (!p.contains(field)) return null;
     const n = frames.getIntField(p, field) orelse return error.ExpectedPositiveInteger;
     if (n <= 0 or n > 9007199254740991) return error.ExpectedPositiveInteger;
     return n;
 }
 
-fn requiredText(p: std.json.ObjectMap, field: []const u8) ![]const u8 {
+pub fn requiredText(p: std.json.ObjectMap, field: []const u8) ![]const u8 {
     const value = frames.getStringField(p, field) orelse return error.MissingText;
     const text = std.mem.trim(u8, value, " \r\n\t");
     if (text.len == 0) return error.EmptyText;
@@ -137,10 +207,22 @@ pub fn commandLocked(s: *Session, a: Allocator, cmd: []const u8, p: std.json.Obj
         return snapshot;
     }
     if (s.parent != null) return error.RootSessionRequired;
+    if (eql(u8, cmd, "schedule.heartbeat")) {
+        const action = std.meta.stringToEnum(commands.HeartbeatAction, try requiredText(p, "action")) orelse return error.UnknownHeartbeatAction;
+        return manageScheduleLocked(s, a, null, action, .heartbeat);
+    }
+    if (eql(u8, cmd, "schedule.pause")) return manageScheduleLocked(s, a, try requiredText(p, "id"), .pause, .all);
+    if (eql(u8, cmd, "schedule.resume")) return manageScheduleLocked(s, a, try requiredText(p, "id"), .@"resume", .all);
+    if (eql(u8, cmd, "schedule.remove")) return manageScheduleLocked(s, a, try requiredText(p, "id"), .stop, .all);
     const ctl = &s.long_tasks;
     var st = try load(s, a);
     const now = s.rt.nowMs();
     const goal_running = if (ctl.worker) |w| w.schedule_id == null else false;
+    if (std.mem.startsWith(u8, cmd, "goal.")) {
+        if (st.quota) |pnd| if (pnd.job == null) {
+            st.quota = null;
+        };
+    }
     var cancel = false;
     var supersede = false;
     if (eql(u8, cmd, "goal.set") or eql(u8, cmd, "goal.resume")) {
@@ -186,6 +268,13 @@ pub fn commandLocked(s: *Session, a: Allocator, cmd: []const u8, p: std.json.Obj
         const at = try positive(p, "at_ms");
         const every = try positive(p, "every_seconds");
         const cron = if (p.contains("cron")) try requiredText(p, "cron") else null;
+        const delivery: ?HeartbeatDelivery = if (frames.getStringField(p, "delivery_mode")) |mode|
+            std.meta.stringToEnum(HeartbeatDelivery, mode) orelse return error.InvalidHeartbeatDelivery
+        else
+            null;
+        if (delivery != null and (is_loop or (every == null and cron == null))) return error.ExpectedHeartbeatInterval;
+        const current_heartbeat = frames.getBoolField(p, "current_heartbeat") orelse false;
+        if (current_heartbeat and delivery == null) return error.ExpectedHeartbeatInterval;
         if (p.contains("timezone")) {
             const zone = frames.getStringField(p, "timezone") orelse return error.ExpectedUtcTimezone;
             if (!std.ascii.eqlIgnoreCase(zone, "UTC")) return error.ExpectedUtcTimezone;
@@ -204,42 +293,26 @@ pub fn commandLocked(s: *Session, a: Allocator, cmd: []const u8, p: std.json.Obj
             .at_ms = at,
             .next_at_ms = at,
             .every_seconds = every,
+            .delivery_mode = delivery,
+            .current_heartbeat = current_heartbeat,
             .cron = cron,
+            .prime_cron = cron != null and (delivery != null or (frames.getBoolField(p, "prime_cron") orelse false)),
         };
         task.next_at_ms = if (is_loop) now else at orelse try task.nextRecurrence(now);
-        try list.append(a, task);
-        st.schedules = list.items;
-    } else if (eql(u8, cmd, "schedule.pause") or eql(u8, cmd, "schedule.resume")) {
-        const task = try st.findSchedule(try requiredText(p, "id"));
-        if (eql(u8, cmd, "schedule.pause")) {
-            if (task.status == .completed) return error.ScheduleAlreadyCompleted;
-            // Files created before at_ms was stored still retain the original due time.
-            if (task.loop_expires_at_ms == null and task.cron == null and task.every_seconds == null and task.at_ms == null) task.at_ms = task.next_at_ms;
-            if (ctl.worker) |w| {
-                if (w.schedule_id) |id| cancel = eql(u8, id, task.id);
-            }
-            task.status = .paused;
-            task.next_at_ms = null;
-            task.reason = "Paused by user";
-        } else {
-            if (task.status != .paused and task.status != .failed) return error.ScheduleNotPaused;
-            task.next_at_ms = (try task.nextRecurrence(now)) orelse task.at_ms orelse now;
-            task.status = .scheduled;
-            task.reason = "";
-        }
-    } else if (eql(u8, cmd, "schedule.remove")) {
-        const id = try requiredText(p, "id");
-        var list = std.ArrayList(Schedule).fromOwnedSlice(st.schedules);
-        for (list.items, 0..) |item, i| {
-            if (eql(u8, item.id, id)) {
-                _ = list.orderedRemove(i);
+        // /heartbeat owns a single setting. Preserve independent schedules and
+        // agent-created reminders, including older homes with multiple jobs.
+        if (current_heartbeat) {
+            for (list.items, 0..) |old, index| {
+                if (!old.current_heartbeat or old.agent_owned) continue;
+                if (ctl.worker) |worker| if (worker.schedule_id) |active| {
+                    cancel = eql(u8, active, old.id);
+                };
+                _ = list.orderedRemove(index);
                 break;
             }
-        } else return error.UnknownSchedule;
-        st.schedules = list.items;
-        if (ctl.worker) |w| {
-            if (w.schedule_id) |running| cancel = eql(u8, running, id);
         }
+        try list.append(a, task);
+        st.schedules = list.items;
     } else return error.UnknownLongTaskCommand;
     try save(s, a, st);
     if (eql(u8, cmd, "goal.set")) s.recordFirstPrompt(st.goal.?.objective);
@@ -247,6 +320,191 @@ pub fn commandLocked(s: *Session, a: Allocator, cmd: []const u8, p: std.json.Obj
     if (cancel) s.interrupt();
     s.updateIndex();
     return st;
+}
+
+/// Both the session commands and the global catalog use the same durable
+/// transition. Check membership and publish the change under one task lock.
+fn manageScheduleLocked(s: *Session, a: Allocator, selector: ?[]const u8, action: commands.HeartbeatAction, scope: enum { all, heartbeat }) !State {
+    var st = try load(s, a);
+    var fallback: ?usize = null;
+    var multiple = false;
+    const i = for (st.schedules, 0..) |item, index| {
+        if (selector) |id| {
+            if (eql(u8, item.id, id)) break index;
+        } else if (!item.agent_owned and item.isHeartbeat()) {
+            if (item.current_heartbeat) break index;
+            multiple = fallback != null;
+            fallback = index;
+        }
+    } else if (selector != null) return error.UnknownSchedule else if (multiple) return error.MultipleHeartbeatsSpecifyJobId else fallback orelse return error.NoUserHeartbeat;
+    const task = &st.schedules[i];
+    const id = task.id;
+    if (scope == .heartbeat and !task.isHeartbeat()) return error.NotHeartbeat;
+    if (task.agent_owned) task.updated_at_ms = s.rt.nowMs();
+    switch (action) {
+        .pause => {
+            if (task.status == .cancelled) return error.ScheduleCancelled;
+            if (task.status == .completed) return error.ScheduleAlreadyCompleted;
+            // Files created before at_ms was stored still retain the original due time.
+            if (task.loop_expires_at_ms == null and task.cron == null and task.every_seconds == null and task.at_ms == null) task.at_ms = task.next_at_ms;
+            task.status = .paused;
+            task.next_at_ms = null;
+            task.reason = "Paused by user";
+        },
+        .@"resume" => {
+            if (task.status != .paused and task.status != .failed) return error.ScheduleNotPaused;
+            const now = s.rt.nowMs();
+            task.next_at_ms = (try task.nextRecurrence(now)) orelse task.at_ms orelse now;
+            task.status = .scheduled;
+            task.reason = "";
+        },
+        .stop => {
+            if (st.quota) |pnd| if (pnd.owns(id)) {
+                st.quota = null;
+            };
+            if (task.agent_owned) {
+                task.next_at_ms = null;
+                task.status = .cancelled;
+                task.reason = "Stopped by user";
+            } else {
+                var list = std.ArrayList(Schedule).fromOwnedSlice(st.schedules);
+                _ = list.orderedRemove(i);
+                st.schedules = list.items;
+            }
+        },
+    }
+    try save(s, a, st);
+    const running = if (s.long_tasks.worker) |w| w.schedule_id else null;
+    if (action != .@"resume" and running != null and eql(u8, running.?, id)) s.interrupt();
+    s.updateIndex();
+    return st;
+}
+
+fn appendHeartbeats(a: Allocator, rows: *std.ArrayList(Heartbeat), s: *Session, st: State) !void {
+    var title: ?[]const u8 = null;
+    for (st.schedules) |task| {
+        if (!task.isHeartbeat()) continue;
+        if (title == null) {
+            s.mutex.lockUncancelable(s.rt.io);
+            defer s.mutex.unlock(s.rt.io);
+            title = try a.dupe(u8, s.title);
+        }
+        try rows.append(a, .{
+            .session_id = s.id,
+            .title = title.?,
+            .workspace = s.workspace.path,
+            .id = task.id,
+            .status = @tagName(task.status),
+            .prompt = task.prompt,
+            .agent_owned = task.agent_owned,
+            .label = task.label,
+            .delivery_mode = task.delivery_mode.?,
+            .every_seconds = task.every_seconds,
+            .cron = task.cron,
+            .last_run_at_ms = task.last_run_at_ms,
+            .run_count = task.run_count,
+            .next_at_ms = task.next_at_ms,
+            .reason = task.reason,
+        });
+    }
+}
+
+/// restore() reopens every root with a task file before accepting connections.
+/// Snapshot the manager once and hold at most one task lock at a time. Read
+/// other roots first so a failed read cannot mask a successful mutation.
+pub fn heartbeats(rt: *Runtime, a: Allocator, change: ?commands.HeartbeatManage) ![]const Heartbeat {
+    var rows: std.ArrayList(Heartbeat) = .empty;
+    var target: ?*Session = null;
+    for (try rt.sessions.loadedSnapshot(a)) |s| {
+        if (s.parent != null) continue;
+        if (change != null and eql(u8, s.id, change.?.session_id)) {
+            target = s;
+            continue;
+        }
+        s.long_tasks.mutex.lockUncancelable(rt.io);
+        defer s.long_tasks.mutex.unlock(rt.io);
+        try appendHeartbeats(a, &rows, s, try load(s, a));
+    }
+    if (change) |request| {
+        const s = target orelse return error.UnknownSession;
+        s.long_tasks.mutex.lockUncancelable(rt.io);
+        defer s.long_tasks.mutex.unlock(rt.io);
+        const st = try manageScheduleLocked(s, a, request.id, request.action, .heartbeat);
+        try appendHeartbeats(a, &rows, s, st);
+    }
+    // Keep jobs in creation order within each session, even after a mutation.
+    std.mem.sort(Heartbeat, rows.items, {}, struct {
+        fn less(_: void, lhs: Heartbeat, rhs: Heartbeat) bool {
+            if (eql(u8, lhs.title, rhs.title)) return std.mem.lessThan(u8, lhs.session_id, rhs.session_id);
+            return std.mem.lessThan(u8, lhs.title, rhs.title);
+        }
+    }.less);
+    return rows.items;
+}
+
+/// restore() has reopened all roots with durable schedules. A detached
+/// catalog query never attaches a client or changes its current conversation.
+pub fn scheduleList(rt: *Runtime, a: Allocator, owner: ?*Session, include_inactive: bool) ![]Job {
+    var rows: std.ArrayList(Job) = .empty;
+    for (try rt.sessions.loadedSnapshot(a)) |s| {
+        if (s.parent != null or (owner != null and owner != s)) continue;
+        s.long_tasks.mutex.lockUncancelable(rt.io);
+        defer s.long_tasks.mutex.unlock(rt.io);
+        const state = try load(s, a);
+        if (state.schedules.len == 0) continue;
+        const title = try s.titleDup();
+        defer s.allocator.free(title);
+        const name = try a.dupe(u8, title);
+        for (state.schedules) |task| {
+            if (!include_inactive and task.status != .scheduled and task.status != .running and task.status != .paused) continue;
+            try rows.append(a, task.job(s, name));
+        }
+    }
+    std.mem.sort(Job, rows.items, {}, struct {
+        fn earlier(_: void, x: Job, y: Job) bool {
+            return (x.next_at_ms orelse never) < (y.next_at_ms orelse never);
+        }
+    }.earlier);
+    return rows.items;
+}
+
+/// Check every possible owner before mutating anything. A restored or
+/// copied session may have the same job ID as another root.
+pub fn cancelSchedule(rt: *Runtime, a: Allocator, owner: ?*Session, id: []const u8) !Job {
+    var match: ?*Session = null;
+    for (try rt.sessions.loadedSnapshot(a)) |s| {
+        if (s.parent != null or (owner != null and owner != s)) continue;
+        s.long_tasks.mutex.lockUncancelable(rt.io);
+        defer s.long_tasks.mutex.unlock(rt.io);
+        for ((try load(s, a)).schedules) |task| {
+            if (!eql(u8, task.id, id) or task.status == .cancelled) continue;
+            if (match != null) return error.AmbiguousSchedule;
+            match = s;
+        }
+    }
+    const s = match orelse return error.UnknownSchedule;
+    s.long_tasks.mutex.lockUncancelable(rt.io);
+    defer s.long_tasks.mutex.unlock(rt.io);
+    var state = try load(s, a);
+    for (state.schedules) |*task| {
+        if (!eql(u8, task.id, id) or task.status == .cancelled) continue;
+        task.status = .cancelled;
+        task.next_at_ms = null;
+        task.reason = "Cancelled by user";
+        if (state.quota) |pnd| if (pnd.owns(id)) {
+            state.quota = null;
+        };
+        const title = try s.titleDup();
+        defer s.allocator.free(title);
+        const result = task.job(s, try a.dupe(u8, title));
+        try save(s, a, state);
+        if (s.long_tasks.worker) |worker| {
+            if (worker.schedule_id) |running| if (eql(u8, running, id)) s.interrupt();
+        }
+        s.updateIndex();
+        return result;
+    }
+    return error.UnknownSchedule;
 }
 
 /// Esc stops a pending continuation even in the gap between two model turns.
@@ -259,13 +517,71 @@ pub fn interrupt(s: *Session) !void {
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
     var st = try load(s, arena.allocator());
+    var changed = false;
     if (st.goal) |*g| {
         if (g.status == .active) {
             g.status = .paused;
             g.reason = "Interrupted by user";
-            try save(s, arena.allocator(), st);
+            changed = true;
         }
     }
+    if (st.quota) |pending| {
+        for (st.schedules) |*task| {
+            if (!pending.owns(task.id)) continue;
+            task.status = .cancelled;
+            task.next_at_ms = null;
+            task.reason = "Quota retry interrupted by user";
+        }
+        st.quota = null;
+        changed = true;
+    }
+    // A due heartbeat must not immediately wake a turn the user just stopped.
+    const now = s.rt.nowMs();
+    for (st.schedules) |*task| {
+        if (task.delivery_mode == null or (task.status != .running and (task.next_at_ms orelse never) > now)) continue;
+        task.status = .paused;
+        task.next_at_ms = null;
+        task.reason = "Interrupted by user";
+        changed = true;
+    }
+    if (changed) try save(s, arena.allocator(), st);
+}
+
+/// Only the turn owner calls this, between fully paired model steps. Keep the
+/// due time durable until admission, so a pause can withdraw a waiting fire.
+pub fn injectHeartbeat(s: *Session, comptime record: fn (*Session, []const u8) anyerror!void) !bool {
+    const ctl = &s.long_tasks;
+    const now = s.rt.nowMs();
+    if (ctl.due_ms.load(.acquire) > now) return false;
+    ctl.mutex.lockUncancelable(s.rt.io);
+    defer ctl.mutex.unlock(s.rt.io);
+    // A heartbeat already owns this turn. Leave other due jobs pending
+    // until it finishes so their instructions cannot replace one another.
+    if (ctl.worker) |w| if (w.heartbeat) return false;
+    {
+        s.mutex.lockUncancelable(s.rt.io);
+        defer s.mutex.unlock(s.rt.io);
+        if (!s.turn.busy or !s.turn.steering.accepts_steer or s.isCancelled() or s.turn.steering.items.items.len != 0) return false;
+    }
+    var arena = std.heap.ArenaAllocator.init(s.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const st = try load(s, a);
+    for (st.schedules) |*task| {
+        if (task.delivery_mode != .steer or task.status != .scheduled or (task.next_at_ms orelse never) > now) continue;
+        task.status = .running;
+        task.next_at_ms = null;
+        task.reason = "Steering current turn";
+        try save(s, a, st);
+        record(s, try @import("task_sdk.zig").fire(s, a, task.*)) catch |err| {
+            task.status = .failed;
+            task.reason = "Could not record heartbeat in the current turn";
+            try save(s, a, st);
+            return err;
+        };
+        return true;
+    }
+    return false;
 }
 
 const Work = struct {
@@ -274,6 +590,7 @@ const Work = struct {
     active: @import("../session/task_control.zig").Active = .{},
     managed: ?loop.ManagedTurn = null,
     use_default_prompt: bool = false,
+    heartbeat: ?Schedule = null,
     gate: ?[]const u8 = null,
     gate_result: ?quality_gate.Result = null,
     arena: std.heap.ArenaAllocator,
@@ -298,6 +615,9 @@ fn tick(s: *Session, now: i64) !void {
         if (g.status == .active and now >= g.deadline()) {
             g.status = .exhausted;
             g.reason = "Time budget exhausted";
+            if (st.quota) |pnd| if (pnd.job == null) {
+                st.quota = null;
+            };
             try save(s, a, st);
             if (ctl.worker) |w| {
                 if (w.schedule_id == null) s.interrupt();
@@ -306,6 +626,16 @@ fn tick(s: *Session, now: i64) !void {
         }
     }
     if (ctl.worker != null or s.isBusy()) return;
+    // An idle wake uses the normal worker and finish(). Only in-turn steering
+    // leaves a running heartbeat without a worker once the session goes idle.
+    var rearm = false;
+    for (st.schedules) |*task| {
+        if (task.delivery_mode != .steer or task.status != .running) continue;
+        task.recordRun(now);
+        try task.rearmAfterRun(now);
+        rearm = true;
+    }
+    if (rearm) return save(s, a, st);
     // An overdue schedule gets a turn between goal continuations.
     var scheduled: ?*Schedule = null;
     for (st.schedules) |*item| {
@@ -321,6 +651,26 @@ fn tick(s: *Session, now: i64) !void {
             return save(s, a, st);
         }
     }
+    if (st.quota) |pending| {
+        if (pending.owns(if (scheduled) |task| task.id else null)) {
+            if (now < pending.at_ms) return;
+            if (!pending.current(s)) {
+                const reason = "Quota retry cancelled because the active turn or model changed";
+                if (scheduled) |task| {
+                    task.status = .cancelled;
+                    task.next_at_ms = null;
+                    task.reason = reason;
+                } else if (st.goal) |*g| {
+                    g.status = .paused;
+                    g.reason = reason;
+                }
+                st.quota = null;
+                try save(s, a, st);
+                s.emitEvent(.{ .@"system.notice" = .{ .text = reason } }, true);
+                return;
+            }
+        }
+    }
     const work = try s.allocator.create(Work);
     errdefer s.allocator.destroy(work);
     work.* = .{ .prompt = "", .arena = std.heap.ArenaAllocator.init(s.allocator) };
@@ -332,7 +682,16 @@ fn tick(s: *Session, now: i64) !void {
             work.use_default_prompt = task.prompt.len == 0;
         }
         work.prompt = try wa.dupe(u8, task.prompt);
+        if (task.agent_owned) work.heartbeat = .{
+            .id = try wa.dupe(u8, task.id),
+            .prompt = work.prompt,
+            .agent_owned = true,
+            .every_seconds = task.every_seconds,
+            .next_at_ms = null,
+            .label = if (task.label) |label| try wa.dupe(u8, label) else null,
+        };
         work.active.schedule_id = try wa.dupe(u8, task.id);
+        work.active.heartbeat = task.delivery_mode != null;
         task.next_at_ms = null;
         task.status = .running;
         task.reason = "";
@@ -373,6 +732,7 @@ fn tick(s: *Session, now: i64) !void {
 
 fn preparePrompt(s: *Session, work: *Work) ![]const u8 {
     const a = work.arena.allocator();
+    if (work.heartbeat) |heartbeat| return @import("task_sdk.zig").fire(s, a, heartbeat);
     var prompt = work.prompt;
     if (work.use_default_prompt) {
         prompt = "Review unfinished work in this conversation, then check the current branch for pending reviews or failing checks. Report what needs attention.";
@@ -407,6 +767,7 @@ fn run(s: *Session, work: *Work) void {
     };
     const checkpoint = rewind.beginTurn(s, if (work.active.schedule_id == null) "goal" else "schedule", work.objective orelse prompt orelse "Default loop instructions");
     var outcome = if (s.isCancelled()) loop.TurnOutcome.interrupted else if (prompt) |text| loop.runManagedPrompt(s, text, if (work.managed) |*turn| turn else null) else .failed;
+    if (work.active.goal_complete.load(.acquire)) work.managed.?.goal.signal = .complete;
     if (outcome == .completed and work.gate != null and work.managed.?.goal.signal == .complete) {
         runGate(s, work) catch |err| {
             s.emitError("Quality gate failed to run or record its result: {s}", .{@errorName(err)});
@@ -463,11 +824,15 @@ fn finish(s: *Session, w: *Work, outcome: loop.TurnOutcome) !void {
     const a = arena.allocator();
     var st = try load(s, a);
     const now = s.rt.nowMs();
+    if (st.quota) |pnd| {
+        if (pnd.owns(w.active.schedule_id) and !w.active.quota_wait) st.quota = null;
+    }
     if (w.active.schedule_id) |id| {
         for (st.schedules) |*task| {
             if (!eql(u8, task.id, id)) continue;
             // A pause (possibly followed by an immediate resume) owns the new state.
             if (task.status != .running) return;
+            task.recordRun(now);
             if (s.isCancelled() or outcome == .interrupted) {
                 task.status = .paused;
                 task.reason = "Scheduled turn interrupted";
@@ -486,10 +851,7 @@ fn finish(s: *Session, w: *Work, outcome: loop.TurnOutcome) !void {
                         task.next_at_ms = @min(now + @as(i64, seconds) * 1000, task.loop_expires_at_ms.?);
                     },
                 }
-            } else if (try task.nextRecurrence(now)) |next_at| {
-                task.status = .scheduled;
-                task.next_at_ms = next_at;
-            } else task.status = .completed;
+            } else try task.rearmAfterRun(now);
             break;
         } else return; // Removed while running.
     } else {
@@ -503,6 +865,12 @@ fn finish(s: *Session, w: *Work, outcome: loop.TurnOutcome) !void {
             } else if (s.isCancelled()) {
                 g.status = .paused;
                 g.reason = "Goal turn interrupted";
+            } else if (w.active.quota_wait and st.quota != null) {
+                if (g.limit(now)) |reason| {
+                    g.status = .exhausted;
+                    g.reason = reason;
+                    st.quota = null;
+                }
             } else if (outcome == .failed) {
                 g.status = .failed;
                 g.reason = "Goal turn failed; see session error";
@@ -600,4 +968,59 @@ pub fn drive(rt: *Runtime) void {
 
 test {
     _ = @import("cron.zig");
+}
+
+test "heartbeat catalog restores detached roots and scopes equal job IDs to their owner" {
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const paths = @import("../runtime.zig").Paths{ .home_dir = home, .workspace = home, .python_script = "" };
+    const config = @import("../llm/responses.zig").Config{ .base_url = "", .api_key = "", .model = "" };
+    const init = @import("../composition.zig").init;
+    var rt: Runtime = undefined;
+    {
+        try init(&rt, t.allocator, io, paths, config);
+        defer rt.deinit();
+        const ws = try rt.workspace(home);
+        for ([_][]const u8{ "b", "a" }) |id| {
+            const s = try rt.sessions.create(ws, id, id, .ask);
+            var jobs = [_]Schedule{
+                .{ .id = "same", .prompt = id, .delivery_mode = .steer, .every_seconds = 60, .next_at_ms = null, .status = .paused },
+                .{ .id = "plain", .prompt = "once", .every_seconds = null, .next_at_ms = 5000 },
+            };
+            s.long_tasks.mutex.lockUncancelable(io);
+            defer s.long_tasks.mutex.unlock(io);
+            try save(s, a, .{ .schedules = &jobs });
+            if (eql(u8, id, "a")) try s.setArchived(true);
+        }
+    }
+    try init(&rt, t.allocator, io, paths, config);
+    defer rt.deinit();
+    try restore(&rt);
+    const now = rt.nowMs();
+    const rows = try heartbeats(&rt, a, .{ .session_id = "a", .id = "same", .action = .@"resume" });
+    try t.expectEqual(2, rows.len);
+    try t.expectEqualStrings("a", rows[0].session_id);
+    try t.expectEqualStrings("scheduled", rows[0].status);
+    try t.expect(rows[0].next_at_ms.? >= now + 60_000);
+    try t.expectEqualStrings("b", rows[1].session_id);
+    try t.expectEqualStrings("paused", rows[1].status);
+    const after = try heartbeats(&rt, a, .{ .session_id = "a", .id = "same", .action = .stop });
+    try t.expectEqual(1, after.len);
+    try t.expectEqualStrings("b", after[0].session_id);
+
+    const root = rt.sessions.get("a").?;
+    root.long_tasks.mutex.lockUncancelable(io);
+    defer root.long_tasks.mutex.unlock(io);
+    const args = (try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"id\":\"plain\"}", .{})).object;
+    _ = try commandLocked(root, a, "schedule.pause", args);
+    const resumed = try commandLocked(root, a, "schedule.resume", args);
+    try t.expectEqual(5000, resumed.schedules[0].next_at_ms.?);
+    const empty = try commandLocked(root, a, "schedule.remove", args);
+    try t.expectEqual(0, empty.schedules.len);
 }

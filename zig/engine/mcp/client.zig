@@ -56,6 +56,7 @@ pub const TransportConfig = union(enum) {
         url: []const u8,
         headers: []const http_mod.Header = &.{},
         oauth_path: ?[]const u8 = null,
+        oauth_required: bool = false,
     },
 };
 
@@ -96,6 +97,7 @@ pub const McpClient = struct {
     stdio: ?*stdio_mod.StdioTransport = null,
     http: ?*http_mod.HttpTransport = null,
     closed: std.atomic.Value(bool) = .init(false),
+    refreshing_grant: std.atomic.Value(bool) = .init(false),
 
     // Guarded by the registry mutex. Includes the handshake and catalog refreshes.
     active_calls: usize = 0,
@@ -141,6 +143,10 @@ pub const McpClient = struct {
                         .on_exit = onStdioExit,
                     },
                 ) catch |err| {
+                    const dir = std.Io.Dir.cwd().statFile(io, s.cwd, .{}) catch |dir_err| {
+                        return .{ .err = try allocator.print("Cannot use MCP cwd `{s}`: {s}", .{ s.cwd, @errorName(dir_err) }) };
+                    };
+                    if (dir.kind != .directory) return .{ .err = try allocator.print("MCP cwd `{s}` is not a directory", .{s.cwd}) };
                     const msg = if (err == error.FileNotFound)
                         try std.fmt.allocPrint(allocator, "command `{s}` not found", .{s.argv[0]})
                     else
@@ -149,9 +155,10 @@ pub const McpClient = struct {
                 };
             },
             .http => |h| {
-                self.http = http_mod.HttpTransport.init(allocator, io, tasks, h.url, h.headers, h.oauth_path, &self.closed) catch |err| {
+                self.http = http_mod.HttpTransport.init(allocator, io, tasks, h.url, h.headers, h.oauth_path, h.oauth_required, &self.closed) catch |err| {
                     return .{ .err = try std.fmt.allocPrint(allocator, "HTTP init failed: {s}", .{@errorName(err)}) };
                 };
+                if (self.http.?.oauth_cache) |*cache| cache.refreshing = &self.refreshing_grant;
             },
         }
 
@@ -255,12 +262,13 @@ pub const McpClient = struct {
             for (out.items) |*t| t.deinit(a);
             out.deinit(a);
         }
-        var cursor: ?[]u8 = null;
-        defer if (cursor) |c| a.free(c);
-
-        var page_guard: usize = 0;
-        while (page_guard < 128) : (page_guard += 1) {
-            const params = if (cursor) |c| blk: {
+        var cursors: std.ArrayList([]u8) = .empty;
+        defer {
+            for (cursors.items) |cursor| a.free(cursor);
+            cursors.deinit(a);
+        }
+        while (true) {
+            const params = if (cursors.getLastOrNull()) |c| blk: {
                 var o = try frames.JsonObject.init(a);
                 defer o.deinit();
                 try o.str("cursor", c);
@@ -325,14 +333,13 @@ pub const McpClient = struct {
                 }
             }
 
-            if (cursor) |c| {
-                a.free(c);
-                cursor = null;
-            }
-            if (frames.getStringField(obj, "nextCursor")) |next_c| {
-                if (next_c.len == 0) break;
-                cursor = try a.dupe(u8, next_c);
-            } else break;
+            const next = obj.get("nextCursor") orelse break;
+            if (next == .null) break;
+            if (next != .string or next.string.len == 0) return error.InvalidToolsCursor;
+            for (cursors.items) |seen| if (std.mem.eql(u8, seen, next.string)) return error.RepeatedToolsCursor;
+            if (cursors.items.len + 1 >= 25) return error.TooManyToolPages;
+            try cursors.ensureUnusedCapacity(a, 1);
+            cursors.appendAssumeCapacity(try a.dupe(u8, next.string));
         }
         return out;
     }
@@ -406,7 +413,13 @@ pub const McpClient = struct {
         if (self.stdio) |st| {
             const limit = self.budget(timeout_ms, cancel_token);
             try st.sendLine(req, limit);
-            return self.pending.wait(id, try limit.remaining(self.io), cancel_token) catch |err| {
+            // A cancellation can arrive after the newline is written, before
+            // the budget check at the start of the response wait.
+            const outcome = if (limit.remaining(self.io)) |ms|
+                self.pending.wait(id, ms, cancel_token)
+            else |err|
+                err;
+            return outcome catch |err| {
                 if (err == error.Cancelled or err == error.TimedOut) {
                     self.sendCancelledNotification(id, if (err == error.Cancelled) "user interrupted" else "timed out");
                 }

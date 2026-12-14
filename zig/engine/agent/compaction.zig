@@ -23,13 +23,58 @@ const COMPACT_INSTRUCTIONS =
 
 /// Appends a model-written summary as a `compaction` entry; the history then
 /// starts over from it, re-injecting recently invoked still-visible skills.
+pub fn kernelCall(s: *Session, cmd: []const u8, p: std.json.ObjectMap) ![]u8 {
+    const a = s.allocator;
+    const json = std.json.Stringify.valueAlloc;
+    if (std.mem.eql(u8, cmd, "compact.run")) {
+        if (s.historyItems().len == 0) return json(a, .{ .scheduled = false, .reason = "Nothing to compact yet" }, .{});
+        const focus = frames.getStringField(p, "instructions") orelse "";
+        s.mutex.lockUncancelable(s.rt.io);
+        defer s.mutex.unlock(s.rt.io);
+        if (s.turn.compact_focus == null) s.turn.compact_focus = try a.dupe(u8, focus);
+        return json(a, .{ .scheduled = true }, .{});
+    }
+    var settings = try s.llmSnapshot();
+    defer settings.deinit(a);
+    const model = try s.effectiveModelDup(a, settings.model);
+    defer a.free(model);
+    var cfg = settings.config();
+    cfg.model = model;
+    const window = budget.limits(cfg, s.rt.paths.environ_map).window;
+    const tokens = if (s.context.measurement) |m| m.tokens else null;
+    const percent: ?f64 = if (tokens) |n| @as(f64, @floatFromInt(n)) * 100 / @as(f64, @floatFromInt(window)) else null;
+    s.mutex.lockUncancelable(s.rt.io);
+    defer s.mutex.unlock(s.rt.io);
+    return json(a, .{ .tokens = tokens, .context_window = window, .percent = percent, .scheduled = s.turn.compact_focus != null }, .{});
+}
+
+/// Drain only after the foreground batch has recorded every paired tool result.
+pub fn finishBatch(s: *Session, turn_id: spans.Id, success: bool) void {
+    s.mutex.lockUncancelable(s.rt.io);
+    const pending = s.turn.compact_focus;
+    s.turn.compact_focus = null;
+    s.mutex.unlock(s.rt.io);
+    const focus = pending orelse return;
+    defer s.allocator.free(focus);
+    if (!success or s.isCancelled()) return;
+    compact(s, .{ .manual = focus }, turn_id, true) catch |err| {
+        if (!s.isCancelled()) s.emitError("Requested compaction failed: {s}", .{@errorName(err)});
+    };
+}
+
 /// Caller holds the turn.
 pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_id: spans.Id) !void {
+    return compact(s, trigger, turn_id, trigger == .automatic);
+}
+
+fn compact(s: *Session, trigger: session_mod.CompactionTrigger, turn_id: spans.Id, keep_recent: bool) !void {
+    const previous_phase = s.turn.phase.swap(.compacting, .acq_rel);
+    defer s.turn.phase.store(previous_phase, .release);
     const a = s.allocator;
     const history = s.historyItems();
     if (history.len == 0) return;
 
-    var settings = try s.rt.llmSnapshot();
+    var settings = try s.llmSnapshot();
     defer settings.deinit(a);
     const override = try s.modelOverrideDup(a);
     defer if (override) |model| a.free(model);
@@ -40,7 +85,7 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
     const estimated = try budget.estimatedTokens(s, cfg);
     // Manual /compact deliberately resets to one summary. Automatic
     // compaction keeps the active request and recent complete tool steps.
-    const split = if (trigger == .automatic)
+    const split = if (keep_recent)
         try retainFrom(a, history, @min(16_384, limits.threshold / 4))
     else
         history.len;
@@ -59,7 +104,7 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
 
     const rules = try s.copySkillVisibility(a);
     defer skills_mod.freeVisibilityRules(a, rules);
-    var disc = s.workspace.harness.discoverSkills(rules) catch skills_mod.DiscoveryResult{};
+    var disc = s.harness().discoverSkills(rules) catch skills_mod.DiscoveryResult{};
     defer disc.deinit(a);
 
     // Collect invoked skills (most-recent first), filtering to currently valid & model-visible.
@@ -143,9 +188,17 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
-    const helper_limits = budget.limits(helper, env);
-    const items = try summaryInput(aa, prefix, request, helper_limits.window -| helper_limits.output);
-    var result = try model_io.complete(s, COMPACT_INSTRUCTIONS, items, true, turn_id, "Summarize context");
+    var required = budget.itemTokens(request) + budget.itemTokens(COMPACT_INSTRUCTIONS);
+    for (prefix) |item| {
+        if (!llm.isNativeHistory(item)) required +|= budget.itemTokens(item);
+    }
+    var route = try @import("model_routing.zig").forSummary(aa, s, cfg, helper, required);
+    defer route.deinit(a);
+    const items = try summaryInput(aa, prefix, request, route.capacity(s), route.cfg.provider);
+    const semantic = @import("semantic_edges.zig");
+    var summary_request = semantic.request(s, true);
+    var native_request = semantic.request(s, true);
+    var result = try model_io.completeWithRoute(s, route, COMPACT_INSTRUCTIONS, items, turn_id, "Summarize context", &summary_request);
     defer result.deinit(a);
     const summary = result.text;
     if (std.mem.trim(u8, summary, " \r\n\t").len == 0) return error.EmptySummary;
@@ -168,9 +221,11 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
     }
 
     if (s.isCancelled()) return error.Cancelled;
-    const wrapper = if (native.enabled(cfg, env)) blk: {
+    // A routed summary avoids a second paid call on the session model.
+    const wrapper = if (!route.routed and native.enabled(cfg, env)) blk: {
         const instructions = try std.mem.concat(aa, u8, &.{ COMPACT_INSTRUCTIONS, "\n", req_text });
-        break :blk native.compact(s, cfg, prefix, instructions, turn_id) catch |err| {
+        const projected = try model_io.projectMedia(aa, route, prefix);
+        break :blk native.compact(s, cfg, projected, instructions, turn_id, &native_request) catch |err| {
             if (s.isCancelled()) return error.Cancelled;
             const notice = try std.fmt.allocPrint(aa, "Native compaction failed ({s}). Continuing with the portable summary.", .{@errorName(err)});
             s.emitEvent(.{ .@"system.notice" = .{ .text = notice } }, true);
@@ -186,12 +241,15 @@ pub fn compactHistory(s: *Session, trigger: session_mod.CompactionTrigger, turn_
         .threshold_tokens = if (trigger == .automatic) limits.threshold else null,
     });
 
+    semantic.finish(s, &summary_request);
+    if (wrapper != null) semantic.finish(s, &native_request);
     var r_idx = reinject.items.len;
     while (r_idx > 0) : (r_idx -= 1) {
         const msg_item = try model_io.messageItem(a, "user", reinject.items[r_idx - 1]);
         defer a.free(msg_item);
         try s.appendHistory(msg_item);
     }
+    @import("auto_refine.zig").arm(s);
 }
 
 fn preCompactHook(s: *Session, trigger: []const u8, focus: []const u8) !?[]u8 {
@@ -303,20 +361,26 @@ fn retainFrom(allocator: Allocator, history: Items, max_tokens: u64) !usize {
 /// Oversized histories (including a switch to a smaller helper) cannot be
 /// sent back unchanged. Quote a bounded transcript so clipping never sends a
 /// partial tool exchange to the API. The full original remains searchable.
-fn summaryInput(a: Allocator, prefix: Items, request: []const u8, usable: u64) !Items {
+fn summaryInput(a: Allocator, prefix: Items, request: []const u8, usable: u64, provider: llm.Provider) !Items {
     var portable: std.ArrayList([]const u8) = .empty;
     var tokens: u64 = budget.itemTokens(request) + budget.itemTokens(COMPACT_INSTRUCTIONS);
     for (prefix) |item| {
-        if (llm.isNativeHistory(item)) continue;
+        if (llm.isNativeHistory(item)) {
+            // Gemini checks call signatures even in a tools-disabled summary.
+            // The adapter verifies the source model, profile and endpoint.
+            if (provider == .google and @import("../llm/google.zig").isNativeHistory(item)) try portable.append(a, item);
+            continue;
+        }
         tokens += budget.itemTokens(item);
         try portable.append(a, item);
     }
     if (tokens > usable) {
         var text: std.Io.Writer.Allocating = .init(a);
         for (portable.items) |item| {
-            if (std.mem.indexOf(u8, item, "\"image_url\":") != null) {
-                const caption = try session_mod.extractRealUserMessage(a, item) orelse "[Image]";
-                try text.writer.print("[image omitted] {s}\n", .{caption});
+            if (llm.isNativeHistory(item)) continue;
+            if (std.mem.indexOf(u8, item, "\"image_url\":") != null or std.mem.indexOf(u8, item, "\"video_url\":") != null) {
+                const caption = try session_mod.extractRealUserMessage(a, item) orelse "";
+                try text.writer.print("[media omitted] {s}\n", .{caption});
             } else try text.writer.print("{s}\n", .{item});
         }
         var excerpt: std.Io.Writer.Allocating = .init(a);
@@ -383,6 +447,7 @@ test "context budget retains parallel calls atomically with a trailing request" 
 test {
     _ = budget;
     _ = native;
+    _ = @import("auto_refine.zig");
 }
 
 test "context budget manual compact reload restores one summary, with no duplicate real users" {
@@ -432,7 +497,7 @@ test "context budget oversized tool history becomes one bounded portable excerpt
     const a = arena.allocator();
     const call = try model_io.functionOutputItem(a, "call", &@as([6000]u8, @splat('x')));
     const request = try model_io.messageItem(a, "user", "focus");
-    const items = try summaryInput(a, &.{call}, request, 1000);
+    const items = try summaryInput(a, &.{call}, request, 1000, .responses);
     try std.testing.expectEqual(2, items.len);
     try std.testing.expectEqualStrings("user", try field(a, items[0], "role"));
     try std.testing.expect(std.mem.indexOf(u8, items[0], "omitted") != null);

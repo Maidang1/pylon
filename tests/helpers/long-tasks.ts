@@ -31,6 +31,7 @@ export interface Goal extends Required<GoalBudget> {
 }
 
 export interface Schedule {
+  delivery_mode?: "steer" | "follow_up" | null
   id: string
   prompt: string
   /** Minute, hour, day of month, month and day of week in UTC. */

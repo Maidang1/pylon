@@ -23,17 +23,21 @@ if str(_PACKAGE_PARENT) not in sys.path:
 
 from ptc_worker.rewind import observe_writes
 from ptc_worker.rpc import McpToolError, RpcTransport, cell_origin
+from ptc_worker.sdk.artifact import ArtifactSDK
 from ptc_worker.sdk.browser import BrowserSDK
+from ptc_worker.sdk.websearch import WebSearchSDK
 from ptc_worker.sdk.display import DisplaySDK
 from ptc_worker.sdk.edit import EditSDK
 from ptc_worker.sdk.user import UserSDK
 from ptc_worker.sdk.fs import FsSDK
-from ptc_worker.sdk.harness import HarnessSDK
 from ptc_worker.sdk.mcp import McpSDK
+from ptc_worker.sdk.agent_family import AgentMessageSDK, AgentObserveSDK
 from ptc_worker.sdk.rlm import RlmSDK
+from ptc_worker.sdk.tasks import CompactSDK, GoalSDK, HeartbeatSDK
 from ptc_worker.sdk.search import SearchSDK
 from ptc_worker.sdk.sh import ShSDK
 from ptc_worker.sdk.skills import SkillsSDK
+from ptc_worker.skill_modules import SkillModules
 from ptc_worker.state import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_VARIABLE_BYTES,
@@ -174,6 +178,8 @@ class PtcRuntime:
         self._reserved_keys = {
             "browser",
             "display",
+            "attach_image",
+            "attach_video",
             "user",
             "__builtins__",
             "__name__",
@@ -182,25 +188,47 @@ class PtcRuntime:
             "fs",
             "edit",
             "search",
+            "websearch",
+            "artifact",
             "sh",
             "rlm",
+            "goal",
+            "rlm_heartbeat",
+            "compact",
+            "agent_observe",
+            "agent_message",
             "harness",
+            "get_harness_state",
             "skills",
             "mcp",
             "McpToolError",
             "_last_overflow_output",
         }
+        rlm = RlmSDK(rpc, shell=self._sh, display=self._display)
+        self._bash = rlm.bash
+        self._edit = EditSDK(rpc, self.workspace)
+        self._skill_modules = SkillModules()
         self.namespace: dict[str, Any] = {
             "__name__": "__ptc__",
-            "fs": FsSDK(rpc),
-            "edit": EditSDK(rpc),
+            "fs": FsSDK(rpc, self._edit.record_read),
+            "edit": self._edit,
             "search": SearchSDK(rpc),
+            "websearch": WebSearchSDK(rpc),
+            "artifact": ArtifactSDK(rpc),
             "sh": self._sh,
             "browser": self._browser,
             "user": UserSDK(rpc),
             "display": self._display,
-            "rlm": RlmSDK(rpc),
-            "harness": HarnessSDK(rpc),
+            "attach_image": self._display.attach_image,
+            "attach_video": self._display.attach_video,
+            "rlm": rlm,
+            "goal": GoalSDK(rpc),
+            "rlm_heartbeat": HeartbeatSDK(rpc),
+            "compact": CompactSDK(rpc),
+            "agent_observe": AgentObserveSDK(rpc),
+            "agent_message": AgentMessageSDK(rpc),
+            "harness": rlm.harness,
+            "get_harness_state": rlm.get_harness_state,
             "skills": SkillsSDK(rpc),
             "mcp": McpSDK(rpc),
             "McpToolError": McpToolError,
@@ -229,6 +257,14 @@ class PtcRuntime:
         if msg_type == "inspect_vars":
             # Served from the reader thread so it works while a cell runs.
             self._send_vars_snapshot(str(msg.get("id", "vars")))
+            return
+        if msg_type == "bash_activity":
+            try:
+                reply = self._bash.activity(msg)
+            except Exception as exc:
+                reply = {"type": "bash_activity_result", "id": msg["id"], "action": msg["action"],
+                         "activity_id": msg.get("activityId"), "error": str(exc)}
+            self.rpc.send(reply)
             return
         self._cmd_queue.put(msg)
 
@@ -313,7 +349,8 @@ class PtcRuntime:
                 self.namespace["_"] = value
                 stdout_cap.write(_value_repr.repr(value) + "\n")
 
-    def execute_turn(self, req_id: str, code: str, tool_span_id: int | None = None) -> dict[str, Any]:
+    def execute_turn(self, req_id: str, code: str, tool_span_id: int | None = None, *, native_video: bool = False) -> dict[str, Any]:
+        self._display.native_video = native_video
         self._turn_count += 1
         start = time.monotonic()
         stdout_cap = BoundedStreamCapture(self.rpc, "stdout", req_id)
@@ -337,7 +374,7 @@ class PtcRuntime:
                 self._executing = True
                 if cancelled_early:
                     raise KeyboardInterrupt
-                with observe_writes(self.workspace, self.rpc.send):
+                with observe_writes(self.workspace, self.rpc.send, self._edit.record_read):
                     self._loop.run_until_complete(task)
             except KeyboardInterrupt:
                 # Raised either inside the user's code (task already finished)
@@ -426,13 +463,17 @@ class PtcRuntime:
                 if msg_type == "shutdown":
                     break
                 if msg_type == "exec":
-                    res = self.execute_turn(req_id, str(msg.get("code", "")), msg.get("tool_span_id"))
+                    res = self.execute_turn(req_id, str(msg.get("code", "")), msg.get("tool_span_id"),
+                                            native_video=msg.get("native_video") is True)
                     self.rpc.send(res)
                 elif msg_type == "snapshot_state":
                     # Runs on the command thread, so it is ordered with execs.
                     self.rpc.send(self.snapshot_state(msg))
                 elif msg_type == "restore_state":
                     self.rpc.send(self.restore_state(msg))
+                elif msg_type == "load_skills":
+                    rows = self._skill_modules.load(msg["packages"], self.namespace, self._reserved_keys)
+                    self.rpc.send({"type": "skills_result", "id": req_id, "skills": rows})
         finally:
             try:
                 self._browser.close()
@@ -474,6 +515,8 @@ def main() -> None:
     proto_in, proto_out = _isolate_protocol_fds()
     rpc = RpcTransport(proto_in=proto_in, proto_out=proto_out)
     runtime = PtcRuntime(rpc=rpc)
+    from ptc_worker.sdk.host_bridge import install_kernel_module
+    install_kernel_module(runtime.namespace["rlm"])
     runtime.install_signal_handler()
     runtime.run_forever()
 

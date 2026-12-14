@@ -30,7 +30,7 @@ The [architecture design and implementation record](docs/architecture-evolution.
 ## Global Side Effects
 
 - **Local Filesystem & `$PYLON_HOME`**: `pylond` and client tools create/update `<home_dir>/pylond.lock`, Unix socket `$PYLON_SOCK`, PID/log files, `config.json`, `sessions/index.json`, branch JSONL journals, bare shadow Git repos (`<home_dir>/shadow/<hash>.git`), `kernel-state.{dill,json}`, and `long-tasks.json` (`[zig/main.zig:main]`, `[zig/engine/session/store.zig:SessionStore]`, `[zig/engine/session/shadow_git.zig:ShadowGit.git]`, `[zig/engine/agent/long_tasks.zig:save]`, `[zig/clients/cli/embedded.zig:extract]`).
-- **Subprocess & Network Boundaries**: `pylond` spawns `python3` PTC workers, `git`, `rg`, `curl` (for `/models`), shell process groups, and stdio/HTTP MCP servers, and performs streaming HTTPS requests to OpenAI Responses or Anthropic Messages APIs (`[zig/engine/kernel/bridge.zig:ensureStarted]`, `[zig/core/process.zig:run]`, `[zig/engine/llm/responses.zig:stream]`, `[zig/engine/llm/models.zig:list]`, `[zig/engine/mcp/stdio.zig:StdioTransport.spawn]`, `[zig/engine/mcp/http.zig:HttpTransport.post]`).
+- **Subprocess & Network Boundaries**: `pylond` spawns `python3` PTC workers, `git`, `rg`, `curl` (for `/models`), shell process groups, and stdio/HTTP MCP servers, and performs streaming HTTPS requests to OpenAI Responses, Chat Completions, Anthropic Messages, Google Gemini and Amazon Bedrock APIs (`[zig/engine/kernel/bridge.zig:ensureStarted]`, `[zig/core/process.zig:run]`, `[zig/engine/llm/responses.zig:stream]`, `[zig/engine/llm/models.zig:list]`, `[zig/engine/mcp/stdio.zig:StdioTransport.spawn]`, `[zig/engine/mcp/http.zig:HttpTransport.post]`).
 
 ## System Verification
 
@@ -52,6 +52,17 @@ For a one-off run, use `npx @madinah/pylon-agent`. npm installs the binary for y
 ## Terminal theme
 
 Pylon starts in `dark` by default. Run `/theme light` or `/theme dark` in the TUI to change the appearance immediately, or `/theme` to see the current theme. To choose a theme at startup, run `PYLON_THEME=light pylon-agent` or export `PYLON_THEME` in your shell. Changes made with `/theme` apply until you close the TUI.
+
+## Select a model provider
+
+Pylon defaults to OpenAI Responses. Use `/provider` in the terminal or pass a provider to the launcher. See [Chat Completions](docs/chat-completions.md), [Mistral](docs/mistral.md), [Codex HTTP](docs/codex-responses.md), [Gemini and native video](docs/gemini.md), [Bedrock](docs/bedrock.md), [Azure and Vertex](docs/azure-vertex.md), [model routing](docs/model-routing.md), [saved credentials](docs/provider-login.md) and [quota recovery](docs/quota-recovery.md).
+
+```sh
+pylon-agent --provider chat_completions --model gpt-4o-mini
+pylon-agent --provider google --model gemini-2.5-flash
+```
+
+While Pylon is working, press Enter to steer the current task or Alt+Enter to queue the next one. Use Alt+↑ to [edit pending messages](docs/queued-messages.md). Ctrl+S [stashes a draft](docs/prompt-editor.md).
 
 ## Use Anthropic Messages
 
@@ -79,12 +90,33 @@ See the [harness guide](docs/harness-workflows.md) for model recovery, context b
 | Task | Entry point |
 | --- | --- |
 | Run one turn from a script | `pylon-agent exec --jsonl "summarize the staged changes"` |
+| Start a named conversation with a first message | `/new --name "Parser audit" -- Check empty inputs` |
+| Inspect usage and output rates | [`/context`](docs/usage-costs.md) for cache, costs and session tree totals, `/speed on` for current and average rates |
+| See the exact system prompt and layer sizes | [`pylon-agent prompt --model ID --json`](docs/launch-options.md) |
+| Find a conversation or reply without switching | [`/sessions`](docs/session-browser.md) with Ctrl+G to search messages, Ctrl+W to watch, Space to reply |
+| Review a branch or tag a message | [`/tree`](docs/tree-browser.md) with Shift+L to label and Ctrl+L to filter |
+| Save an unfinished prompt | [Ctrl+S to stash or restore, Ctrl+G to edit externally](docs/prompt-editor.md) |
+| Change pending text or images | [Alt+↑ to edit, Alt+Enter to queue, `/queue --clear` to withdraw](docs/queued-messages.md) |
+| Switch among available models | [Ctrl+L to open the picker, Alt+M to cycle](docs/model-picker.md) |
+| Change terminal settings | [`/hotkeys` and `/reload`](docs/terminal-bindings.md), [`/attach-image` and `/attach-video`](docs/media-attachments.md) |
+| Configure provider authentication | [`/login`, `login ID --device` and `auth status`](docs/provider-login.md) |
+| Inspect logs and control data sharing | `/logs` and [`/telemetry` or `/traces`](docs/telemetry.md) |
+| Check services or software releases | [`pylon-agent status` and `incident`](docs/host-management.md), [`/update` and `/nightly`](docs/updates.md) |
+| Inspect local findings and timings without leaving the terminal | `/traces preview` opens the active branch, `r` refreshes it |
+| Encourage parallel reviews in a new session | `pylon-agent --subagent-effort high` · [Delegation levels](docs/subagent-effort.md) |
+| Set the maximum delegation depth for this session and future roots | `/rlm-max-depth 3 --global` |
+| Check working notes, claims and votes across a session tree | `/board [topic]` or `pylon-agent session board latest --json` · [Board and messaging](docs/prime-agent-parity.md) |
+| Review a list of files with one worker per item | `pylon-agent factory run PATH` with [Factory foreach](docs/local-factory.md) |
+| Find or install a machine | [`pylon-agent factory list --json` and `factory import PATH`](docs/factory-library.md) |
+| Follow a background run | [`/factory runs` or `pylon-agent factory watch RUN_ID`](docs/factory-runs.md) |
+| Share findings or create a new root | [Agent messages](docs/agent-messaging.md) and [session controls](docs/session-controls.md) |
+| Execute independent checks in order | [`pylon-agent exec --autonomous --autonomous-gate "bun test" "Fix the parser"`](docs/autonomous.md) |
 | Require a check before accepting the answer | `pylon-agent exec --gate "bun test" "Fix the parser"` or `/verify Fix the parser --gate bun test` |
 | Inspect private project and personal memory settings | `pylon-agent memory status` |
 | Find repeated workflows and preview proposed skills | `pylon-agent trace improve` |
 | Inspect execution history in a local browser | `pylon-agent trace` (use `--no-open` to print the URL only) |
 | List likely agent mistakes across sessions | `pylon-agent trace scan` (add `--json` for scripts) |
-| Reopen a conversation | `pylon-agent session list`, then `pylon-agent resume ID` |
+| Reopen a conversation | [`pylon-agent agents`, `--resume FILE` or `/resume ID`](docs/session-import.md) |
 | Continue in an isolated checkout | `pylon-agent --worktree review` |
 | Review uncommitted changes, a branch, or a single commit | `/review`, `/review --base main`, or `pylon-agent review --commit HEAD --json` |
 | Implement an approved plan | `/plan Fix the filter`, then `/plan implement` to open a fresh session with the completed plan |
@@ -93,15 +125,19 @@ See the [harness guide](docs/harness-workflows.md) for model recovery, context b
 | Search current documentation | `/search <question>` for one turn, `pylon-agent --search` for interactive text prompts, or `pylon-agent exec --search <question>` |
 | Sign in to an HTTP MCP server | `pylon-agent mcp login NAME`, then reconnect the server with **R** in `/mcp`; `pylon-agent mcp logout NAME` removes the local grant |
 | Archive or restore a conversation | `/archive`, `/sessions archived`, `/unarchive ID` or `pylon-agent session archive ID` and `pylon-agent session unarchive ID` |
-| Investigate another line of thought | `/tree` lists turns, `/fork --turn ID` starts before a turn, and `/tree ID` continues after it |
+| Investigate another line of thought | [`/tree`](docs/branch-switching.md) switches in place with Enter, edits with e and copies with c |
+| Browse plugins and connect services | [`/plugins` and `/config resources`](docs/packages.md), [MCP discovery](docs/mcp-discovery.md) |
+| Run HTTP tasks | [`pylon-agent --mode a2a`](docs/a2a.md) |
 | Keep working until a check passes | `/goal --turns 4 Fix the failing tests --gate bun test` |
 | Poll a build immediately and then every 5 minutes | `/loop 5m Check the build` or `/loop Check the build every 5 minutes` |
+| Send a recurring reminder, starting in 10 minutes | `/heartbeat 10m Check CI` steers an active model turn. Use `/heartbeat --follow-up 10m Check CI` to [wait until idle](docs/heartbeat.md). |
+| Pause, resume or stop a heartbeat in another session | Open `/heartbeats`, select a row and press `p` to toggle or `s` then `y` to stop |
 | Run a prompt on weekdays at 09:30 UTC | `/schedule cron 30 9 * * MON-FRI Summarize pending changes` |
 | Connect an ACP editor | Configure the local agent command as `pylon-agent acp` |
 
 Branch review compares the merge base to HEAD. Commit review compares a commit to its first parent (including merge commits), or the empty tree for a root commit. The reviewer can search the selected source tree read-only. JSON results include a summary and findings with priority, path, line and message.
 
-Headless runs send the schema to the selected Responses or Anthropic endpoint using its native structured-output format. The endpoint must support the requested schema. JSONL streams the events; `-o` writes only the final answer after successful completion. Ephemeral runs use the same user configuration and an isolated daemon with in-memory conversation history. Tool-created workspace files still belong to the workspace.
+Headless runs send the schema to the selected endpoint using its native structured-output format. The endpoint must support the requested schema. JSONL streams the events. `-o` writes only the final answer after successful completion. Ephemeral runs use the same user configuration and an isolated daemon with in-memory conversation history. Tool-created workspace files still belong to the workspace.
 
 Web search uses the provider's hosted search tool. Queries and source links appear in the timeline, in JSONL, or on stderr for plain headless runs. MCP OAuth uses a loopback browser callback and PKCE. Use `--no-browser` to open the printed link yourself, `--scopes read,write` to request specific scopes, or `--client-id ID --port PORT` for a preregistered public client. Grants are scoped to the configured user server and URL. Supported refresh tokens are renewed when needed.
 
@@ -117,7 +153,7 @@ With `/loop Check the build`, the model checks now and chooses a delay of 1–60
 
 A bare `/loop` or `/loop 15m` uses the first available instructions from `.pylon/loop.md`, `.claude/loop.md`, or `$PYLON_HOME/loop.md` (default `~/.pylon/loop.md`). Each iteration rereads the file. With no file, Pylon checks unfinished work, pending reviews, and failing checks. Loops belong to the local daemon session and can continue after the TUI detaches. They expire after 30 days. Use `/schedule list` to see the job ID and next run, `/schedule pause ID` to pause, or `/schedule remove ID` to cancel.
 
-The feature comparison is under **技术调研分析 → Prime Agent 与 Pylon 功能对照** in the project site at `#research/agent-parity`. It links the upstream sources and explains the implementation status and trade-offs. See [workspace instructions and skills](docs/workspace-customization.md) and [local Factory machines](docs/local-factory.md) for runnable examples.
+The feature comparison is under **技术调研分析 → Prime Agent 与 Pylon 功能对照** in the project site at `#research/agent-parity`. The [Prime Agent source review](docs/prime-agent-parity.md) covers local multi-agent workflows and their limits. See [workspace instructions and skills](docs/workspace-customization.md) and [local Factory machines](docs/local-factory.md) for runnable examples.
 
 ## Develop
 

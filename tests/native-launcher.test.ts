@@ -16,6 +16,7 @@ const env: NodeJS.ProcessEnv = { ...process.env, PYLON_HOME: home }
 delete env.PYLON_DAEMON_BIN
 delete env.PYLON_PYTHON_SCRIPT
 delete env.PYLON_SOCK
+delete env.PYLON_DAEMON_LOG
 
 // Exercise the real entry point and release builder without replacing any developer's Zig artifacts.
 beforeAll(() => {
@@ -83,18 +84,21 @@ describe("native launcher", () => {
 
   test("daemon spawn receives the resolved home after --cwd", () => {
     const daemon = join(bin, "capture-home")
+    const daemonHome = join(root, "daemon-home")
     writeFileSync(daemon, `#!/bin/sh
 printf '%s\\n' "$PWD" "$PYLON_HOME" "$@" > daemon-launch.txt
+echo "daemon startup fixture" >&2
 exit 1
 `, { mode: 0o755 })
     const result = Bun.spawnSync([entry, "--cwd", workspace, "sessions"], {
-      cwd: root, env: { ...env, PYLON_HOME: "home", PYLON_DAEMON_BIN: daemon },
+      cwd: root, env: { ...env, PYLON_HOME: "daemon-home", PYLON_DAEMON_BIN: daemon },
     })
     expect(result.exitCode).toBe(1)
     const [cwd, childHome, ...args] = readFileSync(join(workspace, "daemon-launch.txt"), "utf8").trimEnd().split("\n")
     expect(cwd).toBe(workspace)
-    expect(childHome).toBe(home)
-    expect(args.slice(0, 4)).toEqual(["--socket", join(home, "pylond.sock"), "--home", home])
+    expect(childHome).toBe(daemonHome)
+    expect(args.slice(0, 4)).toEqual(["--socket", join(daemonHome, "pylond.sock"), "--home", daemonHome])
+    expect(readFileSync(join(daemonHome, "pylond.log"), "utf8")).toContain("daemon startup fixture")
   })
 
   test("native process inherits terminal input, output and signals", async () => {

@@ -1,22 +1,56 @@
 Usage:
+  pylon-agent help [command] [subcommand]     Show command usage offline
+  pylon-agent config [list] [--json]           Browse project and personal resources
+  pylon-agent config enable|disable|toggle ID  Change resource activation
   pylon-agent rpc           Bridge local pylond JSONL over stdio (rpc --help for the wire format)
   pylon-agent acp           Serve ACP v1 over stdin/stdout for local editors
+  pylon-agent --mode text|json|rpc|acp|a2a|daemon     Select a client or run pylond in the foreground
+  pylon-agent --mode a2a [--a2a-host HOST] [--a2a-port PORT] [--a2a-max-contexts N]
+                          [--a2a-public-url URL] [--a2a-clients FILE]
+  pylon-agent --provider responses|anthropic|chat_completions|google|ID [--model ID] [--api-key KEY] [--thinking LEVEL]
+                           Override the selected chat without editing provider settings
+  pylon-agent login [ID] [--device | --oauth | --api-key-stdin] [--json]
+  pylon-agent logout [ID] [--json]     Remove a stored local credential
+  pylon-agent auth list | status [ID] | use ID | refresh [ID] [--json]
+                           Configure OAuth in PYLON_HOME/providers.json. Use "auth use config" to return to API Config.
+  pylon-agent --skill PATH | --prompt-template PATH     Add Markdown resources (repeatable)
+  pylon-agent -ns|--no-skills  -np|--no-prompt-templates  -nc|--no-context-files
+                           Skip discovery for the selected resource kinds
+  pylon-agent --system-prompt TEXT [--append-system-prompt TEXT]  Customize instructions
+  pylon-agent --theme NAME|FILE.json [--no-themes]      Choose colors or skip theme discovery
+  pylon-agent --session-dir DIR | --no-session           Choose a history directory or a temporary chat
+  pylon-agent --offline [--verbose]    Skip online discovery or print startup details to stderr
+  pylon-agent -- PROMPT                 Send literal text in a fresh interactive session
   pylon-agent --daemon-socket <path> [command]   Select the local Unix socket
   pylon-agent --cwd <path> [command]    Run in a specific workspace
   pylon-agent --worktree <name> [command]   Create or reopen an isolated Git worktree
   pylon-agent --search     Enable live web search for interactive prompts
+  pylon-agent --subagent-effort <level> [exec ...]
+                           Guide delegation in a new session (off, low, medium, high).
   pylon-agent              Start a new session in the interactive TUI
-  pylon-agent exec|print [--session ID] [--jsonl] [--ephemeral] [--search] [--gate COMMAND] [--output-schema FILE] [-o FILE] [PROMPT|-]
+  pylon-agent exec|print [--session ID | --subagent-effort LEVEL] [--jsonl] [--ephemeral] [--search] [--gate COMMAND] [--output-schema FILE] [-o FILE] [PROMPT|-]
                            Run one turn. Reads stdin when PROMPT is omitted or "-".
                            -p and --print are aliases. Pending approvals are rejected.
-  pylon-agent --fork ID                         Open an independent copy in the TUI
-  pylon-agent session export ID [PATH] | session import PATH
-  pylon-agent session fork ID [TITLE] [--turn ID] | session rename ID TITLE
+  pylon-agent --resume [FILE|ID]                Browse sessions or continue a saved conversation
+  pylon-agent --fork FILE|ID                    Open an independent copy in the TUI
+  pylon-agent session export FILE|ID [PATH]
+  pylon-agent session import PATH [--list-branches | --branch ID | --all-branches] [--json]
+                           List Prime v2/v3 branches offline (* active), copy one path (default active)
+                           or keep all branches in one session for /tree.
+                           Accepts Prime JSONL and Pylon journals or archives. Output files must be new.
+  pylon-agent session fork FILE|ID [TITLE] [--turn ID] | session rename ID TITLE
   pylon-agent session archive|unarchive ID            Archive or restore a session
-  pylon-agent session list [--archived] [--all] [--json]      List workspace sessions
-  pylon-agent list|agents [--all] [--json]      Aliases for session list
-  pylon-agent session status [ID] [--json]       Inspect a session (default: latest)
+  pylon-agent session list [--archived] [-a|--all] [--json]   Include saved workspace sessions
+  pylon-agent agents                             Search and open sessions in a terminal
+  pylon-agent list|agents|sessions [-a|--all] [--json]   Active agents, or all active and saved roots
+  pylon-agent session status [AGENT] [--json]    Inspect a session (default: latest)
+  pylon-agent rename AGENT NAME [--json]         Rename a session by ID or unique name
+  pylon-agent session board [ID [TOPIC]] [--json]  Show recent posts, live claims and votes
   pylon-agent trace [--no-open]                 Browse historical execution traces locally
+  pylon-agent telemetry [status|on|off]         Anonymous model turn counters (opt-in)
+  pylon-agent traces [status|on|off|login]      Configure trace metadata uploads (opt-in)
+    Set telemetry.endpoint or traces.endpoint in PYLON_HOME/config.json first.
+    /traces preview is local. Use /traces upload or upload-all in the TUI.
   pylon-agent trace scan [--json]               List possible agent problems in workspace sessions
   pylon-agent trace improve [--json] [--install REVIEW_ID]  Inspect workflow hints and install a reviewed skill
   pylon-agent memory [status|list|search QUERY]
@@ -24,31 +58,61 @@ Usage:
   pylon-agent memory disable project|personal
   pylon-agent memory add project|personal TEXT
   pylon-agent memory forget project|personal ID|all
-  pylon-agent resume|attach [ID]                 Open the session in the TUI
+  pylon-agent resume|attach [AGENT]              Open a session by ID or unique name in the TUI
   pylon-agent -r ID | -c                        Resume by ID or continue the latest session
   pylon-agent send ID [--steer|--follow-up] MESSAGE   Submit user input (default: steer)
-  pylon-agent stop ID                           Clear pending inputs and interrupt the turn
-  pylon-agent prompt|skills|model list|diff|review   Inspect or review the workspace
+  pylon-agent send --from AGENT TARGET [--steer|--follow-up] MESSAGE [--json]   Send an agent message in this workspace
+  pylon-agent stop AGENT                        Clear pending inputs and interrupt the turn
+  pylon-agent prompt [--model ID] [--cwd DIR] [--json]  Show the resolved instructions
+  pylon-agent skills [--cwd DIR] [--json]       List skills and prompt templates
+  pylon-agent model list [QUERY] [--json]       Search the selected provider
+  pylon-agent diff [--json]                     Inspect workspace changes
   pylon-agent review [--uncommitted | --base BRANCH | --commit REV] [focus] [--json]
-  pylon-agent factory validate PATH [--params JSON] [--json]   Check a local machine.toml offline
-  pylon-agent factory run PATH [--params JSON] [--json]        Run a local agent workflow in a new session
+  pylon-agent factory list [--json]                             List project and user machines offline
+  pylon-agent factory validate NAME|PATH [--params JSON] [--json]   Check a local machine.toml offline
+  pylon-agent factory compile NAME|PATH [--param NAME=VALUE]...     Compile a machine with parameter bindings
+  pylon-agent factory convert MACHINE.md|NAME --out DIR [--json]    Create a machine directory
+  pylon-agent factory import PATH [--json]                         Install a personal machine
+  pylon-agent factory export NAME --out FILE [--json]              Export a machine
+  pylon-agent factory run NAME|PATH [--params JSON] [--json]        Run a local agent workflow in a new session
+  pylon-agent factory start NAME|PATH [--params JSON] [--json]      Start a background run
+  pylon-agent factory runs [--json]                                 List runs in this workspace
+  pylon-agent factory status|graph|watch|stop|resume RUN_ID [--json]
   pylon-agent --goal OBJECTIVE [--goal-token-budget N]   Start a new goal and open its TUI
+  pylon-agent --autonomous [PROMPT]     Continue work in the TUI. Also works with exec, -p and --mode json.
+    --autonomous-gate COMMAND           Run each supplied check in order after a settled answer
+    --autonomous-gate-retries N         Retry a failing check after up to N repairs (default 3)
+    --autonomous-gate-timeout-ms N      Time limit per check (default 300000)
+    --autonomous-max-continuations N    Additional prompts (default 3)
+    --autonomous-max-turns N            Assistant messages including tool calls (default 12)
+    --autonomous-max-tokens N           Input and output excluding cache reads (default 80000)
+    --autonomous-timeout-ms N           Elapsed budget (default 1800000)
+  pylon-agent loop ID [INTERVAL] [PROMPT]      Schedule a repeating prompt
   pylon-agent goal ID [status|pause|resume|complete|clear|[budget] objective]
-  pylon-agent schedule list ID
-  pylon-agent schedule add ID <in|at|every> TIME [--] PROMPT
-  pylon-agent schedule add ID cron "MIN HOUR DAY MONTH WEEKDAY" [--] PROMPT (UTC)
-  pylon-agent schedule pause|resume|cancel ID JOB_ID
+  pylon-agent schedule list [-a|--all] [AGENT] [--json]
+  pylon-agent schedule [--json] add AGENT <in|at|every|each> TIME -- PROMPT
+  pylon-agent schedule [--json] add AGENT [cron] "MIN HOUR DAY MONTH WEEKDAY" -- PROMPT (UTC)
+  pylon-agent schedule [--json] add AGENT @hourly|@daily|@weekly|@monthly -- PROMPT
+  pylon-agent schedule cancel [AGENT] JOB_ID [--json]
+  pylon-agent schedule pause|resume AGENT JOB_ID
+  pylon-agent heartbeat ID [--steer|--follow-up] [INTERVAL] PROMPT   Defaults to steering every 5m
+  pylon-agent heartbeat ID pause|resume|stop|clear [JOB_ID]   Manage the current or selected heartbeat
   pylon-agent mcp <add|list|get|remove>              Manage user MCP servers
   pylon-agent mcp login|logout NAME              Manage browser OAuth for an HTTP MCP server
   pylon-agent package <install|list|remove|update> [--local]   Manage user or project capability packages
   pylon-agent plugin <validate|install|list|enable|disable|update|remove|search|marketplace>   Manage plugins and marketplaces
   pylon-agent hooks <list|test>                      Inspect and test lifecycle hooks
-  pylon-agent update       Install the latest npm release globally and restart pylond
-  pylon-agent update --check  Compare the current version with npm latest
+  pylon-agent update [--check] [--nightly|--stable] [--force]  Install or check a release
+  pylon-agent update --rollback | --archive FILE.tgz [--source URL]  Install a prior or local release
   pylon-agent daemon status [--json]   Probe the existing socket and inspect its PID file
   pylon-agent daemon logs [--lines N]  Read the local daemon log (default: last 100 lines)
   pylon-agent daemon restart  Restart pylond using this installation
-  pylon-agent doctor       Verify embedded/local runtime, python3, and pylond startup
+  pylon-agent status [--json]          List local background services without starting one
+  pylon-agent doctor [--fix] [--json]  Inspect services or clean up stale sockets and idle secondary daemons
+                                       Plain doctor also verifies the runtime, python3 and isolated startup
+  pylon-agent incident [--since TIME] [--until TIME] [--session PREFIX]
+                                       Summarize daemon events and recovery (last 24h, UTC)
+  pylon-agent shutdown [--force] [--json]  Stop local services (--force skips confirmation)
   pylon-agent --version    Print version
   pylon-agent --help       Print this help
 

@@ -4,7 +4,8 @@ const core = @import("../../../core/protocol/management.zig");
 const store = @import("manage_store.zig");
 const snap = @import("manage_snapshot.zig");
 const plugins = @import("../plugins/store.zig");
-const shell = @import("../../../core/process.zig");
+const review = @import("../plugins/review.zig");
+const sources = @import("package_source.zig");
 
 const Value = std.json.Value;
 const cwd = std.Io.Dir.cwd();
@@ -13,7 +14,7 @@ const eq = core.eq;
 pub const help =
     \\Usage:
     \\  pylon-agent plugin validate <path>
-    \\  pylon-agent plugin install <path-or-name[@marketplace]> [--local] [--force]
+    \\  pylon-agent plugin install <path|git-url|npm:spec|name[@marketplace]> [--local] [--force]
     \\  pylon-agent plugin list [--local] [--json]
     \\  pylon-agent plugin enable <name> [--local]
     \\  pylon-agent plugin disable <name> [--local]
@@ -27,7 +28,24 @@ pub const help =
     \\
     \\Use --local to install or manage plugins in the current workspace's .pylon/plugins directory.
     \\Without --local, plugins are installed under PYLON_HOME/plugins.
+    \\For install, named update or marketplace add, --expect-local=<absolute-path> forbids fetching.
+    \\The picker supplies --expect-source=<digest> to verify a remote plugin or a registered marketplace.
 ;
+
+const expect_local_flag = "--expect-local=";
+const expect_source_flag = "--expect-source=";
+const Expected = struct {
+    dir: ?[]const u8 = null,
+    digest: ?[]const u8 = null,
+
+    fn checkDirect(self: Expected, ctx: *core.Context, spec: []const u8) !void {
+        if (sources.remotePath(spec)) {
+            if (self.dir != null) return ctx.fail(changed_source);
+            if (self.digest) |d| if (!eq(d, (try review.direct(ctx.allocator, spec)).digest)) return ctx.fail(changed_source);
+        } else if (self.digest != null) return ctx.fail(changed_source);
+    }
+};
+const changed_source = "Plugin source changed. Refresh /plugins and review the source again.";
 
 const RegistryEntry = struct {
     name: []const u8,
@@ -92,7 +110,7 @@ fn isGitUrl(s: []const u8) bool {
     if (std.ascii.startsWithIgnoreCase(s, "https://")) return true;
     if (std.ascii.startsWithIgnoreCase(s, "http://")) return true;
     if (std.ascii.startsWithIgnoreCase(s, "file://")) return true;
-    if (std.ascii.startsWithIgnoreCase(s, "git://")) return true;
+    if (std.ascii.startsWithIgnoreCase(s, "git:") or std.ascii.startsWithIgnoreCase(s, "github:")) return true;
     if (std.ascii.startsWithIgnoreCase(s, "ssh://")) return true;
     if (std.ascii.startsWithIgnoreCase(s, "git@")) return true;
     return false;
@@ -110,36 +128,8 @@ fn isGithubShorthand(s: []const u8) bool {
     return true;
 }
 
-fn runGit(ctx: *core.Context, argv: []const []const u8, work_dir: []const u8) !void {
-    var env_copy = try ctx.env.clone(ctx.allocator);
-    defer env_copy.deinit();
-    try env_copy.put("GIT_TERMINAL_PROMPT", "0");
-    var r = shell.run(ctx.allocator, ctx.io, .{
-        .token = null,
-        .argv = argv,
-        .cwd = work_dir,
-        .timeout_ms = 120_000,
-        .environ_map = &env_copy,
-    }) catch |err| {
-        return store.fail(ctx, "Failed to invoke git: {s}", .{@errorName(err)});
-    };
-    defer r.deinit(ctx.allocator);
-    if (r.timed_out) return ctx.fail("git command timed out");
-    if (r.exit_code != 0) {
-        const msg = std.mem.trim(u8, if (r.stderr.len > 0) r.stderr else r.stdout, " \r\n\t");
-        return store.fail(ctx, "git failed: {s}", .{if (msg.len > 0) msg else "non-zero exit"});
-    }
-}
-
-fn cloneGit(ctx: *core.Context, url: []const u8, ref_opt: ?[]const u8, dest_dir: []const u8) !void {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(ctx.allocator, &.{ "git", "clone", "--depth", "1" });
-    if (ref_opt) |ref| {
-        if (ref.len > 0) try argv.appendSlice(ctx.allocator, &.{ "--branch", ref });
-    }
-    try argv.appendSlice(ctx.allocator, &.{ url, dest_dir });
-    try runGit(ctx, argv.items, ctx.paths.workspace);
-}
+const runGit = sources.run;
+const cloneGit = sources.clone;
 
 fn readRegistry(ctx: *core.Context, reg_path: []const u8) !std.ArrayList(RegistryEntry) {
     var out: std.ArrayList(RegistryEntry) = .empty;
@@ -219,9 +209,21 @@ fn resolvePluginSource(
     spec: []const u8,
     user_home: []const u8,
     stage_parent: []const u8,
+    expected: Expected,
 ) !ResolvedSource {
-    // 1. Existing local path (relative to workspace or absolute)
-    if (!isGitUrl(spec)) {
+    // An explicit name@marketplace must resolve to the selected registry.
+    // Use ./name@marketplace for a local directory with the same spelling.
+    const qualified = if (std.mem.indexOfScalar(u8, spec, '@')) |at|
+        plugins.isValidPluginName(spec[0..at]) and plugins.isValidPluginName(spec[at + 1 ..])
+    else
+        false;
+    if (!qualified) {
+        if (expected.dir != null and !std.fs.path.isAbsolute(spec)) return ctx.fail(changed_source);
+        try expected.checkDirect(ctx, spec);
+        if (try sources.parse(ctx, spec)) |origin| {
+            const checkout = try sources.fetch(ctx, origin, stage_parent);
+            return .{ .dir = checkout.dir, .canonical_source = spec, .stage_dir = checkout.stage };
+        }
         const local_path = try core.path(ctx, spec);
         if (try store.stat(ctx, local_path, true)) |st| {
             if (st.kind == .directory) {
@@ -231,16 +233,7 @@ fn resolvePluginSource(
         }
     }
 
-    // 2. Direct Git URL
-    if (isGitUrl(spec)) {
-        const stage = try store.join(ctx, &.{ stage_parent, try std.fmt.allocPrint(ctx.allocator, ".stage-{s}", .{try core.uuid(ctx)}) });
-        try cwd.createDirPath(ctx.io, stage_parent);
-        errdefer cwd.deleteTree(ctx.io, stage) catch {};
-        try cloneGit(ctx, spec, null, stage);
-        return .{ .dir = stage, .canonical_source = spec, .stage_dir = stage };
-    }
-
-    // 3. Registered marketplace lookup: <name> or <name>@<marketplace>
+    // Registered marketplace lookup: <name> or <name>@<marketplace>
     var plugin_name = spec;
     var mkt_filter: ?[]const u8 = null;
     if (std.mem.indexOfScalar(u8, spec, '@')) |at| {
@@ -279,6 +272,11 @@ fn resolvePluginSource(
     }
 
     const m = matches.items[0];
+    if (expected.dir != null and m.entry.source.kind != .local) return ctx.fail(changed_source);
+    if (expected.digest) |d| {
+        if (m.entry.source.kind == .local or !eq(d, (try review.entry(ctx.allocator, m.mkt_name, m.entry.source)).digest))
+            return ctx.fail(changed_source);
+    }
     switch (m.entry.source.kind) {
         .local => {
             const pdir = try store.canonical(ctx, try store.join(ctx, &.{ m.mkt_dir, m.entry.source.path.? }));
@@ -316,11 +314,13 @@ fn installOne(
     explicit_mkt: ?[]const u8,
     force: bool,
     update_name: ?[]const u8,
+    expected: Expected,
 ) ![]const u8 {
     const a = ctx.allocator;
     const uh = try userHome(ctx);
-    const resolved = try resolvePluginSource(ctx, spec, uh, base);
+    const resolved = try resolvePluginSource(ctx, spec, uh, base, expected);
     defer if (resolved.stage_dir) |sd| cwd.deleteTree(ctx.io, sd) catch {};
+    if (expected.dir) |dir| if (!eq(dir, resolved.dir)) return ctx.fail(changed_source);
 
     var val = try plugins.validatePluginDir(a, ctx.io, resolved.dir);
     defer val.deinit(a);
@@ -329,9 +329,11 @@ fn installOne(
         return store.fail(ctx, "Invalid plugin at {s}: {s}", .{ resolved.dir, joined });
     }
 
-    if (update_name) |expected| {
-        if (!eq(val.name, expected)) return store.fail(ctx, "Cannot update plugin '{s}': source manifest names plugin '{s}'.", .{ expected, val.name });
+    if (update_name) |original| {
+        if (!eq(val.name, original)) return store.fail(ctx, "Cannot update plugin '{s}': source manifest names plugin '{s}'.", .{ original, val.name });
     }
+    if (resolved.marketplace != null and !eq(val.name, resolved.canonical_source))
+        return store.fail(ctx, "Marketplace plugin '{s}' has a different manifest name '{s}'.", .{ resolved.canonical_source, val.name });
 
     const installed_root = try store.join(ctx, &.{ base, "installed" });
     try cwd.createDirPath(ctx.io, installed_root);
@@ -415,12 +417,17 @@ fn installOne(
 fn cmdInstall(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
     var local = false;
     var force = false;
+    var expected: Expected = .{};
     var target: ?[]const u8 = null;
     for (argv) |arg| {
         if (eq(arg, "--local")) {
             local = true;
         } else if (eq(arg, "--force")) {
             force = true;
+        } else if (std.mem.startsWith(u8, arg, expect_local_flag)) {
+            expected.dir = arg[expect_local_flag.len..];
+        } else if (std.mem.startsWith(u8, arg, expect_source_flag)) {
+            expected.digest = arg[expect_source_flag.len..];
         } else if (arg.len > 0 and arg[0] == '-') {
             return ctx.fail(help);
         } else if (target == null) {
@@ -429,14 +436,14 @@ fn cmdInstall(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
             return ctx.fail(help);
         }
     }
-    const spec = target orelse return ctx.fail("Usage: pylon-agent plugin install <path-or-name[@marketplace]> [--local] [--force]");
+    const spec = target orelse return ctx.fail("Usage: pylon-agent plugin install <path|git-url|npm:spec|name[@marketplace]> [--local] [--force]");
     const lhome = try lockHome(ctx, local);
     const lock = try store.lock(ctx, lhome);
     defer lock.deinit();
 
     const base = try store.join(ctx, &.{ lhome, "plugins" });
     const proj: ?[]const u8 = if (local) try projectRoot(ctx) else null;
-    return installOne(ctx, base, if (local) .project else .user, proj, spec, null, force, null);
+    return installOne(ctx, base, if (local) .project else .user, proj, spec, null, force, null, expected);
 }
 
 fn cmdList(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
@@ -535,10 +542,15 @@ fn cmdSetEnabled(ctx: *core.Context, argv: []const []const u8, enabled: bool) ![
 
 fn cmdUpdate(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
     var local = false;
+    var expected: Expected = .{};
     var name: ?[]const u8 = null;
     for (argv) |arg| {
         if (eq(arg, "--local")) {
             local = true;
+        } else if (std.mem.startsWith(u8, arg, expect_local_flag)) {
+            expected.dir = arg[expect_local_flag.len..];
+        } else if (std.mem.startsWith(u8, arg, expect_source_flag)) {
+            expected.digest = arg[expect_source_flag.len..];
         } else if (arg.len > 0 and arg[0] == '-') {
             return ctx.fail(help);
         } else if (name == null) {
@@ -547,6 +559,7 @@ fn cmdUpdate(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
             return ctx.fail(help);
         }
     }
+    if ((expected.dir != null or expected.digest != null) and name == null) return ctx.fail(help);
     const lhome = try lockHome(ctx, local);
     const lock = try store.lock(ctx, lhome);
     defer lock.deinit();
@@ -554,7 +567,7 @@ fn cmdUpdate(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
     const base = try store.join(ctx, &.{ lhome, "plugins" });
     const reg_path = try store.join(ctx, &.{ base, "registry.json" });
     const entries = try readRegistry(ctx, reg_path);
-    if (entries.items.len == 0) return "No installed plugins.";
+    if (entries.items.len == 0 and name == null) return "No installed plugins.";
 
     const proj: ?[]const u8 = if (local) try projectRoot(ctx) else null;
     const scope: plugins.Scope = if (local) .project else .user;
@@ -571,7 +584,16 @@ fn cmdUpdate(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
         else
             entry.source;
         if (spec.len == 0) return store.fail(ctx, "Plugin '{s}' has no recorded source to update from.", .{entry.name});
-        try msgs.append(ctx.allocator, try installOne(ctx, base, scope, proj, spec, entry.marketplace, false, entry.name));
+        if (entry.marketplace == null) {
+            try expected.checkDirect(ctx, spec);
+            if (try sources.parse(ctx, spec)) |origin| {
+                if (origin.ref != null) {
+                    try msgs.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Skipped pinned plugin {s}", .{entry.name}));
+                    continue;
+                }
+            }
+        }
+        try msgs.append(ctx.allocator, try installOne(ctx, base, scope, proj, spec, entry.marketplace, false, entry.name, expected));
     }
     if (name != null and !found) return store.fail(ctx, "Plugin '{s}' is not installed.", .{name.?});
     return std.mem.join(ctx.allocator, "\n", msgs.items);
@@ -611,7 +633,7 @@ fn cmdRemove(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
     try writeRegistry(ctx, reg_path, entries.items);
 
     const dest = try store.join(ctx, &.{ base, "installed", target_name });
-    cwd.deleteTree(ctx.io, dest) catch {};
+    cwd.deleteTree(ctx.io, dest) catch |err| return store.fail(ctx, "Removed registry entry but failed to delete {s}: {s}", .{ dest, @errorName(err) });
     return std.fmt.allocPrint(ctx.allocator, "Removed plugin {s} [{s}]", .{ target_name, if (local) "project" else "user" });
 }
 
@@ -646,8 +668,13 @@ fn cmdMarketplace(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
     if (eq(sub, "add")) {
         var force = false;
         var src_arg: ?[]const u8 = null;
+        var expected_dir: ?[]const u8 = null;
         for (rest) |arg| {
-            if (eq(arg, "--force")) force = true else if (arg.len > 0 and arg[0] == '-') return ctx.fail(help) else if (src_arg == null) src_arg = arg else return ctx.fail(help);
+            if (eq(arg, "--force")) {
+                force = true;
+            } else if (std.mem.startsWith(u8, arg, expect_local_flag)) {
+                expected_dir = arg[expect_local_flag.len..];
+            } else if (arg.len > 0 and arg[0] == '-') return ctx.fail(help) else if (src_arg == null) src_arg = arg else return ctx.fail(help);
         }
         const spec = src_arg orelse return ctx.fail("Usage: pylon-agent plugin marketplace add <path-or-git-url> [--force]");
         const lock = try store.lock(ctx, uh);
@@ -679,10 +706,12 @@ fn cmdMarketplace(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
             is_git = true;
         }
 
+        if (expected_dir) |dir| if (is_git or !eq(dir, dir_to_validate)) return ctx.fail(changed_source);
         if (is_git) {
             const stg = try store.join(ctx, &.{ markets_dir, try std.fmt.allocPrint(ctx.allocator, ".stage-{s}", .{try core.uuid(ctx)}) });
-            try cloneGit(ctx, source_str, null, stg);
+            const origin = (try sources.parse(ctx, source_str)) orelse return ctx.fail("Expected Git source.");
             stage_dir = stg;
+            try cloneGit(ctx, origin.spec, origin.ref, stg);
             dir_to_validate = stg;
         }
 
@@ -725,18 +754,29 @@ fn cmdMarketplace(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
         return std.fmt.allocPrint(ctx.allocator, "Added marketplace {s} ({d} plugin(s))", .{ val.name, val.plugin_count });
     }
 
+    const guarded = rest.len == 2 and std.mem.startsWith(u8, rest[1], expect_source_flag);
+    const expected = if (guarded) rest[1][expect_source_flag.len..] else null;
     if (eq(sub, "update")) {
-        if (rest.len > 1) return ctx.fail("Usage: pylon-agent plugin marketplace update [name]");
-        const target_name: ?[]const u8 = if (rest.len == 1) rest[0] else null;
+        if (!guarded and rest.len > 1) return ctx.fail("Usage: pylon-agent plugin marketplace update [name]");
+        const target_name: ?[]const u8 = if (rest.len > 0) rest[0] else null;
         const markets = try readMarketplaces(ctx, mkt_reg_path);
-        if (markets.items.len == 0) return "No marketplaces registered.";
+        if (markets.items.len == 0 and target_name == null) return "No marketplaces registered.";
         var lines: std.ArrayList([]const u8) = .empty;
         var found = false;
         for (markets.items) |m| {
             if (target_name) |tn| if (!eq(m.name, tn)) continue;
             found = true;
+            if (expected) |d| if (!eq(d, (try review.marketReview(ctx.allocator, m)).digest)) return ctx.fail(changed_source);
             if (eq(m.kind, "git")) {
-                try runGit(ctx, &.{ "git", "-C", m.local_dir, "pull", "--ff-only" }, m.local_dir);
+                if (try sources.parse(ctx, m.source)) |origin| {
+                    if (origin.ref != null) {
+                        try lines.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "Skipped pinned marketplace {s}", .{m.name}));
+                        continue;
+                    }
+                    // A reviewed pull targets the registered URL even if the checkout's origin changed.
+                    if (guarded) try runGit(ctx, &.{ "git", "-C", m.local_dir, "pull", "--ff-only", "--", origin.spec, "HEAD" }, m.local_dir);
+                } else if (guarded) return ctx.fail(changed_source);
+                if (!guarded) try runGit(ctx, &.{ "git", "-C", m.local_dir, "pull", "--ff-only" }, m.local_dir);
             }
             var val = try plugins.validateMarketplaceDir(ctx.allocator, ctx.io, m.local_dir);
             defer val.deinit(ctx.allocator);
@@ -751,7 +791,7 @@ fn cmdMarketplace(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
     }
 
     if (eq(sub, "remove") or eq(sub, "rm")) {
-        if (rest.len != 1) return ctx.fail("Usage: pylon-agent plugin marketplace remove <name>");
+        if (!guarded and rest.len != 1) return ctx.fail("Usage: pylon-agent plugin marketplace remove <name>");
         const lock = try store.lock(ctx, uh);
         defer lock.deinit();
         var markets = try readMarketplaces(ctx, mkt_reg_path);
@@ -763,23 +803,15 @@ fn cmdMarketplace(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
             }
         }
         const idx = idx_opt orelse return store.fail(ctx, "Marketplace '{s}' is not registered.", .{rest[0]});
+        if (expected) |d| if (!eq(d, (try review.marketReview(ctx.allocator, markets.items[idx])).digest)) return ctx.fail(changed_source);
         const removed = markets.orderedRemove(idx);
         try writeMarketplaces(ctx, mkt_reg_path, markets.items);
-        if (eq(removed.kind, "git")) cwd.deleteTree(ctx.io, removed.local_dir) catch {};
+        if (eq(removed.kind, "git")) cwd.deleteTree(ctx.io, removed.local_dir) catch |err|
+            return store.fail(ctx, "Unregistered marketplace {s} but could not delete its checkout ({s}).", .{ removed.name, @errorName(err) });
         return std.fmt.allocPrint(ctx.allocator, "Removed marketplace {s}", .{removed.name});
     }
 
     return ctx.fail(help);
-}
-
-fn containsCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
 }
 
 fn cmdSearch(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
@@ -797,50 +829,11 @@ fn cmdSearch(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
         }
     }
 
-    const uh = try userHome(ctx);
-    const mkt_reg_path = try plugins.marketplacesRegistryPath(ctx.allocator, uh);
-    const markets = try readMarketplaces(ctx, mkt_reg_path);
-
-    const Hit = struct {
-        name: []const u8,
-        marketplace: []const u8,
-        version: []const u8,
-        category: []const u8,
-        description: []const u8,
-    };
-    var hits: std.ArrayList(Hit) = .empty;
-    for (markets.items) |m| {
-        var man = plugins.parseMarketplaceManifest(ctx.allocator, ctx.io, m.local_dir) catch continue;
-        defer man.deinit(ctx.allocator);
-        for (man.plugins.items) |entry| {
-            var matched = query.len == 0 or
-                containsCaseInsensitive(entry.name, query) or
-                containsCaseInsensitive(entry.description, query) or
-                (entry.category != null and containsCaseInsensitive(entry.category.?, query));
-            if (!matched) {
-                for (entry.keywords.items) |kw| {
-                    if (containsCaseInsensitive(kw, query)) {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if (matched) {
-                try hits.append(ctx.allocator, .{
-                    .name = try ctx.allocator.dupe(u8, entry.name),
-                    .marketplace = try ctx.allocator.dupe(u8, m.name),
-                    .version = try ctx.allocator.dupe(u8, entry.version orelse "0.0.0"),
-                    .category = try ctx.allocator.dupe(u8, entry.category orelse ""),
-                    .description = try ctx.allocator.dupe(u8, entry.description),
-                });
-            }
-        }
-    }
-
-    if (json_out) return store.json(ctx, .{ .plugins = hits.items }, false);
-    if (hits.items.len == 0) return "No matching plugins found.";
+    const hits = try @import("../plugins/catalog.zig").search(ctx.allocator, ctx.io, try userHome(ctx), query);
+    if (json_out) return store.json(ctx, .{ .plugins = hits }, false);
+    if (hits.len == 0) return "No matching plugins found.";
     var lines: std.ArrayList([]const u8) = .empty;
-    for (hits.items) |h| {
+    for (hits) |h| {
         try lines.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "{s}@{s} ({s}) - {s}", .{ h.name, h.marketplace, h.version, h.description }));
     }
     return std.mem.join(ctx.allocator, "\n", lines.items);

@@ -6,6 +6,7 @@ const frames = @import("../core/protocol/frames.zig");
 const skills_mod = @import("../engine/extensibility/harness/skills.zig");
 const Runtime = @import("../engine/runtime.zig").Runtime;
 const Session = @import("../engine/session/session.zig").Session;
+const image_replay = @import("../engine/session/image_replay.zig");
 const Questions = @import("../engine/session/session.zig").Questions;
 
 const models = @import("../engine/llm/models.zig");
@@ -30,6 +31,7 @@ const ReplayJob = struct {
     session: *Session,
     cursor: Session.Replay,
     attached: []u8,
+    include_images: bool = false,
     queued_before: usize = 0,
 
     fn deinit(self: *ReplayJob, a: Allocator) void {
@@ -50,6 +52,10 @@ pub const ClientConn = struct {
     queued_bytes: usize = 0,
     closed: bool = false,
     writer_running: bool = false,
+    /// A branch helper may attach its new copy on this connection. Keep the
+    /// connection alive through its final reply and cancel on disconnect.
+    branch_work: ?*Session = null,
+    branch_committing: bool = false,
     /// Pending history replay, guarded by `mutex`. A newer attach replaces a
     /// pending one, so at most one job per connection ever waits here; the
     /// writer owns the job it is streaming.
@@ -59,8 +65,11 @@ pub const ClientConn = struct {
     attached: ?*Session = null,
     /// Non-interactive observers must not keep a question waiting after the TUI leaves.
     questions: bool = true,
+    refinement_notices: bool = false,
+    tool_images: bool = false,
     consult: @import("../engine/agent/consult.zig").Chat = .{},
     workspace: *@import("../engine/runtime.zig").Workspace,
+    launch: ?std.json.Parsed(@import("../core/protocol/launch.zig").Options) = null,
 
     fn io(self: *ClientConn) std.Io {
         return self.server.rt.io;
@@ -127,7 +136,13 @@ pub const ClientConn = struct {
             };
             var ok = true;
             for (frames_out.items) |frame| {
-                if (ok) ok = writeFrame(w, frame);
+                // Resolve one attachment at a time after releasing the log
+                // lock, without injecting extra events or moving the cursor.
+                if (ok) {
+                    const expanded = if (job.include_images) image_replay.hydrate(a, job.session, frame) catch null else null;
+                    defer if (expanded) |bytes| a.free(bytes);
+                    ok = writeFrame(w, expanded orelse frame);
+                }
                 a.free(frame);
             }
             frames_out.clearRetainingCapacity();
@@ -222,6 +237,7 @@ pub const ClientConn = struct {
     fn deinit(self: *ClientConn) void {
         const a = self.server.allocator;
         self.consult.deinit(self.io(), a);
+        if (self.launch) |opts| opts.deinit();
         // The writer has stopped (clientLoop waits for `writer_running`), so a
         // job here never ran and owns only its captured path set.
         if (self.replay) |job| job.deinit(a);
@@ -258,6 +274,7 @@ pub const DaemonServer = struct {
         };
         rt.publish_ctx = self;
         rt.publish_fn = publishHook;
+        rt.publish_images_fn = publishImages;
         rt.publish_ws_fn = publishWorkspaceHook;
         return self;
     }
@@ -296,9 +313,33 @@ pub const DaemonServer = struct {
         const self: *DaemonServer = @ptrCast(@alignCast(ctx.?));
         self.clients_mutex.lockUncancelable(self.rt.io);
         defer self.clients_mutex.unlock(self.rt.io);
+        var prompt: ?[]u8 = null;
+        defer if (prompt) |bytes| self.allocator.free(bytes);
         for (self.clients.items) |c| {
             const s = c.attached orelse continue;
-            if (std.mem.eql(u8, s.id, session_id)) c.enqueue(frame);
+            if (!std.mem.eql(u8, s.id, session_id)) continue;
+            // Queued prompts and turns from a different controller have no
+            // local submit buffer. Tool images already have a live channel.
+            if (c.tool_images and std.mem.startsWith(u8, frame, "{\"type\":\"user.message\"")) {
+                if (prompt == null) prompt = image_replay.hydrate(self.allocator, s, frame) catch null;
+                c.enqueue(prompt orelse frame);
+            } else c.enqueue(frame);
+        }
+    }
+
+    // Only opted-in clients receive this live channel. Replay supplies
+    // images on the matching exec_end without replaying a direct reply.
+    fn publishImages(ctx: ?*anyopaque, sid: []const u8, id: []const u8, images: []const std.json.Value) void {
+        const self: *DaemonServer = @ptrCast(@alignCast(ctx.?));
+        const urls = self.allocator.alloc([]const u8, images.len) catch return;
+        defer self.allocator.free(urls);
+        for (urls, images) |*url, image| url.* = if (image == .string) image.string else return;
+        self.clients_mutex.lockUncancelable(self.rt.io);
+        defer self.clients_mutex.unlock(self.rt.io);
+        for (self.clients.items) |c| {
+            const s = c.attached orelse continue;
+            if (c.tool_images and std.mem.eql(u8, s.id, sid))
+                self.replyTyped(c, sid, .{ .@"ptc.images" = .{ .id = id, .images = urls } });
         }
     }
 
@@ -351,6 +392,7 @@ pub const DaemonServer = struct {
         // A private exec shares settings, never the persistent scheduler or its jobs.
         if (self.rt.paths.temporary_state == null) {
             try long_tasks.restore(self.rt);
+            try @import("../engine/agent/rlm/messaging.zig").restore(self.rt, default_workspace);
             try self.rt.tasks.spawn(long_tasks.drive, .{self.rt});
         }
         while (!self.stopping.load(.acquire)) {
@@ -382,7 +424,7 @@ pub const DaemonServer = struct {
                 continue;
             }
             self.rt.tasks.spawn(clientLoop, .{ self, conn }) catch {
-                self.removeClient(conn);
+                _ = self.removeClient(conn);
                 conn.deinit();
             };
         }
@@ -394,7 +436,10 @@ pub const DaemonServer = struct {
         @import("../core/fs.zig").atomicWriteFile(self.allocator, self.rt.io, self.pid_path, pid_str, .fromMode(0o600)) catch {};
     }
 
-    fn removeClient(self: *DaemonServer, conn: *ClientConn) void {
+    fn removeClient(self: *DaemonServer, conn: *ClientConn) bool {
+        if (conn.refinement_notices) {
+            if (conn.attached) |s| s.observeAutoRefine(false);
+        }
         if (conn.questions) {
             if (conn.attached) |s| Questions.detach(s);
         }
@@ -406,6 +451,7 @@ pub const DaemonServer = struct {
                 break;
             }
         }
+        return self.clients.items.len == 0;
     }
 
     fn clientLoop(self: *DaemonServer, conn: *ClientConn) void {
@@ -419,9 +465,15 @@ pub const DaemonServer = struct {
         defer {
             conn.close();
             conn.mutex.lockUncancelable(io);
-            while (conn.writer_running) conn.cond.waitUncancelable(io, &conn.mutex);
+            if (!conn.branch_committing) {
+                if (conn.branch_work) |s| s.turn.cancel.trigger();
+            }
+            while (conn.writer_running or conn.branch_work != null) conn.cond.waitUncancelable(io, &conn.mutex);
             conn.mutex.unlock(io);
-            self.removeClient(conn);
+            // A private RPC or A2A client can keep a control connection while
+            // replacing session attachments. Only the last disconnect ends it.
+            const last = self.removeClient(conn);
+            if (self.rt.paths.temporary_state != null and last) self.requestStop();
             conn.deinit();
         }
 
@@ -480,6 +532,7 @@ pub const DaemonServer = struct {
 
     fn invalidPayload(self: *DaemonServer, conn: *ClientConn, tag: wire.Command, raw: std.json.ObjectMap, err: anyerror) void {
         const why = switch (tag) {
+            .@"heartbeat.manage" => return self.replyError(conn, null, "heartbeat.manage requires session_id, id and action (pause, resume or stop).", .{}),
             .@"session.undo" => "turn_id must be a positive integer; restore flags must be booleans",
             .@"session.tree", .@"session.fork" => "ExpectedTurnId or single-line title",
             .@"review.run" => "Invalid review target. " ++ wire.ReviewRequest.usage,
@@ -513,22 +566,27 @@ pub const DaemonServer = struct {
     }
 
     pub fn startModelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, payload: @import("../core/protocol/commands.zig").Models) !void {
-        var snap = try self.rt.llmSnapshot();
-        defer snap.deinit(self.rt.allocator);
-        const provider = if (payload.provider) |name| std.meta.stringToEnum(@TypeOf(snap.provider), name) orelse return error.InvalidProvider else snap.provider;
-        const config = snap.forProvider(provider, self.rt.environ_map);
-        const endpoint = models.Endpoint.select(config, payload.base_url, payload.api_key);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const owned_endpoint: models.Endpoint = .{ .provider = endpoint.provider, .base_url = try a.dupe(u8, endpoint.base_url), .api_key = try a.dupe(u8, endpoint.api_key) };
-        const owned_id = try a.dupe(u8, request_id);
-        try self.rt.tasks.spawn(modelLookup, .{ self, client_id, owned_id, owned_endpoint, arena });
+        var owned = payload;
+        owned.request_id = try a.dupe(u8, request_id);
+        inline for (.{ "provider", "base_url", "api_key" }) |key| {
+            if (@field(payload, key)) |value| @field(owned, key) = try a.dupe(u8, value);
+        }
+        try self.rt.tasks.spawn(modelLookup, .{ self, client_id, owned, arena });
     }
 
-    fn modelLookup(self: *DaemonServer, client_id: u64, request_id: []const u8, endpoint: models.Endpoint, owned_arena: std.heap.ArenaAllocator) void {
+    fn modelLookup(self: *DaemonServer, client_id: u64, payload: @import("../core/protocol/commands.zig").Models, owned_arena: std.heap.ArenaAllocator) void {
         var arena = owned_arena;
         defer arena.deinit();
+        const request_id = payload.request_id;
+        // Token refresh can block. Resolve it on this worker, never on the dispatch loop.
+        const key = if (payload.api_key) |k| if (k.len > 0) k else null else null;
+        var snap = self.rt.providerSettings(.{ .provider = payload.provider, .api_key = key }, payload.base_url == null) catch |err|
+            return self.replyModels(client_id, .{ .request_id = request_id, .@"error" = @errorName(err) });
+        defer snap.deinit(self.rt.allocator);
+        const endpoint = models.Endpoint.select(snap.config(), payload.base_url, payload.api_key);
         const catalog = models.list(arena.allocator(), self.rt.io, endpoint) catch |err| {
             return self.replyModels(client_id, .{ .request_id = request_id, .@"error" = models.message(err) });
         };
@@ -536,22 +594,50 @@ pub const DaemonServer = struct {
     }
 
     fn dispatch(self: *DaemonServer, conn: *ClientConn, command: wire.CommandPayload, raw: std.json.ObjectMap) !void {
+        if (try @import("branch_summary.zig").duringWork(conn, std.meta.activeTag(command))) return;
         switch (command) {
+            .@"session.branch_summary.abort" => |p| if (!p.if_running) return error.NoBranchSummaryRunning,
+            inline .@"config.transport.get", .@"config.transport.set" => |p, tag| try @import("dispatch_transport.zig").handle(self, conn, tag, p),
             inline .@"rpc.flush", .@"workspace.select", .@"config.models.list", .@"config.get", .@"config.set" => |p, tag| try @import("dispatch_connection.zig").handle(self, conn, tag, p),
+            .@"telemetry.control" => |request| try @import("dispatch_reporting.zig").handle(self, conn, request),
+            .@"session.custom" => |p| try @import("dispatch_custom.zig").handle(self, conn, p),
+            .@"kernel.bash" => |p| {
+                const s = self.attachedSession(conn) orelse return self.replyError(conn, null, "No attached session", .{});
+                if (!s.kernel.isAlive()) {
+                    if (p.action == .count) return self.replyTyped(conn, s.id, .{ .@"kernel.bash_result" = .{ .action = "count", .count = 0 } });
+                    return self.replyError(conn, s.id, "Kernel is not running", .{});
+                }
+                const result = s.kernel.bashActivity(p) catch |err| switch (err) {
+                    error.KernelBashRequestFailed => return self.replyError(conn, s.id, "Kernel bash activity request did not settle", .{}),
+                    else => return err,
+                };
+                defer s.allocator.free(result);
+                self.reply(conn, s.id, "kernel.bash_result", result);
+            },
+            .@"session.close" => |request| try @import("worker_close.zig").handle(self, conn, request),
+            .@"factory.control" => |request| {
+                const control = @import("../engine/agent/factory_runs.zig").control;
+                const result = control(self.rt, conn.workspace, self.attachedSession(conn), false, request) catch |err|
+                    return self.replyError(conn, null, "Factory: {s}", .{@errorName(err)});
+                defer self.allocator.free(result);
+                self.reply(conn, null, "factory.activity", result);
+            },
+            inline .@"heartbeat.list", .@"heartbeat.manage" => |p, tag| try @import("dispatch_sessions.zig").handle(self, conn, tag, p, raw),
+            inline .@"session.delete_saved" => |p| try @import("dispatch_deletion.zig").handle(self, conn, p),
             inline .@"session.create", .@"session.attach", .@"session.trace", .@"session.list", .@"session.archive", .@"session.unarchive", .@"session.info", .@"session.fork", .@"session.tree", .@"session.rename", .@"session.export", .@"session.import", .@"session.copy", .@"session.transcript", .@"session.paths", .@"session.inspect", .@"turn.list", .@"session.undo", .@"session.redo" => |p, tag| try @import("dispatch_sessions.zig").handle(self, conn, tag, p, raw),
-            inline .@"goal.set", .@"goal.resume", .@"goal.pause", .@"goal.complete", .@"goal.clear", .@"schedule.add", .@"schedule.pause", .@"schedule.remove", .@"schedule.resume", .@"loop.add", .@"long_tasks.get" => |p, tag| try @import("dispatch_long_tasks.zig").handle(self, conn, tag, p, raw),
-            inline .@"plan.implement", .@"rlm.depth", .@"prompt.queue", .@"prompt.steer", .@"prompt.stop", .@"prompt.submit", .@"shell.exec", .@"stream.interrupt", .@"question.resolve", .@"approval.resolve", .@"mode.set", .@"vars.request", .@"bg.list", .@"bg.kill", .@"compact.run", .@"prompt.inspect" => |p, tag| try @import("dispatch_turns.zig").handle(self, conn, tag, p, raw),
-            inline .@"consult.ask", .@"consult.clear", .@"consult.cancel", .@"review.run" => |p, tag| try @import("dispatch_consult.zig").handle(self, conn, tag, p),
-            inline .@"refine.run", .@"refine.history", .@"refine.rollback", .@"refine.apply", .@"skills.list", .@"skills.set_visibility", .@"skill.invoke", .@"mcp.list", .@"mcp.set_enabled", .@"mcp.reconnect", .@"mcp.trust", .@"hooks.list", .@"plugins.list", .@"plugins.set_enabled", .@"workspace.reload" => |p, tag| try @import("dispatch_extensions.zig").handle(self, conn, tag, p),
+            .@"session.semantic_edges" => |p| try @import("dispatch_edges.zig").handle(self, conn, p.session_id),
+            inline .@"goal.set", .@"goal.resume", .@"goal.pause", .@"goal.complete", .@"goal.clear", .@"schedule.add", .@"schedule.heartbeat", .@"schedule.list", .@"schedule.cancel", .@"schedule.pause", .@"schedule.remove", .@"schedule.resume", .@"loop.add", .@"long_tasks.get" => |p, tag| try @import("dispatch_long_tasks.zig").handle(self, conn, tag, p, raw),
+            .@"rlm.deliver" => |p| try @import("../engine/agent/rlm/delivery.zig").handle(self, conn, p),
+            inline .@"plan.implement", .@"rlm.board", .@"rlm.child_control", .@"rlm.depth", .@"rlm.send", .@"rlm.messages", .@"prompt.queue", .@"prompt.queue_clear", .@"prompt.queue_list", .@"prompt.queue_mutate", .@"prompt.queue_resume", .@"prompt.steer", .@"prompt.abort_retry", .@"prompt.stop", .@"prompt.submit", .@"shell.exec", .@"stream.interrupt", .@"question.resolve", .@"approval.resolve", .@"mode.set", .@"vars.request", .@"bg.list", .@"bg.kill", .@"compact.run", .@"prompt.inspect" => |p, tag| try @import("dispatch_turns.zig").handle(self, conn, tag, p, raw),
+            inline .@"consult.ask", .@"consult.bash", .@"consult.bash.resolve", .@"consult.clear", .@"consult.cancel", .@"review.run" => |p, tag| try @import("dispatch_consult.zig").handle(self, conn, tag, p),
+            inline .@"mcp.set_static_token", .@"mcp.remove_connection", .@"mcp.replace_acp_servers" => |p, tag| try @import("dispatch_connections.zig").handle(self, conn, tag, p),
+            inline .@"refine.run", .@"refine.auto", .@"refine.history", .@"refine.rollback", .@"refine.apply", .@"refine.reject", .@"skills.list", .@"skills.set_visibility", .@"skill.invoke", .@"mcp.list", .@"mcp.set_enabled", .@"mcp.reconnect", .@"mcp.trust", .@"hooks.list", .@"plugins.list", .@"plugins.set_enabled", .@"workspace.reload" => |p, tag| try @import("dispatch_extensions.zig").handle(self, conn, tag, p),
         }
     }
 
-    pub fn replyConsult(ctx: *anyopaque, sid: []const u8, kind: []const u8, text: []const u8) void {
+    pub fn replyConsult(ctx: *anyopaque, sid: []const u8, event: wire.EventPayload) void {
         const conn: *ClientConn = @ptrCast(@alignCast(ctx));
-        const server = conn.server;
-        const json = std.json.Stringify.valueAlloc(server.allocator, .{ .text = text }, .{}) catch return;
-        defer server.allocator.free(json);
-        server.reply(conn, sid, kind, json);
+        conn.server.replyTyped(conn, sid, event);
     }
 
     /// Hands the session history to the connection writer as one ordered job.
@@ -582,14 +668,19 @@ pub const DaemonServer = struct {
             self.replyError(conn, s.id, "Replay failed: {s}", .{@errorName(error.OutOfMemory)});
             return;
         };
-        job.* = .{ .session = s, .cursor = cursor, .attached = attached };
+        job.* = .{ .session = s, .cursor = cursor, .attached = attached, .include_images = conn.tool_images };
         conn.installReplay(job);
     }
 
     pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+        s.applyLaunch(if (conn.launch) |opts| opts.value else null) catch |err|
+            return self.replyError(conn, null, "Cannot apply launch options: {s}", .{@errorName(err)});
         const previous = self.attachedSession(conn);
         if (previous != s) {
             conn.consult.clear(self.rt.io, self.allocator);
+            if (conn.refinement_notices) {
+                if (previous) |old| old.observeAutoRefine(false);
+            }
             if (conn.questions) {
                 if (previous) |old| Questions.detach(old);
                 Questions.attach(s);
@@ -610,6 +701,11 @@ pub const DaemonServer = struct {
             self.enqueueReplay(conn, s);
         }
         self.sendSnapshot(conn, s);
+        if (@import("../engine/agent/steering.zig").snapshot(s, true) catch null) |queue| {
+            defer s.allocator.free(queue);
+            self.reply(conn, s.id, "prompt.queue_state", queue);
+        }
+        if (previous != s and conn.refinement_notices) s.observeAutoRefine(true);
         if (recovery_notice) |notice| self.replyTyped(conn, s.id, .{ .@"system.notice" = .{ .text = notice } });
         self.handleTaskRequest(conn, s, "long_tasks.get", .empty, null) catch |err|
             self.replyError(conn, s.id, "Cannot read long tasks: {s}", .{@errorName(err)});
@@ -622,7 +718,7 @@ pub const DaemonServer = struct {
             std.log.warn("cannot read skills state for {s}: {s}", .{ s.id, @errorName(err) });
             self.replyError(conn, s.id, "Cannot read skills: {s}", .{@errorName(err)});
         }
-        if (s.workspace.mcp.stateJson(self.allocator)) |j| {
+        if (s.mcp.stateJson(self.allocator)) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "mcp.state", j);
         } else |err| {
@@ -630,8 +726,7 @@ pub const DaemonServer = struct {
             self.replyError(conn, s.id, "Cannot read MCP state: {s}", .{@errorName(err)});
         }
         s.workspace.mcp.forEachPendingTrust(ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.mcpTrust);
-        schedulerFor(self.rt).sendTree(s.root(), ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.tree) catch |err|
-            self.replyError(conn, s.id, "Cannot read subagent history: {s}", .{@errorName(err)});
+        self.sendSessionTree(conn, s);
         if (schedulerFor(self.rt).tasksJson(s.root())) |j| {
             defer self.allocator.free(j);
             self.reply(conn, s.id, "bg.task_update", j);
@@ -676,6 +771,11 @@ pub const DaemonServer = struct {
         }
     };
 
+    pub fn sendSessionTree(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
+        schedulerFor(self.rt).sendTree(s.root(), ReplyCtx{ .server = self, .conn = conn, .sid = s.id }, ReplyCtx.tree) catch |err|
+            self.replyError(conn, s.id, "Cannot read subagent history: {s}", .{@errorName(err)});
+    }
+
     pub fn sendSnapshot(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
         const json = s.snapshotJson() catch |err| {
             std.log.warn("cannot build session snapshot for {s}: {s}", .{ s.id, @errorName(err) });
@@ -702,7 +802,7 @@ pub const DaemonServer = struct {
             for (vis_rules) |*r| r.deinit(a);
             a.free(vis_rules);
         }
-        var disc = try s.workspace.harness.discoverSkills(vis_rules);
+        var disc = try s.harness().discoverSkills(vis_rules);
         defer disc.deinit(a);
         var idx = try skills_mod.formatPromptIndex(a, &disc);
         defer idx.deinit(a);
@@ -753,6 +853,8 @@ fn chmodPath(allocator: Allocator, path: []const u8, mode: std.posix.mode_t) voi
 
 test {
     _ = Questions;
+    _ = @import("../engine/agent/consult_bash.zig");
+    _ = @import("../engine/agent/branch_summary.zig");
 }
 
 test "socket startup preserves files, links and existing directory permissions" {
@@ -883,4 +985,104 @@ test "dispatch accepts legacy and versioned commands on one connection" {
     try std.testing.expectEqualStrings("job", replies[3].@"long_tasks.result".request_id);
     try std.testing.expect(replies[3].@"long_tasks.result".@"error" != null);
     try std.testing.expectEqualStrings("later", replies[4].@"rpc.flushed".request_id);
+}
+
+test "heartbeat catalog routes by root and job without attaching or editing plain schedules" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", scratch);
+    try tmp.dir.createDir(io, "other", .default_dir);
+    const other = try tmp.dir.realPathFileAlloc(io, "other", scratch);
+    var rt: Runtime = undefined;
+    try @import("../engine/composition.zig").init(&rt, a, io, .{ .home_dir = home, .workspace = home, .python_script = "" }, .{ .base_url = "", .api_key = "", .model = "" });
+    defer rt.deinit();
+    var server: DaemonServer = .{ .allocator = a, .rt = &rt, .socket_path = "", .pid_path = &.{} };
+    const ws = try rt.workspace(home);
+    const current = try rt.sessions.create(ws, "current", "Here", .ask);
+    const owner = try rt.sessions.create(try rt.workspace(other), "owner", "Remote", .ask);
+    var conn: ClientConn = .{ .server = &server, .id = 1, .workspace = ws, .stream = undefined };
+    defer {
+        for (conn.queue.items) |line| a.free(line);
+        conn.queue.deinit(a);
+    }
+    // Include a legacy interval with no delivery_mode, as found on disk.
+    try std.Io.Dir.cwd().createDirPath(io, owner.artifact_dir);
+    const path = try std.fs.path.join(scratch, &.{ owner.artifact_dir, "long-tasks.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
+        \\{"schedules":[
+        \\  {"id":"old","prompt":"legacy","every_seconds":60,"next_at_ms":100},
+        \\  {"id":"h","prompt":"check","every_seconds":60,"delivery_mode":"follow_up","next_at_ms":200}
+        \\]}
+    });
+    const Case = struct {
+        session_id: []const u8 = "owner",
+        id: []const u8 = "h",
+        action: ?[]const u8 = null,
+        status: ?[]const u8 = null,
+        failure: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{ .status = "scheduled" },
+        .{ .id = "old", .action = "stop", .failure = "NotHeartbeat" },
+        .{ .session_id = "missing", .action = "stop", .failure = "UnknownSession" },
+        .{ .session_id = "current", .action = "pause", .failure = "UnknownSchedule" },
+        .{ .action = "resume", .failure = "ScheduleNotPaused" },
+        .{ .action = "pause", .status = "paused" },
+        .{ .action = "typo", .failure = "heartbeat.manage" },
+        .{ .status = "paused" },
+        .{ .action = "resume", .status = "scheduled" },
+        .{ .action = "stop" },
+        .{},
+    }, 0..) |case, i| {
+        if (i == 1) conn.attached = current;
+        const cmd = if (case.action) |action| try std.json.Stringify.valueAlloc(scratch, .{
+            .type = "heartbeat.manage",
+            .payload = .{ .session_id = case.session_id, .id = case.id, .action = action },
+        }, .{}) else "{\"type\":\"heartbeat.list\",\"payload\":{}}";
+        server.handleClientFrame(&conn, cmd);
+        try t.expect(conn.attached == if (i == 0) null else current);
+        try t.expect(conn.workspace == ws);
+        try t.expectEqual(i + 1, conn.queue.items.len);
+        const line = conn.queue.items[i];
+        const raw = try std.json.parseFromSliceLeaky(std.json.Value, scratch, line, .{});
+        const frame = try wire.decodeEventFrame(scratch, raw);
+        try t.expectEqual(0, frame.seq);
+        try t.expect(frame.session_id == null);
+        const event = frame.event.?;
+        if (case.failure) |why| {
+            try t.expect(event == .@"error");
+            try t.expect(std.mem.indexOf(u8, event.@"error".message, why) != null);
+            continue;
+        }
+        try t.expect(event == .@"heartbeat.list_result");
+        try t.expect(!raw.object.contains("session_id"));
+        const rows = event.@"heartbeat.list_result".heartbeats;
+        const want = case.status orelse {
+            try t.expectEqual(0, rows.len);
+            continue;
+        };
+        try t.expectEqual(1, rows.len);
+        try t.expectEqualStrings("owner", rows[0].session_id);
+        try t.expectEqualStrings("Remote", rows[0].title);
+        try t.expectEqualStrings(other, rows[0].workspace);
+        try t.expectEqualStrings("h", rows[0].id);
+        try t.expectEqualStrings(want, rows[0].status);
+        try t.expectEqual(.follow_up, rows[0].delivery_mode);
+        if (std.mem.eql(u8, want, "paused")) {
+            try t.expect(std.mem.indexOf(u8, line, "\"next_at_ms\":null") != null);
+            try t.expectEqualStrings("Paused by user", rows[0].reason);
+        } else try t.expect(rows[0].next_at_ms != null);
+    }
+    owner.long_tasks.mutex.lockUncancelable(io);
+    defer owner.long_tasks.mutex.unlock(io);
+    const remaining = try long_tasks.commandLocked(owner, scratch, "long_tasks.get", .empty);
+    try t.expectEqual(1, remaining.schedules.len);
+    try t.expectEqualStrings("old", remaining.schedules[0].id);
+    try t.expectEqual(100, remaining.schedules[0].next_at_ms.?);
 }

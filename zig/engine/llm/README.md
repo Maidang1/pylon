@@ -4,9 +4,12 @@
 Implements streaming LLM clients and SSE parsing for both the OpenAI Responses API (`/responses`) and the Anthropic Messages API (`/messages`), along with model catalog discovery (`/models`) and thread-safe stream cancellation.
 
 ## Interface
-- `[responses.zig:Provider]`, `[responses.zig:ServiceTier]`, `[responses.zig:Config]`, `[responses.zig:providerDefaults]`: Provider selection (`responses`, `anthropic`), service tiers (`auto`, `default`, `flex`, `priority`), configuration, and environment-backed defaults.
+- `[responses.zig:Provider]`, `[responses.zig:ServiceTier]`, `[responses.zig:Config]`, `[responses.zig:providerDefaults]`: Provider selection (`responses`, `anthropic`, `chat_completions`, `google`, `bedrock`), service tiers (`auto`, `default`, `flex`, `priority`), configuration, and environment-backed defaults.
 - `[responses.zig:Request]`, `[responses.zig:Hooks]`, `[responses.zig:Cancel]`, `[responses.zig:FunctionCall]`, `[responses.zig:TurnResult]`, `[responses.zig:Outcome]`, `[responses.zig:stream]`: Streaming completion API with reasoning/text delta callbacks and thread-safe socket cancellation.
 - `[responses.zig:PTC_TOOL_SCHEMA_JSON]`, `[responses.zig:anthropic_version]`, & `[responses.zig:isNativeHistory]`: `python_repl` tool schema, Anthropic API version constant (`"2023-06-01"`), and native-history detection re-export.
+- [Codex Responses](../../../docs/codex-responses.md) uses OAuth-backed HTTP events on a named profile. [Mistral](../../../docs/mistral.md) preserves native calls and reasoning in Chat Completions history.
+- [Bedrock](../../../docs/bedrock.md) decodes binary ConverseStream frames and uses bearer or regional SigV4 authentication. [Azure and Vertex](../../../docs/azure-vertex.md) extend Responses and Google endpoint handling.
+- [Chat Completions](../../../docs/chat-completions.md) maps portable tool records to streamed function calls and tool messages. [Gemini](../../../docs/gemini.md) preserves signed parts on matching requests, with portable records for other endpoints.
 - `[anthropic.zig:isNativeHistory]`, `[anthropic.zig:buildPayload]`, & `[anthropic.zig:readStream]`: Anthropic native history predicate (`pylon_anthropic_content`), Messages API payload builder, and SSE stream parser.
 - `[models.zig:Endpoint]`, `[models.zig:LevelsByModel]`, `[models.zig:Catalog]`, `[models.zig:list]`, & `[models.zig:message]`: Endpoint selection, `{base_url}/models` catalog fetch with reasoning levels, and human-readable error formatting.
 - `[sse.zig:Event]` & `[sse.zig:SseReader]`: Incremental Server-Sent Events parser (`init`, `deinit`, `next`).

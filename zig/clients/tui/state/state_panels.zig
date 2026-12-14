@@ -11,14 +11,26 @@ pub const Panel = enum {
     none,
     vars,
     tasks,
+    shells,
+    heartbeats,
+    factory,
+    factory_runs,
+    update,
+    logs,
+    traces,
     sessions,
+    import_branches,
+    tree,
     rewind,
     rlm,
     refine,
     skills,
+    resources,
+    plugins,
     mcp,
     config,
     models,
+    effort,
     help,
 
     fn rowKey(panel: Panel) ?[]const u8 {
@@ -26,10 +38,18 @@ pub const Panel = enum {
             .models => "models",
             .vars => "vars",
             .tasks => "tasks",
+            .shells => "activities",
+            .heartbeats => "heartbeats",
+            .factory => "machines",
+            .factory_runs => "runs",
+            .traces => "rows",
             .sessions => "sessions",
+            .import_branches => "branches",
+            .tree => "rows",
             .rewind => "items",
             .rlm => "nodes",
             .skills => "skills",
+            .resources, .plugins => "rows",
             .mcp => "servers",
             .refine => "proposals",
             else => null,
@@ -62,13 +82,18 @@ pub const Panels = struct {
     approval_sent: bool = false,
     trust_requests: Queue = .empty,
     trust_sent: bool = false,
+    shell_tail: ?Parsed = null,
     model_query: u64 = 0,
     model_loading: bool = false,
     model_error: []const u8 = "",
+    catalog: @import("model_catalog.zig").Catalog = .{},
+    setting_pending: ?enum { effort, tier, fast } = null,
     pub fn init(a: Allocator) Panels {
         return .{ .a = a };
     }
     pub fn deinit(p: *Panels) void {
+        p.catalog.deinit();
+        p.clearTail();
         for (&p.storage) |*slot| if (slot.*) |old| old.deinit();
         clear(&p.questions);
         clear(&p.approvals);
@@ -82,9 +107,21 @@ pub const Panels = struct {
         if (slot.*) |old| old.deinit();
         slot.* = null;
     }
+    pub fn clearTail(p: *Panels) void {
+        if (p.shell_tail) |tail| tail.deinit();
+        p.shell_tail = null;
+    }
     pub fn clearSession(p: *Panels) void {
+        p.setting_pending = null;
+        p.drop(.shells);
+        p.clearTail();
+        p.catalog.cycle_backward = null;
+        p.drop(.resources);
+        p.drop(.plugins);
+        p.drop(.tree);
+        p.drop(.import_branches);
         // The daemon republishes the attached session's skills, MCP state and task tree.
-        inline for (.{ Panel.vars, .tasks, .rlm, .rewind, .refine, .skills, .mcp }) |panel| p.drop(panel);
+        inline for (.{ Panel.vars, .tasks, .rlm, .rewind, .refine, .skills, .mcp, .traces, .logs, .factory, .factory_runs, .heartbeats }) |panel| p.drop(panel);
         p.clearDecisions();
     }
     pub fn clearDecisions(p: *Panels) void {
@@ -95,7 +132,7 @@ pub const Panels = struct {
         p.approval_sent = false;
         p.trust_sent = false;
     }
-    fn set(p: *Panels, panel: Panel, v: Value) !void {
+    pub fn set(p: *Panels, panel: Panel, v: Value) !void {
         const copy = try j.snapshot(p.a, v);
         p.drop(panel);
         p.storage[@backingInt(panel)] = copy;
@@ -198,12 +235,35 @@ fn notice(s: anytype, tone: Tone, comptime format: []const u8, args: anytype) !v
     if (@hasField(@TypeOf(s.*), "entries")) s.entries.items[s.entries.items.len - 1].tone = tone;
 }
 
+pub fn openShells(s: anytype) !void {
+    s.panels.drop(.shells);
+    s.panels.clearTail();
+    s.panel = .shells;
+    try s.request("kernel.bash", .{ .action = .list });
+}
+
 pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
     const Host = @TypeOf(s.*);
     const p = &s.panels;
+    if (eq(u8, event, "kernel.bash_result")) {
+        if (s.panel != .shells) return true;
+        if (j.get(v, "error") == .string) {
+            s.panel = .none;
+            try s.notice(j.text(v, "error"));
+        } else if (j.get(v, "activities") == .array) {
+            try p.set(.shells, v);
+        } else if (j.get(v, "tail") == .string) {
+            p.clearTail();
+            p.shell_tail = try j.snapshot(p.a, v);
+        } else if (j.get(v, "killed") == .bool) {
+            try openShells(s);
+        } else return false;
+        return true;
+    }
     const lists = .{
         .{ "vars.snapshot", Panel.vars },
         .{ "session.list_result", Panel.sessions },
+        .{ "heartbeat.list_result", Panel.heartbeats },
         .{ "turn.list_result", Panel.rewind },
         .{ "bg.task_update", Panel.tasks },
         .{ "rlm.tree_update", Panel.rlm },
@@ -214,7 +274,12 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
         if (eq(u8, event, name)) {
             if (j.get(v, panel.rowKey().?) != .array) return false;
             if (panel == .rlm) try p.updateNodes(v) else try p.set(panel, v);
-            if (panel == .refine) s.panel = .refine;
+            if (panel == .refine) {
+                if (p.rows(.refine).len == 0) {
+                    s.panel = .none;
+                    try s.notice("No refinement proposals to review.");
+                } else s.panel = .refine;
+            }
             return true;
         }
     }
@@ -245,7 +310,10 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
         const previous = p.config();
         const had_config = previous == .object;
         const endpoint_changed = !eq(u8, j.text(previous, "provider"), j.text(v, "provider")) or
+            !eq(u8, j.text(previous, "provider_id"), j.text(v, "provider_id")) or
             !eq(u8, j.text(previous, "base_url"), j.text(v, "base_url"));
+        if (s.panel == .effort and (endpoint_changed or !eq(u8, s.model, j.text(v, "model")))) s.panel = .none;
+        if (had_config and endpoint_changed and s.panel != .models) p.drop(.models);
         try p.set(.config, v);
         s.model = j.text(p.config(), "model");
         if (@hasField(Host, "subagent_model")) {
@@ -254,6 +322,42 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
         }
         if (@hasField(Host, "awaiting_config_save") and s.awaiting_config_save) {
             s.awaiting_config_save = false;
+            const setting = p.setting_pending;
+            p.setting_pending = null;
+            const profile = j.text(v, "provider_id");
+            try p.catalog.remember(p.a, if (profile.len != 0) profile else j.text(v, "provider"), s.model);
+            if (j.flag(v, "session_only")) {
+                var opts = s.launch_options orelse @import("../../../core/protocol/launch.zig").Options{};
+                const id = j.text(v, "provider_id");
+                if (!j.flag(v, "launch_key")) opts.api_key = null;
+                opts.provider = id;
+                opts.model = s.model;
+                opts.thinking = j.text(v, "reasoning_effort");
+                opts.service_tier = j.text(v, "service_tier");
+                // A new chat resets the transcript arena. Invocation overrides
+                // have the lifetime of this client, including reconnects.
+                const saved = try opts.own(s.allocator);
+                if (s.saved_launch) |old| old.deinit();
+                s.saved_launch = saved;
+                s.launch_options = saved.value;
+                if (setting == null) try notice(s, .success, "Session model · {s}/{s} · effort {s} · tier {s}", .{ id, s.model, opts.thinking.?, opts.service_tier.? });
+            }
+            if (setting) |kind| {
+                const tier = j.text(v, "service_tier");
+                const applied = if (kind == .effort) j.text(v, "reasoning_effort") else tier;
+                if (applied.len == 0) {
+                    try notice(s, .warn, "The daemon did not confirm the model setting.", .{});
+                    return true;
+                }
+                const scope: []const u8 = if (j.flag(v, "session_only")) " (session only)" else "";
+                switch (kind) {
+                    .effort => try notice(s, .success, "Thinking level: {s}{s}", .{ applied, scope }),
+                    .tier => try notice(s, .success, "Service tier: {s}{s}", .{ tier, scope }),
+                    .fast => try notice(s, .success, "Fast mode: {s}{s}", .{ if (eq(u8, tier, "priority")) "on" else "off", scope }),
+                }
+                return true;
+            }
+            if (j.flag(v, "session_only")) return true;
             const has_key = j.flag(v, "has_api_key");
             const effort = j.text(v, "reasoning_effort");
             const tier = j.text(v, "service_tier");
@@ -273,7 +377,7 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
     } else if (eq(u8, event, "config.models.result")) {
         const id = std.fmt.parseInt(u64, j.text(v, "request_id"), 10) catch return false;
         if (!p.model_loading or p.model_query != id) return false;
-        if (s.panel != .models) {
+        if (s.panel != .models and p.catalog.cycle_backward == null) {
             p.model_loading = false;
             return false;
         }
@@ -284,9 +388,14 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
             p.model_error = try snapshot.arena.allocator().print("{s} · Ctrl+R to retry", .{msg});
         }
         p.model_loading = false;
+        if (p.catalog.cycle_backward) |backward| {
+            try @import("model_catalog.zig").finishCycle(s, backward);
+        }
     } else if (eq(u8, event, "error") and p.model_loading and eq(u8, j.text(v, "message"), "Unknown command: config.models.list")) {
         p.model_loading = false;
         p.model_error = "Restart pylond to load models, or enter a model ID.";
+        if (p.catalog.cycle_backward != null) try s.notice(p.model_error);
+        p.catalog.cycle_backward = null;
     } else if (eq(u8, event, "skills.state")) {
         try p.set(.skills, v);
         const visible = j.get(v, "model_visible");
@@ -327,17 +436,50 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
     return true;
 }
 pub fn refreshModels(s: anytype) !void {
+    return lookupModels(s, null, false);
+}
+
+pub fn lookupModels(s: anytype, source: ?[]const u8, keep_selection: bool) !void {
+    startModelLookup(s, source, keep_selection) catch |err| {
+        const p = &s.panels;
+        p.model_loading = false;
+        p.drop(.models);
+        p.catalog.deinit();
+        p.model_error = "Model lookup failed. Check the provider and model settings.";
+        if (s.panel == .models or s.panel == .effort) s.panel = .none;
+        try s.noticeFmt("Model lookup failed ({s}). Check the provider and model settings.", .{@errorName(err)});
+    };
+}
+
+fn startModelLookup(s: anytype, source: ?[]const u8, keep_selection: bool) !void {
     const p = &s.panels;
-    const next = p.model_query + 1;
+    var arena = std.heap.ArenaAllocator.init(s.allocator);
+    defer arena.deinit();
+    const launch = s.launch_options orelse @import("../../../core/protocol/launch.zig").Options{};
+    const profile = j.text(p.config(), "provider_id");
+    const current = launch.provider orelse if (profile.len != 0) profile else (try @import("provider_login.zig").selected(s, arena.allocator())) orelse j.text(p.config(), "provider");
+    const provider = source orelse current;
+    const same = source == null or eq(u8, provider, current);
+    if (!same and !p.catalog.ready(provider)) return s.noticeFmt("Use /login {s} before fetching its models.", .{provider});
+    // Ctrl+R keeps the last valid rows usable until the same provider replies.
+    // Opening a different picker, endpoint, or profile clears the old data.
+    const retain = keep_selection and p.model_error.len == 0 and eq(u8, p.catalog.remote, provider);
+    try p.catalog.reload(s, provider);
+    if (!retain) p.drop(.models);
+    p.model_query += 1;
+    if (s.launch_options) |opts| {
+        if (opts.offline) {
+            p.model_loading = false;
+            p.model_error = "Offline · model discovery disabled";
+            return;
+        }
+    }
     const online = connected(s);
     if (online) {
         var buf: [20]u8 = undefined;
-        const id = try std.fmt.bufPrint(&buf, "{d}", .{next});
-        const provider = j.text(p.config(), "provider");
-        try s.request("config.models.list", .{ .request_id = id, .provider = if (provider.len != 0) @as(?[]const u8, provider) else null });
+        const id = try std.fmt.bufPrint(&buf, "{d}", .{p.model_query});
+        try s.request("config.models.list", .{ .request_id = id, .provider = if (p.catalog.remote.len != 0) @as(?[]const u8, p.catalog.remote) else null, .api_key = if (same) launch.api_key else null });
     }
-    p.drop(.models);
-    p.model_query = next;
     p.model_loading = online;
     p.model_error = if (online) "" else "Daemon disconnected · Ctrl+R to retry";
 }
@@ -430,6 +572,23 @@ pub fn mcpAction(s: anytype, index: usize, action: McpAction) !void {
     }
 }
 
+pub fn rejectRefinement(s: anytype, index: usize) !void {
+    return decideRefinement(s, index, false);
+}
+
+fn decideRefinement(s: anytype, index: usize, accept: bool) !void {
+    if (!connected(s)) return s.notice("Daemon is disconnected. Reconnect to review the proposal.");
+    const snapshot = s.panels.get(.refine);
+    if (snapshot != .object) return;
+    const proposals = snapshot.object.getPtr("proposals") orelse return;
+    if (proposals.* != .array or index >= proposals.array.items.len) return;
+    const id = j.text(proposals.array.items[index], "id");
+    if (id.len == 0) return;
+    if (accept) try s.request("refine.apply", .{ .id = id }) else try s.request("refine.reject", .{ .id = id });
+    _ = proposals.array.orderedRemove(index);
+    if (proposals.array.items.len == 0) s.panel = .none;
+}
+
 /// Activate a row using the panel's default scope or file-restore setting.
 pub fn choose(s: anytype, index: usize) !void {
     switch (s.panel) {
@@ -442,18 +601,7 @@ pub fn choose(s: anytype, index: usize) !void {
         },
         .rewind => try rewind(s, index, true),
         .skills => try cycleSkillVisibility(s, index, .session),
-        .refine => {
-            if (!connected(s)) return s.notice("Daemon is disconnected. Reconnect to apply the proposal.");
-            const snapshot = s.panels.get(.refine);
-            if (snapshot != .object) return;
-            const proposals = snapshot.object.getPtr("proposals") orelse return;
-            if (proposals.* != .array or index >= proposals.array.items.len) return;
-            const id = j.text(proposals.array.items[index], "id");
-            if (id.len == 0) return;
-            try s.request("refine.apply", .{ .id = id });
-            _ = proposals.array.orderedRemove(index);
-            if (proposals.array.items.len == 0) s.panel = .none;
-        },
+        .refine => try decideRefinement(s, index, true),
         else => {},
     }
 }
@@ -600,6 +748,17 @@ test "refinement proposals can be applied in selection order" {
     try std.testing.expectEqual(Panel.none, s.panel);
     try std.testing.expectEqualStrings("{\"type\":\"refine.apply\",\"payload\":{\"id\":\"b\"}}\n" ++
         "{\"type\":\"refine.apply\",\"payload\":{\"id\":\"a\"}}\n", s.outbound.items);
+}
+
+test "rejecting a refinement sends just its ID and leaves the next proposal available" {
+    var s = @import("state.zig").State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine("{\"type\":\"harness.refine_proposal\",\"payload\":{\"proposals\":[{\"id\":\"a\"},{\"id\":\"b\"}]}}");
+    try rejectRefinement(&s, 0);
+    try std.testing.expectEqual(Panel.refine, s.panel);
+    try std.testing.expectEqualStrings("b", j.text(s.panels.rows(.refine)[0], "id"));
+    try std.testing.expectEqualStrings("{\"type\":\"refine.reject\",\"payload\":{\"id\":\"a\"}}\n", s.outbound.items);
 }
 
 test "panel snapshots own the input and reset on session attachment" {

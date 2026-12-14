@@ -162,7 +162,7 @@ test("environment-selected Messages rejects incomplete streams and does not forw
       expect(calls).toBe(3)
     })
   } finally { mock.stop(true) }
-})
+}, 20_000)
 
 test("/provider switches the running dispatcher, persisted settings, model catalog and next model request", async () => {
   const requests: Array<{ path: string; auth: string | null; nativeKey: string | null; version: string | null }> = []

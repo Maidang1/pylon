@@ -47,7 +47,7 @@ fn review(s: *Session, request: wire.ReviewRequest, turn_id: spans.Id) !void {
         return;
     }
     const input = if (request.focus.len == 0) patch else try a.print("{s}\n\n{s}", .{ request.focus, patch });
-    var settings = try s.rt.llmSnapshot();
+    var settings = try s.llmSnapshot();
     defer settings.deinit(s.allocator);
     var cfg = settings.config();
     if (try s.modelOverrideDup(a)) |model| cfg.model = model;
@@ -64,7 +64,7 @@ fn review(s: *Session, request: wire.ReviewRequest, turn_id: spans.Id) !void {
             .tool_schema = review_tool,
             .output_schema = review_schema,
             .with_tools = step < 11,
-        }, .{}, &s.turn.cancel);
+        }, s.helperUsageHooks(), &s.turn.cancel);
         const answer = switch (outcome) {
             .failed => |msg| {
                 s.emitEvent(.{ .@"error" = .{ .message = msg } }, true);
@@ -72,7 +72,7 @@ fn review(s: *Session, request: wire.ReviewRequest, turn_id: spans.Id) !void {
             },
             .ok => |result| result,
         };
-        s.addUsage(answer.input_tokens, answer.output_tokens, answer.cache_read_tokens, answer.cache_creation_tokens);
+        _ = s.addUsage(cfg, answer.meter());
         if (answer.calls.items.len == 0 and !answer.commentary_only and !answer.provider_continuation) {
             const Finding = struct { priority: enum { P0, P1, P2, P3 }, path: []const u8, line: u32, message: []const u8 };
             const open = std.mem.indexOfScalar(u8, answer.text, '{') orelse return error.InvalidReviewResponse;

@@ -20,6 +20,7 @@ pub const Layout = struct {
     editor_h: u32,
     chip_y: u32,
     chip_h: u32,
+    queue_h: u32,
     composer_y: u32,
     composer_h: u32,
     working_y: u32,
@@ -52,13 +53,16 @@ pub const Layout = struct {
         const slash_foot_h: u32 = if (slash_mode and palette_h > 0 and f.options.len > palette_h and palette_avail > palette_h + hdr_h) 1 else 0;
         const pal_h: u32 = if (palette_h > 0) palette_h + hdr_h + slash_foot_h else 0;
         const chip_avail = status_row -| editor_h -| pal_h -| working_h -| (if (padded) @as(u32, 3) else 1);
-        const chip_h: u32 = @intCast(@min(p.chips.items.len, chip_avail));
-        const composer_h = chip_h + editor_h + (if (padded) @as(u32, 2) else 0);
+        const q = &f.state.queued;
+        const has_queue = q.selected != null or q.rows().len > 0 or q.internal() > 0;
+        const queue_h: u32 = if (has_queue and !f.state.side.open) @min(2, chip_avail) else 0;
+        const chip_h: u32 = @intCast(@min(p.chips.items.len, chip_avail -| queue_h));
+        const composer_h = chip_h + queue_h + editor_h + (if (padded) @as(u32, 2) else 0);
 
         const composer_y = status_row -| composer_h;
         const working_y = composer_y -| working_h;
         const pal_y = working_y -| pal_h;
-        const chip_y = composer_y + @intFromBool(padded);
+        const chip_y = composer_y + @intFromBool(padded) + queue_h;
         const editor_y = chip_y + chip_h;
         return .{
             .padded = padded,
@@ -70,6 +74,7 @@ pub const Layout = struct {
             .editor_h = editor_h,
             .chip_y = chip_y,
             .chip_h = chip_h,
+            .queue_h = queue_h,
             .composer_y = composer_y,
             .composer_h = composer_h,
             .working_y = working_y,
@@ -97,6 +102,29 @@ pub const Composer = struct {
             try t.fittedBg(layout.box_x + layout.box_w - 10, layout.composer_y, 8, "esc exit", t.colors.dim, composer_bg, 0);
         }
 
+        if (layout.queue_h > 0) {
+            const q = &f.state.queued;
+            const rows = q.rows();
+            const y = layout.chip_y - layout.queue_h;
+            const keys = &f.state.keybindings;
+            const hints = if (q.suspended())
+                "Restored · /queue --resume"
+            else if (q.selected != null)
+                try a.print("Edit · {s} steer · {s} follow-up · Esc draft", .{ try keys.label(a, .submit), try keys.label(a, .followUp) })
+            else
+                try a.print("{s} edit · {s} follow-up", .{ try keys.label(a, .navigateOlder), try keys.label(a, .followUp) });
+            const internal = if (q.internal() != 0) try a.print(" + {d} internal", .{q.internal()}) else "";
+            const header = try a.print("Queue {d}{s}   {s}", .{ rows.len, internal, hints });
+            try t.fittedBg(layout.editor_x, y, layout.editor_w, header, t.colors.cyan, composer_bg, Attr.BOLD);
+            if (layout.queue_h > 1) {
+                const row = if (q.selectedAt()) |at| rows[at] else q.selected orelse if (rows.len > 0) rows[rows.len - 1] else null;
+                const preview = if (row) |r|
+                    try a.print("{s} {d}{s} · {s}", .{ if (r.lane == .steering) "Steer" else "Follow-up", r.index + 1, if (r.images) |urls| try a.print(" · {d} image{s}", .{ urls.len, if (urls.len == 1) "" else "s" }) else "", std.mem.sliceTo(r.text, '\n') })
+                else
+                    "Agent notification pending";
+                try t.fittedBg(layout.editor_x, y + 1, layout.editor_w, preview, t.colors.muted, composer_bg, 0);
+            }
+        }
         for (p.chips.items[p.chips.items.len - layout.chip_h ..], 0..) |chip, i| {
             try t.fittedBg(layout.editor_x, layout.chip_y + @as(u32, @intCast(i)), layout.editor_w, try chip.label(a), t.colors.cyan, composer_bg, 0);
         }
@@ -107,7 +135,7 @@ pub const Composer = struct {
                 self.last_background = composer_bg;
             }
             try ctx.drawEditorView(t.canvas, null, p.view, @intCast(layout.editor_x), @intCast(layout.editor_y));
-            if (p.text().len == 0) try t.fittedBg(layout.editor_x, layout.editor_y, layout.editor_w, if (p.shell) "输入 Shell 命令…" else "Ask Pylon to do anything", t.colors.muted, composer_bg, 0);
+            if (p.text().len == 0) try t.fittedBg(layout.editor_x, layout.editor_y, layout.editor_w, if (f.state.side.open) "输入侧问或追问…" else if (p.shell) "输入 Shell 命令…" else "Ask Pylon to do anything", t.colors.muted, composer_bg, 0);
             for (0..layout.editor_h) |i| if (layout.editor_y + i < t.hits.len) {
                 t.hits[layout.editor_y + i] = .{ .left = layout.editor_x, .right = layout.editor_x + layout.editor_w, .hit = .{ .prompt = .{ .x = 0, .y = @intCast(i) } } };
             };

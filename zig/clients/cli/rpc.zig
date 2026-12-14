@@ -1,15 +1,53 @@
-//! Transparent local daemon JSONL bridge. Stdin and socket progress together;
-//! EOF is a protocol barrier, not a cancellation of daemon-owned work.
+//! Native daemon bridge and Prime JSONL adapter. Native EOF is a flush
+//! barrier. Prime owns its current turn and stops it on disconnect.
 const std = @import("std");
 const core = @import("../shared/client.zig");
 const input = @import("rpc_io.zig");
+const prime = @import("../rpc/prime.zig");
 const Ctx = core.Context;
 const Value = std.json.Value;
+var stopping = std.atomic.Value(bool).init(false);
+
+fn stop(_: std.posix.SIG) callconv(.c) void {
+    stopping.store(true, .release);
+}
 
 const help =
-    \\pylon-agent rpc | pylon-agent --mode rpc
+    \\pylon-agent rpc [--prime [--daemon]] | pylon-agent --mode rpc [--prime|--native] [--no-session]
     \\
-    \\Local pylond protocol over UTF-8 JSON Lines. The caller has the same access
+    \\--mode rpc detects the first JSONL type. Prime commands such as
+    \\  {"id":"1","type":"get_state"}
+    \\  {"id":"2","type":"prompt","message":"Summarize this repository"}
+    \\receive response frames followed by streaming agent events. Dotted types
+    \\select the native transport. Plain rpc defaults to native.
+    \\Prime accepts --session PATH|ID, --continue, --cwd DIR and model launch
+    \\options. Keep stdin open through agent_end for a plain prompt.
+    \\Use --prime --daemon for persistent schedules, heartbeats, messaging and
+    \\observation on the chosen Pylon socket. Conflicts with --no-session.
+    \\  {"id":"3","type":"prompt_and_wait","message":"Check the current branch"}
+    \\  {"id":"4","type":"wait_for_idle","timeoutMs":5000,"waitForRlmQuiescence":true}
+    \\EOF drains explicit waits before stopping any remaining active turn.
+    \\Daemon requests also include wait_for_headless_completion, restore_actions,
+    \\list_kernel_bash, tail_kernel_bash, kill_kernel_bash and factory_activity.
+    \\Start a worker with create, attach or --session ID. Use detach to release
+    \\client input holds and update_snapshot to checkpoint the unsent queue.
+    \\create accepts noSession for a private worker or sessionDir for a separate store.
+    \\  {"id":"5","type":"attach","capabilities":["slim_attach","chunked_snapshot"]}
+    \\  {"id":"6","type":"get_messages","page":{"from":"end","limit":50}}
+    \\shutdown exits this worker. kill also archives the root and cancels jobs.
+    \\delete_saved_session unlinks an unloaded local journal by absolute path.
+    \\Use abort_retry for a provider retry or set_transport for Codex streaming.
+    \\Use get_semantic_edges for request links and worker_deliver_message for
+    \\inbox delivery. Custom rows use append_custom_message and restore_next_turn.
+    \\Use import_jsonl with allBranches:true to copy a Prime v2/v3 tree.
+    \\  {"id":"7","type":"import_jsonl","inputPath":"chat.jsonl","allBranches":true}
+    \\mark_anthropic_warning_shown records an acknowledgement. Manage credentials
+    \\with set_mcp_static_token, remove_mcp_connection or replace_acp_mcp_servers.
+    \\Use acquire_session_input_pause and release_session_input_pause to hold
+    \\queued input, cancel_prompt_admission for one supplied admissionId and
+    \\retire_continuations to pause a persistent goal after interruption.
+    \\
+    \\Native pylond protocol over UTF-8 JSON Lines. The caller has the same access
     \\as a local daemon client. For ACP editors use pylon-agent acp.
     \\
     \\Write one command per stdin line, for example
@@ -31,13 +69,110 @@ const help =
 ;
 
 pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
+    return options(ctx, args, .native, .rpc);
+}
+
+pub fn mode(ctx: *Ctx, args: []const []const u8) !u8 {
+    return options(ctx, args, .detect, .rpc);
+}
+
+pub fn printMode(ctx: *Ctx, args: []const []const u8, json: bool) !u8 {
+    return options(ctx, args, .prime, if (json) .json else .text);
+}
+
+const Transport = enum { native, detect, prime, daemon };
+fn options(ctx: *Ctx, args: []const []const u8, default: Transport, output: prime.Output) !u8 {
     const rest = if (args.len > 0) args[1..] else args;
     if (rest.len == 1 and (core.eq(rest[0], "--help") or core.eq(rest[0], "-h"))) {
-        try ctx.out(help ++ "\n");
+        try ctx.out(if (output == .rpc) help ++ "\n" else "Usage: pylon-agent --mode json|text --prime [-p] [--no-session] [--session ID|PATH] [PROMPT ...]\n");
         return 0;
     }
-    if (rest.len != 0) return ctx.fail("Usage: pylon-agent rpc [--help]");
-    var conn = try ctx.connect();
+    var transport = default;
+    var daemon = false;
+    var native = false;
+    var prompts: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        const flag = rest[i];
+        if (output != .rpc and core.eq(flag, "--")) {
+            try prompts.appendSlice(ctx.allocator, rest[i + 1 ..]);
+            break;
+        } else if (output != .rpc and (core.eq(flag, "-p") or core.eq(flag, "--print"))) {
+            continue;
+        } else if (output != .rpc and (!std.mem.startsWith(u8, flag, "-") or core.eq(flag, "-"))) {
+            try prompts.append(ctx.allocator, flag);
+        } else if (core.eq(flag, "--prime")) {
+            transport = .prime;
+        } else if (output == .rpc and core.eq(flag, "--daemon")) {
+            daemon = true;
+        } else if (output == .rpc and core.eq(flag, "--native")) {
+            native = true;
+            transport = .native;
+        } else if (core.eq(flag, "--session") or core.eq(flag, "--resume") or core.eq(flag, "-r")) {
+            i += 1;
+            if (i == rest.len) return ctx.fail("RPC resume needs a session path or ID");
+            ctx.session_id = rest[i];
+            transport = .prime;
+        } else if (core.eq(flag, "--continue") or core.eq(flag, "-c")) {
+            ctx.session_id = "latest";
+            transport = .prime;
+        } else if (core.eq(flag, "--cwd")) {
+            i += 1;
+            if (i == rest.len) return ctx.fail("Missing directory after --cwd");
+            try std.process.setCurrentPath(ctx.io, try core.path(ctx, rest[i]));
+            ctx.paths.workspace = try std.process.currentPathAlloc(ctx.io, ctx.allocator);
+            ctx.workspace_override = true;
+        } else if (core.eq(flag, "--search")) {
+            try ctx.env.put("PYLON_WEB_SEARCH", "1");
+        } else if (core.eq(flag, "--subagent-effort")) {
+            const usage = @import("streaming.zig").effort_usage;
+            i += 1;
+            if (i == rest.len) return ctx.fail(usage);
+            ctx.subagent_effort = std.meta.stringToEnum(core.SubagentEffort, rest[i]) orelse return ctx.fail(usage);
+        } else if (core.eq(flag, "--daemon-socket")) {
+            i += 1;
+            if (i == rest.len) return ctx.fail("Missing --daemon-socket path");
+            ctx.paths.socket = try core.path(ctx, rest[i]);
+            try ctx.env.put("PYLON_SOCK", ctx.paths.socket);
+        } else {
+            const autonomous = @import("autonomous.zig");
+            if (autonomous.isOption(flag)) {
+                const count = autonomous.consume(ctx.allocator, &ctx.autonomous, rest[i..]) catch return ctx.fail(autonomous.usage);
+                i += count - 1;
+                continue;
+            }
+            const used = try @import("launch.zig").consume(ctx, rest[i..]);
+            if (used == 0) return ctx.fail(if (output == .rpc) "Usage: pylon-agent rpc [--help]" else try ctx.allocator.print("Unknown Prime print option: {s}", .{flag}));
+            i += used - 1;
+        }
+    }
+    if (daemon and (native or ctx.no_session)) return ctx.fail("Prime --daemon conflicts with --native and --no-session");
+    if (daemon) transport = .daemon;
+    if (rest.len != 0) _ = try @import("launch.zig").prepare(ctx, &.{});
+    if (output != .rpc and (prompts.items.len == 0 or (prompts.items.len == 1 and core.eq(prompts.items[0], "-")))) {
+        if (try std.Io.File.stdin().isTty(ctx.io)) return ctx.fail("Provide a prompt as an argument or on stdin");
+        const input_text = try core.readStdin(ctx);
+        if (std.mem.trim(u8, input_text, " \t\r\n").len == 0) return ctx.fail("Provide a prompt as an argument or on stdin");
+        prompts.clearRetainingCapacity();
+        try prompts.append(ctx.allocator, input_text);
+    }
+    if (ctx.session_id != null and (ctx.no_session or transport == .native)) return ctx.fail("Session selection requires persistent Prime RPC mode");
+    if (ctx.subagent_effort != null and (ctx.session_id != null or transport == .native)) return ctx.fail("--subagent-effort requires a new Prime RPC session");
+    stopping.store(false, .release);
+    const action: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var old_int: std.posix.Sigaction = undefined;
+    var old_term: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, &action, &old_int);
+    defer std.posix.sigaction(.INT, &old_int, null);
+    std.posix.sigaction(.TERM, &action, &old_term);
+    defer std.posix.sigaction(.TERM, &old_term, null);
+    if (ctx.no_session) return @import("../shared/private_daemon.zig").run(ctx, serve, .{ transport, output, prompts.items });
+    return serve(ctx, transport, output, prompts.items);
+}
+
+fn serve(ctx: *Ctx, initial: Transport, output: prime.Output, prompts: []const []const u8) !u8 {
+    var transport: Transport = if (initial == .daemon) .prime else initial;
+    var conn = try ctx.connectOptions(.{ .restart_stale = initial != .daemon });
     // The startup context is an arena for short CLI commands. A controller may
     // remain attached for hours, so only its initial connection uses that arena.
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
@@ -57,6 +192,13 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
     defer scratch.deinit();
     var frame_ctx = ctx.*;
     frame_ctx.allocator = scratch.allocator();
+    var bridge = prime.Bridge{ .ctx = &frame_ctx, .conn = &conn, .initial = ctx.session_id, .persistent = ctx.allocator, .launch = ctx.launch_options orelse .{} };
+    if (initial == .daemon) bridge.daemon = .{};
+    defer bridge.deinit();
+    if (output != .rpc) {
+        frame_ctx.mute_errors = true;
+        return bridge.print(output, prompts, &scratch, &stopping) catch |err| return ctx.fail(frame_ctx.last_error orelse @errorName(err));
+    }
     var stdin = input.Input.init(ctx.io);
     defer stdin.deinit();
     var lines = input.Lines.init(allocator);
@@ -65,6 +207,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
     var flush_id: ?[]const u8 = null;
     defer if (flush_id) |id| allocator.free(id);
     while (true) {
+        if (stopping.load(.acquire)) return 0;
         var progressed = false;
         if (try stdin.poll()) |bytes| {
             progressed = true;
@@ -72,6 +215,13 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
             while (lines.next(stdin.eof)) |line| {
                 if (line.len == 0) continue;
                 defer _ = scratch.reset(.free_all);
+                if (transport == .detect) transport = if (prime.native(scratch.allocator(), line)) .native else .prime;
+                if (transport == .prime) {
+                    frame_ctx.mute_errors = true;
+                    try bridge.line(line);
+                    if (bridge.closed) return 0;
+                    continue;
+                }
                 const frame = parse(scratch.allocator(), line) catch |err| return ctx.fail(switch (err) {
                     error.UnsupportedProtocolVersion => "Unsupported RPC protocol version",
                     error.InvalidCommand => "Invalid RPC command: expected {type, payload?: object}",
@@ -80,20 +230,30 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
                 });
                 conn.sendValue(core.text(frame, "type"), payload(frame)) catch |err| return connectionError(ctx, err);
             }
-            if (stdin.eof) {
+            if (stdin.eof and transport != .prime) {
                 flush_id = try core.uuid(&socket_ctx);
                 conn.sendCommand(.{ .@"rpc.flush" = .{ .request_id = flush_id.? } }) catch |err| return connectionError(ctx, err);
             } else try stdin.start();
         }
+        // A pipe can close immediately after sending a blocking request.
+        if (stdin.eof and transport == .prime and !bridge.waitingForReply()) return 0;
         // Limit each pass so a busy session never starves controller input.
         for (0..64) |_| {
             defer _ = scratch.reset(.free_all);
             const event = try next(ctx, &conn, scratch.allocator()) orelse break;
             progressed = true;
+            if (transport == .prime) {
+                try bridge.event(event);
+                continue;
+            }
             if (flush_id) |id| {
                 if (core.eq(core.text(event, "type"), "rpc.flushed") and core.eq(core.text(core.field(event, "payload"), "request_id"), id)) return 0;
             }
             try frame_ctx.print("{s}\n", .{try core.stringify(scratch.allocator(), event)});
+        }
+        if (bridge.daemon) |*d| {
+            defer _ = scratch.reset(.free_all);
+            try d.poll(&bridge);
         }
         if (!progressed) try ctx.io.sleep(.fromMilliseconds(5), .awake);
     }

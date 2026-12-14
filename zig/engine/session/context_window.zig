@@ -5,6 +5,7 @@ const harness_mod = @import("../extensibility/harness/harness.zig");
 const EventLog = @import("event_log.zig").EventLog;
 const Session = @import("session.zig").Session;
 const Allocator = std.mem.Allocator;
+const Custom = @import("custom.zig").State;
 
 /// Legacy UI/trace reference. Decisions use context_budget.
 pub const AUTO_COMPACT_BYTES = 400 * 1024;
@@ -36,28 +37,27 @@ pub const ContextWindow = struct {
     mutex: *std.Io.Mutex,
     /// Model items on the current path (compaction and notices applied).
     history: std.ArrayList([]u8) = .empty,
+    custom: Custom = .{},
     /// Real user message texts on the current path (survive compaction for reviewer).
     user_messages: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
     /// The prefix before the last successful model response
     /// was measured by the provider, including instructions and cached input.
     measurement: ?Measurement = null,
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
-    cache_read_tokens: u64 = 0,
-    cache_creation_tokens: u64 = 0,
-    cache_reported: bool = false,
+    usage: @import("usage.zig").Ledger = .{},
     last_text: []u8,
     /// Messages for the model, appended at the next point where the history
     /// may take a message (never between a function call and its output).
     notices: std.ArrayList([]u8) = .empty,
+    /// Current kernel only. Keep import diagnostics out of durable model history.
+    python_skills: []u8 = &.{},
     /// Inline skill bodies queued by `skills.invoke` to be appended after all
     /// `function_call_output` items of the current model step.
     pending_skills: std.ArrayList(PendingSkill) = .empty,
     /// Optional model override (e.g. routed subagent model).
     model_override: ?[]u8 = null,
     /// Compaction-window frozen system prompt prefix and its dynamic section snapshots.
-    frozen_instructions: ?[]u8 = null,
+    frozen_instructions: ?harness_mod.InstructionsResult = null,
     frozen_mode_section: ?[]u8 = null,
     frozen_skills_index: ?[]u8 = null,
     frozen_agents_index: ?[]u8 = null,
@@ -71,12 +71,15 @@ pub const ContextWindow = struct {
 
     pub fn deinit(self: *ContextWindow) void {
         const a = self.allocator;
+        self.usage.deinit(a);
+        self.custom.deinit(a);
         for (self.history.items) |h| a.free(h);
         self.history.deinit(a);
         for (self.user_messages.items) |m| a.free(m);
         self.user_messages.deinit(a);
         for (self.notices.items) |n| a.free(n);
         self.notices.deinit(a);
+        a.free(self.python_skills);
         for (self.pending_skills.items) |*ps| ps.deinit(a);
         self.pending_skills.deinit(a);
         if (self.model_override) |m| a.free(m);
@@ -84,12 +87,8 @@ pub const ContextWindow = struct {
         a.free(self.last_text);
     }
 
-    pub fn restoreUsage(self: *ContextWindow, m: *const journal_mod.Meta) void {
-        self.input_tokens = m.input_tokens;
-        self.output_tokens = m.output_tokens;
-        self.cache_read_tokens = m.cache_read_tokens;
-        self.cache_creation_tokens = m.cache_creation_tokens;
-        self.cache_reported = m.cache_read_tokens > 0 or m.cache_creation_tokens > 0;
+    pub fn restoreUsage(self: *ContextWindow, m: *journal_mod.Meta) void {
+        std.mem.swap(@import("usage.zig").Ledger, &self.usage, &m.usage);
     }
 
     /// Rebuilds the model history from the entries on the current path.
@@ -99,6 +98,7 @@ pub const ContextWindow = struct {
             a: Allocator,
             list: std.ArrayList([]u8) = .empty,
             user_msgs: std.ArrayList([]u8) = .empty,
+            custom: Custom = .{},
             failed: bool = false,
 
             fn push(c: *@This(), item: []u8) void {
@@ -117,6 +117,9 @@ pub const ContextWindow = struct {
 
             fn each(c: *@This(), _: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
                 switch (kind) {
+                    .session_info, .event => c.custom.replay(c.a, &c.list, obj) catch {
+                        c.failed = true;
+                    },
                     .item => {
                         const v = obj.get("item") orelse return;
                         const item_str = frames.stringifyValue(c.a, v) catch {
@@ -134,6 +137,13 @@ pub const ContextWindow = struct {
                                 c.failed = true;
                             };
                         }
+                    },
+                    .branch_summary => {
+                        const summary = frames.getStringField(obj, "summary") orelse return;
+                        c.push(journal_mod.messageItem(c.a, "user", summary) catch {
+                            c.failed = true;
+                            return;
+                        });
                     },
                     .compaction => {
                         for (c.list.items) |h| c.a.free(h);
@@ -161,6 +171,7 @@ pub const ContextWindow = struct {
         };
         var ctx = Ctx{ .a = a };
         errdefer {
+            ctx.custom.deinit(a);
             for (ctx.list.items) |h| a.free(h);
             ctx.list.deinit(a);
             for (ctx.user_msgs.items) |m| a.free(m);
@@ -181,6 +192,8 @@ pub const ContextWindow = struct {
         for (self.history.items) |h| a.free(h);
         self.history.deinit(a);
         self.history = ctx.list;
+        self.custom.deinit(a);
+        self.custom = ctx.custom;
         for (self.user_messages.items) |m| a.free(m);
         self.user_messages.deinit(a);
         self.user_messages = ctx.user_msgs;
@@ -362,9 +375,11 @@ pub const ContextWindow = struct {
         }
     };
 
-    fn unfreezeInstructionsLocked(self: *ContextWindow) void {
+    pub fn unfreezeInstructionsLocked(self: *ContextWindow) void {
         const a = self.allocator;
-        inline for (.{ "frozen_instructions", "frozen_mode_section", "frozen_skills_index", "frozen_agents_index", "frozen_mcp_index" }) |field| {
+        if (self.frozen_instructions) |*prompt| prompt.deinit(a);
+        self.frozen_instructions = null;
+        inline for (.{ "frozen_mode_section", "frozen_skills_index", "frozen_agents_index", "frozen_mcp_index" }) |field| {
             if (@field(self, field)) |buf| {
                 a.free(buf);
                 @field(self, field) = null;
@@ -379,6 +394,7 @@ pub const ContextWindow = struct {
         defer self.mutex.unlock(self.io);
         if (self.model_override) |old| self.allocator.free(old);
         self.model_override = dup;
+        self.unfreezeInstructionsLocked();
     }
 
     pub fn modelOverrideDup(self: *ContextWindow, a: Allocator) !?[]u8 {
@@ -399,10 +415,12 @@ pub const ContextWindow = struct {
         return self.frozen_instructions != null;
     }
 
-    pub fn frozenInstructionsDup(self: *ContextWindow) !?[]u8 {
+    pub fn frozenPrompt(self: *ContextWindow, selector: []const u8) !?harness_mod.InstructionsResult {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return if (self.frozen_instructions) |fi| try self.allocator.dupe(u8, fi) else null;
+        const fi = if (self.frozen_instructions) |*prompt| prompt else return null;
+        if (!std.mem.eql(u8, fi.selector, selector)) return null;
+        return try fi.promptCopy(self.allocator);
     }
 
     /// Freezes the assembled instructions for the current compaction window.
@@ -413,14 +431,17 @@ pub const ContextWindow = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        if (self.frozen_instructions) |fi| {
+            if (!std.mem.eql(u8, fi.selector, current.selector)) self.unfreezeInstructionsLocked();
+        }
         if (self.frozen_instructions == null) {
             errdefer self.unfreezeInstructionsLocked();
-            self.frozen_instructions = try a.dupe(u8, current.text);
+            self.frozen_instructions = try current.promptCopy(a);
             self.frozen_mode_section = try a.dupe(u8, current.mode_section);
             self.frozen_skills_index = try a.dupe(u8, current.skills_index);
             self.frozen_agents_index = try a.dupe(u8, current.agents_index);
             self.frozen_mcp_index = try a.dupe(u8, current.mcp_index);
-            return .{ .instructions = try a.dupe(u8, self.frozen_instructions.?), .delta_notice = null };
+            return .{ .instructions = try a.dupe(u8, current.text), .delta_notice = null };
         }
 
         const sections = .{
@@ -448,12 +469,13 @@ pub const ContextWindow = struct {
             }
         }
         return .{
-            .instructions = try a.dupe(u8, self.frozen_instructions.?),
+            .instructions = try a.dupe(u8, self.frozen_instructions.?.text),
             .delta_notice = if (delta.written().len > 0) try delta.toOwnedSlice() else null,
         };
     }
 
     pub const UsageSnapshot = struct {
+        billing: @import("../../core/protocol/usage.zig").Billing,
         input_tokens: u64,
         output_tokens: u64,
         cache_read_tokens: u64,
@@ -466,39 +488,40 @@ pub const ContextWindow = struct {
     pub fn usageSnapshot(self: *ContextWindow) UsageSnapshot {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        return self.snapshotLocked();
+    }
+
+    pub fn usageDetails(self: *ContextWindow, arena: Allocator) !UsageSnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var snapshot = self.snapshotLocked();
+        snapshot.billing = try self.usage.snapshot(arena);
+        return snapshot;
+    }
+
+    fn snapshotLocked(self: *ContextWindow) UsageSnapshot {
+        const own = self.usage.own;
         return .{
-            .input_tokens = self.input_tokens,
-            .output_tokens = self.output_tokens,
-            .cache_read_tokens = self.cache_read_tokens,
-            .cache_creation_tokens = self.cache_creation_tokens,
-            .cache_reported = self.cache_reported,
+            .billing = .{ .own = own },
+            .input_tokens = own.input_tokens,
+            .output_tokens = own.output_tokens,
+            .cache_read_tokens = own.cache_read_tokens,
+            .cache_creation_tokens = own.cache_creation_tokens,
+            .cache_reported = self.usage.cache_reported,
             .prefix_frozen = self.frozen_instructions != null,
             .last_input = if (self.measurement) |m| m.tokens else null,
         };
     }
 
     /// Counts reported tokens and journals which counts the provider supplied for this request.
-    pub fn addUsage(self: *ContextWindow, s: *Session, input: ?u64, output: ?u64, cache_read: ?u64, cache_creation: ?u64) void {
+    pub fn addUsage(self: *ContextWindow, s: *Session, row: @import("../llm/pricing.zig").Record) void {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            self.input_tokens += input orelse 0;
-            self.output_tokens += output orelse 0;
-            if (cache_read) |cr| {
-                self.cache_read_tokens += cr;
-                self.cache_reported = true;
-            }
-            if (cache_creation) |cc| {
-                self.cache_creation_tokens += cc;
-                self.cache_reported = true;
-            }
+            self.usage.add(self.allocator, row) catch |err|
+                std.log.warn("usage breakdown failed for {s}: {s}", .{ s.id, @errorName(err) });
         }
-        const extra = std.json.Stringify.valueAlloc(self.allocator, .{
-            .input_tokens = input,
-            .output_tokens = output,
-            .cache_read_tokens = cache_read,
-            .cache_creation_tokens = cache_creation,
-        }, .{ .emit_null_optional_fields = false }) catch return;
+        const extra = std.json.Stringify.valueAlloc(self.allocator, row, .{ .emit_null_optional_fields = false }) catch return;
         defer self.allocator.free(extra);
         _ = s.appendEntry(.{ .kind = .usage }, extra, .leaf) catch |err|
             std.log.warn("usage append failed for {s}: {s}", .{ s.id, @errorName(err) });
@@ -507,7 +530,7 @@ pub const ContextWindow = struct {
     pub fn totalTokens(self: *ContextWindow) u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.input_tokens + self.output_tokens;
+        return self.usage.own.input_tokens + self.usage.own.output_tokens;
     }
 
     pub fn hasLoadedSkill(self: *ContextWindow, name: []const u8, body: []const u8) bool {

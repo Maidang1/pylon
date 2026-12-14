@@ -126,7 +126,8 @@ pub fn main(init: std.process.Init) !void {
     if (socket_path == null) socket_path = try std.fmt.allocPrint(alloc, "{s}/pylond.sock", .{home_dir});
     if (python_script == null) python_script = try findPythonScript(alloc, io, cwd, workspace);
 
-    var home_lock = lockHome(alloc, io, temporary_state orelse home_dir) catch |err| {
+    const session_dir = if (temporary_state == null) init.environ_map.get("PYLON_SESSION_DIR") else null;
+    var home_lock = lockHome(alloc, io, temporary_state orelse session_dir orelse home_dir) catch |err| {
         if (err == error.HomeLocked) std.log.err("another pylond is already using {s}", .{home_dir});
         return err;
     };
@@ -134,10 +135,11 @@ pub fn main(init: std.process.Init) !void {
 
     const rt = try alloc.create(Runtime);
     defer alloc.destroy(rt);
-    const provider = std.meta.stringToEnum(llm.Provider, init.environ_map.get("PYLON_PROVIDER") orelse "responses") orelse return error.InvalidProvider;
+    const provider = llm.Provider.alias(init.environ_map.get("PYLON_PROVIDER") orelse "responses") orelse return error.InvalidProvider;
     try @import("../engine/composition.zig").init(rt, alloc, io, .{
         .home_dir = home_dir,
         .temporary_state = temporary_state,
+        .session_dir = session_dir,
         .workspace = workspace,
         .python_script = python_script.?,
         .claude_home = claude_home,

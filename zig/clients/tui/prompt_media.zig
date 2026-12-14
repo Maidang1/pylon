@@ -10,10 +10,14 @@ pub const Image = struct { url: []const u8, bytes: usize };
 
 pub fn imageFromBytes(a: Allocator, bytes: []const u8) !?Image {
     const mime = if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) "png" else if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) "jpeg" else if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) "gif" else if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) "webp" else return null;
+    return try dataUrl(a, bytes, "image", mime);
+}
+
+fn dataUrl(a: Allocator, bytes: []const u8, kind: []const u8, mime: []const u8) !Image {
     const encoder = std.base64.standard.Encoder;
-    const prefix_len = "data:image/".len + mime.len + ";base64,".len;
+    const prefix_len = "data:/".len + kind.len + mime.len + ";base64,".len;
     const url = try a.alloc(u8, prefix_len + encoder.calcSize(bytes.len));
-    _ = std.mem.print(url[0..prefix_len], "data:image/{s};base64,", .{mime}) catch unreachable;
+    _ = std.mem.print(url[0..prefix_len], "data:{s}/{s};base64,", .{ kind, mime }) catch unreachable;
     _ = encoder.encode(url[prefix_len..], bytes);
     return .{ .url = url, .bytes = bytes.len };
 }
@@ -94,6 +98,23 @@ pub fn fileImage(a: Allocator, io: Io, workspace: []const u8, argument: []const 
     return loadImage(a, io, try mediaPath(temp.allocator(), io, workspace, argument));
 }
 
+pub fn fileVideo(a: Allocator, io: Io, workspace: []const u8, argument: []const u8) !Image {
+    var temp = std.heap.ArenaAllocator.init(a);
+    defer temp.deinit();
+    const path = try mediaPath(temp.allocator(), io, workspace, argument);
+    const dir = Io.Dir.cwd();
+    if ((try dir.statFile(io, path, .{})).kind != .file) return error.ExpectedRegularFile;
+    const data = try dir.readFileAlloc(io, path, temp.allocator(), .limited(5 * 1024 * 1024));
+    if (data.len >= 12 and std.mem.eql(u8, data[4..8], "ftyp") and std.mem.find(u8, data, "moov") != null and std.mem.find(u8, data, "vide") != null) {
+        for ([_][]const u8{ "isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "M4V ", "dash", "mmp4" }) |brand| {
+            if (std.mem.eql(u8, data[8..12], brand)) return dataUrl(a, data, "video", "mp4");
+        }
+    }
+    if (std.mem.startsWith(u8, data, "\x1aE\xdf\xa3") and std.mem.find(u8, data[0..@min(128, data.len)], "webm") != null and
+        std.mem.find(u8, data, "\x83\x81\x01") != null) return dataUrl(a, data, "video", "webm");
+    return error.InvalidVideo;
+}
+
 const appkit =
     \\ObjC.import('AppKit');
     \\const image = $.NSImage.alloc.initWithPasteboard($.NSPasteboard.generalPasteboard);
@@ -118,10 +139,10 @@ pub fn clipboardImage(a: Allocator, io: Io) !Image {
         defer a.free(r.stderr);
         if (r.term.success()) if (try imageFromBase64(a, r.stdout)) |image| return image;
     } else if (builtin.os.tag == .linux) {
-        const wayland = if (std.c.getenv("WAYLAND_DISPLAY")) |v| v[0] != 0 else false;
+        const wayland = if (std.c.getenv("WAYLAND_DISPLAY")) |v| v[0] != 0 else if (std.c.getenv("XDG_SESSION_TYPE")) |v| std.mem.eql(u8, std.mem.span(v), "wayland") else false;
         inline for (types) |subtype| {
             const mime = "image/" ++ subtype;
-            const argv: []const []const u8 = if (wayland) &.{ "wl-paste", "--type", mime } else &.{ "xclip", "-selection", "clipboard", "-t", mime, "-o" };
+            const argv: []const []const u8 = if (wayland) &.{ "wl-paste", "--type", mime, "--no-newline" } else &.{ "xclip", "-selection", "clipboard", "-t", mime, "-o" };
             const r = process.capture(a, io, .{
                 .token = null,
                 .argv = argv,
@@ -140,7 +161,7 @@ pub fn clipboardImage(a: Allocator, io: Io) !Image {
     return error.NoClipboardImage;
 }
 
-fn samplingInterval(arena: Allocator, io: Io, path: []const u8) !f64 {
+fn samplingInterval(arena: Allocator, io: Io, path: []const u8, count: u8) !f64 {
     const r = process.capture(arena, io, .{
         .token = null,
         .argv = &.{ "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "V:0", "-show_entries", "stream=duration:format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path },
@@ -154,13 +175,18 @@ fn samplingInterval(arena: Allocator, io: Io, path: []const u8) !f64 {
     var values = std.mem.tokenizeAny(u8, r.stdout, ws);
     while (values.next()) |value| {
         const duration = std.fmt.parseFloat(f64, value) catch continue;
-        if (std.math.isFinite(duration) and duration > 0) return duration / 6;
+        if (std.math.isFinite(duration) and duration > 0) return duration / @as(f64, @floatFromInt(count));
     }
     return 2;
 }
 
 /// Returns up to six images in chronological order. All results belong to arena.
 pub fn videoFrames(arena: Allocator, io: Io, workspace: []const u8, argument: []const u8) ![]Image {
+    return sampleVideo(arena, io, workspace, argument, 6);
+}
+
+pub fn sampleVideo(arena: Allocator, io: Io, workspace: []const u8, argument: []const u8, count: u8) ![]Image {
+    if (count == 0 or count > 12) return error.InvalidFrameCount;
     const dir = Io.Dir.cwd();
     const path = try mediaPath(arena, io, workspace, argument);
     if ((try dir.statFile(io, path, .{})).kind != .file) return error.ExpectedRegularFile;
@@ -170,11 +196,11 @@ pub fn videoFrames(arena: Allocator, io: Io, workspace: []const u8, argument: []
     const folder = try std.fs.path.join(arena, &.{ tmpdir, try arena.print("pylon-frames-{x}", .{&random}) });
     try dir.createDir(io, folder, .fromMode(0o700));
     defer dir.deleteTree(io, folder) catch {};
-    const filter = try arena.print("setpts=PTS-STARTPTS,select='gte(t,selected_n*{d})',scale='min(iw,1024)':'min(ih,1024)':force_original_aspect_ratio=decrease", .{try samplingInterval(arena, io, path)});
+    const filter = try arena.print("setpts=PTS-STARTPTS,select='gte(t,selected_n*{d})',scale='min(iw,1024)':'min(ih,1024)':force_original_aspect_ratio=decrease", .{try samplingInterval(arena, io, path, count)});
     const r = process.capture(arena, io, .{
         .token = null,
         .cwd = folder,
-        .argv = &.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", path, "-map", "0:V:0", "-vf", filter, "-fps_mode", "vfr", "-frames:v", "6", "-c:v", "mjpeg", "-q:v", "4", "frame-%02d.jpg" },
+        .argv = &.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", path, "-map", "0:V:0", "-vf", filter, "-fps_mode", "vfr", "-frames:v", try arena.print("{d}", .{count}), "-c:v", "mjpeg", "-q:v", "4", "frame-%02d.jpg" },
         .timeout_ms = 60_000,
         .discard_stderr = true,
     }) catch |e| switch (e) {
@@ -183,8 +209,8 @@ pub fn videoFrames(arena: Allocator, io: Io, workspace: []const u8, argument: []
     };
     if (!r.term.success()) return error.VideoFrameExtractionFailed;
     var frames: std.ArrayList(Image) = .empty;
-    for (1..7) |i| {
-        const file = try arena.print("{s}/frame-0{d}.jpg", .{ folder, i });
+    for (1..count + 1) |i| {
+        const file = try arena.print("{s}/frame-{d:0>2}.jpg", .{ folder, i });
         const image = loadImage(arena, io, file) catch |e| switch (e) {
             error.FileNotFound => break,
             else => return e,

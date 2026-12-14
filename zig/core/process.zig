@@ -45,6 +45,8 @@ pub const OutputCallback = struct {
 };
 
 pub const RunOptions = struct {
+    pub const Sink = struct { ctx: *anyopaque, write: *const fn (*anyopaque, []const u8) anyerror!void };
+
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
     timeout_ms: u64,
@@ -53,8 +55,9 @@ pub const RunOptions = struct {
     discard_stderr: bool = false,
     token: ?*CancelToken,
     output: OutputCallback = .{},
-    /// Stream stdout directly to a bounded consumer (for example, Git's NUL-delimited paths).
-    stdout_sink: ?struct { ctx: *anyopaque, write: *const fn (*anyopaque, []const u8) anyerror!void } = null,
+    /// Stream a pipe directly to a bounded consumer (Git paths, private Bash tails).
+    stdout_sink: ?Sink = null,
+    stderr_sink: ?Sink = null,
     stdin_data: ?[]const u8 = null,
     environ_map: ?*const std.process.Environ.Map = null,
 };
@@ -199,6 +202,10 @@ fn runChild(allocator: Allocator, io: std.Io, opts: RunOptions, comptime complet
             result.timed_out = true;
         }
         if (result.cancelled or result.timed_out) {
+            // Group delivery is not atomic on Darwin. Killing a sleeping
+            // descendant first can wake the waiting shell long enough to
+            // execute its next command. The direct child is still unreaped.
+            if (result.timed_out) std.posix.kill(pid, .KILL) catch {};
             killGroup(pid);
             killed_at = elapsed;
         }
@@ -227,7 +234,7 @@ fn runChild(allocator: Allocator, io: std.Io, opts: RunOptions, comptime complet
 /// Non-blocking reap of the direct child. Returns its term once it has exited,
 /// even while descendants still hold the stdout/stderr pipes. Reaping here
 /// means the caller must not call `Child.wait` afterwards.
-fn tryReapExited(child: *std.process.Child) ?std.process.Child.Term {
+pub fn tryReapExited(child: *std.process.Child) ?std.process.Child.Term {
     const pid = child.id orelse return null;
     var status: c_int = 0;
     if (std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG) != pid) return null;
@@ -272,11 +279,11 @@ fn drain(
     const r = mr.reader(index);
     const buf = r.buffered();
     if (buf.len == 0) return;
-    if (stream == .stdout) if (opts.stdout_sink) |sink| {
+    if (if (stream == .stdout) opts.stdout_sink else opts.stderr_sink) |sink| {
         try sink.write(sink.ctx, buf);
         r.toss(buf.len);
         return;
-    };
+    }
     const keep = buf[0..@min(buf.len, opts.max_output -| dest.items.len)];
     if (keep.len > 0) {
         try dest.appendSlice(allocator, keep);
@@ -293,6 +300,26 @@ test "run captures output and exit code" {
     try std.testing.expectEqualStrings("hi\n", r.stdout);
     try std.testing.expectEqualStrings("err\n", r.stderr);
     try std.testing.expectEqual(@as(i64, 3), r.exit_code);
+}
+
+test "timeout stops a waiting shell before killing the child it is waiting for" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(cwd);
+    for (0..8) |_| {
+        var result = try run(t.allocator, t.io, .{
+            .argv = &.{ "/bin/sh", "-c", "sleep 15 & child=$!; wait $child; echo late >> unexpected" },
+            .cwd = cwd,
+            .token = null,
+            .timeout_ms = 60,
+        });
+        defer result.deinit(t.allocator);
+        try t.expect(result.timed_out);
+        try t.expectEqual(-9, result.exit_code);
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "unexpected", .{}));
+    }
 }
 
 test "run kills the process group on timeout" {

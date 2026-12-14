@@ -1,6 +1,5 @@
 const std = @import("std");
 const retry = @import("provider_retry.zig");
-const history = @import("responses_history.zig");
 const llm = @import("responses.zig");
 const frames = @import("../../core/protocol/frames.zig");
 const SseReader = @import("../../core/sse.zig");
@@ -94,7 +93,7 @@ pub fn buildPayload(allocator: Allocator, cfg: llm.Config, req: llm.Request) ![]
         if (parsed != .object) return error.InvalidHistoryItem;
         const obj = parsed.object;
         const kind = frames.getStringField(obj, "type") orelse "";
-        if (eql(u8, kind, history.marker)) {
+        if (!eql(u8, kind, native_type) and llm.isNativeHistory(item)) {
             native_assistant = false;
             continue;
         }
@@ -230,12 +229,35 @@ const Usage = struct {
     cache_creation_input_tokens: ?u64 = null,
     cache_read_input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
+    ephemeral_5m_input_tokens: ?u64 = null,
+    ephemeral_1h_input_tokens: ?u64 = null,
 
     fn merge(self: *Usage, usage: ?Map) void {
         const fields = usage orelse return;
-        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
+        inline for (.{ "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens" }) |name| {
             if (frames.getIntField(fields, name)) |n| @field(self, name) = @intCast(@max(0, n));
         }
+        if (frames.getObjectField(fields, "cache_creation")) |creation| {
+            inline for (.{ "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens" }) |name| {
+                if (frames.getIntField(creation, name)) |n| @field(self, name) = @intCast(@max(0, n));
+            }
+        }
+    }
+
+    fn meter(self: Usage) llm.Meter {
+        var creation = self.cache_creation_input_tokens;
+        if (creation == null and (self.ephemeral_5m_input_tokens != null or self.ephemeral_1h_input_tokens != null))
+            creation = (self.ephemeral_5m_input_tokens orelse 0) + (self.ephemeral_1h_input_tokens orelse 0);
+        return .{
+            .input_tokens = if (self.input_tokens != null or self.cache_read_input_tokens != null or creation != null)
+                (self.input_tokens orelse 0) + (self.cache_read_input_tokens orelse 0) + (creation orelse 0)
+            else
+                null,
+            .output_tokens = self.output_tokens,
+            .cache_read_tokens = self.cache_read_input_tokens,
+            .cache_creation_tokens = creation,
+            .cache_write_1h_tokens = self.ephemeral_1h_input_tokens,
+        };
     }
 };
 
@@ -268,6 +290,10 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
     defer sse.deinit();
     var blocks: std.ArrayList(Block) = .empty;
     var usage: Usage = .{};
+    defer {
+        const counts = usage.meter();
+        if (counts.input_tokens != null or counts.output_tokens != null) attempt.reported = counts;
+    }
     var paused = false;
     while (true) {
         if (cancel.isSet()) return error.Cancelled;
@@ -333,7 +359,9 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
             if (frames.getObjectField(obj, "delta")) |delta| {
                 const reason = frames.getStringField(delta, "stop_reason") orelse "";
                 paused = eql(u8, reason, "pause_turn");
-                if (eql(u8, reason, "max_tokens") or eql(u8, reason, "model_context_window_exceeded") or eql(u8, reason, "refusal"))
+                if (llm.isOutputLimit(reason)) return .{ .failed = try llm.outputLimitMessage(allocator, reason) };
+                if (eql(u8, reason, "tool_use")) attempt.tool_seen = true;
+                if (eql(u8, reason, "model_context_window_exceeded") or eql(u8, reason, "refusal"))
                     return .{ .failed = try std.fmt.allocPrint(allocator, "Anthropic stopped the response: {s}", .{reason}) };
             }
         } else if (eql(u8, tag, "error")) {
@@ -399,15 +427,12 @@ fn readStreamInner(allocator: Allocator, reader: *std.Io.Reader, hooks: llm.Hook
         try content.append(a, block.value);
     }
     result.provider_continuation = paused;
+    result.tool_activity = attempt.tool_seen;
     if (preserve_native) result.native_history = try std.json.Stringify.valueAlloc(allocator, .{ .type = native_type, .content = content.items }, .{});
     result.text = try allocator.dupe(u8, text.items);
     result.reasoning = try allocator.dupe(u8, reasoning.items);
-    if (usage.input_tokens != null or usage.cache_read_input_tokens != null or usage.cache_creation_input_tokens != null) {
-        result.input_tokens = (usage.input_tokens orelse 0) + (usage.cache_read_input_tokens orelse 0) + (usage.cache_creation_input_tokens orelse 0);
-    }
-    result.cache_read_tokens = usage.cache_read_input_tokens;
-    result.cache_creation_tokens = usage.cache_creation_input_tokens;
-    result.output_tokens = usage.output_tokens;
+    const meter = usage.meter();
+    inline for (comptime std.meta.fieldNames(llm.Meter)) |name| @field(result, name) = @field(meter, name);
     return .{ .ok = result };
 }
 
@@ -607,6 +632,34 @@ test "Messages requests retain effort alongside output format and hosted search"
     try std.testing.expectEqualStrings("web_search", tools[1].object.get("name").?.string);
 }
 
+test "Messages thinking and redacted thinking alone leave an empty reply with usage" {
+    const stream =
+        \\data: {"type":"message_start","message":{"usage":{"input_tokens":12000,"cache_read_input_tokens":50000}}}
+        \\
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"planning"}}
+        \\
+        \\data: {"type":"content_block_stop","index":0}
+        \\
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+        \\
+        \\data: {"type":"content_block_stop","index":1}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2000}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+    ;
+    var reader: std.Io.Reader = .fixed(stream);
+    var cancel = llm.Cancel.init(std.testing.io);
+    var out = try readStream(std.testing.allocator, &reader, .{}, &cancel);
+    defer out.deinit(std.testing.allocator);
+    try std.testing.expect(out == .ok);
+    try std.testing.expectEqual(.empty, out.ok.reply());
+    try std.testing.expectEqualStrings("planning", out.ok.reasoning);
+    try std.testing.expectEqual(62_000, out.ok.input_tokens.?);
+    try std.testing.expectEqual(2_000, out.ok.output_tokens.?);
+}
+
 test "hosted web search pause preserves server blocks for the continuation" {
     const stream =
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv1","name":"web_search","input":{}}}
@@ -627,6 +680,7 @@ test "hosted web search pause preserves server blocks for the continuation" {
     defer out.deinit(std.testing.allocator);
     try std.testing.expect(out == .ok);
     try std.testing.expect(out.ok.provider_continuation);
+    try std.testing.expectEqual(.continuation, out.ok.reply());
     try std.testing.expectEqual(@as(usize, 0), out.ok.calls.items.len);
     try std.testing.expect(std.mem.find(u8, out.ok.native_history.?, "current docs") != null);
 }

@@ -1,3 +1,4 @@
+import { checkPages } from "../showcase/demo-data"
 import "./terminal.css"
 import { useEffect, useState } from "react"
 import { DemoPrompt, type DemoCommand } from "./DemoPrompt"
@@ -15,16 +16,6 @@ const status = {
   running: "测试中",
   passed: "验收通过",
   undone: "已撤销",
-}
-
-// Only the example below runs in the browser. No shell, model or filesystem access.
-const examples = [[0, 0], [20, 2], [21, 3]] as const
-
-function checkPages(fixed: boolean) {
-  return examples.map(([total, expected]) => {
-    const actual = fixed ? Math.ceil(total / 10) : Math.floor(total / 10)
-    return { total, expected, actual, pass: actual === expected }
-  })
 }
 
 function Patch({ applied }: { applied: boolean }) {

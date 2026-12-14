@@ -80,12 +80,13 @@ pub fn appendDetailSpans(t: Surface, a: Allocator, spans: *std.ArrayList(ot.cont
 fn renderModalDetails(t: Surface, m: view.Modal, a: Allocator, ix: u32, iw: u32, row: u32, max_rows: u32) !u32 {
     if (m.details.len == 0 or max_rows == 0) return row;
     var spans: std.ArrayList(ot.context.StyledTextChunk) = .empty;
-    try appendDetailSpans(t, a, &spans, m);
-    try t.ctx.textBufferSetStyledText(t.detail_document, m.details, spans.items);
+    if (m.detail_spans.len == 0) try appendDetailSpans(t, a, &spans, m);
+    try t.ctx.textBufferSetStyledText(t.detail_document, m.details, if (m.detail_spans.len > 0) m.detail_spans else spans.items);
     var vp: ot.text_buffer_view.Viewport = .{ .x = 0, .y = 0, .width = @max(1, iw), .height = max_rows };
     try t.ctx.textViewSetViewport(t.detail_view, vp, false);
     const native_view = (try t.ctx.raw().getTextBufferView(t.detail_view)).view;
     const lines = native_view.getVirtualLineCount();
+    if (m.scroll_end) |end| end.* = lines -| max_rows;
     if (m.scroll) |top| {
         top.* = @min(top.*, lines -| max_rows);
         vp.y = @intCast(top.*);
@@ -160,19 +161,20 @@ pub fn draw(t: Surface, m: view.Modal, a: Allocator, chat_top: u32) !void {
     if (m.search) |query| {
         if (row < content_bottom) {
             try ctx.fillBufferRect(t.canvas, hx, row, hw, 1, t.colors.surface_soft);
-            const label_text = "Search  ";
+            const label_text = m.search_label;
             try t.fittedBg(ix, row, iw, label_text, t.colors.accent, t.colors.surface_soft, 0);
-            const label_width: u32 = label_text.len;
+            const label_width = try text_utils.countLineCells(label_text);
             const query_width = iw -| label_width;
             if (query_width > 0) {
                 const query_x = ix + label_width;
                 if (query.len == 0) {
-                    try t.fittedBg(query_x, row, query_width, "Type a model name or ID", t.colors.muted, t.colors.surface_soft, 0);
+                    try t.fittedBg(query_x, row, query_width, m.search_placeholder, t.colors.muted, t.colors.surface_soft, 0);
                 } else {
-                    const input = try a.print("{s}▏", .{query});
+                    const at = m.search_cursor orelse query.len;
+                    const input = try a.print("{s}▏{s}", .{ query[0..at], query[at..] });
                     try ctx.textBufferSetText(t.detail_document, input);
                     const buffer = (try ctx.raw().getTextBuffer(t.detail_document)).buffer;
-                    const overflow = buffer.measureText(input) -| query_width;
+                    const overflow = buffer.measureText(input[0 .. at + "▏".len]) -| query_width;
                     const start = if (overflow == 0) 0 else buffer.byteAtCell(overflow, true);
                     try t.fittedBg(query_x, row, query_width, input[start..], t.colors.fg_bright, t.colors.surface_soft, 0);
                 }

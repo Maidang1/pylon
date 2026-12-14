@@ -24,7 +24,8 @@ _local = threading.local()
 
 def _blob(path, identity=None):
     try:
-        with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as stream:
+        # Use an fd so the kernel's own undo sampling never counts as a user read.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
                 return None
@@ -55,7 +56,7 @@ class _Writes:
         if os.path.commonpath((self.workspace, path)) != self.workspace:
             return
         self.opened[path] = _blob(path)
-        if not self.monitoring:
+        if _tool is not None and not self.monitoring:
             monitor = sys.monitoring
             monitor.set_events(_tool, monitor.events.CALL | monitor.events.C_RETURN | monitor.events.C_RAISE)
             self.monitoring = True
@@ -83,13 +84,20 @@ class _Writes:
 
 
 def _audit(event, args):
-    if event == "open" and args[2] & (os.O_WRONLY | os.O_RDWR) and isinstance(args[0], (str, bytes)):
-        observer = getattr(_local, "writes", None)
-        if observer is not None:
-            try:
-                observer.opened_for_write(args[0])
-            except (OSError, ValueError):
-                pass
+    if event != "open" or not isinstance(args[0], (str, bytes)):
+        return
+    observer = getattr(_local, "writes", None)
+    if observer is None:
+        return
+    try:
+        if args[2] & (os.O_WRONLY | os.O_RDWR):
+            observer.opened_for_write(args[0])
+        elif observer.record_read and args[1] and args[1].startswith("r"):
+            path = os.path.realpath(os.fsdecode(args[0]))
+            if os.path.commonpath((observer.workspace, path)) == observer.workspace:
+                observer.record_read(path)
+    except (OSError, ValueError):
+        pass
 
 
 def _returned(code, offset, func, arg0):
@@ -121,17 +129,18 @@ def _install():
             if monitor.get_tool(tool) is None:
                 monitor.use_tool_id(tool, "pylon file undo")
                 monitor.register_callback(tool, monitor.events.C_RETURN, _returned)
-                sys.addaudithook(_audit)
                 return tool
     return None
 
 
 _tool = _install()
+sys.addaudithook(_audit)
 
 
 @contextmanager
-def observe_writes(workspace, report):
+def observe_writes(workspace, report, record_read=None):
     observer = _Writes(workspace, report)
+    observer.record_read = record_read
     _local.writes = observer
     try:
         yield

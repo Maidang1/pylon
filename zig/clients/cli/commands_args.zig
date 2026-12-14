@@ -7,6 +7,7 @@ pub const Options = struct {
     all: bool = false,
     delivery: bool = false,
     turn: bool = false,
+    branches: bool = false,
 };
 
 pub const Parsed = struct {
@@ -15,8 +16,12 @@ pub const Parsed = struct {
     archived: bool = false,
     steer: bool = false,
     follow_up: bool = false,
+    from: ?[]const u8 = null,
     message: ?[]const u8 = null,
     turn: ?[]const u8 = null,
+    branch: ?[]const u8 = null,
+    list_branches: bool = false,
+    all_branches: bool = false,
     positionals: []const []const u8,
 };
 
@@ -37,7 +42,11 @@ pub fn parse(a: std.mem.Allocator, args: []const []const u8, options: Options) !
         }
         if (std.mem.eql(u8, arg, "--json") and options.json) {
             result.json = true;
-        } else if (std.mem.eql(u8, arg, "--all") and options.all) {
+        } else if (std.mem.eql(u8, arg, "--list-branches") and options.branches) {
+            result.list_branches = true;
+        } else if (std.mem.eql(u8, arg, "--all-branches") and options.branches) {
+            result.all_branches = true;
+        } else if ((std.mem.eql(u8, arg, "--all") or std.mem.eql(u8, arg, "-a")) and options.all) {
             result.all = true;
         } else if (std.mem.eql(u8, arg, "--archived") and options.all) {
             result.archived = true;
@@ -49,15 +58,24 @@ pub fn parse(a: std.mem.Allocator, args: []const []const u8, options: Options) !
             const equals = std.mem.findScalar(u8, arg, '=');
             const name = arg[0 .. equals orelse arg.len];
             const message = std.mem.eql(u8, name, "--message") and options.delivery;
+            const from = std.mem.eql(u8, name, "--from") and options.delivery;
             const turn = std.mem.eql(u8, name, "--turn") and options.turn;
-            if (!message and !turn) return error.UnknownOption;
+            const branch = std.mem.eql(u8, name, "--branch") and options.branches;
+            if (!message and !turn and !from and !branch) return error.UnknownOption;
             const value = if (equals) |at| arg[at + 1 ..] else blk: {
                 i += 1;
                 if (i >= args.len) return error.MissingOptionValue;
                 if (std.mem.startsWith(u8, args[i], "-")) return error.MissingOptionValue;
                 break :blk args[i];
             };
-            if (message) result.message = value else result.turn = value;
+            if (branch) {
+                if (value.len == 0) return error.MissingOptionValue;
+                if (result.branch != null) return error.DuplicateBranch;
+                result.branch = value;
+            } else if (from) {
+                if (value.len == 0) return error.MissingOptionValue;
+                result.from = value;
+            } else if (message) result.message = value else result.turn = value;
         }
     }
     result.positionals = try words.toOwnedSlice(a);

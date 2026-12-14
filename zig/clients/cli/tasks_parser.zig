@@ -1,5 +1,6 @@
 //! Durable task command parsing, matching the native TUI task grammar.
 const std = @import("std");
+const heartbeat = @import("../shared/heartbeat.zig");
 const wire = @import("../../core/protocol/wire.zig");
 const core = @import("../shared/client.zig");
 const eq = core.eq;
@@ -129,10 +130,45 @@ fn durationNotice(s: *Collector, err: DurationError) !void {
 }
 fn spelledUnit(text: []const u8) ?u8 {
     const no_plural = if (text.len > 1 and std.ascii.toLower(text[text.len - 1]) == 's') text[0 .. text.len - 1] else text;
+    if (std.ascii.eqlIgnoreCase(no_plural, "sec")) return 's';
+    if (std.ascii.eqlIgnoreCase(no_plural, "min")) return 'm';
+    if (std.ascii.eqlIgnoreCase(no_plural, "hr")) return 'h';
     for ([_][]const u8{ "second", "minute", "hour", "day" }) |word| {
         if ((text.len == 1 and std.ascii.toLower(text[0]) == word[0]) or std.ascii.eqlIgnoreCase(no_plural, word)) return word[0];
     }
     return null;
+}
+
+/// With an explicit delimiter, parse the whole expression first. An invalid
+/// sixth cron field must never silently become the first word of the prompt.
+pub fn scheduleExpression(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var expr = trim(raw);
+    if (expr.len >= 2 and (expr[0] == '\'' or expr[0] == '"') and expr[0] == expr[expr.len - 1])
+        expr = trim(expr[1 .. expr.len - 1]);
+    const op = words(expr);
+    if (std.ascii.eqlIgnoreCase(op.first, "at")) {
+        const date = words(op.rest);
+        const time = words(date.rest);
+        if (date.first.len == 0 or time.rest.len != 0 or (time.first.len != 0 and !isTimeToken(time.first))) return error.TaskUsage;
+        return std.fmt.allocPrint(a, "at {s}", .{op.rest});
+    }
+    const once = std.ascii.eqlIgnoreCase(op.first, "in");
+    if (once or std.ascii.eqlIgnoreCase(op.first, "every") or std.ascii.eqlIgnoreCase(op.first, "each")) {
+        var n: usize = 0;
+        while (n < op.rest.len and std.ascii.isDigit(op.rest[n])) n += 1;
+        if (n == 0) return error.TaskUsage;
+        const suffix = trim(op.rest[n..]);
+        const unit = if (suffix.len == 0) 's' else spelledUnit(suffix) orelse return error.TaskUsage;
+        const interval = scaledSeconds(op.rest[0..n], unit) catch return error.TaskUsage;
+        if (!once and interval < 10) return error.IntervalTooShort;
+        return std.fmt.allocPrint(a, "{s} {s}{c}", .{ if (once) "in" else "every", op.rest[0..n], unit });
+    }
+    if (std.ascii.eqlIgnoreCase(op.first, "cron")) expr = op.rest;
+    expr = heartbeat.cronAlias(expr) orelse expr;
+    var fields = std.mem.tokenizeAny(u8, expr, " \t\r\n");
+    for (0..5) |_| _ = fields.next() orelse return error.TaskUsage;
+    if (fields.next() != null) return error.TaskUsage;
+    return std.fmt.allocPrint(a, "cron {s}", .{expr});
 }
 fn loopCommand(s: *Collector, args: []const u8) !void {
     const lead = words(args);
@@ -186,11 +222,12 @@ fn taskCommand(s: *Collector, cmd: Command, args: []const u8) !void {
     if (cmd == .loop) return loopCommand(s, args);
     if (args.len == 0 or eq(args, "status") or eq(args, "list")) return s.request(.@"long_tasks.get", .{});
     if (cmd == .goal or cmd == .autonomous) return goalCommand(s, cmd, args);
+    if (cmd == .heartbeat) if (heartbeat.action(args)) |change| return s.request(.@"schedule.heartbeat", .{ .action = change });
     const op = words(args);
     if (op.rest.len != 0 and words(op.rest).rest.len == 0) {
         if (eq(op.first, "pause")) return s.request(.@"schedule.pause", .{ .id = op.rest });
         if (eq(op.first, "resume")) return s.request(.@"schedule.resume", .{ .id = op.rest });
-        if (eq(op.first, "remove") or eq(op.first, "cancel") or eq(op.first, "stop")) return s.request(.@"schedule.remove", .{ .id = op.rest });
+        if (eq(op.first, "remove") or eq(op.first, "cancel") or eq(op.first, "stop") or (cmd == .heartbeat and eq(op.first, "clear"))) return s.request(.@"schedule.remove", .{ .id = op.rest });
     }
     if (cmd == .schedule and eq(op.first, "cron")) {
         var fields = op.rest;
@@ -203,9 +240,14 @@ fn taskCommand(s: *Collector, cmd: Command, args: []const u8) !void {
         if (fields.len == 0) return s.notice("Use /schedule cron MIN HOUR DAY MONTH WEEKDAY <prompt> (UTC).");
         return s.request(.@"schedule.add", .{ .cron = op.rest[0..end], .prompt = fields });
     }
-    const implicit_every = cmd == .heartbeat and !eq(op.first, "every");
-    const arg = if (implicit_every) op else words(op.rest);
-    const every = implicit_every or eq(op.first, "every");
+    if (cmd == .heartbeat) {
+        const spec = heartbeat.parse(args, words, spelledUnit) orelse return s.notice(heartbeat.usage);
+        if (spec.cron) |expr| return s.request(.@"schedule.add", .{ .cron = expr, .prompt = spec.prompt, .delivery_mode = spec.delivery_mode });
+        const interval = (if (spec.unit) |unit| scaledSeconds(spec.interval, unit) else seconds(spec.interval)) catch |err| return durationNotice(s, err);
+        return s.request(.@"schedule.add", .{ .every_seconds = interval, .prompt = spec.prompt, .delivery_mode = spec.delivery_mode });
+    }
+    const arg = words(op.rest);
+    const every = eq(op.first, "every");
     if (arg.rest.len == 0 or (!every and !eq(op.first, "in") and !eq(op.first, "at")))
         return s.notice("Use /schedule in 5m <prompt>, every 1h <prompt>, at <ISO time> <prompt>, or remove <id>.");
     if (every) {
@@ -377,8 +419,8 @@ test "schedule grammar covers controls, UTC cron, intervals and future timestamp
         try expectFrame(a, .schedule, try std.fmt.allocPrint(a, "{s} job", .{op}), try std.fmt.allocPrint(a, "schedule.{s}", .{kind}), "{\"id\":\"job\"}");
     try expectFrame(a, .schedule, "cron 30 9 * * FRI inspect build", "schedule.add", "{\"cron\":\"30 9 * * FRI\",\"prompt\":\"inspect build\"}");
     try expectFrame(a, .schedule, "every 2h check  twice", "schedule.add", "{\"every_seconds\":7200,\"prompt\":\"check  twice\"}");
-    try expectFrame(a, .heartbeat, "30 ping", "schedule.add", "{\"every_seconds\":30,\"prompt\":\"ping\"}");
-    try expectFrame(a, .heartbeat, "every 1d ping", "schedule.add", "{\"every_seconds\":86400,\"prompt\":\"ping\"}");
+    try expectFrame(a, .heartbeat, "30 ping", "schedule.add", "{\"every_seconds\":30,\"prompt\":\"ping\",\"delivery_mode\":\"steer\"}");
+    try expectFrame(a, .heartbeat, "every 1d ping", "schedule.add", "{\"every_seconds\":86400,\"prompt\":\"ping\",\"delivery_mode\":\"steer\"}");
     try expectFrame(a, .schedule, "at 2099-01-01T00:00:00Z check", "schedule.add", "{\"at_ms\":4070908800000,\"prompt\":\"check\"}");
     try expectFrame(
         a,
@@ -431,4 +473,26 @@ test "ISO times support UTC, fractions and explicit timezone offsets" {
     try std.testing.expectEqual(isoMillis("2099-01-01T00:00:00"), isoMillis("2099-01-01"));
     for ([_][]const u8{ "not-a-date", "2099-13-01", "2099-01-01T25:00Z", "2099-01-01T00:60Z", "2099-01-01T00:00:00Zjunk" }) |raw|
         try std.testing.expectEqual(@as(?i64, null), isoMillis(raw));
+}
+
+test "heartbeat parses delivery flags around the interval and preserves literal instructions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "--follow-up --every 1m check  CI", "every 1m --follow-up check  CI", "1m check  CI --follow-up", "every 1 minute --deliver follow_up check  CI" }) |args| {
+        try expectFrame(a, .heartbeat, args, "schedule.add",
+            \\{"every_seconds":60,"prompt":"check  CI","delivery_mode":"follow_up"}
+        );
+    }
+    try expectFrame(a, .heartbeat, "--steer -- print --follow-up", "schedule.add",
+        \\{"every_seconds":300,"prompt":"print --follow-up","delivery_mode":"steer"}
+    );
+    try expectFrame(a, .schedule, "every 1m --steer verbatim", "schedule.add",
+        \\{"every_seconds":60,"prompt":"--steer verbatim"}
+    );
+    try expectFrame(a, .heartbeat, "pause", "schedule.heartbeat", "{\"action\":\"pause\"}");
+    try expectFrame(a, .heartbeat, "clear", "schedule.heartbeat", "{\"action\":\"stop\"}");
+    for ([_][]const u8{ "--steer", "--every 2m", "--deliver", "pause x y", "resume a b", "--steer --follow-up ping", "1m --steer ping --follow-up", "--typo ping", "-1m ping" }) |args|
+        try expectInvalid(a, .heartbeat, args, heartbeat.usage);
+    try expectInvalid(a, .heartbeat, "--follow-up 0m ping", "Duration must be positive.");
 }
