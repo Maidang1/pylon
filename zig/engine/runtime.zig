@@ -11,6 +11,7 @@ const SessionManager = @import("session/manager.zig").SessionManager;
 const ShadowGit = @import("session/shadow_git.zig").ShadowGit;
 const HarnessManager = @import("extensibility/harness/harness.zig").HarnessManager;
 const McpRegistry = @import("mcp/registry.zig").McpRegistry;
+const McpKeyVal = @import("mcp/server_entry.zig").KeyVal;
 const Scheduler = @import("session/scheduler.zig").Scheduler;
 const Kernel = @import("session/kernel.zig").Kernel;
 const sandbox = @import("policy/sandbox/sandbox.zig");
@@ -518,8 +519,10 @@ pub const Runtime = struct {
         server_name: []const u8,
         command: ?[]const u8,
         args: []const []const u8,
+        env: []const McpKeyVal,
         cwd: ?[]const u8,
         url: ?[]const u8,
+        headers: []const McpKeyVal,
     ) !void {
         const path = try self.configFilePath();
         defer self.allocator.free(path);
@@ -529,8 +532,10 @@ pub const Runtime = struct {
             key: []const u8,
             command: ?[]const u8,
             args: []const []const u8,
+            env: []const McpKeyVal,
             cwd: ?[]const u8,
             url: ?[]const u8,
+            headers: []const McpKeyVal,
             approved_at_ms: i64,
         };
         self.config_mutex.lockUncancelable(self.io);
@@ -539,8 +544,10 @@ pub const Runtime = struct {
             .key = key,
             .command = command,
             .args = args,
+            .env = env,
             .cwd = cwd,
             .url = url,
+            .headers = headers,
             .approved_at_ms = self.nowMs(),
         }, struct {
             fn mutate(arena: Allocator, root: *std.json.ObjectMap, c: Ctx) !void {
@@ -551,10 +558,20 @@ pub const Runtime = struct {
                     var arr = std.json.Array.init(arena);
                     for (c.args) |a| try arr.append(.{ .string = try arena.dupe(u8, a) });
                     try entry.put(arena, "args", .{ .array = arr });
-                    if (c.cwd) |dir| try entry.put(arena, "cwd", .{ .string = dir });
+                    if (c.cwd) |dir| try entry.put(arena, "cwd", .{ .string = try arena.dupe(u8, dir) });
+                    if (c.env.len > 0) {
+                        var env_obj: std.json.ObjectMap = .empty;
+                        for (c.env) |kv| try env_obj.put(arena, try arena.dupe(u8, kv.key), .{ .string = try arena.dupe(u8, kv.value) });
+                        try entry.put(arena, "env", .{ .object = env_obj });
+                    }
                 }
                 if (c.url) |u| {
                     try entry.put(arena, "url", .{ .string = try arena.dupe(u8, u) });
+                    if (c.headers.len > 0) {
+                        var hdr_obj: std.json.ObjectMap = .empty;
+                        for (c.headers) |kv| try hdr_obj.put(arena, try arena.dupe(u8, kv.key), .{ .string = try arena.dupe(u8, kv.value) });
+                        try entry.put(arena, "headers", .{ .object = hdr_obj });
+                    }
                 }
                 try entry.put(arena, "approved_at_ms", .{ .integer = c.approved_at_ms });
                 try trust_obj.put(arena, try arena.dupe(u8, c.key), .{ .object = entry });

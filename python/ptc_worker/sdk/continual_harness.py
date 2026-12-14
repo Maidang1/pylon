@@ -90,6 +90,8 @@ class HarnessState(FactoryRegistry):
             raise ValueError("id must be a nonempty string")
         prefix, sep, bare = id.partition(":")
         if sep and bare and prefix in ("local", "global"):
+            if prefix == "local" and scope == "global":
+                raise ValueError("Cannot address a local: entry from global scope")
             if prefix == "global":
                 scope = "global"
             id = bare

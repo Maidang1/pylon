@@ -117,7 +117,7 @@ pub const Browser = struct {
                 return true;
             };
         }
-        if (b.editing or b.confirming or b.runs != null or b.watch == .program or (b.query.items.len != 0 and b.watch == null) or s.connection != .connected) return false;
+        if (b.editing or b.confirming or b.runs != null or b.watch == .program or (b.query.items.len != 0 and b.watch == null) or s.connection != .connected or s.sessions_in_flight) return false;
         if (b.due != null and now.compare(.lt, b.due.?)) return false;
         b.due = now.addDuration(.fromMilliseconds(900));
         if (b.watch == .messages) {
@@ -705,4 +705,42 @@ test "agents archive is root-only, confirmed and bound to the original selection
     try t.expect(std.mem.indexOf(u8, s.outbound.items, "session.archive") != null);
     try t.expect(std.mem.indexOf(u8, s.outbound.items, "replacement") != null);
     try t.expect(std.mem.indexOf(u8, s.outbound.items, "delete") == null);
+}
+
+test "session browser deduplicates in-flight background and tree refreshes until reply or error" {
+    const t = std.testing;
+    var s = State.init(t.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    s.session_attached = true;
+    s.session_id = "root";
+    s.panel = .sessions;
+    var b: Browser = .{};
+    defer b.deinit(t.allocator);
+
+    try s.panels.set(.sessions, try std.json.parseFromSliceLeaky(j.Value, s.a(),
+        \\{"sessions":[{"id":"root","status":"running"}]}
+    , .{}));
+    try s.refreshSessions();
+    try t.expect(s.sessions_in_flight);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, s.outbound.items, "session.list"));
+
+    // rlm.tree_update and Browser.poll do not enqueue duplicate session.list while in flight.
+    _ = try s.applyLine("{\"type\":\"rlm.tree_update\",\"session_id\":\"root\",\"payload\":{\"nodes\":[]}}");
+    const t0 = std.Io.Timestamp.fromNanoseconds(1_000_000_000);
+    try t.expect(!try b.poll(&s, t0));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, s.outbound.items, "session.list"));
+
+    // session.list_result clears in_flight and lets Browser.poll resume after its interval.
+    _ = try s.applyLine("{\"type\":\"session.list_result\",\"payload\":{\"sessions\":[{\"id\":\"root\",\"status\":\"running\"}]}}");
+    try t.expect(!s.sessions_in_flight);
+    const t1 = t0.addDuration(.fromMilliseconds(1000));
+    try t.expect(!try b.poll(&s, t1));
+    try t.expect(s.sessions_in_flight);
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, s.outbound.items, "session.list"));
+
+    // session.list failed also clears in_flight so polling / retries are not wedged.
+    _ = try s.applyLine("{\"type\":\"error\",\"seq\":0,\"payload\":{\"message\":\"session.list failed: Boom\"}}");
+    try t.expect(!s.sessions_in_flight);
+    try t.expectEqualStrings("session.list failed: Boom", s.session_browser_error);
 }

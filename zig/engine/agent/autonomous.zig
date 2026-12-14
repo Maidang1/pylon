@@ -80,9 +80,9 @@ pub const Run = struct {
 
     fn follow(self: *Run, s: *Session, a: std.mem.Allocator, text: S) !Decision {
         try @import("../session/custom.zig").deliver(s);
+        s.emitEvent(.{ .@"user.message" = .{ .text = text } }, true);
         try s.appendHistory(try messageItem(a, "user", text));
         self.status.continuations_used += 1;
-        s.emitEvent(.{ .@"user.message" = .{ .text = text } }, true);
         return .again;
     }
 

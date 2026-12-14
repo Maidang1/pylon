@@ -7,7 +7,7 @@ Usage:
   pylon-agent --mode text|json|rpc|acp|a2a|daemon     Select a client or run pylond in the foreground
   pylon-agent --mode a2a [--a2a-host HOST] [--a2a-port PORT] [--a2a-max-contexts N]
                           [--a2a-public-url URL] [--a2a-clients FILE]
-  pylon-agent --provider responses|anthropic|chat_completions|google|ID [--model ID] [--api-key KEY] [--thinking LEVEL]
+  pylon-agent --provider responses|anthropic|chat_completions|google|bedrock|ID [--model ID] [--api-key KEY] [--thinking LEVEL]
                            Override the selected chat without editing provider settings
   pylon-agent login [ID] [--device | --oauth | --api-key-stdin] [--json]
   pylon-agent logout [ID] [--json]     Remove a stored local credential
@@ -124,7 +124,7 @@ Environment variables:
   PYLON_CONTEXT_WINDOW, PYLON_MAX_OUTPUT_TOKENS, PYLON_AUTO_COMPACT_TOKENS   Override model token budgets
   PYLON_NATIVE_COMPACT     1 to enable the Responses compact endpoint on a custom provider, 0 to disable
   PYLON_BROWSER_PATH       Chrome/Chromium executable for browser.open
-  PYLON_PROVIDER   Default model protocol: responses or anthropic
+  PYLON_PROVIDER   Default model protocol: responses, anthropic, chat_completions, google, or bedrock
   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL   Anthropic Messages defaults
   OPENAI_API_KEY   API key for the Responses provider
   OPENAI_BASE_URL  OpenAI-compatible base URL

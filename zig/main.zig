@@ -4,6 +4,7 @@ test {
     _ = @import("daemon/main.zig");
     _ = @import("project_memory_test.zig");
     _ = @import("engine/agent/rlm/scheduler.zig");
+    _ = @import("engine/agent/rlm/history.zig");
     _ = @import("engine/agent/rlm/delegation.zig");
     _ = @import("engine/agent/rlm/board.zig");
     _ = @import("engine/agent/rlm/verification.zig");

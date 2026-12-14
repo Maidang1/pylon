@@ -103,6 +103,7 @@ pub const Panels = struct {
         p.trust_requests.deinit(p.a);
     }
     fn drop(p: *Panels, panel: Panel) void {
+        if (panel == .models) p.model_error = "";
         const slot = &p.storage[@backingInt(panel)];
         if (slot.*) |old| old.deinit();
         slot.* = null;
@@ -386,6 +387,8 @@ pub fn apply(s: anytype, event: []const u8, v: Value) !bool {
         if (msg.len > 0) {
             const snapshot = p.storage[@backingInt(Panel.models)].?;
             p.model_error = try snapshot.arena.allocator().print("{s} · Ctrl+R to retry", .{msg});
+        } else {
+            p.model_error = "";
         }
         p.model_loading = false;
         if (p.catalog.cycle_backward) |backward| {
@@ -880,4 +883,20 @@ test "panel row actions address the selected daemon record and scope" {
         \\{"type":"mcp.trust","payload":{"server":"peer","decision":"reject"}}
         \\
     , s.outbound.items);
+}
+
+test "Panels.drop(.models) clears model_error so no dangling slice survives provider switch" {
+    const State = @import("state.zig").State;
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine("{\"type\":\"config.snapshot\",\"payload\":{\"provider\":\"responses\",\"provider_id\":\"responses\",\"base_url\":\"https://a.test/v1\",\"model\":\"m1\"}}");
+    s.panel = .models;
+    s.panels.model_loading = true;
+    s.panels.model_query = 1;
+    _ = try s.applyLine("{\"type\":\"config.models.result\",\"payload\":{\"request_id\":\"1\",\"error\":\"HTTP 401\"}}");
+    try std.testing.expect(s.panels.model_error.len > 0);
+    s.panel = .none;
+    _ = try s.applyLine("{\"type\":\"config.snapshot\",\"payload\":{\"provider\":\"anthropic\",\"provider_id\":\"anthropic\",\"base_url\":\"https://b.test/v1\",\"model\":\"m2\"}}");
+    try std.testing.expectEqualStrings("", s.panels.model_error);
 }

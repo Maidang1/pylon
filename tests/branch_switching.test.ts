@@ -106,6 +106,8 @@ test("switch keeps the live Python kernel, while undo can still use a revisited 
     expect((await f.snapshot("session.inspect")).payload.kernel_alive).toBe(true)
     expect(await python("print(marker)\nmarker = 33")).toBe("22\n")
     await move(second.id)
+    const hasDill = Bun.spawnSync(["python3", "-c", "import dill"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0
+    if (!hasDill) return
     expect((await f.request("turn.list", {}, "turn.list_result")).payload.items[0].has_kernel).toBe(true)
     await f.undo()
     expect((await tree()).current_turn_id).toBe(first.id)

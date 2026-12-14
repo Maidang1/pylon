@@ -452,23 +452,25 @@ pub const Journal = struct {
             else => return err,
         };
         defer file.close(self.io);
-        var read_buf: [16 * 1024]u8 = undefined;
+        var read_buf: [64 * 1024]u8 = undefined;
         var fr = file.reader(self.io, &read_buf);
         var line_buf: std.Io.Writer.Allocating = .init(a);
         defer line_buf.deinit();
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         while (true) {
             const eof = !try readLine(&fr.interface, &line_buf);
             const line = std.mem.trim(u8, line_buf.written(), " \r\t");
             if (line.len > 0) {
                 if (quickId(line)) |id| {
                     if (set.contains(id)) {
-                        if (std.json.parseFromSlice(std.json.Value, a, line, .{})) |parsed| {
-                            defer parsed.deinit();
-                            if (parsed.value == .object) {
-                                const obj = parsed.value.object;
+                        if (std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), line, .{})) |val| {
+                            if (val == .object) {
+                                const obj = val.object;
                                 if (Kind.parse(frames.getStringField(obj, "type") orelse "")) |kind| cb(ctx, id, kind, obj);
                             }
                         } else |_| {}
+                        _ = scratch.reset(.retain_capacity);
                     }
                 }
             }
@@ -680,7 +682,7 @@ fn readLine(reader: *std.Io.Reader, line: *std.Io.Writer.Allocating) !bool {
     return true;
 }
 
-fn readHeaderFrom(a: Allocator, reader: *std.Io.Reader) !Header {
+pub fn readHeaderFrom(a: Allocator, reader: *std.Io.Reader) !Header {
     var line_buf: std.Io.Writer.Allocating = .init(a);
     defer line_buf.deinit();
     _ = try readLine(reader, &line_buf);

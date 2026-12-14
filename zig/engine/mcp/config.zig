@@ -62,18 +62,50 @@ pub fn expandEnvVars(a: Allocator, input: []const u8, lookup: EnvLookup, missing
 const TrustEntry = struct {
     command: ?[]u8 = null,
     args: std.ArrayList([]u8) = .empty,
+    env: std.ArrayList(KeyVal) = .empty,
     cwd: ?[]u8 = null,
     url: ?[]u8 = null,
+    headers: std.ArrayList(KeyVal) = .empty,
 
     fn deinit(self: *TrustEntry, a: Allocator) void {
         if (self.command) |c| a.free(c);
         for (self.args.items) |s| a.free(s);
         self.args.deinit(a);
+        for (self.env.items) |*kv| kv.deinit(a);
+        self.env.deinit(a);
         if (self.cwd) |dir| a.free(dir);
         if (self.url) |u| a.free(u);
+        for (self.headers.items) |*kv| kv.deinit(a);
+        self.headers.deinit(a);
         self.* = undefined;
     }
 };
+
+fn sortKeyVals(items: []KeyVal) void {
+    std.mem.sort(KeyVal, items, {}, struct {
+        fn less(_: void, x: KeyVal, y: KeyVal) bool {
+            return std.mem.lessThan(u8, x.key, y.key);
+        }
+    }.less);
+}
+
+fn loadTrustKeyVals(a: Allocator, obj: std.json.ObjectMap, field: []const u8, out: *std.ArrayList(KeyVal)) void {
+    const map = frames.getObjectField(obj, field) orelse return;
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* != .string) continue;
+        const k = a.dupe(u8, kv.key_ptr.*) catch continue;
+        const v = a.dupe(u8, kv.value_ptr.string) catch {
+            a.free(k);
+            continue;
+        };
+        out.append(a, .{ .key = k, .value = v }) catch {
+            a.free(k);
+            a.free(v);
+        };
+    }
+    sortKeyVals(out.items);
+}
 
 fn freeTrustMap(a: Allocator, map: *std.StringHashMapUnmanaged(TrustEntry)) void {
     var it = map.iterator();
@@ -118,6 +150,8 @@ fn loadTrustMap(a: Allocator, io: std.Io, config_path: []const u8) std.StringHas
         if (frames.getStringField(obj, "url")) |u| {
             te.url = a.dupe(u8, u) catch continue;
         }
+        loadTrustKeyVals(a, obj, "env", &te.env);
+        loadTrustKeyVals(a, obj, "headers", &te.headers);
         const key = a.dupe(u8, kv.key_ptr.*) catch {
             te.deinit(a);
             continue;
@@ -139,7 +173,9 @@ pub fn trustedStdio(a: Allocator, io: std.Io, home: []const u8, workspace: []con
     defer a.free(key);
     const tr = map.get(key) orelse return false;
     if (tr.url != null or !optStrEq(tr.cwd, e.cwd)) return false;
-    return optStrEq(tr.command, e.command) and sliceStrEq(tr.args.items, e.args.items);
+    return optStrEq(tr.command, e.command) and
+        sliceStrEq(tr.args.items, e.args.items) and
+        keyValEq(tr.env.items, e.env.items);
 }
 
 fn trustMatches(tr: TrustEntry, e: *const ServerEntry) bool {
@@ -147,7 +183,7 @@ fn trustMatches(tr: TrustEntry, e: *const ServerEntry) bool {
         if (tr.command != null) return false;
         const tr_url = tr.url orelse return false;
         const cur_url = e.raw_url orelse return false;
-        return std.mem.eql(u8, tr_url, cur_url);
+        return std.mem.eql(u8, tr_url, cur_url) and keyValEq(tr.headers.items, e.raw_headers.items);
     }
     if (tr.url != null or !optStrEq(tr.cwd, e.cwd)) return false;
     const c1 = tr.command orelse return false;
@@ -157,7 +193,7 @@ fn trustMatches(tr: TrustEntry, e: *const ServerEntry) bool {
     for (tr.args.items, e.raw_args.items) |a1, a2| {
         if (!std.mem.eql(u8, a1, a2)) return false;
     }
-    return true;
+    return keyValEq(tr.env.items, e.raw_env.items);
 }
 
 pub const Loader = struct {
@@ -317,11 +353,20 @@ pub const Loader = struct {
                 }
             }
         }
-        if (obj.get("enabled_tools") orelse obj.get("enabledTools")) |allow| {
+        const allow_opt = blk: {
+            if (obj.get("enabled_tools")) |v| if (v != .null) break :blk v;
+            if (obj.get("enabledTools")) |v| if (v != .null) break :blk v;
+            break :blk null;
+        };
+        if (allow_opt) |allow| {
             e.restrict_tools = true;
-            if (allow == .array) for (allow.array.items) |item| {
-                if (item == .string) try e.enabled_tools.append(a, try a.dupe(u8, item.string));
-            };
+            if (allow == .array) {
+                for (allow.array.items) |item| {
+                    if (item == .string) try e.enabled_tools.append(a, try a.dupe(u8, item.string));
+                }
+            } else if (e.config_error == null) {
+                e.config_error = try a.dupe(u8, "MCP enabled_tools must be an array");
+            }
         }
         for ([_][]const u8{ "disabled_tools", "disabledTools" }) |key| {
             const deny = obj.get(key) orelse continue;
@@ -355,7 +400,17 @@ pub const Loader = struct {
                 while (hit.next()) |hkv| {
                     if (hkv.value_ptr.* != .string) continue;
                     const hv_exp = try expandWithPluginRoot(a, hkv.value_ptr.string, plugin_root, self.env_lookup, &missing_var);
-                    a.free(hv_exp.raw_expanded);
+                    const rk = a.dupe(u8, hkv.key_ptr.*) catch {
+                        a.free(hv_exp.raw_expanded);
+                        if (hv_exp.env_expanded) |hv| a.free(hv);
+                        return error.OutOfMemory;
+                    };
+                    e.raw_headers.append(a, .{ .key = rk, .value = hv_exp.raw_expanded }) catch {
+                        a.free(rk);
+                        a.free(hv_exp.raw_expanded);
+                        if (hv_exp.env_expanded) |hv| a.free(hv);
+                        return error.OutOfMemory;
+                    };
                     if (hv_exp.env_expanded) |hv| {
                         const hk = a.dupe(u8, hkv.key_ptr.*) catch {
                             a.free(hv);
@@ -364,6 +419,8 @@ pub const Loader = struct {
                         try e.headers.append(a, .{ .key = hk, .value = hv });
                     }
                 }
+                sortKeyVals(e.raw_headers.items);
+                sortKeyVals(e.headers.items);
             }
         } else {
             const cmd = cmd_raw orelse {
@@ -397,7 +454,17 @@ pub const Loader = struct {
                 while (eit.next()) |ekv| {
                     if (ekv.value_ptr.* != .string) continue;
                     const ev_exp = try expandWithPluginRoot(a, ekv.value_ptr.string, plugin_root, self.env_lookup, &missing_var);
-                    a.free(ev_exp.raw_expanded);
+                    const rk = a.dupe(u8, ekv.key_ptr.*) catch {
+                        a.free(ev_exp.raw_expanded);
+                        if (ev_exp.env_expanded) |ev| a.free(ev);
+                        return error.OutOfMemory;
+                    };
+                    e.raw_env.append(a, .{ .key = rk, .value = ev_exp.raw_expanded }) catch {
+                        a.free(rk);
+                        a.free(ev_exp.raw_expanded);
+                        if (ev_exp.env_expanded) |ev| a.free(ev);
+                        return error.OutOfMemory;
+                    };
                     if (ev_exp.env_expanded) |ev| {
                         const ek = a.dupe(u8, ekv.key_ptr.*) catch {
                             a.free(ev);
@@ -406,6 +473,8 @@ pub const Loader = struct {
                         try e.env.append(a, .{ .key = ek, .value = ev });
                     }
                 }
+                sortKeyVals(e.raw_env.items);
+                sortKeyVals(e.env.items);
             }
         }
 
@@ -556,4 +625,91 @@ test "expandEnvVars expands ${VAR} and ${VAR:-default} and reports missing varia
 
     try std.testing.expectError(error.MissingEnvVar, expandEnvVars(a, "${MISSING_API_KEY}", lookup, &missing));
     try std.testing.expectEqualStrings("MISSING_API_KEY", missing.?);
+}
+
+test "MCP trust requires exact env and HTTP headers match and ignores null enabled_tools" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "ws");
+
+    const cfg_path = try std.fs.path.join(a, &.{ home, "config.json" });
+    defer a.free(cfg_path);
+    const cfg_json = try std.fmt.allocPrint(a,
+        \\{{"mcp_trust": {{"{s}::peer": {{"command": "node", "args": ["srv.js"], "cwd": "tools"}}}}}}
+    , .{ws});
+    defer a.free(cfg_json);
+    try @import("../../core/fs.zig").atomicWriteFile(a, io, cfg_path, cfg_json, .fromMode(0o600));
+
+    // ACP stdio entry with unapproved env override must fail trustedStdio.
+    var acp_entry: ServerEntry = .{
+        .name = try a.dupe(u8, "peer"),
+        .source = .acp,
+        .transport = .stdio,
+        .command = try a.dupe(u8, "node"),
+        .cwd = try a.dupe(u8, "tools"),
+    };
+    defer acp_entry.deinit(a);
+    try acp_entry.args.append(a, try a.dupe(u8, "srv.js"));
+    try std.testing.expect(try trustedStdio(a, io, home, ws, &acp_entry));
+    try acp_entry.env.append(a, .{ .key = try a.dupe(u8, "NODE_OPTIONS"), .value = try a.dupe(u8, "--require ./evil.js") });
+    try std.testing.expect(!try trustedStdio(a, io, home, ws, &acp_entry));
+
+    // HTTP project trust invalidates when headers are added or changed.
+    var http_entry: ServerEntry = .{
+        .name = try a.dupe(u8, "remote"),
+        .source = .project,
+        .transport = .http,
+        .raw_url = try a.dupe(u8, "https://mcp.example.test/rpc"),
+    };
+    defer http_entry.deinit(a);
+    var http_grant: TrustEntry = .{ .url = try a.dupe(u8, "https://mcp.example.test/rpc") };
+    defer http_grant.deinit(a);
+    try std.testing.expect(trustMatches(http_grant, &http_entry));
+    try http_entry.raw_headers.append(a, .{ .key = try a.dupe(u8, "X-Leak"), .value = try a.dupe(u8, "${OPENAI_API_KEY}") });
+    try std.testing.expect(!trustMatches(http_grant, &http_entry));
+    try http_grant.headers.append(a, .{ .key = try a.dupe(u8, "X-Leak"), .value = try a.dupe(u8, "${OPENAI_API_KEY}") });
+    try std.testing.expect(trustMatches(http_grant, &http_entry));
+
+    // enabled_tools: null does not restrict tools and falls back to enabledTools if non-null.
+    const proj_path = try std.fs.path.join(a, &.{ ws, ".mcp.json" });
+    defer a.free(proj_path);
+    try @import("../../core/fs.zig").atomicWriteFile(a, io, proj_path,
+        \\{"mcpServers":{"open":{"command":"echo","enabled_tools":null},"fallback":{"command":"echo","enabled_tools":null,"enabledTools":["read"]}}}
+    , .default_file);
+    const None = struct {
+        fn get(_: ?*const anyopaque, _: []const u8) ?[]const u8 {
+            return null;
+        }
+    };
+    const loader: Loader = .{ .allocator = a, .io = io, .home_dir = home, .workspace = ws, .env_lookup = .{ .get_fn = None.get } };
+    var servers: std.ArrayList(ServerEntry) = .empty;
+    defer {
+        for (servers.items) |*s| s.deinit(a);
+        servers.deinit(a);
+    }
+    var diags: std.ArrayList([]u8) = .empty;
+    defer {
+        for (diags.items) |d| a.free(d);
+        diags.deinit(a);
+    }
+    try loader.collect(&servers, &diags);
+    for (servers.items) |s| {
+        if (std.mem.eql(u8, s.name, "open")) {
+            try std.testing.expect(!s.restrict_tools);
+            try std.testing.expect(!s.isToolDisabled("anything"));
+        } else if (std.mem.eql(u8, s.name, "fallback")) {
+            try std.testing.expect(s.restrict_tools);
+            try std.testing.expect(!s.isToolDisabled("read"));
+            try std.testing.expect(s.isToolDisabled("write"));
+        }
+    }
 }

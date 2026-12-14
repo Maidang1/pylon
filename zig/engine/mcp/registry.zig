@@ -16,6 +16,7 @@ const catalog = @import("catalog.zig");
 const result = @import("result.zig");
 
 const ServerEntry = server.ServerEntry;
+const KeyVal = server.KeyVal;
 const RegisteredServer = struct {
     registry: *McpRegistry,
     entry: ServerEntry,
@@ -72,18 +73,41 @@ pub const TrustDetails = struct {
     source: ServerSource,
     command: ?[]u8,
     args: [][]u8,
+    env: []KeyVal = &.{},
     cwd: ?[]u8,
     url: ?[]u8,
+    headers: []KeyVal = &.{},
 
     pub fn deinit(self: *TrustDetails, a: Allocator) void {
         if (self.command) |c| a.free(c);
         for (self.args) |arg| a.free(arg);
         a.free(self.args);
+        for (self.env) |*kv| kv.deinit(a);
+        a.free(self.env);
         if (self.cwd) |dir| a.free(dir);
         if (self.url) |u| a.free(u);
+        for (self.headers) |*kv| kv.deinit(a);
+        a.free(self.headers);
         self.* = undefined;
     }
 };
+
+fn dupeKeyVals(a: Allocator, src: []const KeyVal) ![]KeyVal {
+    const out = try a.alloc(KeyVal, src.len);
+    var copied: usize = 0;
+    errdefer {
+        for (out[0..copied]) |*kv| kv.deinit(a);
+        a.free(out);
+    }
+    for (src, 0..) |kv, i| {
+        const k = try a.dupe(u8, kv.key);
+        errdefer a.free(k);
+        const v = try a.dupe(u8, kv.value);
+        out[i] = .{ .key = k, .value = v };
+        copied = i + 1;
+    }
+    return out;
+}
 
 pub const BroadcastFn = *const fn (ctx: ?*const anyopaque, workspace_path: []const u8, msg_type: []const u8, payload_json: []const u8) void;
 pub const McpRegistry = struct {
@@ -769,18 +793,30 @@ pub const McpRegistry = struct {
                     args_dup[i] = try a.dupe(u8, s);
                     copied = i + 1;
                 }
+                const env_dup = try dupeKeyVals(a, e.raw_env.items);
+                errdefer {
+                    for (env_dup) |*kv| kv.deinit(a);
+                    a.free(env_dup);
+                }
                 const cmd_dup = if (e.raw_command) |c| try a.dupe(u8, c) else null;
                 errdefer if (cmd_dup) |c| a.free(c);
                 const cwd_dup = if (e.cwd) |dir| try a.dupe(u8, dir) else null;
                 errdefer if (cwd_dup) |dir| a.free(dir);
                 const url_dup = if (e.raw_url) |u| try a.dupe(u8, u) else null;
                 errdefer if (url_dup) |u| a.free(u);
+                const headers_dup = try dupeKeyVals(a, e.raw_headers.items);
+                errdefer {
+                    for (headers_dup) |*kv| kv.deinit(a);
+                    a.free(headers_dup);
+                }
                 details = .{
                     .source = e.source,
                     .command = cmd_dup,
                     .args = args_dup,
+                    .env = env_dup,
                     .cwd = cwd_dup,
                     .url = url_dup,
+                    .headers = headers_dup,
                 };
                 if (!e.enabled) {
                     e.status = .disabled;
@@ -1064,6 +1100,22 @@ fn formatTrustRequestJson(a: Allocator, e: *const ServerEntry) ![]u8 {
     }
     if (e.raw_url) |u| try o.str("url", u);
     if (e.cwd) |dir| try o.str("cwd", dir);
+    if (e.raw_env.items.len > 0) {
+        var env_obj = try frames.JsonObject.init(a);
+        defer env_obj.deinit();
+        for (e.raw_env.items) |kv| try env_obj.str(kv.key, kv.value);
+        const raw = try env_obj.finish();
+        defer a.free(raw);
+        try o.raw("env", raw);
+    }
+    if (e.raw_headers.items.len > 0) {
+        var hdr_obj = try frames.JsonObject.init(a);
+        defer hdr_obj.deinit();
+        for (e.raw_headers.items) |kv| try hdr_obj.str(kv.key, kv.value);
+        const raw = try hdr_obj.finish();
+        defer a.free(raw);
+        try o.raw("headers", raw);
+    }
     return o.finish();
 }
 

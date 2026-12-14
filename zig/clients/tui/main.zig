@@ -45,6 +45,7 @@ pub fn main(init: std.process.Init, discover: @import("state/mcp_catalog.zig").D
     defer state.deinit();
     if (browse_sessions) state.panel = .sessions;
     state.workspace = try state.str(paths.workspace);
+    state.io = init.io;
     state.paths = &paths;
     state.mcp_discover = discover;
     if (init.environ_map.get("PYLON_INITIAL_MESSAGE")) |text| {

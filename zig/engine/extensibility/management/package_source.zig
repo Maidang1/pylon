@@ -114,7 +114,7 @@ pub fn run(ctx: *Ctx, argv: []const []const u8, dir: []const u8) !void {
 
 pub fn clone(ctx: *Ctx, url: []const u8, ref: ?[]const u8, destination: []const u8) !void {
     if (ref) |revision| {
-        if (revision.len == 0 or revision[0] == '-') return ctx.fail("Invalid Git ref.");
+        if (revision.len == 0 or revision[0] == '-' or std.mem.indexOfAny(u8, revision, " \t\r\n") != null) return ctx.fail("Invalid Git ref.");
         try run(ctx, &.{ "git", "clone", "--no-checkout", "--", url, destination }, ctx.paths.workspace);
         // Unqualified remote branches are not local refs in a fresh clone.
         const branch = try store.join(ctx, &.{ "refs/remotes/origin", revision });
@@ -144,6 +144,16 @@ pub const Checkout = struct {
     }
 };
 
+pub fn rejectSymlinks(ctx: *Ctx, dir: []const u8) !void {
+    var root = try cwd.openDir(ctx.io, dir, .{ .iterate = true });
+    defer root.close(ctx.io);
+    var walk = try root.walk(ctx.allocator);
+    defer walk.deinit();
+    while (try walk.next(ctx.io)) |entry| {
+        if (entry.kind == .sym_link) return store.fail(ctx, "Cannot snapshot Git symlink: {s}", .{entry.path});
+    }
+}
+
 pub fn fetch(ctx: *Ctx, src: Source, parent: []const u8) !Checkout {
     try cwd.createDirPath(ctx.io, parent);
     const stage = try store.join(ctx, &.{ parent, try std.fmt.allocPrint(ctx.allocator, ".fetch-{s}", .{try core.uuid(ctx)}) });
@@ -157,13 +167,7 @@ pub fn fetch(ctx: *Ctx, src: Source, parent: []const u8) !Checkout {
     try clone(ctx, src.spec, src.ref, dir);
     try cwd.deleteTree(ctx.io, try store.join(ctx, &.{ dir, ".git" }));
     // Snapshot copying dereferences links. Never import external trees from a checkout.
-    var root = try cwd.openDir(ctx.io, dir, .{ .iterate = true });
-    defer root.close(ctx.io);
-    var walk = try root.walk(ctx.allocator);
-    defer walk.deinit();
-    while (try walk.next(ctx.io)) |entry| {
-        if (entry.kind == .sym_link) return store.fail(ctx, "Cannot snapshot Git symlink: {s}", .{entry.path});
-    }
+    try rejectSymlinks(ctx, dir);
     return .{ .stage = stage, .dir = dir };
 }
 

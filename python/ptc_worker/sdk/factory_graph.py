@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import asdict
 
@@ -24,7 +25,14 @@ def render(state: State, params, inputs, records=None):
         used.add(name)
         return displayed[name]
 
-    prompt = PLACEHOLDER.sub(substitute, state.prompt)
+    if isinstance(state, MarkdownState):
+        if displayed:
+            keys = "|".join(re.escape(k) for k in sorted(displayed, key=len, reverse=True))
+            prompt = re.sub(rf"(?<!\{{)\{{({keys})\}}(?!\}})", substitute, state.prompt)
+        else:
+            prompt = state.prompt
+    else:
+        prompt = PLACEHOLDER.sub(substitute, state.prompt)
     extra = [f"- {key}: {displayed[key]}" for key in inputs if key not in used]
     if extra:
         prompt += "\n\n## Inputs\n" + "\n".join(extra)

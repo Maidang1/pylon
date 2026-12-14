@@ -61,14 +61,14 @@ pub const Chain = struct {
         profiles: for (policy.profiles) |id| {
             if (!auth.validId(id)) continue;
             const selected = (store.resolve(id, false) catch |err| switch (err) {
-                error.NoStoredCredential, error.InvalidProviderUrl, error.InvalidCredential, error.MissingCredential => continue,
+                error.NoStoredCredential, error.InvalidProviderUrl, error.InvalidCredential, error.MissingCredential, error.CodexRequiresOAuth, error.InvalidProvider => continue,
                 else => return err,
             }) orelse continue;
             const c = selected.credential;
             if (c.grant.access.len == 0 or !eql(u8, c.model orelse continue, primary.model)) continue;
             // A backup is scoped to one step. A paused Anthropic search
-            // would need its opaque continuation on the next step.
-            if (req.web_search and (c.provider == .chat_completions or c.provider == .anthropic)) continue;
+            // would need its opaque continuation on the next step; Bedrock has no hosted web search.
+            if (req.web_search and (c.provider == .chat_completions or c.provider == .anthropic or c.provider == .bedrock)) continue;
             if (primary.provider == .google and c.provider != .google) {
                 for (req.items) |item| if (std.mem.find(u8, item, "\"input_video\"") != null) continue :profiles;
             }
@@ -168,4 +168,34 @@ test "provider failover offers only the final HTTP 429 reset to quota parking" {
     try std.testing.expectEqual(12345, reset);
     var fallback: Chain = .{};
     try std.testing.expectEqual(10000, fallback.next(failure, .{}, std.testing.io).wait.ms);
+}
+
+test "provider failover excludes Bedrock for web_search and skips malformed profiles without dropping later backups" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(home);
+    const fs = @import("../../core/fs.zig");
+    const cfg_path = try std.fs.path.join(t.allocator, &.{ home, "config.json" });
+    defer t.allocator.free(cfg_path);
+    const auth_path = try std.fs.path.join(t.allocator, &.{ home, "provider-auth.json" });
+    defer t.allocator.free(auth_path);
+    try fs.atomicWriteFile(t.allocator, t.io, cfg_path,
+        \\{"retry":{"failover":{"enabled":true,"profiles":["bad-codex","aws-backup","good-backup"]}}}
+    , .fromMode(0o600));
+    try fs.atomicWriteFile(t.allocator, t.io, auth_path,
+        \\{"credentials":{
+        \\  "bad-codex":{"provider":"responses","transport":"codex","type":"api_key","base_url":"https://api.openai.com/v1","model":"m1","grant":{"access":"sk-1"}},
+        \\  "aws-backup":{"provider":"bedrock","type":"api_key","base_url":"https://bedrock-runtime.us-east-1.amazonaws.com","model":"m1","grant":{"access":"bk-1"}},
+        \\  "good-backup":{"provider":"responses","type":"api_key","base_url":"https://backup.example.test/v1","model":"m1","grant":{"access":"sk-2"}}
+        \\}}
+    , .fromMode(0o600));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const primary: llm.Config = .{ .provider = .responses, .base_url = "https://primary.example.test/v1", .api_key = "sk-0", .model = "m1" };
+    const req: llm.Request = .{ .instructions = "", .items = &.{}, .web_search = true };
+    const chain = try Chain.load(arena.allocator(), t.io, home, primary, req);
+    try t.expectEqual(@as(usize, 1), chain.backups.len);
+    try t.expectEqualStrings("good-backup", chain.backups[0].profile.?);
 }

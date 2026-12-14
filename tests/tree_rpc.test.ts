@@ -103,6 +103,9 @@ test("Prime branch summaries can be cancelled from the same pipe and commit a la
     while (calls.length < 3 && Date.now() - start < 5000) await Bun.sleep(10)
     expect(JSON.stringify(calls[2]?.input)).toContain("HOLD-BRANCH")
     expect((await c.request("get_state")).data.messageCount).toBe(4)
+    expect((await c.request("get_messages")).data.messages).toHaveLength(4)
+    const paged = await c.request("get_messages", { page: { from: "end", limit: 1 } }, false)
+    expect(paged.frame.error).toContain("Wait for navigation")
     await c.request("new_session", {}, false)
     await c.request("abort_branch_summary")
     expect((await c.until("response", "slow")).frame).toMatchObject({

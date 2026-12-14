@@ -258,7 +258,14 @@ fn list(b: anytype, p: V) !void {
     const limit = field(p, "limit");
     if (limit != .null and (limit != .integer or limit.integer < 0)) return b.fail("Invalid limit");
     const current = eq(text(p, "scope"), "current");
-    const rows = try catalog(b, if (active != null) .null else p, !current);
+    const all = !current or !sameWorkspace(a, b.ctx.io, b.ctx.paths.workspace, cwd);
+    const raw_rows = try catalog(b, if (active != null) .null else p, all);
+    var filtered: std.ArrayList(Saved) = .empty;
+    for (raw_rows) |saved| {
+        if (current and !sameWorkspace(a, b.ctx.io, cwd, text(saved.row, "workspace"))) continue;
+        try filtered.append(a, saved);
+    }
+    const rows = filtered.items;
     var start: usize = 0;
     if (field(p, "cursor") != .null) {
         const cursor = text(p, "cursor");
@@ -276,7 +283,6 @@ fn list(b: anytype, p: V) !void {
     for (rows[start..end], 0..) |saved, index| {
         const row = saved.row;
         const workspace = text(row, "workspace");
-        if (current and !sameWorkspace(a, b.ctx.io, cwd, workspace)) continue;
         const id = text(row, "id");
         const local = sameWorkspace(a, b.ctx.io, b.ctx.paths.workspace, workspace);
         const count: ?usize = if (local) (try scan(b, id, null)).count else null;

@@ -243,6 +243,53 @@ describe("plugin & hooks CLI", () => {
     const instGit = cli(["plugin", "install", "remote-kit@git-mkt", "--local"])
     expect(instGit.code).toBe(0)
     expect(instGit.out).toContain("Installed plugin remote-kit (3.0.0) [project]")
+    expect(existsSync(join(ws, ".pylon", "plugins", "installed", "remote-kit", ".git"))).toBe(false)
+
+    // Symlink in a Git marketplace plugin must be rejected before snapshot copy
+    const secretFile = join(root, "host-secret.txt")
+    writeFileSync(secretFile, "top-secret")
+    const symWork = join(root, "sym-work")
+    const symBare = join(root, "sym-bare.git")
+    makePlugin(join(symWork, "sub", "sym-kit"), "sym-kit", "1.0.0")
+    Bun.spawnSync(["ln", "-s", secretFile, join(symWork, "sub", "sym-kit", "skills", "sym-kit-skill", "leak.txt")])
+    mkdirSync(join(symWork, ".claude-plugin"), { recursive: true })
+    writeFileSync(
+      join(symWork, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({
+        name: "sym-mkt",
+        owner: { name: "SymOps" },
+        plugins: [
+          {
+            name: "sym-kit",
+            description: "Symlink test",
+            version: "1.0.0",
+            source: { source: "git-subdir", url: `file://${symBare}`, path: "sub/sym-kit", ref: "main" },
+          },
+          {
+            name: "local-sym-kit",
+            description: "Local symlink in git marketplace",
+            version: "1.0.0",
+            source: "./sub/sym-kit",
+          },
+        ],
+      }),
+    )
+    runGit(root, "init", "--bare", "--initial-branch=main", symBare)
+    runGit(symWork, "init", "-b", "main")
+    runGit(symWork, "config", "user.email", "test@example.com")
+    runGit(symWork, "config", "user.name", "Test")
+    runGit(symWork, "add", ".")
+    runGit(symWork, "commit", "-m", "init")
+    runGit(symWork, "remote", "add", "origin", symBare)
+    runGit(symWork, "push", "-u", "origin", "main")
+    expect(cli(["plugin", "marketplace", "add", `file://${symBare}`]).code).toBe(0)
+    const symGitRes = cli(["plugin", "install", "sym-kit@sym-mkt", "--local"])
+    expect(symGitRes.code).toBe(1)
+    expect(symGitRes.err).toContain("symlink")
+    const symLocalRes = cli(["plugin", "install", "local-sym-kit@sym-mkt", "--local"])
+    expect(symLocalRes.code).toBe(1)
+    expect(symLocalRes.err).toContain("symlink")
+    expect(cli(["plugin", "marketplace", "remove", "sym-mkt"]).code).toBe(0)
 
     expect(cli(["plugin", "marketplace", "update", "git-mkt"]).code).toBe(0)
     expect(cli(["plugin", "marketplace", "remove", "git-mkt"]).code).toBe(0)

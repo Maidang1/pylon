@@ -43,7 +43,7 @@ pub fn save(a: Allocator, caller: *Session, entries: []const Entry) !void {
 }
 
 /// Remove retired branches even when a descendant's journal sorts first.
-pub fn visible(a: Allocator, nodes: []history.TreeNode, entries: []const Entry, live_branch: []const S) ![]history.TreeNode {
+pub fn visible(a: Allocator, nodes: anytype, entries: []const Entry, live_branch: []const S) ![]std.meta.Elem(@TypeOf(nodes)) {
     if (entries.len == 0) return nodes;
     var hidden: std.StringHashMapUnmanaged(void) = .empty;
     for (entries) |entry| try hidden.put(a, entry.subagent.session_id, {});

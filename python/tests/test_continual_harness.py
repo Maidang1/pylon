@@ -52,6 +52,16 @@ class HarnessTest(unittest.TestCase):
             g.delete_factory("builder")
         with self.assertRaises(TypeError):
             self.h.get("memory", "x", **{"global": "false"})
+        calls_before = len(self.host.calls)
+        with self.assertRaises(ValueError):
+            g.delete("memory", "local:login")
+        with self.assertRaises(ValueError):
+            g.get("memory", "local:login")
+        with self.assertRaises(ValueError):
+            self.h.delete("memory", "local:login", global_=True)
+        with self.assertRaises(ValueError):
+            self.h.delete("memory", "local:login", **{"global": True})
+        self.assertEqual(len(self.host.calls), calls_before)
 
     def test_search_combines_cjk_bigrams_and_distinct_fields_without_losing_factory_entries(self):
         self.assertEqual(self.h.search("修复登录", kind="memory")[0].id, "login")

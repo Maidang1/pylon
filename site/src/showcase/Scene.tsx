@@ -1,8 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from "react"
 import { Canvas, useFrame, useThree } from "@react-three/fiber"
 import { createPortal } from "react-dom"
 import { CSS3DObject, CSS3DRenderer } from "three/addons/renderers/CSS3DRenderer.js"
-import { RoundedBox } from "@react-three/drei/core/RoundedBox"
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js"
 import { MathUtils, type Group } from "three"
 import { createTimeline, initialPose, poseKeys } from "./timeline"
 import { TerminalScreen } from "./TerminalScreen"
@@ -33,10 +33,13 @@ function Rig({ screen, motion, reduced, onReady, projection }: Props & { project
   const scene = useRef<Group>(null!)
   const plates = useRef<Group>(null!)
   const panels = useRef<Group>(null!)
-  const { timeline, pose: target } = useMemo(createTimeline, [])
+  const playback = useRef<ReturnType<typeof createTimeline> | null>(null)
   const pose = useRef({ ...initialPose }).current
   const offsets = useRef({ x: 0, y: 0, spread: 0, focus: [0, 0] })
   const selected = screen.focus === null ? -1 : Number(screen.focus === "variables" || screen.focus === "tests")
+  const plateGeometry = useMemo(() => new RoundedBoxGeometry(width + 10, height + 10, 12, 3, 5), [width, height])
+
+  useEffect(() => () => plateGeometry.dispose(), [plateGeometry])
 
   useLayoutEffect(() => {
     terminal.element.style.width = width + "px"
@@ -47,16 +50,23 @@ function Rig({ screen, motion, reduced, onReady, projection }: Props & { project
   }, [renderer, gl, size.width, size.height, terminal, width, height])
 
   useLayoutEffect(() => {
+    const tl = createTimeline()
+    playback.current = tl
     const current = motion.current
     current.invalidate = invalidate
     onReady(true)
+    invalidate()
     return () => {
       delete current.invalidate
-      timeline.kill()
+      tl.timeline.kill()
+      if (playback.current === tl) playback.current = null
     }
-  }, [invalidate, motion, onReady, timeline])
+  }, [invalidate, motion, onReady])
 
   useFrame(({ camera, scene: world }, delta) => {
+    const active = playback.current
+    if (!active) return
+    const { timeline, pose: target } = active
     const m = motion.current
     timeline.time(m.time)
     const offset = offsets.current
@@ -114,9 +124,9 @@ function Rig({ screen, motion, reduced, onReady, projection }: Props & { project
       <group ref={plates}>
         {["#384868", "#35415a", "#3b414e"].map((color, i) =>
           <group key={color}>
-            <RoundedBox args={[width + 10, height + 10, 12]} position={[0, 0, -7]} radius={5} smoothness={3}>
+            <mesh geometry={plateGeometry} position={[0, 0, -7]}>
               <meshStandardMaterial color={color} metalness={0.42} roughness={0.32} />
-            </RoundedBox>
+            </mesh>
             {i < 2 && <mesh position={[0, 0, -0.8]}>
               <planeGeometry args={[width, height]} />
               <meshBasicMaterial color={i ? "#20283a" : "#182033"} />

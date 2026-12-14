@@ -6,7 +6,7 @@ const plugins = @import("../plugins/store.zig");
 const Allocator = std.mem.Allocator;
 
 pub const MAX_SKILL_BYTES = 256 * 1024;
-pub const MAX_DESC_BYTES = 1024;
+pub const MAX_DESC_CHARS = 1024;
 pub const MAX_INDEX_DESC_CHARS = 250;
 pub const MAX_INDEX_BYTES = 8 * 1024;
 
@@ -108,6 +108,7 @@ pub const SkillRecord = struct {
     source: Source,
     dir: []u8,
     path: []u8,
+    directory_backed: bool = true,
     description: []u8,
     argument_hint: ?[]u8 = null,
     context: ContextMode = .@"inline",
@@ -257,11 +258,295 @@ fn isLineHorizontalRule(line: []const u8) bool {
     return std.mem.eql(u8, tr, "---");
 }
 
-fn isBlockScalarIndicator(val: []const u8) bool {
-    if (val.len == 0) return false;
-    if (val[0] != '|' and val[0] != '>') return false;
-    if (val.len == 1) return true;
-    return val[1] == '-' or val[1] == '+' or val[1] == ' ' or val[1] == '\t' or std.ascii.isDigit(val[1]);
+const FmLine = struct { no: usize, text: []const u8 };
+
+const BlockChomp = enum { clip, strip, keep };
+const BlockHeader = struct { folded: bool, chomp: BlockChomp, explicit_indent: ?usize };
+
+fn stripInlineComment(raw: []const u8) []const u8 {
+    const tr = std.mem.trim(u8, raw, " \t");
+    if (tr.len == 0 or tr[0] == '#') return "";
+    var i: usize = 1;
+    while (i < tr.len) : (i += 1) {
+        if (tr[i] == '#' and (tr[i - 1] == ' ' or tr[i - 1] == '\t')) {
+            return std.mem.trimEnd(u8, tr[0..i], " \t");
+        }
+    }
+    return tr;
+}
+
+fn parseBlockScalarHeader(val: []const u8) ?BlockHeader {
+    if (val.len == 0) return null;
+    if (val[0] != '|' and val[0] != '>') return null;
+    var header = BlockHeader{
+        .folded = val[0] == '>',
+        .chomp = .clip,
+        .explicit_indent = null,
+    };
+    var saw_chomp = false;
+    var saw_indent = false;
+    for (val[1..]) |c| {
+        if (c == '-' or c == '+') {
+            if (saw_chomp) return null;
+            saw_chomp = true;
+            header.chomp = if (c == '-') .strip else .keep;
+        } else if (c >= '1' and c <= '9') {
+            if (saw_indent) return null;
+            saw_indent = true;
+            header.explicit_indent = c - '0';
+        } else {
+            return null;
+        }
+    }
+    return header;
+}
+
+fn leadingIndent(line: []const u8) usize {
+    var n: usize = 0;
+    while (n < line.len and (line[n] == ' ' or line[n] == '\t')) : (n += 1) {}
+    return n;
+}
+
+fn isYamlSequenceLine(line: []const u8) bool {
+    return line.len > 0 and line[0] == '-' and (line.len == 1 or line[1] == ' ' or line[1] == '\t');
+}
+
+fn consumeBlockScalar(
+    a: Allocator,
+    lines: []const FmLine,
+    start_idx: usize,
+    header: BlockHeader,
+    capture: bool,
+    trim_trailing_nl: bool,
+) !struct { value: ?[]u8, next_idx: usize } {
+    var j = start_idx + 1;
+    var first_non_blank_indent: ?usize = null;
+    while (j < lines.len) : (j += 1) {
+        const line = lines[j].text;
+        const tr = std.mem.trim(u8, line, " \t");
+        if (tr.len == 0) continue;
+        if (line[0] != ' ' and line[0] != '\t') break;
+        if (first_non_blank_indent == null) {
+            first_non_blank_indent = leadingIndent(line);
+        }
+    }
+    if (!capture) return .{ .value = null, .next_idx = j };
+
+    const end_idx = j;
+    var content_end = end_idx;
+    while (content_end > start_idx + 1 and std.mem.trim(u8, lines[content_end - 1].text, " \t").len == 0) {
+        content_end -= 1;
+    }
+    const trailing_blanks = end_idx - content_end;
+    if (content_end == start_idx + 1) {
+        // Only blank lines (or no lines at all)
+        if (header.chomp == .keep and !trim_trailing_nl and trailing_blanks > 0) {
+            const buf = try a.alloc(u8, trailing_blanks);
+            @memset(buf, '\n');
+            return .{ .value = buf, .next_idx = end_idx };
+        }
+        return .{ .value = try a.dupe(u8, ""), .next_idx = end_idx };
+    }
+
+    const base_indent = header.explicit_indent orelse first_non_blank_indent orelse 0;
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+
+    if (!header.folded) {
+        var k = start_idx + 1;
+        while (k < content_end) : (k += 1) {
+            if (k > start_idx + 1) try out.writer.writeByte('\n');
+            const line = lines[k].text;
+            const tr = std.mem.trim(u8, line, " \t");
+            if (tr.len == 0) {
+                const strip_n = @min(base_indent, line.len);
+                try out.writer.writeAll(line[strip_n..]);
+            } else {
+                const strip_n = @min(base_indent, leadingIndent(line));
+                try out.writer.writeAll(line[strip_n..]);
+            }
+        }
+    } else {
+        var k = start_idx + 1;
+        var prev_was_normal = false;
+        var pending_blanks: usize = 0;
+        while (k < content_end) : (k += 1) {
+            const line = lines[k].text;
+            const tr = std.mem.trim(u8, line, " \t");
+            if (tr.len == 0) {
+                pending_blanks += 1;
+                continue;
+            }
+            const ind = leadingIndent(line);
+            const strip_n = @min(base_indent, ind);
+            const stripped = line[strip_n..];
+            const more_indented = ind > base_indent;
+
+            if (pending_blanks > 0) {
+                var b: usize = 0;
+                const nl_count = if (out.written().len == 0 or (prev_was_normal and !more_indented)) pending_blanks else pending_blanks + 1;
+                while (b < nl_count) : (b += 1) try out.writer.writeByte('\n');
+                pending_blanks = 0;
+            } else if (out.written().len > 0) {
+                if (prev_was_normal and !more_indented) {
+                    try out.writer.writeByte(' ');
+                } else {
+                    try out.writer.writeByte('\n');
+                }
+            }
+            try out.writer.writeAll(stripped);
+            prev_was_normal = !more_indented;
+        }
+    }
+
+    if (!trim_trailing_nl) {
+        switch (header.chomp) {
+            .strip => {},
+            .clip => try out.writer.writeByte('\n'),
+            .keep => {
+                var b: usize = 0;
+                while (b < 1 + trailing_blanks) : (b += 1) try out.writer.writeByte('\n');
+            },
+        }
+    }
+
+    return .{ .value = try out.toOwnedSlice(), .next_idx = end_idx };
+}
+
+fn consumeNestedBlock(lines: []const FmLine, start_idx: usize) struct { has_nested: bool, first_nested_no: usize, next_idx: usize } {
+    var j = start_idx + 1;
+    var has_nested = false;
+    var first_nested_no: usize = 0;
+    while (j < lines.len) : (j += 1) {
+        const nxt = lines[j].text;
+        const ntr = std.mem.trim(u8, nxt, " \t");
+        if (ntr.len == 0 or ntr[0] == '#') continue;
+        if (nxt[0] == ' ' or nxt[0] == '\t' or isYamlSequenceLine(nxt)) {
+            if (!has_nested) {
+                has_nested = true;
+                first_nested_no = lines[j].no;
+            }
+            continue;
+        }
+        break;
+    }
+    return .{ .has_nested = has_nested, .first_nested_no = first_nested_no, .next_idx = j };
+}
+
+fn skipIndentedContinuation(lines: []const FmLine, start_idx: usize) usize {
+    var j = start_idx + 1;
+    while (j < lines.len) : (j += 1) {
+        const nxt = lines[j].text;
+        const ntr = std.mem.trim(u8, nxt, " \t");
+        if (ntr.len == 0 or ntr[0] == '#') continue;
+        if (nxt[0] == ' ' or nxt[0] == '\t') continue;
+        break;
+    }
+    return j;
+}
+
+fn consumePlainContinuation(a: Allocator, lines: []const FmLine, start_idx: usize, first_val: []const u8) !struct { value: []u8, next_idx: usize } {
+    const end_idx = skipIndentedContinuation(lines, start_idx);
+    // Check if there are actually any non-blank, non-comment indented lines before end_idx.
+    var has_cont = false;
+    for (lines[start_idx + 1 .. end_idx]) |ln| {
+        const tr = std.mem.trim(u8, ln.text, " \t");
+        if (tr.len > 0 and tr[0] != '#') {
+            has_cont = true;
+            break;
+        }
+    }
+    if (!has_cont) {
+        return .{ .value = try a.dupe(u8, first_val), .next_idx = end_idx };
+    }
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    try out.writer.writeAll(first_val);
+
+    var blank_run: usize = 0;
+    for (lines[start_idx + 1 .. end_idx]) |ln| {
+        const tr = std.mem.trim(u8, ln.text, " \t");
+        if (tr.len == 0) {
+            blank_run += 1;
+            continue;
+        }
+        if (tr[0] == '#') continue;
+        const clean = stripInlineComment(tr);
+        if (clean.len == 0) continue;
+        if (blank_run > 0) {
+            var b: usize = 0;
+            while (b < blank_run) : (b += 1) try out.writer.writeByte('\n');
+            blank_run = 0;
+        } else {
+            try out.writer.writeByte(' ');
+        }
+        try out.writer.writeAll(clean);
+    }
+    return .{ .value = try out.toOwnedSlice(), .next_idx = end_idx };
+}
+
+fn consumeFlowCollection(lines: []const FmLine, start_idx: usize, first_val: []const u8) !usize {
+    var stack: [64]u8 = undefined;
+    var depth: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    var escaped = false;
+
+    var j = start_idx;
+    while (j < lines.len) : (j += 1) {
+        const segment = if (j == start_idx) first_val else std.mem.trim(u8, lines[j].text, " \t");
+        var i: usize = 0;
+        while (i < segment.len) : (i += 1) {
+            const c = segment[i];
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (in_double) {
+                if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    in_double = false;
+                }
+                continue;
+            }
+            if (in_single) {
+                if (c == '\'') {
+                    if (i + 1 < segment.len and segment[i + 1] == '\'') {
+                        i += 1;
+                    } else {
+                        in_single = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '#') {
+                // Comment to end of line when preceded by whitespace or at start of continuation line
+                if (i == 0 or segment[i - 1] == ' ' or segment[i - 1] == '\t') break;
+            } else if (c == '"') {
+                in_double = true;
+            } else if (c == '\'') {
+                in_single = true;
+            } else if (c == '[' or c == '{') {
+                if (depth >= stack.len) return error.InvalidYamlValue;
+                stack[depth] = if (c == '[') ']' else '}';
+                depth += 1;
+            } else if (c == ']' or c == '}') {
+                if (depth == 0 or stack[depth - 1] != c) return error.InvalidYamlValue;
+                depth -= 1;
+                if (depth == 0) {
+                    const tail = std.mem.trim(u8, segment[i + 1 ..], " \t");
+                    if (tail.len > 0 and tail[0] != '#') return error.InvalidYamlValue;
+                    return j + 1;
+                }
+            }
+        }
+        if (in_double and escaped) return error.InvalidYamlValue;
+        if (j == start_idx and depth == 0) return error.InvalidYamlValue;
+    }
+    return error.InvalidYamlValue;
 }
 
 fn parseQuotedString(a: Allocator, raw: []const u8, quote: u8) ![]u8 {
@@ -313,50 +598,16 @@ fn parseQuotedString(a: Allocator, raw: []const u8, quote: u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn validateFlowList(raw: []const u8) bool {
-    const tr = std.mem.trim(u8, raw, " \t");
-    if (tr.len < 2 or tr[0] != '[' or tr[tr.len - 1] != ']') return false;
-    var in_single = false;
-    var in_double = false;
-    var escaped = false;
-    for (tr[1 .. tr.len - 1]) |c| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (in_double) {
-            if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_double = false;
-            }
-            continue;
-        }
-        if (in_single) {
-            if (c == '\'') in_single = false;
-            continue;
-        }
-        if (c == '"') {
-            in_double = true;
-        } else if (c == '\'') {
-            in_single = true;
-        } else if (c == '[' or c == ']' or c == '{' or c == '}') {
-            return false;
-        }
-    }
-    return !in_single and !in_double and !escaped;
-}
-
 fn parseScalarString(a: Allocator, raw: []const u8) ![]u8 {
     const tr = std.mem.trim(u8, raw, " \t");
     if (tr.len == 0) return a.dupe(u8, "");
     if (tr[0] == '"' or tr[0] == '\'') return parseQuotedString(a, tr, tr[0]);
     if (tr[0] == '[' or tr[0] == '{') return error.InvalidYamlValue;
-    return a.dupe(u8, tr);
+    return a.dupe(u8, stripInlineComment(tr));
 }
 
 fn parseYamlBool(raw: []const u8) ?bool {
-    const tr = std.mem.trim(u8, raw, " \t");
+    const tr = stripInlineComment(raw);
     if (std.ascii.eqlIgnoreCase(tr, "true")) return true;
     if (std.ascii.eqlIgnoreCase(tr, "false")) return false;
     return null;
@@ -384,10 +635,10 @@ fn extractFallbackDescription(a: Allocator, body: []const u8, fallback_name: []c
         }
         if (para.written().len > 0) try para.writer.writeByte(' ');
         try para.writer.writeAll(tr);
-        if (para.written().len >= MAX_DESC_BYTES) break;
+        if (utf8CharCount(para.written()) >= MAX_DESC_CHARS) break;
     }
     if (para.written().len == 0) return a.dupe(u8, fallback_name);
-    const slice = utf8Prefix(para.written(), MAX_DESC_BYTES);
+    const slice = utf8CharPrefix(para.written(), MAX_DESC_CHARS);
     return a.dupe(u8, slice);
 }
 
@@ -419,7 +670,7 @@ pub fn parseSkillDocument(a: Allocator, dir_name: []const u8, raw_content: []con
     var pos: usize = first_nl + 1;
     var line_no: usize = 2;
 
-    var fm_lines: std.ArrayList(struct { no: usize, text: []const u8 }) = .empty;
+    var fm_lines: std.ArrayList(FmLine) = .empty;
     defer fm_lines.deinit(a);
 
     var body_start: ?usize = null;
@@ -456,10 +707,15 @@ pub fn parseSkillDocument(a: Allocator, dir_name: []const u8, raw_content: []con
         ignored.deinit(a);
     };
 
-    for (fm_lines.items, 0..) |entry, idx| {
+    var idx: usize = 0;
+    while (idx < fm_lines.items.len) {
+        const entry = fm_lines.items[idx];
         const line = entry.text;
         const trimmed = std.mem.trim(u8, line, " \t");
-        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        if (trimmed.len == 0 or trimmed[0] == '#') {
+            idx += 1;
+            continue;
+        }
 
         if (line[0] == ' ' or line[0] == '\t') {
             return parseErr(a, "Line {d}: nested YAML structure is not supported", .{entry.no});
@@ -473,25 +729,20 @@ pub fn parseSkillDocument(a: Allocator, dir_name: []const u8, raw_content: []con
         const key = std.mem.trim(u8, line[0..colon], " \t");
         if (key.len == 0) return parseErr(a, "Line {d}: empty key", .{entry.no});
 
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (isBlockScalarIndicator(val)) {
-            return parseErr(a, "Line {d}: YAML block scalar ('|' or '>') is not supported", .{entry.no});
-        }
-        if (val.len == 0) {
-            // Check if the next non-empty non-comment line is indented or a YAML list item.
-            var j = idx + 1;
-            while (j < fm_lines.items.len) : (j += 1) {
-                const nxt = fm_lines.items[j].text;
-                const ntr = std.mem.trim(u8, nxt, " \t");
-                if (ntr.len == 0 or ntr[0] == '#') continue;
-                if (nxt[0] == ' ' or nxt[0] == '\t' or nxt[0] == '-') {
-                    return parseErr(a, "Line {d}: nested YAML structure for '{s}' is not supported", .{ fm_lines.items[j].no, key });
-                }
-                break;
-            }
-        }
+        const raw_trimmed = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const is_quoted_or_flow = raw_trimmed.len > 0 and (raw_trimmed[0] == '"' or raw_trimmed[0] == '\'' or raw_trimmed[0] == '[' or raw_trimmed[0] == '{');
+        const val = if (is_quoted_or_flow) raw_trimmed else stripInlineComment(raw_trimmed);
 
         if (std.mem.eql(u8, key, "name")) {
+            if (parseBlockScalarHeader(val) != null) {
+                return parseErr(a, "Line {d}: invalid value for 'name'", .{entry.no});
+            }
+            if (val.len == 0) {
+                const nested = consumeNestedBlock(fm_lines.items, idx);
+                if (nested.has_nested) {
+                    return parseErr(a, "Line {d}: nested YAML structure for 'name' is not supported", .{nested.first_nested_no});
+                }
+            }
             const v = parseScalarString(a, val) catch return parseErr(a, "Line {d}: invalid string for 'name'", .{entry.no});
             if (!isValidSkillName(v)) {
                 a.free(v);
@@ -499,25 +750,78 @@ pub fn parseSkillDocument(a: Allocator, dir_name: []const u8, raw_content: []con
             }
             if (fm_name) |old| a.free(old);
             fm_name = v;
-        } else if (std.mem.eql(u8, key, "description")) {
-            const v = parseScalarString(a, val) catch return parseErr(a, "Line {d}: invalid string for 'description'", .{entry.no});
-            if (v.len > MAX_DESC_BYTES) {
-                a.free(v);
-                return parseErr(a, "Line {d}: description exceeds {d} bytes", .{ entry.no, MAX_DESC_BYTES });
+            idx += 1;
+        } else if (std.mem.eql(u8, key, "description") or std.mem.eql(u8, key, "argument-hint")) {
+            const is_desc = std.mem.eql(u8, key, "description");
+            var v: []u8 = undefined;
+            var next_idx = idx + 1;
+            if (parseBlockScalarHeader(val)) |bh| {
+                const blk = consumeBlockScalar(a, fm_lines.items, idx, bh, true, true) catch return parseErr(a, "OutOfMemory", .{});
+                v = blk.value.?;
+                next_idx = blk.next_idx;
+            } else if (val.len == 0) {
+                const nested = consumeNestedBlock(fm_lines.items, idx);
+                if (nested.has_nested) {
+                    return parseErr(a, "Line {d}: nested YAML structure for '{s}' is not supported", .{ nested.first_nested_no, key });
+                }
+                v = a.dupe(u8, "") catch return parseErr(a, "OutOfMemory", .{});
+                next_idx = nested.next_idx;
+            } else if (!is_quoted_or_flow) {
+                const cont = consumePlainContinuation(a, fm_lines.items, idx, val) catch return parseErr(a, "OutOfMemory", .{});
+                v = cont.value;
+                next_idx = cont.next_idx;
+            } else {
+                v = parseScalarString(a, val) catch return parseErr(a, "Line {d}: invalid string for '{s}'", .{ entry.no, key });
             }
-            if (fm_desc) |old| a.free(old);
-            fm_desc = v;
-        } else if (std.mem.eql(u8, key, "argument-hint")) {
-            const v = parseScalarString(a, val) catch return parseErr(a, "Line {d}: invalid string for 'argument-hint'", .{entry.no});
-            if (arg_hint) |old| a.free(old);
-            arg_hint = v;
+
+            if (is_desc) {
+                if (utf8CharCount(v) > MAX_DESC_CHARS) {
+                    a.free(v);
+                    return parseErr(a, "Line {d}: description exceeds {d} characters", .{ entry.no, MAX_DESC_CHARS });
+                }
+                if (fm_desc) |old| a.free(old);
+                fm_desc = v;
+            } else {
+                if (arg_hint) |old| a.free(old);
+                arg_hint = v;
+            }
+            idx = next_idx;
         } else if (std.mem.eql(u8, key, "disable-model-invocation")) {
+            if (parseBlockScalarHeader(val) != null) {
+                return parseErr(a, "Line {d}: 'disable-model-invocation' must be true or false", .{entry.no});
+            }
+            if (val.len == 0) {
+                const nested = consumeNestedBlock(fm_lines.items, idx);
+                if (nested.has_nested) {
+                    return parseErr(a, "Line {d}: nested YAML structure for 'disable-model-invocation' is not supported", .{nested.first_nested_no});
+                }
+            }
             disable_model = parseYamlBool(val) orelse return parseErr(a, "Line {d}: 'disable-model-invocation' must be true or false", .{entry.no});
             has_vis_flag = true;
+            idx += 1;
         } else if (std.mem.eql(u8, key, "user-invocable")) {
+            if (parseBlockScalarHeader(val) != null) {
+                return parseErr(a, "Line {d}: 'user-invocable' must be true or false", .{entry.no});
+            }
+            if (val.len == 0) {
+                const nested = consumeNestedBlock(fm_lines.items, idx);
+                if (nested.has_nested) {
+                    return parseErr(a, "Line {d}: nested YAML structure for 'user-invocable' is not supported", .{nested.first_nested_no});
+                }
+            }
             user_invocable = parseYamlBool(val) orelse return parseErr(a, "Line {d}: 'user-invocable' must be true or false", .{entry.no});
             has_vis_flag = true;
+            idx += 1;
         } else if (std.mem.eql(u8, key, "context")) {
+            if (parseBlockScalarHeader(val) != null) {
+                return parseErr(a, "Line {d}: 'context' must be 'inline' or 'fork'", .{entry.no});
+            }
+            if (val.len == 0) {
+                const nested = consumeNestedBlock(fm_lines.items, idx);
+                if (nested.has_nested) {
+                    return parseErr(a, "Line {d}: nested YAML structure for 'context' is not supported", .{nested.first_nested_no});
+                }
+            }
             const v = parseScalarString(a, val) catch return parseErr(a, "Line {d}: invalid string for 'context'", .{entry.no});
             defer a.free(v);
             if (std.mem.eql(u8, v, "inline")) {
@@ -527,34 +831,43 @@ pub fn parseSkillDocument(a: Allocator, dir_name: []const u8, raw_content: []con
             } else {
                 return parseErr(a, "Line {d}: 'context' must be 'inline' or 'fork'", .{entry.no});
             }
-        } else if (std.mem.eql(u8, key, "allowed-tools") or
-            std.mem.eql(u8, key, "hooks") or
-            std.mem.eql(u8, key, "model") or
-            std.mem.eql(u8, key, "agent"))
-        {
-            if (val.len > 0 and val[0] == '[') {
-                if (!validateFlowList(val)) return parseErr(a, "Line {d}: invalid flow list for '{s}'", .{ entry.no, key });
-            } else if (val.len > 0) {
-                const tmp = parseScalarString(a, val) catch return parseErr(a, "Line {d}: unsupported value for '{s}'", .{ entry.no, key });
-                a.free(tmp);
-            }
-            const already = for (ignored.items) |it| {
-                if (std.mem.eql(u8, it, key)) break true;
-            } else false;
-            if (!already) {
-                const dup = a.dupe(u8, key) catch return parseErr(a, "OutOfMemory", .{});
-                ignored.append(a, dup) catch {
-                    a.free(dup);
-                    return parseErr(a, "OutOfMemory", .{});
-                };
-            }
+            idx += 1;
         } else {
-            // Unknown flat field: still validate subset syntax (scalar or flow list)
-            if (val.len > 0 and val[0] == '[') {
-                if (!validateFlowList(val)) return parseErr(a, "Line {d}: invalid flow list for '{s}'", .{ entry.no, key });
-            } else if (val.len > 0) {
-                const tmp = parseScalarString(a, val) catch return parseErr(a, "Line {d}: unsupported YAML value for '{s}'", .{ entry.no, key });
+            const is_claude_ignored = std.mem.eql(u8, key, "allowed-tools") or
+                std.mem.eql(u8, key, "hooks") or
+                std.mem.eql(u8, key, "model") or
+                std.mem.eql(u8, key, "agent");
+
+            if (parseBlockScalarHeader(val)) |bh| {
+                const blk = consumeBlockScalar(a, fm_lines.items, idx, bh, false, false) catch return parseErr(a, "OutOfMemory", .{});
+                idx = blk.next_idx;
+            } else if (val.len > 0 and (val[0] == '[' or val[0] == '{')) {
+                idx = consumeFlowCollection(fm_lines.items, idx, raw_trimmed) catch {
+                    return parseErr(a, "Line {d}: invalid YAML flow collection for '{s}'", .{ entry.no, key });
+                };
+            } else if (val.len == 0) {
+                idx = consumeNestedBlock(fm_lines.items, idx).next_idx;
+            } else if (val[0] == '"' or val[0] == '\'') {
+                const tmp = parseQuotedString(a, raw_trimmed, raw_trimmed[0]) catch {
+                    return parseErr(a, "Line {d}: unsupported YAML value for '{s}'", .{ entry.no, key });
+                };
                 a.free(tmp);
+                idx += 1;
+            } else {
+                idx = skipIndentedContinuation(fm_lines.items, idx);
+            }
+
+            if (is_claude_ignored) {
+                const already = for (ignored.items) |it| {
+                    if (std.mem.eql(u8, it, key)) break true;
+                } else false;
+                if (!already) {
+                    const dup = a.dupe(u8, key) catch return parseErr(a, "OutOfMemory", .{});
+                    ignored.append(a, dup) catch {
+                        a.free(dup);
+                        return parseErr(a, "OutOfMemory", .{});
+                    };
+                }
             }
         }
     }
@@ -568,7 +881,7 @@ pub fn parseSkillDocument(a: Allocator, dir_name: []const u8, raw_content: []con
     defer if (!transferred and fm_name == null) a.free(eff_name);
     if (opts.require_frontmatter) {
         if (fm_name == null) return parseErr(a, "Frontmatter missing required 'name'", .{});
-        if (fm_desc == null or std.mem.trim(u8, fm_desc.?, " \t").len == 0) {
+        if (fm_desc == null or std.mem.trim(u8, fm_desc.?, " \t\r\n").len == 0) {
             return parseErr(a, "Frontmatter missing required 'description'", .{});
         }
     }
@@ -864,7 +1177,10 @@ pub fn discoverConfigured(a: Allocator, io: std.Io, workspace: []const u8, home_
 }
 
 fn scanExplicit(a: Allocator, io: std.Io, workspace: []const u8, res: *DiscoveryResult, catalog: *Catalog, raw: []const u8, kind: Kind) !void {
-    const stat = try std.Io.Dir.cwd().statFile(io, raw, .{});
+    const stat = std.Io.Dir.cwd().statFile(io, raw, .{}) catch |err| {
+        try res.diagnostics.append(a, try std.fmt.allocPrint(a, "Cannot open explicit {s} {s}: {s}", .{ @tagName(kind), raw, @errorName(err) }));
+        return;
+    };
     const single = if (stat.kind == .directory and kind == .skill) try std.fs.path.join(a, &.{ raw, "SKILL.md" }) else null;
     defer if (single) |p| a.free(p);
     if (stat.kind == .directory and (single == null or !@import("../../../core/fs.zig").fileExists(io, single.?))) {
@@ -875,9 +1191,15 @@ fn scanExplicit(a: Allocator, io: std.Io, workspace: []const u8, res: *Discovery
     const dir = try a.dupe(u8, std.fs.path.dirname(path) orelse ".");
     errdefer a.free(dir);
     const name = if (kind == .skill and std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) std.fs.path.basename(dir) else std.fs.path.stem(path);
-    const content = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(MAX_SKILL_BYTES));
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(MAX_SKILL_BYTES)) catch |err| {
+        const parse_error = parseErr(a, "Failed to read Markdown file (limit {d} KiB): {s}", .{ MAX_SKILL_BYTES / 1024, @errorName(err) });
+        try catalog.add(.explicit, kind, dir, path, name, parse_error, null, null);
+        res.skills.items[res.skills.items.len - 1].directory_backed = stat.kind == .directory;
+        return;
+    };
     defer a.free(content);
     try catalog.add(.explicit, kind, dir, path, name, parseSkillDocument(a, name, content, .{}), null, null);
+    res.skills.items[res.skills.items.len - 1].directory_backed = stat.kind == .directory;
 }
 
 fn scanDirectory(
@@ -1053,6 +1375,12 @@ pub fn isInsideActiveDir(a: Allocator, io: std.Io, disc: *const DiscoveryResult,
     for (disc.skills.items) |sk| {
         if (!sk.valid or sk.source == .bundled or sk.kind != .skill) continue;
         if (sk.shadowed_by != null and sk.plugin_name == null) continue;
+        if (!sk.directory_backed) {
+            const real_file = std.Io.Dir.realPathFileAbsoluteAlloc(io, sk.path, a) catch continue;
+            defer a.free(real_file);
+            if (std.mem.eql(u8, real_file, real_path)) return true;
+            continue;
+        }
         const real_dir = std.Io.Dir.realPathFileAbsoluteAlloc(io, sk.dir, a) catch continue;
         defer a.free(real_dir);
         if (isWithinPath(real_dir, real_path)) return true;
@@ -1427,6 +1755,30 @@ pub fn stateJson(a: Allocator, disc: *const DiscoveryResult, index_truncated: bo
     return aw.toOwnedSlice();
 }
 
+pub fn utf8CharCount(s: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i = @min(i + n, s.len);
+        count += 1;
+    }
+    return count;
+}
+
+pub fn utf8CharPrefix(s: []const u8, max_chars: usize) []const u8 {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and count < max_chars) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const next_i = i + n;
+        if (next_i > s.len) break;
+        i = next_i;
+        count += 1;
+    }
+    return s[0..i];
+}
+
 pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
     if (s.len <= max) return s;
     var n = max;
@@ -1476,20 +1828,20 @@ test "parseSkillDocument handles valid frontmatter, legacy fallback, and invalid
     defer r3.deinit(a);
     try std.testing.expect(r3 == .err);
 
-    // 4. Block scalar fails with line number
-    var r4 = parseSkillDocument(a, "bad",
+    // 4. Block scalar is parsed cleanly
+    var r4 = parseSkillDocument(a, "block",
         \\---
-        \\name: bad
+        \\name: block
         \\description: |
         \\  multiline
         \\---
         \\Body
     , .{});
     defer r4.deinit(a);
-    try std.testing.expect(r4 == .err);
-    try std.testing.expect(std.mem.indexOf(u8, r4.err, "Line 3") != null);
+    try std.testing.expect(r4 == .ok);
+    try std.testing.expectEqualStrings("multiline", r4.ok.description);
 
-    // 5. Nested mapping fails with line number
+    // 5. Nested mapping on ignored field is skipped and recorded
     var r5 = parseSkillDocument(a, "nested",
         \\---
         \\name: nested
@@ -1499,8 +1851,9 @@ test "parseSkillDocument handles valid frontmatter, legacy fallback, and invalid
         \\Body
     , .{});
     defer r5.deinit(a);
-    try std.testing.expect(r5 == .err);
-    try std.testing.expect(std.mem.indexOf(u8, r5.err, "Line 4") != null);
+    try std.testing.expect(r5 == .ok);
+    try std.testing.expectEqual(@as(usize, 1), r5.ok.ignored_fields.items.len);
+    try std.testing.expectEqualStrings("hooks", r5.ok.ignored_fields.items[0]);
 
     // 6. Over-long description is rejected, never silently truncated
     const long_desc = &@as([1025]u8, @splat('a'));
@@ -1510,6 +1863,173 @@ test "parseSkillDocument handles valid frontmatter, legacy fallback, and invalid
     defer r6.deinit(a);
     try std.testing.expect(r6 == .err);
     try std.testing.expect(std.mem.indexOf(u8, r6.err, "1024") != null);
+}
+
+test "parseSkillDocument supports block scalars, nested metadata, flow collections, comments, and UTF-8 char limits" {
+    const a = std.testing.allocator;
+
+    // 1. Folded block scalar (>-) with multiple lines, paragraph break, and trailing nested metadata
+    var r1 = parseSkillDocument(a, "egm-brainstorm",
+        \\---
+        \\name: egm-brainstorm
+        \\license: Apache-2.0
+        \\disable-model-invocation: true # manual only
+        \\description: >-
+        \\  Interactive ideation and brainstorming skill.
+        \\  Helps turn concepts into hypotheses.
+        \\
+        \\  Produces an RFC summary.
+        \\metadata:
+        \\  logo: assets/icon.svg
+        \\  nested:
+        \\    name: inner-should-not-override
+        \\    description: inner-desc-should-not-override
+        \\---
+        \\Body
+    , .{});
+    defer r1.deinit(a);
+    try std.testing.expect(r1 == .ok);
+    try std.testing.expectEqualStrings("egm-brainstorm", r1.ok.name);
+    try std.testing.expectEqual(Visibility.manual, r1.ok.fm_visibility);
+    try std.testing.expectEqualStrings(
+        "Interactive ideation and brainstorming skill. Helps turn concepts into hypotheses.\nProduces an RFC summary.",
+        r1.ok.description,
+    );
+
+    // 2. Literal block scalar (|) and explicit indent + chomp (>2-)
+    var r2 = parseSkillDocument(a, "lit",
+        \\---
+        \\name: lit
+        \\description: |+
+        \\  line one
+        \\  line two
+        \\argument-hint: >2-
+        \\  [arg1]
+        \\  [arg2]
+        \\---
+        \\Body
+    , .{});
+    defer r2.deinit(a);
+    try std.testing.expect(r2 == .ok);
+    try std.testing.expectEqualStrings("line one\nline two", r2.ok.description);
+    try std.testing.expectEqualStrings("[arg1] [arg2]", r2.ok.argument_hint.?);
+
+    // 3. Column-0 YAML sequence under ignored/unknown keys and allowed-tools list
+    var r3 = parseSkillDocument(a, "turnstile",
+        \\---
+        \\name: turnstile
+        \\description: Turnstile setup
+        \\allowed-tools:
+        \\- Bash
+        \\- Read
+        \\references:
+        \\- vanilla-html
+        \\- nextjs-app
+        \\---
+        \\Body
+    , .{});
+    defer r3.deinit(a);
+    try std.testing.expect(r3 == .ok);
+    try std.testing.expectEqual(@as(usize, 1), r3.ok.ignored_fields.items.len);
+    try std.testing.expectEqualStrings("allowed-tools", r3.ok.ignored_fields.items[0]);
+
+    // 4. Nested flow mapping and multi-line flow collection
+    var r4 = parseSkillDocument(a, "hot-list",
+        \\---
+        \\name: hot-list
+        \\version: 1.0.2 # release version
+        \\description: Hot list
+        \\metadata: {"openclaw":{"emoji":"🔥","requires":{"bins":["python3"]}}}
+        \\tags: [
+        \\  "one",
+        \\  "two"
+        \\]
+        \\---
+        \\Body
+    , .{});
+    defer r4.deinit(a);
+    try std.testing.expect(r4 == .ok);
+    try std.testing.expectEqualStrings("Hot list", r4.ok.description);
+
+    // 5. Plain multiline scalar continuation + URL with # preserved
+    var r5 = parseSkillDocument(a, "cont",
+        \\---
+        \\name: cont
+        \\homepage: https://example.com/docs#section # keep url hash
+        \\description: First line
+        \\  second line
+        \\---
+        \\Body
+    , .{});
+    defer r5.deinit(a);
+    try std.testing.expect(r5 == .ok);
+    try std.testing.expectEqualStrings("First line second line", r5.ok.description);
+
+    // 6. UTF-8 character limit: 400 CJK chars (1200 bytes) succeeds; 1025 CJK chars fails
+    var ok_buf: std.Io.Writer.Allocating = .init(a);
+    defer ok_buf.deinit();
+    try ok_buf.writer.writeAll("---\nname: cjk-ok\ndescription: ");
+    for (0..400) |_| try ok_buf.writer.writeAll("中");
+    try ok_buf.writer.writeAll("\n---\nBody\n");
+    var r6 = parseSkillDocument(a, "cjk-ok", ok_buf.written(), .{});
+    defer r6.deinit(a);
+    try std.testing.expect(r6 == .ok);
+    try std.testing.expectEqual(@as(usize, 400), utf8CharCount(r6.ok.description));
+
+    var bad_buf: std.Io.Writer.Allocating = .init(a);
+    defer bad_buf.deinit();
+    try bad_buf.writer.writeAll("---\nname: cjk-bad\ndescription: ");
+    for (0..1025) |_| try bad_buf.writer.writeAll("中");
+    try bad_buf.writer.writeAll("\n---\nBody\n");
+    var r7 = parseSkillDocument(a, "cjk-bad", bad_buf.written(), .{});
+    defer r7.deinit(a);
+    try std.testing.expect(r7 == .err);
+    try std.testing.expect(std.mem.indexOf(u8, r7.err, "1024") != null);
+
+    // 7. Invalid cases still rejected with line numbers
+    var r8 = parseSkillDocument(a, "bad-flow",
+        \\---
+        \\name: bad-flow
+        \\description: ok
+        \\metadata: {"a": [1, 2}
+        \\---
+        \\Body
+    , .{});
+    defer r8.deinit(a);
+    try std.testing.expect(r8 == .err);
+    try std.testing.expect(std.mem.indexOf(u8, r8.err, "Line 4") != null);
+
+    var r9 = parseSkillDocument(a, "bad-desc-nested",
+        \\---
+        \\name: bad-desc-nested
+        \\description:
+        \\  nested: nope
+        \\---
+        \\Body
+    , .{});
+    defer r9.deinit(a);
+    try std.testing.expect(r9 == .err);
+    try std.testing.expect(std.mem.indexOf(u8, r9.err, "Line 4") != null);
+
+    var r10 = parseSkillDocument(a, "bad-indent",
+        \\---
+        \\  orphan: indent
+        \\---
+        \\Body
+    , .{});
+    defer r10.deinit(a);
+    try std.testing.expect(r10 == .err);
+    try std.testing.expect(std.mem.indexOf(u8, r10.err, "Line 2") != null);
+
+    var r11 = parseSkillDocument(a, "bad-list",
+        \\---
+        \\- top-level-item
+        \\---
+        \\Body
+    , .{});
+    defer r11.deinit(a);
+    try std.testing.expect(r11 == .err);
+    try std.testing.expect(std.mem.indexOf(u8, r11.err, "Line 2") != null);
 }
 
 test "resolveVisibility merges 4 layers with exact > longest prefix > wildcard" {
@@ -1748,6 +2268,54 @@ test "discover loads enabled plugin skills and commands and supports plugin:skil
     defer disc2.deinit(a);
     try std.testing.expect(disc2.findActive("kit:review") == null);
     try std.testing.expect(disc2.findActive("kit:ping") == null);
+}
+
+test "single-file explicit skill never authorizes sibling files and missing/oversize explicit skills do not abort discovery" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "outside/dir-skill");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/flat.md", .data = "---\nname: flat-skill\ndescription: Single file\n---\nBody\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "host secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/dir-skill/SKILL.md", .data = "---\nname: dir-skill\ndescription: Dir skill\n---\nBody\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/dir-skill/helper.txt", .data = "ok helper" });
+    const huge = try a.alloc(u8, MAX_SKILL_BYTES + 128);
+    defer a.free(huge);
+    @memset(huge, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/huge.md", .data = huge });
+
+    const ws = try tmp.dir.realPathFileAlloc(io, "ws", a);
+    defer a.free(ws);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    defer a.free(home);
+    const flat = try tmp.dir.realPathFileAlloc(io, "outside/flat.md", a);
+    defer a.free(flat);
+    const secret = try tmp.dir.realPathFileAlloc(io, "outside/secret.txt", a);
+    defer a.free(secret);
+    const dir_skill = try tmp.dir.realPathFileAlloc(io, "outside/dir-skill", a);
+    defer a.free(dir_skill);
+    const helper = try tmp.dir.realPathFileAlloc(io, "outside/dir-skill/helper.txt", a);
+    defer a.free(helper);
+    const huge_path = try tmp.dir.realPathFileAlloc(io, "outside/huge.md", a);
+    defer a.free(huge_path);
+    const missing = try std.fs.path.join(a, &.{ home, "does-not-exist.md" });
+    defer a.free(missing);
+
+    const explicit = [_][]const u8{ flat, dir_skill, missing, huge_path };
+    var disc = try discoverConfigured(a, io, ws, home, null, &.{}, .{ .skills = &explicit });
+    defer disc.deinit(a);
+
+    try std.testing.expect(disc.findActive("flat-skill") != null);
+    try std.testing.expect(disc.findActive("dir-skill") != null);
+    try std.testing.expect(disc.diagnostics.items.len > 0);
+    // Flat explicit skill authorizes only itself, never sibling files in its parent directory.
+    try std.testing.expect(isInsideActiveDir(a, io, &disc, flat));
+    try std.testing.expect(!isInsideActiveDir(a, io, &disc, secret));
+    // Directory-backed explicit skill authorizes files inside its dedicated skill directory.
+    try std.testing.expect(isInsideActiveDir(a, io, &disc, helper));
 }
 
 pub fn freeVisibilityRules(a: Allocator, rules: []VisibilityRule) void {

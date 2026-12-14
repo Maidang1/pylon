@@ -2,6 +2,7 @@
 //! another local session or permission to send on behalf of that session.
 const std = @import("std");
 const values = @import("../../../core/values.zig");
+const Session = @import("../../session/session.zig").Session;
 const messaging = @import("messaging.zig");
 const Request = @FieldType(@import("../../../core/protocol/commands.zig").Command, "rlm.deliver");
 const S = []const u8;
@@ -25,14 +26,10 @@ fn headerName(a: std.mem.Allocator, name: S) !S {
     return if (label.items.len == 0) "unknown" else label.items;
 }
 
-pub fn handle(server: anytype, conn: anytype, p: Request) !void {
-    const root = server.attachedSession(conn) orelse return error.NoSession;
+pub fn deliver(a: std.mem.Allocator, root: *Session, p: Request) !messaging.Receipt {
     if (root.parent != null) return error.RootSessionRequired;
     if (!std.mem.eql(u8, root.id, p.session_id)) return error.WrongDeliveryTarget;
     _ = try messaging.normalize(p.message);
-    var arena = std.heap.ArenaAllocator.init(server.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     const sender = p.sender;
     const name = first(sender, &.{ "sessionName", "sessionId", "activeSessionId", "clientId" });
     const child = std.mem.eql(u8, root.id, values.text(sender, "parentSessionId")) or
@@ -46,7 +43,7 @@ pub fn handle(server: anytype, conn: anytype, p: Request) !void {
     var random: [12]u8 = undefined;
     root.rt.io.random(&random);
     const id: S = "agentmsg_" ++ std.fmt.bytesToHex(random, .lower)[0..23].*;
-    const receipt = try messaging.deliver(root, null, .{
+    return messaging.deliver(root, null, .{
         .id = id,
         .sender = name,
         .sender_session_id = first(sender, &.{ "sessionId", "activeSessionId", "clientId" }),
@@ -56,5 +53,4 @@ pub fn handle(server: anytype, conn: anytype, p: Request) !void {
         .text = prompt,
         .meta = .{ .id = id, .from = sender, .relationship = if (child) "child" else null },
     }, if (p.delivery_mode == .follow_up) .follow_up else .steer);
-    server.replyTyped(conn, root.id, .{ .@"rlm.sent" = receipt });
 }

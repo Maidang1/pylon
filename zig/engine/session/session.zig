@@ -683,10 +683,12 @@ pub const Session = struct {
         if (parsed.value != .object) return;
         const line = (activityLine(self.allocator, event_type, parsed.value.object) catch return) orelse return;
         defer self.allocator.free(line);
+        const worker = self.titleDup() catch return;
+        defer self.allocator.free(worker);
         var o = frames.JsonObject.init(self.allocator) catch return;
         defer o.deinit();
         o.str("session_id", self.id) catch return;
-        o.str("worker", self.title) catch return;
+        o.str("worker", worker) catch return;
         o.str("line", line) catch return;
         const json = o.finish() catch return;
         defer self.allocator.free(json);

@@ -12,6 +12,14 @@ pub const Evidence = struct {
     json: []u8,
 };
 
+pub fn restored(a: Allocator, command: []const u8, passed: bool) !Evidence {
+    var obj = try frames.JsonObject.init(a);
+    defer obj.deinit();
+    try obj.str("command", command);
+    try obj.boolean("passed", passed);
+    return .{ .passed = passed, .json = try obj.finish() };
+}
+
 const Output = struct {
     exit_code: i64,
     stdout: []const u8,

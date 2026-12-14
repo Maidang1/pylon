@@ -63,8 +63,10 @@ pub const ServerEntry = struct {
     // Raw values (for trust fingerprint & display)
     raw_command: ?[]u8 = null,
     raw_args: std.ArrayList([]u8) = .empty,
+    raw_env: std.ArrayList(KeyVal) = .empty,
     cwd: ?[]u8 = null,
     raw_url: ?[]u8 = null,
+    raw_headers: std.ArrayList(KeyVal) = .empty,
     oauth_required: bool = false,
 
     // Expanded values (for spawning / connecting)
@@ -99,8 +101,12 @@ pub const ServerEntry = struct {
         if (self.raw_command) |c| a.free(c);
         for (self.raw_args.items) |s| a.free(s);
         self.raw_args.deinit(a);
+        for (self.raw_env.items) |*kv| kv.deinit(a);
+        self.raw_env.deinit(a);
         if (self.cwd) |dir| a.free(dir);
         if (self.raw_url) |u| a.free(u);
+        for (self.raw_headers.items) |*kv| kv.deinit(a);
+        self.raw_headers.deinit(a);
         if (self.command) |c| a.free(c);
         for (self.args.items) |s| a.free(s);
         self.args.deinit(a);

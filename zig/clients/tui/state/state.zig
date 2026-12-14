@@ -47,6 +47,7 @@ pub const State = struct {
     sandbox: []const u8 = "",
     title: []const u8 = "",
     show_archived: bool = false,
+    sessions_in_flight: bool = false,
     session_browser_error: []const u8 = "",
     version: []const u8 = "dev",
     changelog: []const u8 = "",
@@ -188,8 +189,12 @@ pub const State = struct {
 
     pub fn refreshSessions(s: *State) !void {
         s.session_browser_error = "";
-        if (s.show_archived) return s.request("session.list", .{ .scope = "workspace", .view = "manager", .archived = true });
-        try s.request("session.list", .{ .scope = "workspace", .view = "manager" });
+        if (s.show_archived) {
+            try s.request("session.list", .{ .scope = "workspace", .view = "manager", .archived = true });
+        } else {
+            try s.request("session.list", .{ .scope = "workspace", .view = "manager" });
+        }
+        s.sessions_in_flight = true;
     }
 
     pub fn scopedModel(s: *State) bool {
@@ -231,6 +236,7 @@ pub const State = struct {
         s.side.reset(s.allocator);
         launch.clear(s);
         s.connection = .disconnected;
+        s.sessions_in_flight = false;
         s.queued.cancelRequest();
         s.drafts.resetAdmission();
         s.protocol_version = null;
@@ -558,6 +564,7 @@ pub const State = struct {
             if (seq == 0 and (s.panel == .factory or s.panel == .factory_runs) and std.mem.startsWith(u8, message, "Factory:")) s.panel = .none;
             if (seq == 0 and s.panel == .traces) s.panel = .none;
             if (seq == 0 and s.panel == .heartbeats and std.mem.startsWith(u8, message, "heartbeat.")) s.panel = .none;
+            if (seq == 0 and std.mem.startsWith(u8, message, "session.list failed:")) s.sessions_in_flight = false;
             if (seq == 0 and s.panel == .sessions and (std.mem.startsWith(u8, message, "session.list failed:") or std.mem.startsWith(u8, message, "session.rename failed:"))) {
                 s.session_browser_error = try s.str(message);
                 return true;
@@ -578,8 +585,9 @@ pub const State = struct {
         } else if (try sessions.apply(s, event, p)) {
             if (eq(u8, event, "session.renamed") and json.text(p, "session_id").len == 0) try launch.ready(s, p, true);
         } else if (try panels_api.apply(s, event, p)) {
+            if (eq(u8, event, "session.list_result")) s.sessions_in_flight = false;
             if (s.panel == .plugins and eq(u8, event, "mcp.state")) try @import("resources.zig").connectionsChanged(s);
-            if (s.panel == .sessions and eq(u8, event, "rlm.tree_update")) try s.refreshSessions();
+            if (s.panel == .sessions and eq(u8, event, "rlm.tree_update") and !s.sessions_in_flight) try s.refreshSessions();
         } else if (try @import("../client_host.zig").apply(s, event, p)) {} else {
             if (eq(u8, event, "turn.outcome")) try s.autonomous.observe(s, p);
             if (seq == 0 and eq(u8, event, "prompt.received")) {

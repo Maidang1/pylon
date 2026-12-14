@@ -10,6 +10,7 @@ const heap = std.heap.smp_allocator;
 pub const Job = struct {
     io: std.Io,
     home: S,
+    env: ?*const std.process.Environ.Map = null,
     id: S,
     flow: auth.Flow,
     cancel: process.CancelToken = .{},
@@ -32,7 +33,7 @@ pub const Job = struct {
         defer job.done.store(true, .release);
         var arena = std.heap.ArenaAllocator.init(heap);
         defer arena.deinit();
-        const store = auth.Store{ .a = arena.allocator(), .io = job.io, .home = job.home, .progress = .{ .ctx = job, .write = progress, .cancel = &job.cancel } };
+        const store = auth.Store{ .a = arena.allocator(), .io = job.io, .home = job.home, .env = job.env, .progress = .{ .ctx = job, .write = progress, .cancel = &job.cancel } };
         if (job.flow == .refresh) {
             _ = try store.refresh(job.id, false);
         } else try store.login(job.id, job.flow, null);
@@ -198,7 +199,7 @@ fn execute(s: anytype, cmd: S, args: S) !void {
     if (words.next() != null or !auth.validId(id)) return s.notice("Usage: /login ID [device|oauth] or /login refresh [ID]");
     const job = try heap.create(Job);
     errdefer heap.destroy(job);
-    job.* = .{ .io = store.io, .home = store.home, .id = try heap.dupe(u8, id), .flow = flow };
+    job.* = .{ .io = store.io, .home = store.home, .env = store.env, .id = try heap.dupe(u8, id), .flow = flow };
     errdefer heap.free(job.id);
     try s.noticeFmt("Starting provider authentication for {s}. Use /login cancel to stop.", .{id});
     job.future = try store.io.concurrent(Job.run, .{job});

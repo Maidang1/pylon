@@ -128,6 +128,8 @@ pub fn validId(id: S) bool {
 }
 
 fn checkBase(base: S) !void {
+    if (base.len == 0) return error.InvalidProviderUrl;
+    for (base) |c| if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return error.InvalidProviderUrl;
     const uri = std.Uri.parse(base) catch return error.InvalidProviderUrl;
     if (uri.user != null or uri.query != null or uri.fragment != null) return error.InvalidProviderUrl;
     const host = uri.host orelse return error.InvalidProviderUrl;
@@ -251,12 +253,19 @@ pub const Store = struct {
                 r.status = .configured;
                 r.type = "api_key";
             }
-            if (builtin and def.provider == .bedrock and r.source == .none and eq(std.mem.trimEnd(u8, def.base_url, "/"), std.mem.trimEnd(u8, try s.defaultBase(.bedrock), "/"))) {
-                if (s.env) |env| if ((env.get("AWS_ACCESS_KEY_ID") orelse @as(S, "")).len > 0 and (env.get("AWS_SECRET_ACCESS_KEY") orelse @as(S, "")).len > 0) {
-                    r.status = .configured;
-                    r.source = .environment;
-                    r.type = "sigv4";
-                };
+            if (builtin and def.provider == .bedrock and r.source == .none) {
+                if (s.defaultBase(.bedrock)) |default_base| {
+                    if (eq(std.mem.trimEnd(u8, def.base_url, "/"), std.mem.trimEnd(u8, default_base, "/"))) {
+                        if (s.env) |env| if ((env.get("AWS_ACCESS_KEY_ID") orelse @as(S, "")).len > 0 and (env.get("AWS_SECRET_ACCESS_KEY") orelse @as(S, "")).len > 0) {
+                            r.status = .configured;
+                            r.source = .environment;
+                            r.type = "sigv4";
+                        };
+                    }
+                } else |err| switch (err) {
+                    error.InvalidBedrockRegion => {},
+                    else => return err,
+                }
             }
             try result.append(s.a, r);
         }
@@ -458,5 +467,28 @@ test "provider endpoint and credential validation" {
     try checkBase("https://api.example.test/v1");
     try std.testing.expectError(error.InvalidProviderUrl, checkBase("http://example.test/v1"));
     try std.testing.expectError(error.InvalidProviderUrl, checkBase("https://u:p@example.test/v1"));
+    try std.testing.expectError(error.InvalidProviderUrl, checkBase("https://api.example.test/v1 HTTP/1.1\r\nX-Bad: 1"));
+    try std.testing.expectError(error.InvalidProviderUrl, checkBase("https://api.example.test/v1 "));
     try std.testing.expectError(error.InvalidCredential, checkToken("key\nOther-Header"));
+}
+
+test "Store.rows survives invalid ambient AWS_REGION when custom bedrock profile exists" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(home);
+    const providers_path = try std.fs.path.join(t.allocator, &.{ home, "providers.json" });
+    defer t.allocator.free(providers_path);
+    try @import("fs.zig").atomicWriteFile(t.allocator, t.io, providers_path,
+        \\{"bedrock":{"provider":"bedrock","base_url":"https://bedrock-runtime.us-east-1.amazonaws.com"}}
+    , .fromMode(0o600));
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("AWS_REGION", "BAD_REGION");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const store: Store = .{ .a = arena.allocator(), .io = t.io, .home = home, .env = &env };
+    const listed = try store.rows();
+    try t.expect(listed.len > 0);
 }

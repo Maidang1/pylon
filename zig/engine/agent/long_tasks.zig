@@ -573,10 +573,16 @@ pub fn injectHeartbeat(s: *Session, comptime record: fn (*Session, []const u8) a
         task.next_at_ms = null;
         task.reason = "Steering current turn";
         try save(s, a, st);
-        record(s, try @import("task_sdk.zig").fire(s, a, task.*)) catch |err| {
+        const prompt = @import("task_sdk.zig").fire(s, a, task.*) catch |err| {
+            task.status = .failed;
+            task.reason = "Could not fire heartbeat in the current turn";
+            save(s, a, st) catch {};
+            return err;
+        };
+        record(s, prompt) catch |err| {
             task.status = .failed;
             task.reason = "Could not record heartbeat in the current turn";
-            try save(s, a, st);
+            save(s, a, st) catch {};
             return err;
         };
         return true;
@@ -1023,4 +1029,56 @@ test "heartbeat catalog restores detached roots and scopes equal job IDs to thei
     try t.expectEqual(5000, resumed.schedules[0].next_at_ms.?);
     const empty = try commandLocked(root, a, "schedule.remove", args);
     try t.expectEqual(0, empty.schedules.len);
+}
+
+test "injectHeartbeat marks heartbeat failed when task_sdk.fire fails and tick does not count a fake run" {
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const paths = @import("../runtime.zig").Paths{ .home_dir = home, .workspace = home, .python_script = "" };
+    const config = @import("../llm/responses.zig").Config{ .base_url = "", .api_key = "", .model = "" };
+    var rt: Runtime = undefined;
+    try @import("../composition.zig").init(&rt, t.allocator, io, paths, config);
+    defer rt.deinit();
+    const ws = try rt.workspace(home);
+    const s = try rt.sessions.create(ws, "hb-fail", "hb-fail", .ask);
+    try s.setArchived(true);
+
+    const now = rt.nowMs();
+    var jobs = [_]Schedule{.{
+        .id = "hb-1",
+        .prompt = "check",
+        .agent_owned = true,
+        .delivery_mode = .steer,
+        .every_seconds = 60,
+        .next_at_ms = now - 1000,
+        .status = .scheduled,
+    }};
+    {
+        s.long_tasks.mutex.lockUncancelable(io);
+        defer s.long_tasks.mutex.unlock(io);
+        try save(s, a, .{ .schedules = &jobs });
+    }
+    const Noop = struct {
+        fn rec(_: *Session, _: []const u8) !void {}
+    };
+    s.turn.busy = true;
+    s.turn.steering.accepts_steer = true;
+    try t.expectError(error.SessionArchived, injectHeartbeat(s, Noop.rec));
+    s.turn.busy = false;
+    s.turn.steering.accepts_steer = false;
+
+    // Subsequent tick must NOT treat the failed heartbeat as a completed steered run.
+    try tick(s, now + 5000);
+    s.long_tasks.mutex.lockUncancelable(io);
+    defer s.long_tasks.mutex.unlock(io);
+    const after = try load(s, a);
+    try t.expectEqual(@as(usize, 1), after.schedules.len);
+    try t.expectEqual(.failed, after.schedules[0].status);
+    try t.expectEqual(@as(u64, 0), after.schedules[0].run_count);
 }

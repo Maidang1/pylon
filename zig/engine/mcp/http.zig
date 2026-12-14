@@ -101,6 +101,8 @@ pub const HttpTransport = struct {
     }
 
     pub fn setProtocolVersion(self: *HttpTransport, ver: []const u8) void {
+        if (ver.len == 0 or ver.len > 64) return;
+        for (ver) |ch| if (ch < 0x21 or ch > 0x7e) return;
         const dup = self.allocator.dupe(u8, ver) catch return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -348,4 +350,25 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
+}
+
+test "HttpTransport.setProtocolVersion rejects CRLF, whitespace and control bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tg = TaskGroup.init(io);
+    const closed = std.atomic.Value(bool).init(false);
+    const t = try HttpTransport.init(a, io, &tg, "https://mcp.example.test/rpc", &.{}, null, false, &closed);
+    defer t.deinit();
+    t.setProtocolVersion("2025-03-26\r\nX-Injected: 1");
+    const v1 = try t.getVersionDup();
+    defer a.free(v1);
+    try std.testing.expectEqualStrings("2025-03-26", v1);
+    t.setProtocolVersion("2025 06 18");
+    const v2 = try t.getVersionDup();
+    defer a.free(v2);
+    try std.testing.expectEqualStrings("2025-03-26", v2);
+    t.setProtocolVersion("2025-06-18");
+    const v3 = try t.getVersionDup();
+    defer a.free(v3);
+    try std.testing.expectEqualStrings("2025-06-18", v3);
 }

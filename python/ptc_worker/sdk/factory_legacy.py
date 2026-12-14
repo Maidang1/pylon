@@ -138,10 +138,6 @@ def load_markdown(md: MachineMd, workspace: Path, harness=None):
                     raise MachineError(f"state {sid} emit: conflicting record {name!r}")
                 records[name] = slots
         prompt = agent.get("prompt", "")
-        names = inputs.keys() | spec["params"].keys()
-        if names:
-            pattern = "|".join(re.escape("{" + key + "}") for key in names)
-            prompt = re.sub(pattern, lambda m: "{" + m[0] + "}", prompt)
         group = raw.get("foreach")
         state = MarkdownState(
             label=agent.get("name") or sid, prompt=prompt, entry=raw.get("entry", False),

@@ -258,29 +258,31 @@ pub const Browser = struct {
         var k = raw;
         if (raw.plain() and raw.text.len == 1 and std.ascii.isUpper(raw.text[0])) k.shift = true;
         if (!list.legacy) {
-            if (kb.find(.tree, k)) |action| return switch (action) {
-                .treeNext, .treePrev => b.changeFilter(b.filter.cycle(action == .treePrev)),
-                .treeDefault => b.changeFilter(.default),
-                .treeNoTools => b.changeFilter(.@"no-tools"),
-                .treeUser => b.changeFilter(.@"user-only"),
-                .treeLabeled => b.changeFilter(.@"labeled-only"),
-                .treeAll => b.changeFilter(.all),
-                .treeTime => b.show_time = !b.show_time,
-                .treeLabel => if (n > 0 and b.editor != null) {
-                    const row = list.rows[pos];
-                    try b.editor.?.setText(j.text(row.entry, "label"));
-                    b.editing = row.id();
-                },
-                .treeFold, .treeUnfold => if (n > 0) {
-                    const row = list.rows[pos];
-                    if (action == .treeFold and row.foldable() and !row.folded) {
-                        try b.folds.put(alloc, row.id(), {});
-                    } else if (action == .treeUnfold and row.folded) {
-                        _ = b.folds.remove(row.id());
-                    } else b.selected = list.rows[list.segment(action == .treeUnfold)].id();
-                },
-                else => unreachable,
-            };
+            if (!(b.searching and k.plain() and k.text.len > 0)) {
+                if (kb.find(.tree, k)) |action| return switch (action) {
+                    .treeNext, .treePrev => b.changeFilter(b.filter.cycle(action == .treePrev)),
+                    .treeDefault => b.changeFilter(.default),
+                    .treeNoTools => b.changeFilter(.@"no-tools"),
+                    .treeUser => b.changeFilter(.@"user-only"),
+                    .treeLabeled => b.changeFilter(.@"labeled-only"),
+                    .treeAll => b.changeFilter(.all),
+                    .treeTime => b.show_time = !b.show_time,
+                    .treeLabel => if (n > 0 and b.editor != null) {
+                        const row = list.rows[pos];
+                        try b.editor.?.setText(j.text(row.entry, "label"));
+                        b.editing = row.id();
+                    },
+                    .treeFold, .treeUnfold => if (n > 0) {
+                        const row = list.rows[pos];
+                        if (action == .treeFold and row.foldable() and !row.folded) {
+                            try b.folds.put(alloc, row.id(), {});
+                        } else if (action == .treeUnfold and row.folded) {
+                            _ = b.folds.remove(row.id());
+                        } else b.selected = list.rows[list.segment(action == .treeUnfold)].id();
+                    },
+                    else => unreachable,
+                };
+            }
             if (kb.matches(.deleteCharBackward, k)) {
                 if (b.query.items.len != 0) {
                     var i = b.query.items.len - 1;
@@ -414,4 +416,29 @@ test "tree bindings, editor and navigation keep entry IDs separate from turn IDs
         \\{"type":"session.tree_result","payload":{"label_entry_id":5,"entries":[{"id":5,"label":"猫一"}]}}
     );
     try t.expectEqual(@import("state/state.zig").Panel.none, s.panel);
+}
+
+test "tree browser search accepts uppercase L and T without triggering label or timestamp shortcuts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = State.init(t.allocator);
+    defer s.deinit();
+    const ctx = try ot.Context.init(t.allocator, t.io, .{});
+    defer ctx.deinit() catch unreachable;
+    var b: Browser = .{ .filter = .default };
+    defer b.deinit(t.allocator);
+    _ = try s.applyLine(
+        \\{"type":"session.tree_result","payload":{"current_turn_id":1,"entries":[
+        \\ {"id":1,"turn_id":1,"kind":"user","text":"LLM TODO","active":true}]}}
+    );
+    _ = try b.render(&s, a, ctx);
+    try b.key(&s, .{ .name = "/", .text = "/" }, a);
+    try t.expect(b.searching);
+    try b.key(&s, .{ .name = "L", .text = "L" }, a);
+    try b.key(&s, .{ .name = "T", .text = "T" }, a);
+    try t.expect(b.editing == null);
+    try t.expect(!b.show_time);
+    try t.expectEqualStrings("LT", b.query.items);
 }

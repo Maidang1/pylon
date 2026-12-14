@@ -297,7 +297,7 @@ pub const Transport = struct {
     pub fn handle(d: *Transport, b: anytype, p: V) !bool {
         const cmd = b.command;
         const a = b.ctx.allocator;
-        if (d.navigation.busy() and !eq(cmd, "abort_branch_summary") and !eq(cmd, "get_state") and !eq(cmd, "get_messages"))
+        if (d.navigation.busy() and !eq(cmd, "abort_branch_summary") and !eq(cmd, "get_state") and !(eq(cmd, "get_messages") and field(p, "page") == .null))
             return b.fail("Wait for navigation or use abort_branch_summary");
         inline for (.{
             @import("tree_rpc.zig"), @import("resources_rpc.zig"), @import("stats_rpc.zig"),

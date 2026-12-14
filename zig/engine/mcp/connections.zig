@@ -20,9 +20,18 @@ pub fn category(msg: S) S {
 }
 
 pub fn validateUrl(url: S) !void {
+    if (url.len == 0) return error.InvalidMcpEndpoint;
+    for (url) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '\\') return error.InvalidMcpEndpoint;
     const uri = std.Uri.parse(url) catch return error.InvalidMcpEndpoint;
-    if ((!eq(u8, uri.scheme, "http") and !eq(u8, uri.scheme, "https")) or uri.host == null or uri.user != null or
-        std.mem.indexOfAny(u8, url, "\r\n\x00\\") != null) return error.InvalidMcpEndpoint;
+    const host = uri.host orelse return error.InvalidMcpEndpoint;
+    if (host.isEmpty() or uri.user != null or uri.password != null) return error.InvalidMcpEndpoint;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+        var buf: [256]u8 = undefined;
+        const raw = host.toRaw(&buf) catch return error.InvalidMcpEndpoint;
+        if (std.ascii.eqlIgnoreCase(raw, "localhost") or eq(u8, raw, "127.0.0.1") or eq(u8, raw, "[::1]")) return;
+    }
+    return error.InvalidMcpEndpoint;
 }
 
 const Grant = struct {
@@ -89,4 +98,16 @@ pub fn remove(reg: *Registry, name: S) !bool {
     const removed = try helper.removeGrant(reg.allocator, reg.io, reg.home_dir, name);
     if (removed) reg.invalidateGrant(name);
     return removed;
+}
+
+test "MCP validateUrl allows HTTPS and loopback HTTP case-insensitively and rejects remote HTTP or control chars" {
+    try validateUrl("https://mcp.example.com/rpc");
+    try validateUrl("HTTPS://mcp.example.com/rpc?mode=1");
+    try validateUrl("http://127.0.0.1:8080/mcp");
+    try validateUrl("HTTP://localhost:3000/mcp");
+    try validateUrl("http://[::1]:8080/mcp");
+    try std.testing.expectError(error.InvalidMcpEndpoint, validateUrl("http://mcp.example.com/rpc"));
+    try std.testing.expectError(error.InvalidMcpEndpoint, validateUrl("https://mcp.example.com/rpc\r\nX-Inject: 1"));
+    try std.testing.expectError(error.InvalidMcpEndpoint, validateUrl("https://mcp.example.com/rpc extra"));
+    try std.testing.expectError(error.InvalidMcpEndpoint, validateUrl("https://user@mcp.example.com/rpc"));
 }

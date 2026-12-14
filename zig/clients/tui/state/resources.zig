@@ -15,10 +15,11 @@ fn save(s: anytype, a: std.mem.Allocator, panel: @TypeOf(s.panel), data: anytype
 
 pub fn open(s: anytype) !void {
     const paths = s.paths orelse return s.notice("Resource configuration requires a workspace.");
+    const io = s.io orelse return s.notice("Resource configuration is unavailable.");
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rows = resources.list(a, s.io.?, paths.home, s.workspace) catch |err| {
+    const rows = resources.list(a, io, paths.home, s.workspace) catch |err| {
         s.panel = .none;
         return s.noticeFmt("Cannot list resources ({s}).", .{@errorName(err)});
     };
@@ -28,9 +29,10 @@ pub fn open(s: anytype) !void {
 
 pub fn toggle(s: anytype, row: Value) !void {
     const paths = s.paths orelse return;
+    const io = s.io orelse return;
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
-    resources.set(arena.allocator(), s.io.?, paths.home, s.workspace, text(row, "id"), !j.flag(row, "enabled")) catch |err| {
+    resources.set(arena.allocator(), io, paths.home, s.workspace, text(row, "id"), !j.flag(row, "enabled")) catch |err| {
         s.panel = .none;
         return s.noticeFmt("Cannot save resource settings ({s}).", .{@errorName(err)});
     };
@@ -40,7 +42,7 @@ pub fn toggle(s: anytype, row: Value) !void {
         errdefer fresh.deinit();
         var current = paths.*;
         current.workspace = s.workspace;
-        s.themes = try themes.list(fresh.allocator(), s.io.?, current);
+        s.themes = try themes.list(fresh.allocator(), io, current);
         if (active) |def| themes.select(s, def.name) catch {
             s.custom_theme = null;
         };
@@ -236,4 +238,23 @@ pub fn hint(row: Value) S {
     if (server(row)) return "Tab filter · Enter toggle MCP · Ctrl+O manage · Ctrl+R refresh · Esc close";
     if (j.get(row, "scope") == .null) return "Tab filter · ↑/↓ browse · Enter install · Ctrl+R refresh · Esc close";
     return "Tab filter · Enter toggle · Ctrl+U update · Del remove · Ctrl+R refresh · Esc close";
+}
+
+test "offline resources.open guards null io and opens while disconnected" {
+    const t = std.testing;
+    const state = @import("state.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(home);
+    var paths: @import("../../shared/paths.zig").Paths = .{ .home = home, .workspace = home, .socket = "", .binary = "", .python = "" };
+    var s = state.State.init(t.allocator);
+    defer s.deinit();
+    s.workspace = try s.str(home);
+    s.paths = &paths;
+    try open(&s);
+    try t.expectEqual(state.Panel.none, s.panel);
+    s.io = t.io;
+    try open(&s);
+    try t.expectEqual(state.Panel.resources, s.panel);
 }

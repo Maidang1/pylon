@@ -34,6 +34,8 @@ pub const Catalog = struct {
 
 /// The caller owns the arena for the duration of the lookup and reply.
 pub fn list(arena: std.mem.Allocator, io: std.Io, endpoint: Endpoint) !Catalog {
+    if (endpoint.base_url.len == 0) return error.InvalidUrl;
+    for (endpoint.base_url) |c| if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return error.InvalidUrl;
     const uri = std.Uri.parse(endpoint.base_url) catch return error.InvalidUrl;
     const azure = endpoint.provider == .responses and cloud.isAzure(endpoint.base_url);
     if ((!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) or
@@ -234,4 +236,19 @@ test "Bedrock model summaries preserve order and optional capabilities" {
     try t.expectEqual(0, catalog.levels.map.count());
     try t.expectError(error.InvalidResponse, parseBedrock(a, "{\"data\":[]}"));
     try t.expectError(error.InvalidResponse, parseBedrock(a, "{\"modelSummaries\":[{}]}"));
+}
+
+test "models.list rejects URLs with spaces or CRLF before spawning curl" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidUrl, list(arena.allocator(), std.testing.io, .{
+        .provider = .responses,
+        .base_url = "https://api.example.test/v1\r\nX-Inject: 1",
+        .api_key = "",
+    }));
+    try std.testing.expectError(error.InvalidUrl, list(arena.allocator(), std.testing.io, .{
+        .provider = .responses,
+        .base_url = "https://api.example.test/v1 trailing",
+        .api_key = "",
+    }));
 }

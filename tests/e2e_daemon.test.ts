@@ -888,12 +888,12 @@ print([p["relationship"] for p in peers])`
   test("RLM follow-ups use the current root policy and killing a child discards queued work", async () => {
     const c = await freshSession("sess-rlm-policy")
     try {
-      await readRlmRows(c, '[child := await rlm.spawn("SUBTASK: ready", background=False)]')
+      const [child] = await readRlmRows(c, '[await rlm.spawn("SUBTASK: ready", background=False)]')
       const changed = c.waitForEvent(e => e.type === "mode.changed" && e.payload.mode === "plan")
       c.setMode("plan")
       await changed
       const code = 'RUN: edit.create("followup-write.txt", "x")'
-      const [, result] = await readRlmRows(c, `[await rlm.send(child["id"], ${JSON.stringify(code)}), await rlm.wait(child["id"])]`)
+      const [, result] = await readRlmRows(c, `[await rlm.send(${JSON.stringify(child!.id)}, ${JSON.stringify(code)}), await rlm.wait(${JSON.stringify(child!.id)})]`)
       expect(result!.result).toContain("Blocked by permission mode 'plan'")
       expect(existsSync(join(workspaceDir, "followup-write.txt"))).toBe(false)
 

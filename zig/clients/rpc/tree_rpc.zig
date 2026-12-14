@@ -175,12 +175,14 @@ pub const Navigation = struct {
         self.turn = 0;
         const data = field(ev, "payload");
         if (eq(text(ev, "type"), "error")) return self.request.failure(b.ctx, text(data, "message"));
+        const prev_command = b.command;
+        const prev_id = b.id;
         b.command = self.request.command;
         b.id = self.request.id;
         b.ctx.last_error = null;
         defer {
-            b.command = "";
-            b.id = null;
+            b.command = prev_command;
+            b.id = prev_id;
         }
         complete(b, data, turn, self.target_id, self.label) catch |err| switch (err) {
             error.Disconnected, error.WriteFailed, error.Canceled, error.OutOfMemory => return err,

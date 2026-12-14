@@ -34,7 +34,7 @@ test "updateLlmConfig and config mutators preserve unrelated keys in config.json
     try rt.updateLlmConfig(null, "sk-new", "claude-sonnet-4", null, null);
     try rt.updateProviderConfig(null, null, null, "claude-haiku-4-5", null, null, null);
     try rt.setSkillVisibilityConfig(.user, ws, "deploy", "manual");
-    try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, "server dir", null);
+    try rt.saveMcpTrust(ws, "proj", "node", &.{"srv.js"}, &.{}, "server dir", null, &.{});
     try rt.setMcpServerEnabledConfig(.user, ws, "sqlite", false);
 
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(64 * 1024));

@@ -159,7 +159,7 @@ pub fn handle(self: *daemon.DaemonServer, conn: *daemon.ClientConn, comptime tag
             if (try s.workspace.mcp.resolveTrust(server, allow)) |*details| {
                 var d = details.*;
                 defer d.deinit(self.allocator);
-                try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.cwd, d.url);
+                try rt.saveMcpTrust(s.workspace.path, server, d.command, d.args, d.env, d.cwd, d.url, d.headers);
                 s.workspace.mcp.connectTrusted(server);
             }
             self.emitSnapshot(s);

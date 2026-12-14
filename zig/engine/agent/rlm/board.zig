@@ -307,7 +307,7 @@ pub fn call(s: *Session, token: *CancelToken, method: S, args: std.json.ObjectMa
     // The board lock is released and the new seq is visible before any worker wakes.
     const notice = try mentionNotice(a, post.author, post.seq);
     var receipts: [max_mentions]RlmScheduler.Mention = undefined;
-    schedulerFor(s.rt).boardMentions(s, token, post.author, mentions.names[0..mentions.len], notice, receipts[0..mentions.len]);
+    schedulerFor(s.rt).boardMentions(a, s, token, post.author, mentions.names[0..mentions.len], notice, receipts[0..mentions.len]);
     return std.json.Stringify.valueAlloc(s.allocator, .{
         .post = post,
         .updated = posted.updated,

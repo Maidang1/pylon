@@ -423,3 +423,25 @@ agent = { prompt = "agent.md" }
         self.assertEqual(result["children"], 1)
         self.assertTrue(result["states"]["wait"]["may_still_be_running"])
         self.assertEqual(result["states"]["wait"]["id"], "task-0")
+
+    def test_markdown_render_preserves_double_braces_and_substitutes_declared_single_braces(self):
+        from ptc_worker.sdk.factory_graph import render
+        from ptc_worker.sdk.factory_runtime import runtime_machine
+
+        machine = runtime_machine(
+            "brace-test",
+            {
+                "params": {"item": "demo"},
+                "states": [
+                    {
+                        "id": "step",
+                        "entry": True,
+                        "subagent": {"prompt": "Use {item}, keep {{title}} and {{item}} intact."},
+                    }
+                ],
+                "transitions": [],
+            },
+            self.root,
+        )
+        rendered = render(machine.states["step"], {"item": "demo"}, {})
+        self.assertEqual(rendered, "Use demo, keep {{title}} and {{item}} intact.")

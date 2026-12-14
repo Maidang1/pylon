@@ -250,7 +250,7 @@ fn resolvePluginSource(
         return store.fail(ctx, "Plugin source '{s}' was not found locally and no marketplaces are registered.", .{spec});
     }
 
-    const Match = struct { mkt_name: []const u8, mkt_dir: []const u8, entry: plugins.MarketplaceEntry };
+    const Match = struct { mkt_name: []const u8, mkt_kind: []const u8, mkt_dir: []const u8, entry: plugins.MarketplaceEntry };
     var matches: std.ArrayList(Match) = .empty;
     for (markets.items) |mkt| {
         if (mkt_filter) |mf| {
@@ -259,7 +259,7 @@ fn resolvePluginSource(
         var manifest = plugins.parseMarketplaceManifest(ctx.allocator, ctx.io, mkt.local_dir) catch continue;
         if (manifest.findPlugin(plugin_name)) |entry| {
             // Clone fields needed before manifest deinit or keep manifest alive in arena (CLI uses arena!).
-            try matches.append(ctx.allocator, .{ .mkt_name = mkt.name, .mkt_dir = mkt.local_dir, .entry = entry.* });
+            try matches.append(ctx.allocator, .{ .mkt_name = mkt.name, .mkt_kind = mkt.kind, .mkt_dir = mkt.local_dir, .entry = entry.* });
         }
     }
 
@@ -279,25 +279,38 @@ fn resolvePluginSource(
     }
     switch (m.entry.source.kind) {
         .local => {
-            const pdir = try store.canonical(ctx, try store.join(ctx, &.{ m.mkt_dir, m.entry.source.path.? }));
+            const mkt_root = try store.canonical(ctx, m.mkt_dir);
+            const pdir = try store.canonical(ctx, try store.join(ctx, &.{ mkt_root, m.entry.source.path.? }));
+            if (!isWithinDir(mkt_root, pdir)) return ctx.fail("Marketplace plugin path escapes marketplace directory.");
+            if (eq(m.mkt_kind, "git")) try sources.rejectSymlinks(ctx, pdir);
             return .{ .dir = pdir, .canonical_source = plugin_name, .marketplace = m.mkt_name };
         },
         .git => {
-            const stage = try store.join(ctx, &.{ stage_parent, try std.fmt.allocPrint(ctx.allocator, ".stage-{s}", .{try core.uuid(ctx)}) });
-            try cwd.createDirPath(ctx.io, stage_parent);
-            errdefer cwd.deleteTree(ctx.io, stage) catch {};
-            try cloneGit(ctx, m.entry.source.url.?, m.entry.source.ref, stage);
-            return .{ .dir = stage, .canonical_source = plugin_name, .marketplace = m.mkt_name, .stage_dir = stage };
+            var origin = (try sources.parse(ctx, m.entry.source.url.?)) orelse return ctx.fail("Expected Git source.");
+            if (origin.kind != .git) return ctx.fail("Expected Git source.");
+            if (m.entry.source.ref) |r| origin.ref = r;
+            const checkout = try sources.fetch(ctx, origin, stage_parent);
+            return .{ .dir = checkout.dir, .canonical_source = plugin_name, .marketplace = m.mkt_name, .stage_dir = checkout.stage };
         },
         .git_subdir => {
-            const stage = try store.join(ctx, &.{ stage_parent, try std.fmt.allocPrint(ctx.allocator, ".stage-{s}", .{try core.uuid(ctx)}) });
-            try cwd.createDirPath(ctx.io, stage_parent);
-            errdefer cwd.deleteTree(ctx.io, stage) catch {};
-            try cloneGit(ctx, m.entry.source.url.?, m.entry.source.ref, stage);
-            const sub_dir = try store.join(ctx, &.{ stage, m.entry.source.path.? });
-            return .{ .dir = sub_dir, .canonical_source = plugin_name, .marketplace = m.mkt_name, .stage_dir = stage };
+            var origin = (try sources.parse(ctx, m.entry.source.url.?)) orelse return ctx.fail("Expected Git source.");
+            if (origin.kind != .git) return ctx.fail("Expected Git source.");
+            if (m.entry.source.ref) |r| origin.ref = r;
+            const checkout = try sources.fetch(ctx, origin, stage_parent);
+            errdefer checkout.deinit(ctx);
+            const repo_root = try store.canonical(ctx, checkout.dir);
+            const sub_dir = try store.canonical(ctx, try store.join(ctx, &.{ repo_root, m.entry.source.path.? }));
+            if (!isWithinDir(repo_root, sub_dir)) return ctx.fail("Marketplace git-subdir escapes repository.");
+            return .{ .dir = sub_dir, .canonical_source = plugin_name, .marketplace = m.mkt_name, .stage_dir = checkout.stage };
         },
     }
+}
+
+fn isWithinDir(root: []const u8, path: []const u8) bool {
+    const r = std.mem.trimEnd(u8, root, "/");
+    if (r.len == 0) return path.len > 0 and path[0] == '/';
+    if (!std.mem.startsWith(u8, path, r)) return false;
+    return path.len == r.len or path[r.len] == '/';
 }
 
 fn restoreBackup(ctx: *core.Context, backup: []const u8, dest: []const u8) !void {

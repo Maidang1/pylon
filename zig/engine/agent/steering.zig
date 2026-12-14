@@ -222,10 +222,10 @@ pub fn inject(s: *Session, final: bool) ?bool {
 
 fn recordSteer(s: *Session, text: []const u8) !void {
     try @import("../session/custom.zig").deliver(s);
+    s.emitEvent(.{ .@"user.message" = .{ .text = text } }, true);
     const item = try @import("model_io.zig").messageItem(s.allocator, "user", text);
     defer s.allocator.free(item);
     try s.appendHistory(item);
-    s.emitEvent(.{ .@"user.message" = .{ .text = text } }, true);
 }
 
 fn injectItems(s: *Session, final: bool) !bool {
@@ -252,8 +252,8 @@ fn injectItems(s: *Session, final: bool) !bool {
         if (try imageItem(s.allocator, item)) |image| {
             defer s.allocator.free(image);
             try @import("../session/custom.zig").deliver(s);
-            try s.appendHistory(image);
             @import("../session/image_replay.zig").emitUser(s, text, image);
+            try s.appendHistory(image);
         } else try recordSteer(s, text);
         if (item.inbox == null) agent_only = false;
         injected = true;
@@ -325,4 +325,37 @@ pub fn stopWorker(s: *Session, preserve_schedules: bool) !Stop {
     if (preserve_schedules) s.interrupt() else try long_tasks.interrupt(s);
     try inbox.clearWakes(s, null);
     return result;
+}
+
+test "deferred custom message stays before steered user message on replay" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(home);
+    var rt: @import("../runtime.zig").Runtime = undefined;
+    try @import("../composition.zig").init(&rt, t.allocator, io, .{ .home_dir = home, .workspace = home, .python_script = "" }, .{ .base_url = "", .api_key = "", .model = "" });
+    defer rt.deinit();
+    const ws = try rt.workspace(home);
+    const s = try rt.sessions.create(ws, "steer-order", "steer-order", .ask);
+    try s.ensureDurable();
+    s.turn.busy = true;
+    defer s.turn.busy = false;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"customType":"note","content":"deferred-note","display":true}
+    , .{});
+    try @import("../session/custom.zig").append(s, row);
+    try recordSteer(s, "steered-prompt");
+    // Live history: deferred custom message comes before steered user prompt.
+    try t.expectEqual(@as(usize, 2), s.context.history.items.len);
+    try t.expect(std.mem.indexOf(u8, s.context.history.items[0], "deferred-note") != null);
+    try t.expect(std.mem.indexOf(u8, s.context.history.items[1], "steered-prompt") != null);
+    // Rebuilt history from journal must preserve the exact same order.
+    try s.rebuildContext();
+    try t.expectEqual(@as(usize, 2), s.context.history.items.len);
+    try t.expect(std.mem.indexOf(u8, s.context.history.items[0], "deferred-note") != null);
+    try t.expect(std.mem.indexOf(u8, s.context.history.items[1], "steered-prompt") != null);
 }

@@ -507,14 +507,24 @@ pub const RlmScheduler = struct {
         const notice = try a.print("Session renamed to {s}", .{name});
         defer a.free(notice);
         if (target.parent) |owner| {
+            var scratch_arena = std.heap.ArenaAllocator.init(a);
+            defer scratch_arena.deinit();
+            const scratch = scratch_arena.allocator();
             self.lock();
             defer self.unlock();
+            try self.loadHistoryLocked(owner.root());
             var found: ?*Task = null;
             for (self.tasks.items) |t| {
                 if (t.retired or t.owner != owner or t.child == null) continue;
                 if (t.child == target) {
                     found = t;
                 } else if (std.mem.eql(u8, name, t.name)) return error.DuplicateChildName;
+            }
+            const archived = try std.json.parseFromSliceLeaky([]history.TreeNode, scratch, owner.root().archived_nodes_json.?, .{});
+            for (archived) |node| {
+                if (!std.mem.eql(u8, node.parent_session_id, owner.id)) continue;
+                if (std.mem.eql(u8, node.session_id, target.id)) continue;
+                if (std.mem.eql(u8, name, node.name)) return error.DuplicateChildName;
             }
             const task = found orelse return error.UnknownTask;
             const copy = try a.dupe(u8, name);
@@ -628,6 +638,18 @@ pub const RlmScheduler = struct {
         const copy = try a.dupe(u8, saved.id);
         a.free(t.id);
         t.id = copy;
+        const answer = try history.savedAnswer(scratch, owner, saved);
+        const answer_dup = try a.dupe(u8, answer);
+        a.free(t.result);
+        t.result = answer_dup;
+        const finished = saved.updated_at_ms orelse self.rt.nowMs();
+        const duration = @max(saved.duration_ms orelse 0, 0);
+        t.finished_ms = finished;
+        t.started_ms = finished - duration;
+        t.replied_since_task = saved.replied_since_task orelse false;
+        if (t.delegation.verify) |command| {
+            if (saved.ok) |passed| t.evidence = try verification.restored(a, command, passed);
+        }
         if (saved.progress_note) |note| t.progress_note = try a.dupe(u8, note);
         t.progress_note_at_ms = saved.progress_note_at_ms;
         t.child = child;
@@ -829,8 +851,12 @@ pub const RlmScheduler = struct {
         times: [32]i64 = @splat(std.math.minInt(i64)),
         next: usize = 0,
 
+        fn canAdmit(self: MentionWindow, now: i64) bool {
+            return self.times[self.next] < now - std.time.ms_per_min;
+        }
+
         fn admit(self: *MentionWindow, now: i64) bool {
-            if (self.times[self.next] >= now - std.time.ms_per_min) return false;
+            if (!self.canAdmit(now)) return false;
             self.times[self.next] = now;
             self.next = (self.next + 1) % self.times.len;
             return true;
@@ -845,7 +871,7 @@ pub const RlmScheduler = struct {
         @"error": ?[]const u8 = null,
     };
 
-    fn mentionTarget(self: *RlmScheduler, caller: *Session, rows: []const family.Member, author: []const u8, name: []const u8) !*Task {
+    fn resolveMentionMember(caller: *Session, rows: []const family.Member, author: []const u8, name: []const u8) !family.Member {
         const eql = std.mem.eql;
         if (eql(u8, name, author) or eql(u8, name, caller.id)) return error.SelfMention;
         var target: ?family.Member = null;
@@ -855,16 +881,13 @@ pub const RlmScheduler = struct {
             if (target != null) return error.AmbiguousMention;
             target = m;
         }
-        const member = target orelse return error.UnknownTask;
-        return self.familyTarget(caller, member.session_id);
+        return target orelse error.UnknownTask;
     }
 
     /// Called once after a post commits. Resolve the names and enqueue each
     /// recipient at most once, even when several aliases name the same child.
-    pub fn boardMentions(self: *RlmScheduler, caller: *Session, token: *shell.CancelToken, author: []const u8, names: []const []const u8, notice: []const u8, out: []Mention) void {
-        var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
-        defer arena.deinit();
-        const rows = self.familySnapshot(arena.allocator(), caller) catch |err| {
+    pub fn boardMentions(self: *RlmScheduler, scratch: Allocator, caller: *Session, token: *shell.CancelToken, author: []const u8, names: []const []const u8, notice: []const u8, out: []Mention) void {
+        const rows = self.familySnapshot(scratch, caller) catch |err| {
             for (names, out) |name, *row| row.* = .{ .name = name, .status = .failed, .@"error" = @errorName(err) };
             return;
         };
@@ -876,10 +899,44 @@ pub const RlmScheduler = struct {
                 row.@"error" = "Interrupted";
                 continue;
             }
-            const t = self.mentionTarget(caller, rows, author, name) catch |err| {
+            const member = resolveMentionMember(caller, rows, author, name) catch |err| {
                 row.status = switch (err) {
                     error.SelfMention => .self,
                     error.AmbiguousMention => .ambiguous,
+                    error.UnknownTask => .not_found,
+                };
+                continue;
+            };
+            row.task_id = member.task_id;
+            row.session_id = member.session_id;
+            // Check duplicate, closed, and rate limit before promoting an archived child.
+            var is_dup = false;
+            for (out[0..i]) |prior| {
+                if (prior.session_id != null and std.mem.eql(u8, prior.session_id.?, member.session_id)) {
+                    is_dup = true;
+                    break;
+                }
+            }
+            if (is_dup) {
+                row.status = .duplicate;
+                continue;
+            }
+            if (std.mem.eql(u8, member.status, "killed") or std.mem.eql(u8, member.status, "failed")) {
+                row.status = .closed;
+                row.@"error" = member.status;
+                continue;
+            }
+            {
+                self.lock();
+                const limited = if (self.mention_windows.get(caller)) |w| !w.canAdmit(std.Io.Clock.awake.now(self.rt.io).toMilliseconds()) else false;
+                self.unlock();
+                if (limited) {
+                    row.status = .rate_limited;
+                    continue;
+                }
+            }
+            const t = self.familyTarget(caller, member.session_id) catch |err| {
+                row.status = switch (err) {
                     error.UnknownTask => .not_found,
                     error.TaskClosed => .closed,
                     else => .failed,
@@ -1825,10 +1882,8 @@ pub const RlmScheduler = struct {
                 });
             }
         } else {
-            const nodes = try history.loadNodes(self.rt, id, arena);
-            for (try retirement.visible(arena, nodes, try retirement.load(arena, self.rt, id), &.{})) |node| {
-                try rows.append(arena, .{ .session_id = node.session_id, .parent_session_id = node.parent_session_id, .name = node.name, .status = node.status, .model = node.model, .updated_at_ms = node.updated_at_ms });
-            }
+            const nodes = try history.loadSessionRows(self.rt, id, arena);
+            return retirement.visible(arena, nodes, try retirement.load(arena, self.rt, id), &.{});
         }
         return rows.items;
     }
@@ -2057,4 +2112,87 @@ test "board mentions budget expires after the one-minute window" {
     for (0..32) |_| try std.testing.expect(window.admit(500));
     try std.testing.expect(!window.admit(501));
     try std.testing.expect(window.admit(501 + std.time.ms_per_min));
+}
+
+test "familyTarget preserves saved answer, timing, verification and archived sibling rename uniqueness" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const home = try std.fs.path.join(a, &.{ base, "home" });
+    defer a.free(home);
+    const ws_dir = try std.fs.path.join(a, &.{ base, "ws" });
+    defer a.free(ws_dir);
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "ws");
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const mem = arena.allocator();
+
+    // First daemon run: create two children ("alpha" with verify passed, "beta"), persist their task_state + route.
+    var alpha_sid: []u8 = undefined;
+    var alpha_task_id: []u8 = undefined;
+    var beta_sid: []u8 = undefined;
+    {
+        var rt: Runtime = undefined;
+        try @import("../../composition.zig").init(&rt, a, io, .{ .home_dir = home, .workspace = ws_dir, .python_script = "runtime.py" }, .{ .base_url = "", .api_key = "", .model = "" });
+        defer rt.deinit();
+        const ws = try rt.workspace(ws_dir);
+        const root = try rt.sessions.create(ws, "root", "root", .full_access);
+        try root.ensureDurable();
+        const sched = @import("runtime_scheduler.zig").forRuntime(&rt);
+
+        var verify_args: std.json.ObjectMap = .empty;
+        try verify_args.put(mem, "verify", .{ .string = "true" });
+        const t1 = try sched.newTask(root, .subagent, "rlm", "alpha", "check alpha", true, verify_args);
+        t1.child = try rt.sessions.createChild(root, "alpha");
+        t1.started_ms = 1_000;
+        t1.finished_ms = 2_500;
+        t1.replied_since_task = true;
+        t1.evidence = try verification.restored(a, "true", true);
+        try sched.register(t1);
+        sched.complete(t1, .done, "saved alpha answer");
+        t1.started_ms = 1_000;
+        t1.finished_ms = 2_500;
+        t1.replied_since_task = true;
+        sched.recordStateLocked(t1);
+        alpha_sid = try a.dupe(u8, t1.child.?.id);
+        alpha_task_id = try a.dupe(u8, t1.id);
+
+        const t2 = try sched.newTask(root, .subagent, "rlm", "beta", "check beta", true, null);
+        t2.child = try rt.sessions.createChild(root, "beta");
+        try sched.register(t2);
+        sched.complete(t2, .done, "saved beta answer");
+        beta_sid = try a.dupe(u8, t2.child.?.id);
+    }
+    defer a.free(alpha_sid);
+    defer a.free(alpha_task_id);
+    defer a.free(beta_sid);
+
+    // Second daemon run (simulated restart): rename alpha, check saved answer/duration/ok survive, and reject collision with archived beta.
+    {
+        var rt: Runtime = undefined;
+        try @import("../../composition.zig").init(&rt, a, io, .{ .home_dir = home, .workspace = ws_dir, .python_script = "runtime.py" }, .{ .base_url = "", .api_key = "", .model = "" });
+        defer rt.deinit();
+        const root = rt.sessions.get("root").?;
+        const sched = @import("runtime_scheduler.zig").forRuntime(&rt);
+
+        // Colliding with archived sibling "beta" must fail with DuplicateChildName.
+        try std.testing.expectError(error.DuplicateChildName, sched.renameSession(root, alpha_sid, "beta"));
+
+        // Renaming alpha promotes it via familyTarget and preserves result, duration, verification ok, and replied_since_task.
+        const renamed = try sched.renameSession(root, alpha_sid, "alpha-renamed");
+        defer a.free(renamed);
+        const status = try sched.statusJson(root, alpha_task_id);
+        defer a.free(status);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, mem, status, .{});
+        try std.testing.expectEqualStrings("alpha-renamed", parsed.object.get("name").?.string);
+        try std.testing.expectEqualStrings("saved alpha answer", parsed.object.get("result").?.string);
+        try std.testing.expectEqual(true, parsed.object.get("ok").?.bool);
+        try std.testing.expectEqual(true, parsed.object.get("replied_since_task").?.bool);
+        try std.testing.expectEqual(@as(i64, 1_500), parsed.object.get("duration_ms").?.integer);
+    }
 }
