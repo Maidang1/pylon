@@ -860,7 +860,7 @@ test {
 test "socket startup preserves files, links and existing directory permissions" {
     const io = std.testing.io;
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(parent);
