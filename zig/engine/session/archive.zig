@@ -10,7 +10,8 @@ const tree = @import("tree.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Event = struct { name: []const u8, payload: Value };
-pub const Row = union(enum) { semantic: Value, turn: []const u8, item: Value, event: Event, compaction: []const u8, branch_summary: journal.BranchSummary };
+pub const CompactionWindow = struct { summary: []const u8, retained: []const Value = &.{} };
+pub const Row = union(enum) { semantic: Value, turn: []const u8, item: Value, event: Event, compaction: []const u8, compaction_window: CompactionWindow, branch_summary: journal.BranchSummary };
 const Header = struct {
     format: []const u8,
     version: u8,
@@ -54,7 +55,7 @@ fn portableEvent(name: []const u8) bool {
     for ([_][]const u8{
         "user.message",   "llm.text_done", "llm.reasoning_done", "system.notice",  "error",
         "ptc.exec_start", "ptc.exec_end",  "shell.exec_start",   "shell.exec_end", "mcp.call_start",
-        "mcp.call_end",
+        "mcp.call_end",   "session.custom_message",
     }) |supported| if (std.mem.eql(u8, name, supported)) return true;
     return false;
 }
@@ -76,11 +77,19 @@ const Capture = struct {
             .semantic => .{ .semantic = obj.get("record") orelse return },
             .item => .{ .item = obj.get("item") orelse return error.MissingItem },
             .turn => .{ .turn = frames.getStringField(obj, "label") orelse "" },
-            .compaction => .{ .compaction = frames.getStringField(obj, "summary") orelse "" },
+            .compaction => blk: {
+                const summary = frames.getStringField(obj, "summary") orelse "";
+                if (obj.get("retained")) |v| {
+                    if (v == .array and v.array.items.len > 0) {
+                        break :blk .{ .compaction_window = .{ .summary = summary, .retained = v.array.items } };
+                    }
+                }
+                break :blk .{ .compaction = summary };
+            },
             .branch_summary => .{ .branch_summary = try std.json.parseFromValueLeaky(journal.BranchSummary, c.a, .{ .object = obj }, .{ .ignore_unknown_fields = true }) },
             .event => blk: {
                 const name = frames.getStringField(obj, "event") orelse return error.MissingEvent;
-                if (!portableEvent(name) and !(c.fork != null and std.mem.eql(u8, name, "session.custom_message"))) return;
+                if (!portableEvent(name)) return;
                 const payload = obj.get("payload") orelse return error.MissingPayload;
                 if (c.fork) |fork| {
                     if (@import("../../core/values.zig").integer(payload, "image_count") > 0)
@@ -145,7 +154,10 @@ fn decodePath(a: Allocator, raw: []const u8, fork: ?LocalFork) !Document {
         const r = try std.json.parseFromSliceLeaky(Row, a, raw_line, .{});
         switch (r) {
             .item => |item| if (item != .object) return error.InvalidItem,
-            .event => |ev| if ((!portableEvent(ev.name) and !(fork != null and std.mem.eql(u8, ev.name, "session.custom_message"))) or ev.payload != .object) return error.InvalidEvent,
+            .event => |ev| if (!portableEvent(ev.name) or ev.payload != .object) return error.InvalidEvent,
+            .compaction_window => |window| {
+                for (window.retained) |item| if (item != .object) return error.InvalidItem;
+            },
             else => {},
         }
         try rows.append(a, r);
@@ -223,6 +235,9 @@ pub fn openAs(a: Allocator, source: *Session, doc: Document, title: []const u8, 
                 if (retained) |items| {
                     try j.entry(.compaction, .{ .summary = summary, .retained = items });
                 } else try j.entry(.compaction, .{ .summary = summary });
+            },
+            .compaction_window => |window| {
+                try j.entry(.compaction, .{ .summary = window.summary, .retained = if (window.retained.len > 0) window.retained else null });
             },
             .branch_summary => |summary| try j.entry(.branch_summary, summary),
             .event => |ev| {
@@ -346,6 +361,7 @@ pub fn markdown(a: Allocator, doc: Document) ![]const u8 {
         },
         .semantic => {},
         .compaction => |summary| try section(w, .System, summary),
+        .compaction_window => |window| try section(w, .System, window.summary),
         .branch_summary => |record| try section(w, .System, record.summary),
         else => {},
     };

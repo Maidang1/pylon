@@ -59,31 +59,7 @@ pub const State = struct {
 // Never promote a caller-supplied role or arbitrary tool blocks to model
 // instructions. Custom content is user-level input, even when display=false.
 fn modelItem(a: A, row: V) ![]u8 {
-    const content = v.field(row, "content");
-    if (content != .array) return journal.messageItem(a, "user", v.text(row, "content"));
-    var out: std.Io.Writer.Allocating = .init(a);
-    defer out.deinit();
-    const w = &out.writer;
-    try w.writeAll("{\"role\":\"user\",\"content\":[");
-    var first = true;
-    for (content.array.items) |block| {
-        const kind = v.text(block, "type");
-        if (v.eq(kind, "image")) {
-            const url = try a.print("data:{s};base64,{s}", .{ v.text(block, "mimeType"), v.text(block, "data") });
-            defer a.free(url);
-            _ = @import("../../core/image_url.zig").Image.parse(url) catch continue;
-            if (!first) try w.writeByte(',');
-            try std.json.Stringify.value(.{ .type = "input_image", .image_url = url }, .{}, w);
-        } else {
-            const text = if (block == .string) block.string else if (v.eq(kind, "text") or v.eq(kind, "input_text")) v.text(block, "text") else continue;
-            if (!first) try w.writeByte(',');
-            try std.json.Stringify.value(.{ .type = "input_text", .text = text }, .{}, w);
-        }
-        first = false;
-    }
-    if (first) return journal.messageItem(a, "user", "");
-    try w.writeAll("]}");
-    return out.toOwnedSlice();
+    return journal.customMessageItem(a, row);
 }
 
 pub fn markWarning(s: *Session) !void {

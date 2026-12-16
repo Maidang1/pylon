@@ -103,6 +103,16 @@ fn lockHome(ctx: *core.Context, local: bool) ![]const u8 {
     const home = try store.join(ctx, &.{ proj, ".pylon" });
     const uh = try userHome(ctx);
     if (eq(home, uh)) return ctx.fail("The project .pylon directory is also PYLON_HOME. Use a separate workspace.");
+    // The workspace is agent-writable: a symlink here would redirect project
+    // plugin operations (including remove/delete) into the user's install.
+    const plugins_dir = try store.join(ctx, &.{ home, "plugins" });
+    const registry_path = try store.join(ctx, &.{ plugins_dir, "registry.json" });
+    const installed_dir = try store.join(ctx, &.{ plugins_dir, "installed" });
+    for ([_][]const u8{ home, plugins_dir, registry_path, installed_dir }) |path| {
+        if (try store.stat(ctx, path, false)) |info| {
+            if (info.kind == .sym_link) return store.fail(ctx, "Project plugin path must not be a symlink: {s}", .{path});
+        }
+    }
     return home;
 }
 
@@ -494,6 +504,11 @@ fn cmdList(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
                 if (p.enabled) "true" else "false",
             });
         }
+        try aw.writer.writeAll("],\"diagnostics\":[");
+        for (disc.diagnostics.items, 0..) |d, i| {
+            if (i > 0) try aw.writer.writeByte(',');
+            try aw.writer.writeAll(try core.stringify(ctx.allocator, d));
+        }
         try aw.writer.writeAll("]}");
         return aw.toOwnedSlice();
     }
@@ -518,7 +533,10 @@ fn cmdList(ctx: *core.Context, argv: []const []const u8) ![]const u8 {
             },
         ));
     }
-    if (lines.items.len == 0) return "No installed plugins.";
+    if (lines.items.len == 0 and disc.diagnostics.items.len == 0) return "No installed plugins.";
+    for (disc.diagnostics.items) |d| {
+        try lines.append(ctx.allocator, try std.fmt.allocPrint(ctx.allocator, "warning: {s}", .{d}));
+    }
     return std.mem.join(ctx.allocator, "\n", lines.items);
 }
 
@@ -537,12 +555,14 @@ fn cmdSetEnabled(ctx: *core.Context, argv: []const []const u8, enabled: bool) ![
         }
     }
     const target_name = name orelse return ctx.fail(if (enabled) "Usage: pylon-agent plugin enable <name> [--local]" else "Usage: pylon-agent plugin disable <name> [--local]");
-    const lhome = try lockHome(ctx, local);
+    const uh = try userHome(ctx);
+    // Resolve the scope before locking so the lock and the modified registry match.
+    const scope: plugins.Scope = if (local) .project else (try plugins.locateScope(ctx.allocator, ctx.io, ctx.paths.workspace, uh, target_name) orelse return store.fail(ctx, "Plugin '{s}' is not installed.", .{target_name}));
+    const lhome = if (scope == .project) try lockHome(ctx, true) else uh;
     const lock = try store.lock(ctx, lhome);
     defer lock.deinit();
 
-    const uh = try userHome(ctx);
-    const scope = plugins.setEnabled(ctx.allocator, ctx.io, ctx.paths.workspace, uh, target_name, if (local) .project else null, enabled) catch |err| switch (err) {
+    _ = plugins.setEnabled(ctx.allocator, ctx.io, ctx.paths.workspace, uh, target_name, scope, enabled) catch |err| switch (err) {
         error.PluginNotFound => return store.fail(ctx, "Plugin '{s}' is not installed.", .{target_name}),
         else => return err,
     };

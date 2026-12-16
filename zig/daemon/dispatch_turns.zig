@@ -49,9 +49,15 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             const prompt = try self.allocator.print("Implement this approved plan:\n\n{s}", .{plan});
             errdefer self.allocator.free(prompt);
             const target = try rt.sessions.createRoot(conn.workspace, null, "Implement plan", .ask, false);
+            // Apply the connection's launch options while the new root is idle,
+            // then attach, then claim the turn slot. A failed attach must not
+            // leave a turn running on an unattached session.
+            if (!self.attach(conn, target)) {
+                self.allocator.free(prompt);
+                return;
+            }
             if (!target.tryBeginPrompt(true)) return error.SessionBusy;
             errdefer target.end();
-            self.attach(conn, target);
             try rt.tasks.spawn(loop.runTurnThread, .{ target, prompt, null, true, null, false, null });
             return self.replyTyped(conn, target.id, .{ .@"turn.accepted" = .{} });
         },

@@ -86,13 +86,14 @@ pub const Bash = struct {
         try write(b.ctx, .{ .type = "session_event", .activeSessionId = b.session.?.id, .event = payload });
     }
 
-    fn end(self: *Bash, b: anytype, exit_code: ?i64, cancelled: bool, truncated: bool, failure: ?S) !void {
+    fn end(self: *Bash, b: anytype, exit_code: ?i64, cancelled: bool, truncated: bool, failure: ?S, output: ?S) !void {
         try publish(b, .{
             .type = "bash_end",
             .exitCode = if (exit_code) |n| V{ .integer = n } else V.null,
             .cancelled = cancelled,
             .truncated = truncated,
             .errorMessage = failure,
+            .output = output,
             .runId = self.run_id,
             .transient = if (self.transient) @as(?bool, true) else null,
         });
@@ -125,7 +126,7 @@ pub const Bash = struct {
         } else if (eq(kind, "consult.error")) {
             defer self.reset();
             const reason = if (self.denied) "Bash requires interactive approval. Prime RPC rejected the request without running it." else text(p, "text");
-            if (self.streamed and self.started) return self.end(b, null, false, false, reason);
+            if (self.streamed and self.started) return self.end(b, null, false, false, reason, null);
             return r.failure(b.ctx, reason);
         } else if (eq(kind, "consult.bash.end") or eq(kind, "consult.cancelled")) {
             defer self.reset();
@@ -149,7 +150,9 @@ pub const Bash = struct {
                 try s.history.rows.append(a, row);
                 if (!self.exclude) try s.bash_context.append(a, row);
             }
-            if (self.streamed) return self.end(b, exit_code, cancelled, truncated, null);
+            // The live preview caps at 50 KiB; hand the authoritative final
+            // tail to streaming clients when their preview was truncated.
+            if (self.streamed) return self.end(b, exit_code, cancelled, truncated, null, if (!cancelled and truncated) output else null);
             try r.success(b.ctx, .{ .output = output, .exitCode = exit_code, .cancelled = cancelled, .truncated = truncated });
         }
     }
@@ -227,16 +230,14 @@ pub const Maintenance = struct {
                 if (eq(notice, "Compaction interrupted.") or eq(notice, "Refine interrupted.")) self.interrupted = true;
                 self.notice = try a.dupe(u8, notice);
             } else if (self.compacting() and eq(kind, "compact.summary")) {
-                // Manual compaction keeps the new summary as its first
-                // entry. The daemon uses its journal ID for this event.
+                // Manual compaction result metadata only; the shared event
+                // path applies the summary to the transcript.
                 const s = b.session.?;
-                const summary = text(p, "summary");
                 self.result = try messages.value(a, .{
-                    .summary = summary,
+                    .summary = text(p, "summary"),
                     .firstKeptEntryId = try a.print("{d}", .{seq}),
                     .tokensBefore = s.history.context_tokens,
                 });
-                try s.history.compact(s.arena.allocator(), b.ctx, summary, self.instructions);
             } else if (!self.compacting() and (eq(kind, "harness.refine_proposal") or eq(kind, "refine.proposals"))) {
                 self.result = try messages.value(a, p);
             }

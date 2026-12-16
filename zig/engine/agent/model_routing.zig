@@ -254,7 +254,17 @@ pub const Batch = struct {
         self.images = self.images or includesImage(item);
     }
 
+    /// A mid-turn steer can append a new user item with an attachment. That
+    /// image belongs to this turn, so routing must see it even though the
+    /// turn started with a text-only prompt.
+    pub fn syncHistory(self: *Batch, items: []const S) void {
+        if (self.images or items.len == 0) return;
+        const last = items[items.len - 1];
+        if (std.mem.startsWith(u8, last, "{\"role\":\"user\"") and includesImage(last)) self.images = true;
+    }
+
     pub fn forStep(self: *Batch, a: A, s: *Session, cfg: llm.Config) !Route {
+        self.syncHistory(s.historyItems());
         const unchanged: Route = .{ .cfg = cfg };
         if (!self.images and !hasMedia(s.historyItems())) return unchanged;
         const settings = try Settings.load(a, s);

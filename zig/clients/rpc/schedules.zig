@@ -240,7 +240,10 @@ fn withdraw(b: anytype, owner: S, id: S, heartbeat: bool) !void {
     const s = b.session orelse return;
     if (!eq(owner, s.id) or s.queue.local.count() == 0) return;
     const key = try b.ctx.allocator.print("{s}:{s}", .{ if (heartbeat) "heartbeat" else "scheduled", id });
-    if (s.queue.local.withdraw(key)) try b.actionsChanged();
+    if (s.queue.local.withdraw(key)) {
+        s.queue.releaseLocalIfEmpty();
+        try b.actionsChanged();
+    }
 }
 
 pub fn observe(b: anytype, state: V) !void {

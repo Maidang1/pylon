@@ -94,6 +94,9 @@ pub const Picker = struct {
     source_index: usize = 0,
     edits: std.StringHashMapUnmanaged(S) = .empty,
     refreshing: ?S = null,
+    /// The user moved the selection while a refresh was in flight; a late
+    /// reply must not jump back to the old highlight.
+    refresh_moved: bool = false,
     from_command: bool = false,
     applied_command: bool = false,
 
@@ -143,14 +146,17 @@ pub const Picker = struct {
         // Resolve the highlighted model by identity on both paths.
         if (!s.panels.model_loading) {
             if (p.refreshing) |key_id| {
-                for (out.items, 0..) |item, i| {
-                    if (eq(u8, item.key, key_id)) {
-                        p.index = i;
-                        break;
+                if (!p.refresh_moved) {
+                    for (out.items, 0..) |item, i| {
+                        if (eq(u8, item.key, key_id)) {
+                            p.index = i;
+                            break;
+                        }
                     }
                 }
                 s.allocator.free(key_id);
                 p.refreshing = null;
+                p.refresh_moved = false;
             }
         }
         return .{ .rows = out.items, .count = count, .total = total };
@@ -159,6 +165,13 @@ pub const Picker = struct {
     pub fn select(p: *Picker, index: usize) void {
         p.index = index;
         p.in_list = true;
+        if (p.refreshing != null) p.refresh_moved = true;
+    }
+
+    fn clearRefresh(p: *Picker, a: A) void {
+        if (p.refreshing) |key_id| a.free(key_id);
+        p.refreshing = null;
+        p.refresh_moved = false;
     }
 
     pub fn scroll(p: *Picker, s: anytype, a: A, up: bool, by: usize) !void {
@@ -172,6 +185,7 @@ pub const Picker = struct {
     }
 
     pub fn paste(p: *Picker, a: A, bytes: S) !void {
+        p.clearRefresh(a);
         var clean: std.ArrayList(u8) = .empty;
         defer clean.deinit(a);
         for (bytes) |b| {
@@ -220,17 +234,19 @@ pub const Picker = struct {
         }
         if (k.ctrl and k.is("r")) {
             const result = try p.choices(s, a);
-            if (p.refreshing == null and p.index < result.rows.len)
-                p.refreshing = try s.allocator.dupe(u8, result.rows[p.index].key);
+            p.clearRefresh(s.allocator);
+            if (p.index < result.rows.len) p.refreshing = try s.allocator.dupe(u8, result.rows[p.index].key);
             return @import("state/state_panels.zig").lookupModels(s, p.source(s), true);
         }
         if (k.is("tab") and k.plain()) {
+            p.clearRefresh(s.allocator);
             p.source_index = rotate(p.source_index, s.panels.catalog.sources.items.len + 1, k.shift);
             p.resetSelection();
             return;
         }
         const back = kb.matches(.deleteCharBackward, k);
         if (back or kb.matches(.deleteCharForward, k)) {
+            if (p.query.items.len > 0) p.clearRefresh(s.allocator);
             const other = p.adjacent(back);
             const start = @min(other, p.cursor);
             try p.query.replaceRange(s.allocator, start, @max(other, p.cursor) - start, "");

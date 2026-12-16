@@ -136,9 +136,14 @@ assert (await goal.get())["goal"]["status"] == "complete"
 await rlm_heartbeat.update(h["id"], interval="1s", instruction="read tests", status="resume")`)
     for (let n = 0; n < 80 && f.modelInputs.length === 0; n++) await Bun.sleep(50)
     expect(String(f.modelInputs[0]?.at(-1)?.content)).toContain("[inbox heartbeat " + id)
-    // Wait for the scheduled answer to commit before submitting another cell.
-    for (let n = 0; n < 80 && !f.replay.some(e => e.type === "long_tasks.state" &&
-      e.payload.schedules.some((j: { run_count: number }) => j.run_count > 0)); n++) await Bun.sleep(50)
+    // Wait for the scheduled answer to commit and the turn to settle before submitting another cell.
+    for (let n = 0; n < 160; n++) {
+      const committed = f.replay.some(e => e.type === "long_tasks.state" &&
+        e.payload.schedules.some((j: { run_count: number }) => j.run_count > 0))
+      const busy = (await f.snapshot("session.inspect")).payload.busy
+      if (committed && !busy) break
+      await Bun.sleep(50)
+    }
     await exec(f, `h = (await rlm_heartbeat.delete("` + id + `"))["heartbeat"]
 assert h["status"] == "cancelled" and h["run_count"] > 0, h
 assert (await rlm_heartbeat.list())["heartbeats"] == []

@@ -316,7 +316,7 @@ const Bridge = struct {
             };
             s.phase = .selecting;
             s.deadline = self.now() + 5000;
-            s.connection.?.sendCommand(.{ .@"workspace.select" = .{ .path = s.ctx.paths.workspace, .questions = false, .tool_images = true } }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
+            s.connection.?.sendCommand(.{ .@"workspace.select" = .{ .path = s.ctx.paths.workspace, .questions = false, .tool_images = true, .launch = s.ctx.launch_options } }) catch try self.lost(s, "Daemon disconnected while waiting for a reply");
             return true;
         }
         var progressed = false;

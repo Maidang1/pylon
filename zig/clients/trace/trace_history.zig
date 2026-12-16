@@ -169,6 +169,10 @@ fn stepsOnPath(a: Allocator, path: []const Value) !Value {
         }
         if (j.same(kind, "undo") or j.same(kind, "redo")) _ = try addStep(a, &steps, entry, turn, kind, if (j.same(kind, "undo")) "Conversation rewound" else "Conversation restored", try fields(a, .{ .Notice = j.get(entry, "notice") }));
         if (j.same(kind, "compaction")) _ = try addStep(a, &steps, entry, turn, "compaction", "Context compacted", try fields(a, .{ .Summary = j.get(entry, "summary") }));
+        if (j.same(kind, "branch_summary")) {
+            const summary = j.str(entry, "summary");
+            _ = try addStep(a, &steps, entry, turn, "branch_summary", try headline(a, summary, "Branch summary"), try fields(a, .{ .Summary = j.get(entry, "summary") }));
+        }
         if (!j.same(kind, "event")) continue;
         const tag = std.meta.stringToEnum(wire.Event, j.str(entry, "event")) orelse continue;
         const event = wire.decodeEvent(a, tag, j.get(entry, "payload")) catch |err| switch (err) {
@@ -247,6 +251,14 @@ fn stepsOnPath(a: Allocator, path: []const Value) !Value {
             .@"mode.changed" => |p| _ = try addStep(a, &steps, entry, turn, "notice", "Permission mode changed", try fields(a, .{ .Mode = j.s(p.mode) })),
             .@"skill.loaded" => |p| _ = try addStep(a, &steps, entry, turn, "notice", "Skill loaded", try fields(a, .{ .Skill = j.s(p.name), .Source = j.s(p.source), .Via = scalar(p.via) })),
             .@"ptc.kernel_started" => |p| _ = try addStep(a, &steps, entry, turn, "notice", "Python kernel started", try fields(a, .{ .Sandbox = scalar(p.sandbox), .PID = scalar(p.pid) })),
+            .@"session.custom_message" => {
+                const epayload = j.get(entry, "payload");
+                const message = j.get(epayload, "message");
+                const content = j.get(message, "content");
+                const body = if (content == .string) content.string else j.string(a, content) catch "";
+                const index = try addStep(a, &steps, entry, turn, "custom", try headline(a, body, "Custom message"), try fields(a, .{ .Message = j.s(body), .Deferred = if (j.yes(j.get(epayload, "deferred"))) j.s("queued until next boundary") else Value.null, .Primary = if (j.yes(j.get(epayload, "primary"))) j.s("true") else Value.null, .Restored = if (j.yes(j.get(epayload, "restored"))) j.s("true") else Value.null }));
+                try steps.array.items[index].object.put(a, "status", j.s("ok"));
+            },
             else => {},
         }
     }
@@ -290,12 +302,16 @@ const History = struct {
         return .{ .contributors = .empty };
     }
     fn add(self: *History, a: Allocator, label: []const u8, bytes: Value) !void {
+        try self.addCount(a, label, 1, bytes);
+    }
+    fn addCount(self: *History, a: Allocator, label: []const u8, count: i64, bytes: Value) !void {
+        if (count <= 0) return;
         const slot = try self.contributors.getOrPut(a, label);
         if (!slot.found_existing) slot.value_ptr.* = try j.object(a, .{ .label = j.s(label), .items = j.n(0), .bytes = j.n(0) });
         const group = slot.value_ptr;
-        try group.object.put(a, "items", j.n(j.int(j.get(group.*, "items")) + 1));
+        try group.object.put(a, "items", j.n(j.int(j.get(group.*, "items")) + count));
         try group.object.put(a, "bytes", j.add(j.get(group.*, "bytes"), bytes));
-        self.items += 1;
+        self.items += count;
         self.bytes = j.add(self.bytes, bytes);
     }
 };
@@ -311,6 +327,8 @@ fn analyzeContext(a: Allocator, path: []const Value, steps: []Value) !Value {
     var user_ids = j.array(a);
     var previous: ?usize = null;
     var compactions: i64 = 0;
+    var deferred_bytes: Value = j.n(0);
+    var deferred_items: i64 = 0;
     var usage_rows: usize = 0;
     var input_tokens = j.n(0);
     var output_tokens = j.n(0);
@@ -321,7 +339,29 @@ fn analyzeContext(a: Allocator, path: []const Value, steps: []Value) !Value {
             input_tokens = j.add(input_tokens, j.get(entry, "input_tokens"));
             output_tokens = j.add(output_tokens, j.get(entry, "output_tokens"));
         }
-        if (j.same(kind, "item")) try history.add(a, contextLabel(j.str(entry, "context_kind")), j.get(entry, "context_bytes")) else if ((j.same(kind, "undo") or j.same(kind, "redo")) and j.get(entry, "notice") != .null) try history.add(a, "Developer messages", j.get(entry, "context_bytes"));
+        if (j.same(kind, "item")) try history.add(a, contextLabel(j.str(entry, "context_kind")), j.get(entry, "context_bytes")) else if ((j.same(kind, "undo") or j.same(kind, "redo")) and j.get(entry, "notice") != .null) try history.add(a, "Developer messages", j.get(entry, "context_bytes")) else if (j.same(kind, "branch_summary")) {
+            const bytes = if (j.get(entry, "context_bytes") != .null) j.get(entry, "context_bytes") else j.n(@intCast(j.str(entry, "summary").len));
+            try history.add(a, "User-role messages", bytes);
+        }
+        if (j.same(kind, "event") and j.same(j.str(entry, "event"), "session.custom_message")) {
+            const epayload = j.get(entry, "payload");
+            const flush = j.yes(j.get(epayload, "primary")) or j.yes(j.get(epayload, "restored"));
+            if (flush and deferred_items > 0) {
+                try history.addCount(a, "User-role messages", deferred_items, deferred_bytes);
+                deferred_items = 0;
+                deferred_bytes = j.n(0);
+            }
+            const bytes = if (j.get(entry, "context_bytes") != .null) j.get(entry, "context_bytes") else j.n(0);
+            if (j.yes(j.get(epayload, "deferred"))) {
+                deferred_items += 1;
+                deferred_bytes = j.add(deferred_bytes, bytes);
+            } else try history.add(a, "User-role messages", bytes);
+        }
+        if (j.same(kind, "event") and j.same(j.str(entry, "event"), "user.message") and deferred_items > 0) {
+            try history.addCount(a, "User-role messages", deferred_items, deferred_bytes);
+            deferred_items = 0;
+            deferred_bytes = j.n(0);
+        }
         const index = by_id.get(j.int(j.get(entry, "id"))) orelse continue;
         const step = &steps[index];
         if (j.is(step.*, "kind", "compaction")) {
@@ -334,13 +374,22 @@ fn analyzeContext(a: Allocator, path: []const Value, steps: []Value) !Value {
             inline for (.{ .{ "trigger", "trigger" }, .{ "focus", "focus" }, .{ "threshold_bytes", "thresholdBytes" }, .{ "threshold_tokens", "thresholdTokens" }, .{ "estimated_tokens", "estimatedTokens" }, .{ "summary_input_tokens", "inputTokens" }, .{ "summary_output_tokens", "outputTokens" } }) |pair| try j.optional(a, &compaction, pair[1], j.get(entry, pair[0]));
             try j.optional(a, &compaction, "beforeBytes", before);
             try j.optional(a, &compaction, "afterBytes", after);
+            inline for (.{ .{ "after_items", "afterItems" }, .{ "retained_items", "retainedItems" }, .{ "retained_bytes", "retainedBytes" }, .{ "native_bytes", "nativeBytes" }, .{ "summary_bytes", "summaryBytes" } }) |pair| try j.optional(a, &compaction, pair[1], j.get(entry, pair[0]));
             if (previous) |prev| try compaction.object.put(a, "previousId", j.get(steps[prev], "id"));
             try step.object.put(a, "compaction", compaction);
             previous = index;
             user_ids = j.array(a);
             compactions += 1;
             history = History.init(a);
-            try history.add(a, "Previous summary", after);
+            // Deferred custom items only enter history at a delivery boundary.
+            deferred_items = 0;
+            deferred_bytes = j.n(0);
+            const summary_bytes = if (j.get(entry, "summary_bytes") != .null) j.get(entry, "summary_bytes") else after;
+            try history.add(a, "Previous summary", summary_bytes);
+            if (j.get(entry, "retained_items") != .null and j.int(j.get(entry, "retained_items")) > 0)
+                try history.addCount(a, "Retained context", j.int(j.get(entry, "retained_items")), j.get(entry, "retained_bytes"));
+            if (j.get(entry, "native_bytes") != .null and j.int(j.get(entry, "native_bytes")) > 0)
+                try history.addCount(a, "Provider content", 1, j.get(entry, "native_bytes"));
         } else {
             if (j.is(step.*, "kind", "user")) try user_ids.array.append(j.get(step.*, "id"));
             if (previous) |prev| {

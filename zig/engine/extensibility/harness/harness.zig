@@ -436,9 +436,18 @@ pub const HarnessManager = struct {
         }
     }
 
+    /// The largest file each consumer can read back (and rollback can read).
+    fn maxContentBytes(kind: ProposalKind) usize {
+        return switch (kind) {
+            .memory => @import("context.zig").MAX_CONTEXT_BYTES,
+            .skill, .subagent, .prompt => @import("skills.zig").MAX_SKILL_BYTES,
+        };
+    }
+
     /// Turns a model-suggested change into a proposal with a daemon-chosen
     /// target path and a diff against the current file.
     pub fn makeProposal(self: *HarnessManager, id: []const u8, kind: ProposalKind, name: []const u8, reason: []const u8, content: []const u8) !RefineProposal {
+        if (content.len > maxContentBytes(kind)) return error.ProposalTooLarge;
         if (kind == .skill or kind == .subagent) {
             if (try self.validateSkillProposal(name, content)) |err_reason| {
                 self.allocator.free(err_reason);
@@ -479,6 +488,7 @@ pub const HarnessManager = struct {
     }
 
     pub fn applyProposal(self: *HarnessManager, p: *const RefineProposal) !void {
+        if (p.new_content.len > maxContentBytes(p.kind)) return error.ProposalTooLarge;
         try self.checkTarget(p.kind, p.target);
         const current = try readPrior(self.allocator, self.io, p.target);
         defer if (current) |old| self.allocator.free(old);

@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 from typing import Any, Iterable
 
 MAGIC = b"PYLONKS1"
@@ -176,6 +177,65 @@ def _guarded_unpickler(dill: Any) -> type:
     return GuardedUnpickler
 
 
+def _is_ptc_code(fn: Any) -> bool:
+    return isinstance(fn, types.FunctionType) and fn.__code__.co_filename == "<ptc>"
+
+
+def _rebind_function(fn: Any, ns: dict[str, Any]) -> Any:
+    """Recreates a function defined in a ``<ptc>`` cell with ``ns`` as globals.
+
+    Separate per-variable dill records embed a private copy of the globals a
+    function referenced at snapshot time, so without rebinding ``get_x()``
+    would keep returning the old ``x`` after the REPL assigns a new one.
+    """
+    if not _is_ptc_code(fn):
+        return fn
+    try:
+        clone = types.FunctionType(fn.__code__, ns, fn.__name__, fn.__defaults__, fn.__closure__)
+        clone.__kwdefaults__ = fn.__kwdefaults__
+        clone.__annotations__ = fn.__annotations__
+        clone.__dict__.update(fn.__dict__)
+        clone.__qualname__ = fn.__qualname__
+        clone.__doc__ = fn.__doc__
+        clone.__module__ = fn.__module__
+        return clone
+    except Exception:  # noqa: BLE001 - keep the originally loaded function
+        return fn
+
+
+def _rebind_class(cls: Any, ns: dict[str, Any]) -> None:
+    """Rebinds ``<ptc>``-defined methods of a restored class to ``ns``."""
+    try:
+        attrs = list(vars(cls).items())
+    except Exception:  # noqa: BLE001
+        return
+    for attr_name, attr in attrs:
+        try:
+            if _is_ptc_code(attr):
+                setattr(cls, attr_name, _rebind_function(attr, ns))
+            elif isinstance(attr, (staticmethod, classmethod)) and _is_ptc_code(attr.__func__):
+                setattr(cls, attr_name, type(attr)(_rebind_function(attr.__func__, ns)))
+            elif isinstance(attr, property):
+                fget = _rebind_function(attr.fget, ns) if attr.fget is not None else None
+                fset = _rebind_function(attr.fset, ns) if attr.fset is not None else None
+                fdel = _rebind_function(attr.fdel, ns) if attr.fdel is not None else None
+                if fget is not None or fset is not None or fdel is not None:
+                    if (fget is not attr.fget) or (fset is not attr.fset) or (fdel is not attr.fdel):
+                        setattr(cls, attr_name, property(fget, fset, fdel, attr.__doc__))
+            elif issubclass(type(attr), type) and attr is not cls:
+                _rebind_class(attr, ns)
+        except Exception:  # noqa: BLE001 - one attribute must not fail the restore
+            continue
+
+
+def _bind_restored(value: Any, ns: dict[str, Any]) -> Any:
+    if _is_ptc_code(value):
+        return _rebind_function(value, ns)
+    if issubclass(type(value), type):
+        _rebind_class(value, ns)
+    return value
+
+
 def restore_namespace(
     ns: dict[str, Any],
     path: str,
@@ -224,7 +284,8 @@ def restore_namespace(
                 if len(blob) < blob_len:
                     raise ValueError("truncated record")
                 try:
-                    ns[name] = unpickler(io.BytesIO(blob)).load()
+                    value = unpickler(io.BytesIO(blob)).load()
+                    ns[name] = _bind_restored(value, ns)
                     restored.append(name)
                 except Exception as err:  # noqa: BLE001 - one bad record only skips itself
                     failed.append({"name": name, "reason": _reason(err)})

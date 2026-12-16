@@ -506,7 +506,7 @@ pub const DaemonServer = struct {
     pub fn targetSession(self: *DaemonServer, conn: *ClientConn) ?*Session {
         if (self.attachedSession(conn)) |s| return s;
         const s = self.rt.sessions.latest(conn.workspace) catch return null;
-        self.attach(conn, s);
+        if (!self.attach(conn, s)) return null;
         return s;
     }
 
@@ -672,9 +672,13 @@ pub const DaemonServer = struct {
         conn.installReplay(job);
     }
 
-    pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) void {
-        s.applyLaunch(if (conn.launch) |opts| opts.value else null) catch |err|
-            return self.replyError(conn, null, "Cannot apply launch options: {s}", .{@errorName(err)});
+    /// Returns false after replying with an error (launch options could not
+    /// be applied), leaving the connection's previous attachment unchanged.
+    pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) bool {
+        s.applyLaunch(if (conn.launch) |opts| opts.value else null) catch |err| {
+            self.replyError(conn, null, "Cannot apply launch options: {s}", .{@errorName(err)});
+            return false;
+        };
         const previous = self.attachedSession(conn);
         if (previous != s) {
             conn.consult.clear(self.rt.io, self.allocator);
@@ -734,6 +738,7 @@ pub const DaemonServer = struct {
             std.log.warn("cannot read background tasks for {s}: {s}", .{ s.id, @errorName(err) });
             self.replyError(conn, s.id, "Cannot read background tasks: {s}", .{@errorName(err)});
         }
+        return true;
     }
 
     pub fn handleTaskRequest(self: *DaemonServer, conn: *ClientConn, session: ?*Session, cmd: []const u8, p: std.json.ObjectMap, id: ?[]const u8) !void {

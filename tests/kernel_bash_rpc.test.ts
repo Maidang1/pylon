@@ -79,13 +79,18 @@ assert (await job).exit_code == 0 and job.running` } })
     for (const lines of [0, 201, -1, 1.5, true, "1", null]) await c.request(tail, { activityId, lines }, false)
     await c.request(kill, { pid: row.pid }, false)
     await c.request(kill, { activityId: String(row.pid) }, false)
-    expect((await c.request(tail, { activityId, lines: 1 })).data).toEqual({ id: activityId, tail: "two" })
+    // Killing the process group may race bash's own "Terminated" job notice
+    // into stderr; it is legitimate output, not part of the script.
+    const strip = (s: string) => s.replace(/^\/bin\/bash: line \d+: \d+ Terminated: \d+\s+.*\n?/m, "").trimEnd()
+    expect(strip((await c.request(tail, { activityId, lines: 1 })).data.tail)).toBe("two")
     const jobs = async () => (await c.request("wait_for_headless_completion")).data.outstandingBackgroundJobs
     expect(await jobs()).toBe(1)
     expect((await c.request(kill, { activityId })).data).toEqual({ id: activityId, killed: true })
     await eventually(rows, x => x[0].status === "finished")
     expect(await jobs()).toBe(0)
-    expect((await c.request(tail, { activityId })).data).toEqual({ id: activityId, tail: "one\ntwo" })
+    const finalTail = (await c.request(tail, { activityId })).data
+    expect(finalTail.id).toBe(activityId)
+    expect(strip(finalTail.tail)).toBe("one\ntwo")
     expect((await c.request(kill, { activityId })).data).toEqual({ id: activityId, killed: false })
     expect(calls).toHaveLength(0)
   })

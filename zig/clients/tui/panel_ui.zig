@@ -152,6 +152,18 @@ pub const Panels = struct {
         return s.panels.hasDecision() or s.panel != .none;
     }
 
+    /// The config panel's API key field takes exclusive input: a queued
+    /// question/approval must not steal the paste or turn the key into an
+    /// answer. Enter saves, Esc cancels.
+    pub fn secretActive(p: *const Panels, s: *const State) bool {
+        return s.panel == .config and s.panels.config() != .null and p.field == 1;
+    }
+
+    fn clearSecret(p: *Panels) void {
+        std.crypto.secureZero(u8, p.secret.items);
+        p.secret.clearRetainingCapacity();
+    }
+
     pub fn selectRow(p: *Panels, s: *State, row: usize) void {
         const regular = !s.panels.hasDecision();
         if (regular and s.panel == .mcp and s.mcp_ui.phase == .idle) s.mcp_ui.message = "";
@@ -218,13 +230,14 @@ pub const Panels = struct {
         p.detail_scroll = 0;
         p.draft.clearRetainingCapacity();
         if (s.panel == .plugins and !s.panels.hasDecision()) try p.draft.appendSlice(p.alloc, text(s.panels.get(.plugins), "search"));
-        p.secret.clearRetainingCapacity();
+        p.clearSecret();
         const cfg = s.panels.config();
         p.provider = @tagName(std.meta.stringToEnum(Protocol, text(cfg, "provider")) orelse .responses);
         p.field = if (j.flag(cfg, "has_api_key")) 0 else 1;
     }
 
     fn editField(p: *Panels, s: *State) ?*std.ArrayList(u8) {
+        if (p.secretActive(s)) return &p.secret;
         if (s.panels.question() != null) return &p.draft;
         if (s.panels.approval() != null) return if (p.reject) &p.draft else null;
         if (s.panels.trust() != null) return null;
@@ -278,7 +291,9 @@ pub const Panels = struct {
 
     fn renderPanel(p: *Panels, s: *State, a: Allocator, width: usize, ctx: *ot.Context) !?Modal {
         try p.sync(s);
-        if (s.panels.question()) |item| {
+        const secret_active = p.secretActive(s);
+        const question = if (secret_active) null else s.panels.question();
+        if (question) |item| {
             const options = j.items(j.get(item, "options"));
             const rows = try a.alloc([]const u8, options.len + 1);
             for (options, 0..) |opt, i| rows[i] = opt.string;
@@ -296,7 +311,8 @@ pub const Panels = struct {
                 .hint = if (s.panels.question_sent) "等待确认…" else if (options.len == 0) "输入回答 · Enter 发送 · Esc 取消" else "↑/↓ 选择或直接输入 · Enter 发送 · Esc 取消",
             };
         }
-        if (s.panels.approval()) |item| {
+        const approval = if (secret_active) null else s.panels.approval();
+        if (approval) |item| {
             const patch = text(item, "diff");
             const kind = text(item, "kind");
             const command = text(item, "command");
@@ -340,7 +356,8 @@ pub const Panels = struct {
             const hint: []const u8 = if (p.reject) "Enter 发送反馈 · Esc 返回选项 · Ctrl+B 侧问" else if (patch.len > 0) "v 切换分栏 · PgUp/PgDn 滚动 · Enter 确认 · Esc 拒绝 · /btw 侧问" else if (expandable) "e 展开/收起 · PgUp/PgDn 滚动 · Enter 确认 · Esc 拒绝 · /btw 侧问" else "↑/↓ 选择 · Enter 确认 · Esc 拒绝 · /btw 侧问";
             return .{ .placement = .docked, .tone = .amber, .right_hint = right_hint, .diff_details = patch.len > 0, .split_diff = patch.len > 0 and p.split, .toggle_details = expandable and !p.reject, .scroll = &p.detail_scroll, .title = try a.print("Approval · {s} {s} [1/{d}]", .{ kind, target, s.panels.approvals.items.len }), .details = details.written(), .rows = rows, .selected = if (p.reject) rows.len - 1 else @min(p.index, rows.len - 1), .hint = hint };
         }
-        if (s.panels.trust()) |item| {
+        const trust = if (secret_active) null else s.panels.trust();
+        if (trust) |item| {
             const dir = text(item, "cwd");
             const cwd = if (dir.len > 0) try a.print("\n工作目录  {s}", .{dir}) else "";
             return .{ .placement = .docked, .tone = .amber, .right_hint = "OUTSIDE SANDBOX", .scroll = &p.detail_scroll, .title = try a.print("Trust project MCP server {s}? [1/{d}]", .{ text(item, "server"), s.panels.trust_requests.items.len }), .details = try a.print("工作区 .mcp.json 请求在 OS 沙箱外启动 {s} 服务器。\n{s}{s}", .{ text(item, "transport"), fallback(text(item, "command"), text(item, "url")), cwd }), .rows = &.{ "1. 信任并启动此服务器（保存到 ~/.pylon/config.json）", "2. 拒绝启用" }, .selected = p.index };
@@ -625,10 +642,40 @@ pub const Panels = struct {
         try api.resolveApproval(s, if (i == 0) .allow else .always, "");
     }
 
+    /// Exclusive input for the API key field: global shortcuts and queued
+    /// questions/approvals stay parked until Enter saves or Esc cancels.
+    fn secretKey(p: *Panels, s: *State, raw: Key) !void {
+        if (raw.is("escape") or (raw.ctrl and !raw.meta and !raw.super and raw.is("c"))) {
+            p.clearSecret();
+            s.panel = .none;
+            return;
+        }
+        if (raw.is("enter") or raw.is("return") or raw.is("kpenter")) {
+            const cfg = s.panels.config();
+            try s.saveConfig(.{ .provider = if (eq(p.provider, fallback(text(cfg, "provider"), "responses"))) @as(?[]const u8, null) else p.provider, .base_url = valueOrNull(p.draft.items), .api_key = valueOrNull(p.secret.items) });
+            p.clearSecret();
+            return;
+        }
+        if (raw.plain() and (raw.is("tab") or raw.is("up") or raw.is("down"))) {
+            p.field = rotate(p.field, 3, raw.is("up") or (raw.is("tab") and raw.shift));
+            return;
+        }
+        if (raw.plain() and raw.is("backspace")) {
+            if (p.secret.items.len > 0) {
+                var n = p.secret.items.len - 1;
+                while (n > 0 and p.secret.items[n] & 0xc0 == 0x80) n -= 1;
+                p.secret.shrinkRetainingCapacity(n);
+            }
+            return;
+        }
+        if (raw.plain() and raw.text.len > 0 and raw.text[0] >= ' ') try p.paste(s, raw.text);
+    }
+
     pub fn key(p: *Panels, s: *State, raw: Key, a: Allocator) !void {
         if (s.mcp_ui.catalog.active) return s.mcp_ui.catalog.key(s, raw, &p.index, a);
         if (s.mcp_ui.captures()) return s.mcp_ui.key(s, raw);
         try p.sync(s);
+        if (p.secretActive(s)) return p.secretKey(s, raw);
         if (s.panel == .tree and !s.panels.hasDecision()) return p.history.key(s, raw, a);
         if (s.panel == .models and !s.panels.hasDecision()) return p.picker.key(s, raw, a);
         if (s.panel == .effort and !s.panels.hasDecision()) return p.effort.key(s, raw, a);
@@ -724,8 +771,9 @@ pub const Panels = struct {
                 return resource_ui.refresh(s);
             }
         }
+        const secret_active = p.secretActive(s);
         // Approval, trust and update prompts retain their own physical keys.
-        const fixed = s.panels.hasDecision() or s.panel == .update;
+        const fixed = s.panels.hasDecision() or s.panel == .update or secret_active;
         if (!fixed and s.panel == .help and s.keybindings.matches(.hotkeys, raw)) {
             s.panel = .none;
             return;
@@ -822,6 +870,7 @@ pub const Panels = struct {
         if (s.panel == .mcp and s.mcp_ui.phase == .idle and
             (k.is("up") or k.is("down") or k.is("escape") or k.is("r") or k.is("e"))) s.mcp_ui.message = "";
         if (k.is("escape")) {
+            if (secret_active) p.clearSecret();
             if ((s.panel == .rlm or s.panel == .shells) and p.expanded) {
                 p.expanded = false;
                 p.detail_scroll = 0;
@@ -837,6 +886,7 @@ pub const Panels = struct {
                 p.draft.clearRetainingCapacity();
             } else if (enter) {
                 try s.saveConfig(.{ .provider = if (eq(p.provider, fallback(text(s.panels.config(), "provider"), "responses"))) @as(?[]const u8, null) else p.provider, .base_url = valueOrNull(p.draft.items), .api_key = valueOrNull(p.secret.items) });
+                p.clearSecret();
             }
             return;
         }

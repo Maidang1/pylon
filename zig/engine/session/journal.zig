@@ -737,17 +737,50 @@ pub fn traceJson(a: Allocator, io: std.Io, reader: *std.Io.Reader, id: []const u
         }
         const kind = Kind.parse(type_name);
         if (kind) |k| switch (k) {
-            .compaction, .undo, .redo => {
+            .compaction, .undo, .redo, .branch_summary => {
+                // Capture fields before mutating the map: adding keys may
+                // reallocate the ObjectMap backing storage held by `obj`.
+                const after_bytes = frames.getIntField(obj, "after_bytes");
+                const summary_text = frames.getStringField(obj, "summary");
+                const notice_text = frames.getStringField(obj, "notice");
                 // Keep the native state and retained tools on disk for resume.
                 // Neither their opaque tokens nor inline images belong in trace exports.
                 if (k == .compaction) {
+                    // Export only sizes/counts for the post-compaction window so
+                    // trace math can distinguish summary, retained and native rows.
+                    const arena_a = parsed.arena.allocator();
+                    const sum_item = try summaryItem(a, summary_text orelse "");
+                    defer a.free(sum_item);
+                    const sum_bytes = contextBytes(sum_item);
+                    var retained_items: i64 = 0;
+                    var retained_bytes: i64 = 0;
+                    if (obj.get("retained")) |rv| if (rv == .array) for (rv.array.items) |item| {
+                        const ser = frames.stringifyValue(a, item) catch continue;
+                        defer a.free(ser);
+                        retained_items += 1;
+                        retained_bytes += @intCast(contextBytes(ser));
+                    };
+                    var native_bytes: i64 = 0;
+                    if (obj.get("native")) |nv| {
+                        const ser = frames.stringifyValue(a, nv) catch "";
+                        if (ser.len > 0) {
+                            defer a.free(ser);
+                            native_bytes = @intCast(contextBytes(ser));
+                        }
+                    }
+                    try parsed.value.object.put(arena_a, "after_items", .{ .integer = 1 + retained_items + @as(i64, @intFromBool(native_bytes > 0)) });
+                    try parsed.value.object.put(arena_a, "summary_bytes", .{ .integer = @intCast(sum_bytes) });
+                    try parsed.value.object.put(arena_a, "retained_items", .{ .integer = retained_items });
+                    try parsed.value.object.put(arena_a, "retained_bytes", .{ .integer = retained_bytes });
+                    try parsed.value.object.put(arena_a, "native_bytes", .{ .integer = native_bytes });
                     _ = parsed.value.object.orderedRemove("native");
                     _ = parsed.value.object.orderedRemove("retained");
                 }
                 // Reconstruct the replacement summary or developer notice exactly as on attach.
                 const text_item = switch (k) {
-                    .compaction => if (frames.getIntField(obj, "after_bytes") == null) try summaryItem(a, frames.getStringField(obj, "summary") orelse "") else null,
-                    else => if (frames.getStringField(obj, "notice")) |text| try messageItem(a, "developer", text) else null,
+                    .compaction => if (after_bytes == null) try summaryItem(a, summary_text orelse "") else null,
+                    .branch_summary => if (summary_text) |summary| try messageItem(a, "user", summary) else null,
+                    else => if (notice_text) |text| try messageItem(a, "developer", text) else null,
                 };
                 if (text_item) |item| {
                     defer a.free(item);
@@ -756,7 +789,24 @@ pub fn traceJson(a: Allocator, io: std.Io, reader: *std.Io.Reader, id: []const u
                 try out.write(parsed.value);
                 continue;
             },
-            .turn, .event, .branch_summary => {
+            .event => {
+                const event_name = frames.getStringField(obj, "event") orelse "";
+                var custom_item: ?[]u8 = null;
+                defer if (custom_item) |item| a.free(item);
+                if (std.mem.eql(u8, event_name, "session.custom_message")) {
+                    if (obj.get("payload")) |payload| if (payload == .object) {
+                        if (payload.object.get("message")) |msg| {
+                            custom_item = customMessageItem(a, msg) catch null;
+                        }
+                    };
+                }
+                if (custom_item) |item| {
+                    try parsed.value.object.put(parsed.arena.allocator(), "context_bytes", .{ .integer = @intCast(contextBytes(item)) });
+                    try out.write(parsed.value);
+                } else try out.print("{s}", .{bytes});
+                continue;
+            },
+            .turn => {
                 try out.print("{s}", .{bytes});
                 continue;
             },
@@ -821,6 +871,38 @@ pub fn messageItem(a: Allocator, role: []const u8, text: []const u8) ![]u8 {
     try o.str("role", role);
     try o.str("content", text);
     return o.finish();
+}
+
+/// Model item for a `session.custom_message` row. Never promote a
+/// caller-supplied role or arbitrary tool blocks to instructions: custom
+/// content is user-level input, even when display=false.
+pub fn customMessageItem(a: Allocator, row: std.json.Value) ![]u8 {
+    const values = @import("../../core/values.zig");
+    const content = values.field(row, "content");
+    if (content != .array) return messageItem(a, "user", values.text(row, "content"));
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\"role\":\"user\",\"content\":[");
+    var first = true;
+    for (content.array.items) |block| {
+        const kind = values.text(block, "type");
+        if (values.eq(kind, "image")) {
+            const url = try a.print("data:{s};base64,{s}", .{ values.text(block, "mimeType"), values.text(block, "data") });
+            defer a.free(url);
+            _ = @import("../../core/image_url.zig").Image.parse(url) catch continue;
+            if (!first) try w.writeByte(',');
+            try std.json.Stringify.value(.{ .type = "input_image", .image_url = url }, .{}, w);
+        } else {
+            const text = if (block == .string) block.string else if (values.eq(kind, "text") or values.eq(kind, "input_text")) values.text(block, "text") else continue;
+            if (!first) try w.writeByte(',');
+            try std.json.Stringify.value(.{ .type = "input_text", .text = text }, .{}, w);
+        }
+        first = false;
+    }
+    if (first) return messageItem(a, "user", "");
+    try w.writeAll("]}");
+    return out.toOwnedSlice();
 }
 
 // Base64 is transport encoding. Count image metadata toward the text compaction budget.

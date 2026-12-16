@@ -80,6 +80,9 @@ const Session = struct {
     resume_pending: bool = false,
     active: bool = false,
     observing: bool = false,
+    /// Another client triggered a re-attach/branch switch: the daemon replays
+    /// the full path before session.snapshot, so history is rebuilt from it.
+    rebuilding: bool = false,
     finished: bool = false,
     aborted: bool = false,
     failed: bool = false,
@@ -490,6 +493,7 @@ pub const Bridge = struct {
                     try b.stopAndPark();
                 }
                 _ = s.queue.local.withdraw(null);
+                s.queue.releaseLocalIfEmpty();
                 for (s.queue.local.steering.items) |*item| item.forced_batch = item.custom_json.len == 0;
                 s.resume_pending = s.queue.count() != 0;
                 try b.actionsChanged();
@@ -527,6 +531,7 @@ pub const Bridge = struct {
             s.parked = true;
             if (s.active) try b.stopAndPark();
             _ = s.queue.local.withdraw(null);
+            s.queue.releaseLocalIfEmpty();
             try b.actionsChanged();
             return b.ok();
         }
@@ -700,12 +705,13 @@ pub const Bridge = struct {
             if (!steer and !follow and !s.queue.pauses.held()) return b.fail("Agent is already processing. Specify streamingBehavior (steer or followUp) to queue a message.");
             if (std.mem.trim(u8, msg, " \r\n\t").len == 0 and images.items.len == 0) return b.fail("Cannot queue an empty message");
             if (attached != .null and (attached != .array or attached.array.items.len != images.items.len)) return b.fail("Invalid queued images");
-            const urls = Queued.encodeImages(s.a(), images.items) catch return b.fail("Invalid queued image");
+            const la = s.queue.localAlloc();
+            const urls = Queued.encodeImages(la, images.items) catch return b.fail("Invalid queued image");
             const lane = s.queue.local.lane(if (steer or !follow) .steering else .followUp);
-            const owned = try s.copy(msg);
+            const owned = try la.dupe(u8, msg);
             try lifecycle.reserve(b);
             errdefer if (s.queue.local.count() == 0) s.worker.deinit();
-            try (Queued{ .body = owned, .images = urls, .admission = try s.copy(admission_id) }).enqueue(s.a(), lane);
+            try (Queued{ .body = owned, .images = urls, .admission = try la.dupe(u8, admission_id) }).enqueue(la, lane);
             if (steer) b.sendSteering() catch |err| {
                 for (lane.items, 0..) |item, i| {
                     if (item.body.ptr == owned.ptr) {
@@ -713,6 +719,7 @@ pub const Bridge = struct {
                         break;
                     }
                 }
+                s.queue.releaseLocalIfEmpty();
                 return err;
             };
             try b.actionsChanged();
@@ -851,6 +858,7 @@ pub const Bridge = struct {
             if (msg.standalone() or !msg.visible or msg.key.len != 0) return;
             try b.conn.sendCommand(.{ .@"prompt.steer" = .{ .text = msg.body, .images = if (msg.images.len > 0) msg.images else null } });
             const result = try b.queueAdmission("prompt.received");
+            if (msg.admission.len != 0) try s.queue.running_ids.append(s.a(), try s.copy(msg.admission));
             _ = local.orderedRemove(0);
             // A race with the last boundary can admit this text as a
             // new turn. Its running event follows the preceding idle.
@@ -864,6 +872,7 @@ pub const Bridge = struct {
                 }
                 try b.event(ev);
             }
+            s.queue.releaseLocalIfEmpty();
             if (!all) return;
         }
     }
@@ -900,10 +909,11 @@ pub const Bridge = struct {
         }
         lane.replaceRangeAssumeCapacity(0, take, &.{});
         b.submit(msg, images.items, false, batch) catch |err| {
-            if (!s.active) try lane.insertSlice(s.a(), 0, batch);
+            if (!s.active) try lane.insertSlice(s.queue.localAlloc(), 0, batch);
             if (new_run) try b.end();
             return err;
         };
+        s.queue.releaseLocalIfEmpty();
     }
 
     fn submit(b: *Bridge, msg: S, images: []const V, first: bool, batch: []const Queued) !void {
@@ -987,6 +997,62 @@ pub const Bridge = struct {
         const kind = text(ev, "type");
         const p = field(ev, "payload");
         if (!eq(text(ev, "session_id"), s.id)) return;
+        if (num(ev, "seq") == 0 and eq(kind, "session.attached")) {
+            // Another connection attached or switched branches. Start from a
+            // clean transcript and rebuild from the replay that follows.
+            s.rebuilding = true;
+            s.active = false;
+            s.observing = false;
+            s.finished = false;
+            s.parked = false;
+            s.prompt = null;
+            s.images = &.{};
+            s.history.rows.clearRetainingCapacity();
+            s.history.earlier.clearRetainingCapacity();
+            s.history.run_start = 0;
+            s.history.users = 0;
+            s.history.assistants = 0;
+            s.history.tools = 0;
+            s.history.active_tool = false;
+            s.history.tool_images = null;
+            s.history.tool_results = 0;
+            s.history.last = null;
+            s.history.tool_call = null;
+            s.history.answer.clearRetainingCapacity();
+            s.history.reasoning.clearRetainingCapacity();
+            s.history.started = false;
+            s.history.text_started = false;
+            s.history.thinking_started = false;
+            s.history.failure = null;
+            s.history.context_tokens = null;
+            s.history.usage = .{};
+            s.history.charge = .{};
+            s.history.cost = 0;
+            return;
+        }
+        if (s.rebuilding) {
+            if (num(ev, "seq") == 0 and eq(kind, "session.snapshot")) {
+                s.rebuilding = false;
+                s.history.tokens = messages.Tokens.from(p, false);
+                if (field(p, "context_input_tokens") == .integer) s.history.context_tokens = num(p, "context_input_tokens");
+                return;
+            }
+            if (num(ev, "seq") != 0) {
+                if (try custom.event(s, ctx, ev, false)) return;
+                if (eq(kind, "user.message") or eq(kind, "llm.text_done")) try s.history.flushTranscript(s.a(), ctx, s.model);
+                if (eq(kind, "user.message")) {
+                    try s.history.userEvent(s.a(), ctx, p, false);
+                } else if (eq(kind, "compact.summary")) {
+                    try s.history.compact(s.a(), ctx, text(p, "summary"), null);
+                } else if (eq(kind, "turn.outcome")) {
+                    try s.completion.updateStatus(s.a(), p);
+                    const outcome = text(p, "outcome");
+                    s.completion.last_error = if (eq(outcome, "completed")) null else s.history.failure orelse try s.copy(outcome);
+                    try s.history.finish(s.a(), ctx, s.model, reason(outcome), false);
+                } else try s.history.event(s.a(), ctx, s.model, kind, p, false);
+                return;
+            }
+        }
         if (std.mem.startsWith(u8, kind, "consult.")) {
             if (s.side.busy()) return s.side.event(b, kind, p);
             return s.bash.event(b, kind, p);
@@ -1046,6 +1112,13 @@ pub const Bridge = struct {
             return;
         }
         if (s.maintenance.busy()) try s.maintenance.event(b, kind, p, num(ev, "seq"));
+        if (eq(kind, "compact.summary")) {
+            // Every committed compaction (automatic, manual, or another
+            // client) replaces the live transcript, not only a request we
+            // started ourselves.
+            try s.history.compact(s.a(), ctx, text(p, "summary"), if (s.maintenance.compacting()) s.maintenance.instructions else null);
+            if (!s.active) return;
+        }
         if (eq(kind, "prompt.queue_state")) {
             try s.queue.update(p);
             return b.actionsChanged();

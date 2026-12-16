@@ -2,6 +2,7 @@ const std = @import("std");
 const frames = @import("../../../core/protocol/frames.zig");
 const shell = @import("../../../core/process.zig");
 const plugins = @import("../plugins/store.zig");
+const sandbox = @import("../../policy/sandbox/sandbox.zig");
 
 const Allocator = std.mem.Allocator;
 const cwd = std.Io.Dir.cwd();
@@ -122,6 +123,14 @@ pub const RunContext = struct {
     session_id: []const u8,
     base_env: ?*const std.process.Environ.Map = null,
     token: ?*shell.CancelToken = null,
+    /// Project-scoped hook configs are workspace-writable, so they run under
+    /// the same sandbox profile as the session's kernel.
+    sandbox: ?SandboxScope = null,
+
+    pub const SandboxScope = struct {
+        backend: sandbox.Backend,
+        profile: sandbox.Profile,
+    };
 };
 
 fn readClaudeCompatFlag(a: Allocator, io: std.Io, path: []const u8) ?bool {
@@ -144,6 +153,13 @@ pub fn resolveClaudeCompat(a: Allocator, io: std.Io, workspace: []const u8, home
     if (readClaudeCompatFlag(a, io, user_cfg)) |v| return v;
 
     return true;
+}
+
+fn isProjectSource(source: HookSource) bool {
+    return switch (source) {
+        .project_pylon, .claude_project, .claude_project_local, .plugin_project => true,
+        else => false,
+    };
 }
 
 fn appendCommandHook(
@@ -764,9 +780,28 @@ pub fn runEvent(
         var env_map = try buildHookEnv(a, ctx, event, h.plugin_root);
         defer env_map.deinit();
 
+        // A workspace-writable project config must not gain daemon privileges:
+        // run project hooks under the session sandbox when one is active.
+        var hook_arena: std.heap.ArenaAllocator = .init(a);
+        defer hook_arena.deinit();
+        var hook_argv: []const []const u8 = &.{ "/bin/sh", "-c", cmd };
+        if (isProjectSource(h.source)) {
+            if (ctx.sandbox) |scope| {
+                if (scope.backend != .unavailable and scope.profile != .none) {
+                    hook_argv = sandbox.wrap(hook_arena.allocator(), io, scope.backend, .{
+                        .profile = scope.profile,
+                        .workspace = ctx.workspace,
+                    }, &.{ "/bin/sh", "-c", cmd }) catch |err| {
+                        try outcome.diagnostics.append(a, try std.fmt.allocPrint(a, "Project hook '{s}' was not run: cannot sandbox it ({s}).", .{ cmd, @errorName(err) }));
+                        continue;
+                    };
+                }
+            }
+        }
+
         const start = std.Io.Clock.awake.now(io);
         var res = shell.run(a, io, .{
-            .argv = &.{ "/bin/sh", "-c", cmd },
+            .argv = hook_argv,
             .cwd = ctx.workspace,
             .timeout_ms = h.timeout_s * 1000,
             .max_output = 64 * 1024,

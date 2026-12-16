@@ -38,7 +38,8 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
                 error.SessionExists => return self.replyError(conn, null, "Session already exists", .{}),
                 else => return err,
             };
-            return self.attach(conn, s);
+            _ = self.attach(conn, s);
+            return;
         },
         .@"session.attach" => {
             const req = p.session_id;
@@ -47,7 +48,8 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
                 error.AmbiguousSession => return self.replyError(conn, null, "Ambiguous session: {s}. Use a full session ID.", .{req}),
                 else => return err,
             };
-            return self.attach(conn, s);
+            _ = self.attach(conn, s);
+            return;
         },
         .@"session.trace" => {
             const id = p.session_id;
@@ -151,7 +153,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             }
             switch (try session_actions.run(arena.allocator(), s, action, raw)) {
                 .attach => |copy| {
-                    self.attach(conn, copy);
+                    _ = self.attach(conn, copy);
                     if (tag == .@"session.import" and p.@"resume") return;
                     const note = try std.fmt.allocPrint(arena.allocator(), "Opened an independent session with a fresh Python kernel in the same workspace. Return with /resume {s}.", .{s.id});
                     self.replyTyped(conn, copy.id, .{ .@"system.notice" = .{ .text = note } });

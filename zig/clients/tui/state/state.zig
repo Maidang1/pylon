@@ -18,6 +18,9 @@ pub const State = struct {
     allocator: Allocator,
     io: ?std.Io = null,
     arena: std.heap.ArenaAllocator,
+    /// Timeline entries and their strings live in their own arena so a
+    /// compaction can reclaim them without touching other session state.
+    timeline_arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
     side: @import("../side_questions.zig").Conversation = .{},
     panels: panels_api.Panels,
@@ -111,10 +114,11 @@ pub const State = struct {
     startup_subagent_effort: ?@import("../../../core/protocol/frames.zig").SubagentEffort = null,
 
     pub fn init(allocator: Allocator) State {
-        return .{ .allocator = allocator, .arena = .init(allocator), .panels = .init(allocator) };
+        return .{ .allocator = allocator, .arena = .init(allocator), .timeline_arena = .init(allocator), .panels = .init(allocator) };
     }
 
     pub fn deinit(s: *State) void {
+        s.timeline_arena.deinit();
         if (s.saved_launch) |opts| opts.deinit();
         s.drafts.deinit(s.allocator);
         s.queued.deinit();
@@ -147,12 +151,24 @@ pub const State = struct {
         return s.a().dupe(u8, text);
     }
 
+    pub fn ea(s: *State) Allocator {
+        return s.timeline_arena.allocator();
+    }
+
+    pub fn estr(s: *State, text: []const u8) ![]const u8 {
+        return s.ea().dupe(u8, text);
+    }
+
+    pub fn resetTimeline(s: *State) void {
+        _ = s.timeline_arena.reset(.free_all);
+    }
+
     pub fn notice(s: *State, text: []const u8) !void {
-        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(text) });
+        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.estr(text) });
     }
 
     pub fn noticeFmt(s: *State, comptime fmt: []const u8, args: anytype) !void {
-        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.a().print(fmt, args) });
+        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.ea().print(fmt, args) });
     }
 
     pub fn clearOutbound(s: *State) void {
@@ -233,7 +249,7 @@ pub const State = struct {
     pub fn disconnected(s: *State) void {
         s.mcp_ui.interrupt(s.allocator);
         s.plugin_ui.reset();
-        if (s.panel == .plugins) s.panel = .none;
+        if (s.panel == .plugins or s.panel == .config) s.panel = .none;
         s.side.reset(s.allocator);
         launch.clear(s);
         s.connection = .disconnected;
@@ -291,6 +307,7 @@ pub const State = struct {
         s.task_state = null;
         s.arena.deinit();
         s.arena = arena;
+        s.resetTimeline();
         s.attachment_generation += 1;
         s.session_browser_error = "";
         s.session_id = new_id;
@@ -546,7 +563,7 @@ pub const State = struct {
             if (s.turn_accepted) {
                 if (s.pending_echo_text) |echo_text| {
                     s.pending_echo_text = null;
-                    try s.entries.append(s.allocator, .{ .kind = .user, .id = "user-pending", .text = echo_text, .pending_echo = true });
+                    try s.entries.append(s.allocator, .{ .kind = .user, .id = "user-pending", .text = try s.estr(echo_text), .pending_echo = true });
                 }
             } else {
                 s.pending_echo_text = null;
@@ -586,7 +603,7 @@ pub const State = struct {
             s.requested_tasks = false;
             const msg = json.text(p, "message");
             if (seq == 0 and std.mem.startsWith(u8, msg, "session.transcript failed: ")) s.share_pending = false;
-            try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(if (msg.len == 0) "Error" else msg), .tone = .@"error" });
+            try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.estr(if (msg.len == 0) "Error" else msg), .tone = .@"error" });
         } else if (try sessions.apply(s, event, p)) {
             if (eq(u8, event, "session.renamed") and json.text(p, "session_id").len == 0) try launch.ready(s, p, true);
         } else if (try panels_api.apply(s, event, p)) {

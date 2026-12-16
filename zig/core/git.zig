@@ -53,7 +53,9 @@ const Untracked = struct {
 /// Drain both pipes incrementally. Git uses exit 1 for a successful --no-index comparison.
 fn git(a: Allocator, io: std.Io, cwd: []const u8, token: ?*process.CancelToken, args: []const []const u8, no_index: bool, heading: []const u8, sink: anytype) !?Output {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ "git", "-c", "color.ui=false" });
+    // Read-only queries must not run the repository's configured fsmonitor
+    // command (a workspace-controlled script) with daemon privileges.
+    try argv.appendSlice(a, &.{ "git", "-c", "color.ui=false", "-c", "core.fsmonitor=false" });
     try argv.appendSlice(a, args);
     const Stream = struct {
         allocator: Allocator,

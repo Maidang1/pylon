@@ -2,7 +2,7 @@ const std = @import("std");
 const policy = @import("../../policy/policy.zig");
 
 const Allocator = std.mem.Allocator;
-const MAX_CONTEXT_BYTES = 128 * 1024;
+pub const MAX_CONTEXT_BYTES = 128 * 1024;
 
 /// The workspace is the boundary for project-supplied paths. Personal files
 /// come from the daemon's configured home, including when --home is used.

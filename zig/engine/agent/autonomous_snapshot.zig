@@ -6,9 +6,9 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Digest = [Sha256.digest_length]u8;
 
 const prefix = [_][]const u8{ "git", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "--no-optional-locks" };
-const paths = [_][]const u8{ "--", ".", ":(exclude)verification", ":(exclude)target", ":(exclude).vf-prime-agent", ":(exclude)Cargo.lock", ":(exclude)submission.tar.gz", ":(exclude)runner_args.log" };
-const status_args = prefix ++ [_][]const u8{ "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none" } ++ paths;
-const diff_args = prefix ++ [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--binary", "HEAD", "--ignore-submodules=none" } ++ paths;
+const status_args = prefix ++ [_][]const u8{ "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none", "--", "." };
+const diff_args = prefix ++ [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--binary", "HEAD", "--ignore-submodules=none", "--", "." };
+const head_args = prefix ++ [_][]const u8{ "rev-parse", "--verify", "HEAD" };
 
 pub fn capture(s: anytype) ?Digest {
     var arena = std.heap.ArenaAllocator.init(s.allocator);
@@ -19,6 +19,18 @@ pub fn capture(s: anytype) ?Digest {
     env.put("GIT_ALLOW_PROTOCOL", "") catch return null;
     env.put("GIT_NO_LAZY_FETCH", "1") catch return null;
     var hash = Sha256.init(.{});
+    // The base revision is part of the digest: committing a fix produces a
+    // clean tree, which must still count as a change.
+    const head = proc.capture(a, s.rt.io, .{
+        .argv = &head_args,
+        .cwd = s.workspace.path,
+        .timeout_ms = 10_000,
+        .token = &s.turn.shell_cancel,
+        .environ_map = &env,
+        .max_output = 4096,
+    }) catch return null;
+    if (head.term != .exited or head.term.exited != 0) return null;
+    hash.update(head.stdout);
     for ([_][]const []const u8{ &status_args, &diff_args }, 0..) |argv, index| {
         const result = proc.capture(a, s.rt.io, .{
             .argv = argv,

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from pathlib import Path
 from typing import Any
 
@@ -143,7 +144,32 @@ class BoundedStreamCapture:
             })
         return len(data)
 
+    encoding = "utf-8"
+    errors = "replace"
+    newlines = None
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    @property
+    def closed(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        # fd 1 was redirected to the daemon's stderr pipe at startup, never the
+        # protocol pipe, so code passing sys.stdout to subprocess stays isolated.
+        return 1
+
     def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
         pass
 
     def isatty(self) -> bool:
@@ -291,26 +317,34 @@ class PtcRuntime:
         for name, val in list(self.namespace.items()):
             if name in self._reserved_keys or name.startswith("_"):
                 continue
-            if inspect.ismodule(val):
-                continue
             tp = type(val)
-            if isinstance(val, _SAFE_REPR_TYPES) and tp in _SAFE_REPR_TYPES:
+            if tp is types.ModuleType:
+                continue
+            # Everything below works on `tp` (never on user-defined
+            # `__class__`/`__repr__` lookups): a lazy proxy's property must not
+            # run on the RPC reader thread or fail the exec_result.
+            if tp in _SAFE_REPR_TYPES:
                 try:
                     preview = _safe_preview(val)
                 except Exception:
                     preview = f"<{tp.__name__}>"
-                if isinstance(val, (str, bytes)):
+                if tp in (str, bytes):
                     n = len(val)
                     size = f"{n / 1024:.1f}KB" if n >= 1024 else f"{n}B"
-                elif isinstance(val, (list, tuple, dict, set, frozenset, range)):
+                elif tp in (list, tuple, dict, set, frozenset, range):
                     try:
                         size = f"{len(val)} items"
                     except OverflowError:  # A range can have more than sys.maxsize items.
                         size = f">{sys.maxsize} items"
                 else:
                     size = ""
-            elif inspect.isfunction(val) or inspect.isclass(val):
-                preview = f"<{'class' if inspect.isclass(val) else 'function'} {getattr(val, '__qualname__', name)}>"
+            elif tp in (types.FunctionType, types.BuiltinFunctionType, types.MethodType) or issubclass(tp, type):
+                kind = "class" if issubclass(tp, type) else "function"
+                try:
+                    qualname = getattr(val, "__qualname__", name)
+                except Exception:
+                    qualname = name
+                preview = f"<{kind} {qualname}>"
                 size = ""
             else:
                 preview = f"<{tp.__module__}.{tp.__qualname__} object>"
@@ -410,6 +444,10 @@ class PtcRuntime:
         if truncated:
             self.namespace["_last_overflow_output"] = stdout_cap.full_text() + stderr_cap.full_text()
 
+        try:
+            variables = self.inspect_variables()
+        except Exception:
+            variables = []
         return {
             "type": "exec_result",
             **self._display.drain(),
@@ -421,7 +459,7 @@ class PtcRuntime:
             "stdout": stdout_cap.streamed_text(),
             "stderr": stderr_cap.streamed_text(),
             "error": tb_text,
-            "vars": self.inspect_variables(),
+            "vars": variables,
         }
 
     def snapshot_state(self, msg: dict[str, Any]) -> dict[str, Any]:

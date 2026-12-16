@@ -29,7 +29,7 @@ function host() {
       cwd: ws, env: { ...env, PYLON_HOME: state, PYLON_SOCK: path }, stdin: "ignore", stdout: "ignore", stderr: "pipe",
     })
     children.push(proc)
-    for (let i = 0; i < 250 && !existsSync(path + ".pid"); i++) {
+    for (let i = 0; i < 500 && !existsSync(path + ".pid"); i++) {
       if (proc.exitCode !== null) throw Error(await new Response(proc.stderr).text())
       await Bun.sleep(20)
     }

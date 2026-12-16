@@ -114,6 +114,9 @@ const Actions = struct {
 
 pub const Queue = struct {
     local: Lanes = .{},
+    /// Local queued input (bodies and uploaded image data) lives here so
+    /// clearing or consuming the queue reclaims it before session teardown.
+    local_arena: std.heap.ArenaAllocator = .init(heap),
     pauses: @import("admission.zig").Pauses = .{},
     running_ids: std.ArrayList(S) = .empty,
 
@@ -123,13 +126,32 @@ pub const Queue = struct {
     snapshot: std.heap.ArenaAllocator = .init(heap),
     last_event: ?S = null,
 
+    pub fn localAlloc(q: *Queue) A {
+        return q.local_arena.allocator();
+    }
+
+    /// Reclaims every queued body/image once both local lanes are empty.
+    pub fn releaseLocalIfEmpty(q: *Queue) void {
+        if (q.local.count() != 0) return;
+        q.local = .{};
+        _ = q.local_arena.reset(.free_all);
+    }
+
+    pub fn clearLocal(q: *Queue) void {
+        q.local = .{};
+        _ = q.local_arena.reset(.free_all);
+    }
+
     pub fn admission(q: *Queue, id: S, remove: bool) enum { unknown, queued, running } {
         if (id.len == 0) return .unknown;
         for (q.running_ids.items) |owned| if (eq(id, owned)) return .running;
         for ([_]*List{ &q.local.steering, &q.local.followUp }) |lane| {
             for (lane.items, 0..) |row, index| {
                 if (!eq(id, row.admission)) continue;
-                if (remove) _ = lane.orderedRemove(index);
+                if (remove) {
+                    _ = lane.orderedRemove(index);
+                    q.releaseLocalIfEmpty();
+                }
                 return .queued;
             }
         }
@@ -138,6 +160,7 @@ pub const Queue = struct {
 
     pub fn deinit(q: *Queue) void {
         q.snapshot.deinit();
+        q.local_arena.deinit();
         if (q.last_event) |last| heap.free(last);
     }
 
@@ -163,10 +186,10 @@ pub const Queue = struct {
             const suffix = @field(q.local, name).items;
             const messages = try a.alloc(S, prefix.len + suffix.len);
             @memcpy(messages[0..prefix.len], prefix);
-            for (suffix, prefix.len..) |item, i| messages[i] = item.caption();
+            for (suffix, prefix.len..) |item, i| messages[i] = try a.dupe(u8, item.caption());
             @field(result, name) = messages;
         }
-        q.local = .{};
+        q.clearLocal();
         return result;
     }
 
@@ -205,9 +228,11 @@ pub const Queue = struct {
     /// Both lanes may borrow the request frame. Publish only session-owned
     /// rows, and only after copying every attachment in both lanes.
     pub fn replaceLocal(q: *Queue, a: A, staged: Lanes) !void {
+        _ = a;
+        const la = q.localAlloc();
         var owned: Lanes = .{};
         inline for (.{ Lane.steering, Lane.followUp }) |which| {
-            for (@field(staged, @tagName(which)).items) |msg| try owned.lane(which).append(a, try msg.dupe(a));
+            for (@field(staged, @tagName(which)).items) |msg| try owned.lane(which).append(la, try msg.dupe(la));
         }
         q.local = owned;
     }
@@ -215,9 +240,11 @@ pub const Queue = struct {
     /// prompt.stop discards the native queue. Retain its still-pending
     /// previews ahead of the local suffix, without re-admitting them.
     pub fn park(q: *Queue, a: A) !void {
+        _ = a;
+        const la = q.localAlloc();
         inline for (.{ Lane.steering, Lane.followUp }) |which| {
             const local = q.local.lane(which);
-            for (q.remote.lane(which).items, 0..) |msg, i| try local.insert(a, i, try msg.dupe(a));
+            for (q.remote.lane(which).items, 0..) |msg, i| try local.insert(la, i, try msg.dupe(la));
         }
         q.remote = .{};
         q.internal = 0;
@@ -298,7 +325,9 @@ pub const Plan = struct {
     /// Run after native admission and before consuming the next snapshot,
     /// since a swap can borrow the previous native preview.
     pub fn commit(edit: Plan, q: *Queue, a: A) !void {
-        if (edit.arrival) |item| try q.local.lane(item.lane).append(a, try item.item.dupe(a));
+        _ = a;
+        const la = q.localAlloc();
+        if (edit.arrival) |item| try q.local.lane(item.lane).append(la, try item.item.dupe(la));
         const change = edit.local orelse return;
         const lane = q.local.lane(change.lane);
         const i = change.index;
@@ -315,12 +344,12 @@ pub const Plan = struct {
                 replacement.label = "";
                 replacement.key = "";
                 replacement.images = op.images orelse replacement.images;
-                const body = try replacement.dupe(a);
+                const body = try replacement.dupe(la);
                 const target = op.lane orelse change.lane;
                 if (target == change.lane) {
                     lane.items[i] = body;
                 } else {
-                    try q.local.lane(target).append(a, body);
+                    try q.local.lane(target).append(la, body);
                     _ = lane.orderedRemove(i);
                 }
             },

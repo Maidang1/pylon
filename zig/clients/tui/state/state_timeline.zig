@@ -81,8 +81,8 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             if (@hasField(@TypeOf(s.*), "pending_echo_text")) s.pending_echo_text = null;
             for (s.entries.items) |*e| {
                 if (e.kind == .user and e.pending_echo) {
-                    e.id = try s.a().print("user-{d}", .{seq});
-                    e.text = try s.str(text);
+                    e.id = try s.ea().print("user-{d}", .{seq});
+                    e.text = try s.estr(text);
                     e.pending_echo = false;
                     return true;
                 }
@@ -125,24 +125,27 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             const kind: Kind = if (tag == .@"ptc.stdout_delta") .ptc else .shell;
             const e = findCall(s.entries.items, kind, p.id) orelse return false;
             if (kind == .shell and std.mem.eql(u8, p.stream, "stderr")) {
-                try e.append(s.a(), "stderr", chunk);
-            } else try e.append(s.a(), "stdout", chunk);
+                try e.append(s.ea(), "stderr", chunk);
+            } else try e.append(s.ea(), "stdout", chunk);
         },
         .@"ptc.exec_end" => |p| try finishCall(s, .ptc, p, seq),
         .@"shell.exec_end" => |p| try finishCall(s, .shell, p, seq),
         .@"mcp.call_end" => |p| try finishCall(s, .mcp, p, seq),
         .@"skill.loaded" => |p| try s.entries.append(s.allocator, .{
             .kind = .skill,
-            .id = try s.a().print("skill-{d}", .{seq}),
-            .text = try s.str(p.name),
-            .source = try s.str(p.source),
-            .via = try s.str(p.via orelse "model"),
+            .id = try s.ea().print("skill-{d}", .{seq}),
+            .text = try s.estr(p.name),
+            .source = try s.estr(p.source),
+            .via = try s.estr(p.via orelse "model"),
         }),
         .@"compact.summary" => |p| {
             const summary = p.summary orelse "Session compacted.";
+            // The replaced rows are gone from the screen; reclaim their text
+            // and output buffers before allocating the summary row.
+            s.entries.clearRetainingCapacity();
+            s.resetTimeline();
             const e = try textEntry(s, .compact, seq, summary);
             try s.entries.ensureTotalCapacity(s.allocator, 1);
-            s.entries.clearRetainingCapacity();
             s.entries.appendAssumeCapacity(e);
         },
         .@"prompt.instructions" => |p| try s.notice(p.text),
@@ -167,24 +170,24 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             if (bytes.len == 0) return false;
             const kind = p.custom_type orelse "";
             if (std.mem.eql(u8, kind, "python_skills_unavailable")) {
-                const names = if (p.details) |d| try std.mem.join(s.a(), ", ", d.skills) else "";
-                const label = if (names.len > 62 and std.unicode.utf8ValidateSlice(names[0..59])) try s.a().print("{s}...", .{names[0..59]}) else names;
+                const names = if (p.details) |d| try std.mem.join(s.ea(), ", ", d.skills) else "";
+                const label = if (names.len > 62 and std.unicode.utf8ValidateSlice(names[0..59])) try s.ea().print("{s}...", .{names[0..59]}) else names;
                 const body = std.mem.trimStart(u8, std.mem.cutPrefix(u8, bytes, "[python-skills-unavailable]") orelse bytes, "\n");
-                try system(s, try s.a().print("Python skills unavailable{s}{s}\n{s}", .{ if (label.len > 0) " · " else "", label, body }), .warn);
+                try system(s, try s.ea().print("Python skills unavailable{s}{s}\n{s}", .{ if (label.len > 0) " · " else "", label, body }), .warn);
             } else if (std.mem.eql(u8, kind, "skill_problems")) {
-                try system(s, try s.str(bytes), .warn);
+                try system(s, try s.estr(bytes), .warn);
             } else try s.notice(bytes);
         },
-        .@"prompt.received" => |p| try system(s, try s.a().print("Message delivery: {s}", .{p.delivery}), .info),
-        .@"review.result" => |p| try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(p.text), .complete = true }),
+        .@"prompt.received" => |p| try system(s, try s.ea().print("Message delivery: {s}", .{p.delivery}), .info),
+        .@"review.result" => |p| try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.estr(p.text), .complete = true }),
         .@"consult.answer", .@"consult.cancelled", .@"consult.cleared", .@"consult.error" => |p| {
             const bytes = p.text orelse if (tag == .@"consult.error") "Side question failed." else "";
             if (tag == .@"consult.answer" and seq != 0) {
-                try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(bytes), .complete = true });
+                try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.estr(bytes), .complete = true });
             } else {
                 const entry: Entry = .{
                     .kind = .system,
-                    .text = try s.a().print("/btw · {s}", .{bytes}),
+                    .text = try s.ea().print("/btw · {s}", .{bytes}),
                     .private = true,
                     .complete = tag == .@"consult.answer",
                     .tone = if (tag == .@"consult.error") .@"error" else .info,
@@ -210,7 +213,7 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
 }
 
 fn textEntry(s: anytype, kind: Kind, seq: i64, text: []const u8) !Entry {
-    return .{ .kind = kind, .id = try s.a().print("{s}-{d}", .{ @tagName(kind), seq }), .text = try s.str(text) };
+    return .{ .kind = kind, .id = try s.ea().print("{s}-{d}", .{ @tagName(kind), seq }), .text = try s.estr(text) };
 }
 
 fn prose(s: anytype, kind: Kind, bytes: []const u8, seq: i64, final: bool) !bool {
@@ -232,13 +235,13 @@ fn prose(s: anytype, kind: Kind, bytes: []const u8, seq: i64, final: bool) !bool
         if (bytes.len == 0) {
             if (row.complete) return false;
         } else if (final) {
-            row.text = try s.str(bytes);
+            row.text = try s.estr(bytes);
             row.text_buffer = .empty;
         } else {
             // Adjacent deltas can reopen a completed row. A retry must only
             // discard the new stream, preserving its completed prefix.
             if (row.complete) row.prior_text = row.text;
-            try row.append(s.a(), "text", bytes);
+            try row.append(s.ea(), "text", bytes);
         }
         if (final) row.prior_text = null;
         row.complete = final;
@@ -259,14 +262,14 @@ fn callEntry(s: anytype, comptime kind: Kind, p: anytype, seq: i64) !Entry {
         .mcp => "mcp",
         else => unreachable,
     };
-    var entry: Entry = .{ .kind = kind, .id = if (id.len > 0) try s.str(id) else try s.a().print("{s}-{d}", .{ prefix, seq }) };
+    var entry: Entry = .{ .kind = kind, .id = if (id.len > 0) try s.estr(id) else try s.ea().print("{s}-{d}", .{ prefix, seq }) };
     switch (kind) {
-        .ptc => entry.code = try s.str(p.code),
-        .shell => entry.command = try s.str(p.command),
+        .ptc => entry.code = try s.estr(p.code),
+        .shell => entry.command = try s.estr(p.command),
         .mcp => {
-            entry.server = try s.str(p.server);
-            entry.tool = try s.str(p.tool);
-            entry.args_summary = try s.str(p.args_summary);
+            entry.server = try s.estr(p.server);
+            entry.tool = try s.estr(p.tool);
+            entry.args_summary = try s.estr(p.args_summary);
             entry.read_only = p.read_only;
         },
         else => unreachable,
@@ -295,14 +298,14 @@ fn finishCall(s: anytype, comptime kind: Kind, p: anytype, seq: i64) !void {
             e.spawned_subagents = p.spawned_subagents;
             e.ok = p.ok orelse false;
             e.truncated = p.truncated;
-            e.error_text = try s.str(p.@"error" orelse "");
-            if (e.stdout.len == 0) e.stdout = try std.mem.concat(s.a(), u8, &.{ p.stdout, p.stderr, p.subprocess_output });
+            e.error_text = try s.estr(p.@"error" orelse "");
+            if (e.stdout.len == 0) e.stdout = try std.mem.concat(s.ea(), u8, &.{ p.stdout, p.stderr, p.subprocess_output });
         },
         .shell => {
-            if (e.command.len == 0) e.command = try s.str(p.command);
+            if (e.command.len == 0) e.command = try s.estr(p.command);
             inline for (.{ "stdout", "stderr" }) |field| {
                 if (@field(p, field)) |bytes| {
-                    @field(e, field) = try s.str(bytes);
+                    @field(e, field) = try s.estr(bytes);
                     @field(e, field ++ "_buffer") = .empty;
                 }
             }
@@ -314,7 +317,7 @@ fn finishCall(s: anytype, comptime kind: Kind, p: anytype, seq: i64) !void {
         },
         .mcp => {
             e.ok = p.ok orelse false;
-            e.error_text = try s.str(p.@"error" orelse "");
+            e.error_text = try s.estr(p.@"error" orelse "");
         },
         else => unreachable,
     }
@@ -327,9 +330,9 @@ fn system(s: anytype, owned_text: []const u8, tone: Tone) !void {
 
 fn kernelStarted(s: anytype, p: events.Kernel) !bool {
     if (p.revived) {
-        const restored = try std.mem.join(s.a(), ", ", p.restored);
-        const skipped = try std.mem.join(s.a(), ", ", p.skipped);
-        const msg = try s.a().print("Python kernel restored from its snapshot — restored: {s}{s}{s}", .{ if (restored.len == 0) "nothing" else restored, if (skipped.len > 0) " · not restored: " else "", skipped });
+        const restored = try std.mem.join(s.ea(), ", ", p.restored);
+        const skipped = try std.mem.join(s.ea(), ", ", p.skipped);
+        const msg = try s.ea().print("Python kernel restored from its snapshot — restored: {s}{s}{s}", .{ if (restored.len == 0) "nothing" else restored, if (skipped.len > 0) " · not restored: " else "", skipped });
         try system(s, msg, if (skipped.len > 0) .warn else .info);
     } else if (p.restarted) {
         try system(s, "Python kernel restarted with no snapshot — earlier variables are gone.", .warn);
@@ -358,7 +361,7 @@ fn restoreResult(s: anytype, p: events.Restore) !void {
         }
         try w.writeByte('.');
     }
-    try system(s, try s.str(out.written()), if (effects.len > 0) .warn else .success);
+    try system(s, try s.estr(out.written()), if (effects.len > 0) .warn else .success);
 }
 
 fn annotateTurnOutcome(s: anytype, p: events.Outcome) bool {
@@ -382,6 +385,7 @@ fn annotateTurnOutcome(s: anytype, p: events.Outcome) bool {
 const TestState = struct {
     allocator: std.mem.Allocator = std.testing.allocator,
     arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+    timeline_arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
     entries: std.ArrayList(Entry) = .empty,
     latest_speed: ?f64 = null,
     measured_ms: u64 = 0,
@@ -393,15 +397,28 @@ const TestState = struct {
     }
 
     fn str(s: *TestState, value: []const u8) ![]const u8 {
-        return s.a().dupe(u8, value);
+        return s.ea().dupe(u8, value);
+    }
+
+    fn ea(s: *TestState) std.mem.Allocator {
+        return s.timeline_arena.allocator();
+    }
+
+    fn estr(s: *TestState, value: []const u8) ![]const u8 {
+        return s.ea().dupe(u8, value);
+    }
+
+    fn resetTimeline(s: *TestState) void {
+        _ = s.timeline_arena.reset(.free_all);
     }
 
     fn notice(s: *TestState, text: []const u8) !void {
-        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.str(text) });
+        try s.entries.append(s.allocator, .{ .kind = .system, .text = try s.estr(text) });
     }
 
     fn deinit(s: *TestState) void {
         s.entries.deinit(s.allocator);
+        s.timeline_arena.deinit();
         s.arena.deinit();
     }
 

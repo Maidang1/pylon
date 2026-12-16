@@ -824,6 +824,18 @@ pub const Session = struct {
         return self.tryBeginPrompt(false);
     }
 
+    pub fn tryBeginClose(self: *Session) bool {
+        return self.turn.tryBeginClose();
+    }
+
+    pub fn beginClose(self: *Session) void {
+        self.turn.beginClose();
+    }
+
+    pub fn cancelClose(self: *Session) void {
+        self.turn.cancelClose();
+    }
+
     pub fn tryBeginPrompt(self: *Session, accepts_steer: bool) bool {
         if (!self.turn.tryBeginPrompt(accepts_steer)) return false;
         if (self.rt.auto_refine_slot.load(.acquire)) |cancel| cancel.trigger();
@@ -912,6 +924,10 @@ pub const Session = struct {
             .session_id = self.id,
             .base_env = self.rt.environ_map,
             .token = token,
+            .sandbox = .{
+                .backend = self.rt.sandbox,
+                .profile = self.rt.sandboxProfile(self.policy().getMode()),
+            },
         };
     }
 
@@ -1075,16 +1091,14 @@ pub const Session = struct {
 
     pub fn setSkillVisibility(self: *Session, pattern: []const u8, vis: skills_mod.Visibility) !void {
         const r = self.root();
-        {
-            r.mutex.lockUncancelable(r.rt.io);
-            defer r.mutex.unlock(r.rt.io);
-            if (r.skill_visibility.getPtr(pattern)) |vp| {
-                vp.* = vis;
-            } else {
-                const k = try r.allocator.dupe(u8, pattern);
-                errdefer r.allocator.free(k);
-                try r.skill_visibility.put(r.allocator, k, vis);
-            }
+        r.mutex.lockUncancelable(r.rt.io);
+        defer r.mutex.unlock(r.rt.io);
+        if (r.skill_visibility.getPtr(pattern)) |vp| {
+            vp.* = vis;
+        } else {
+            const k = try r.allocator.dupe(u8, pattern);
+            errdefer r.allocator.free(k);
+            try r.skill_visibility.put(r.allocator, k, vis);
         }
         var sv_obj = try frames.JsonObject.init(r.allocator);
         defer sv_obj.deinit();
@@ -1097,6 +1111,7 @@ pub const Session = struct {
         try o.raw("skill_visibility", sv_json);
         const extra = try o.finish();
         defer r.allocator.free(extra);
+        // Append under the lock so journal order matches the in-memory map.
         _ = r.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err|
             std.log.warn("skill_visibility append failed for {s}: {s}", .{ r.id, @errorName(err) });
     }

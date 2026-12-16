@@ -277,7 +277,9 @@ fn undo(s: *Session, turn_id: ?u64, restore_files: bool, include_unattributed: b
     var res = apply(s, files_to, files_from, restore_files, if (target_has_kernel) target.id else null);
     res.mcp_side_effects = mcp_effects.items;
     defer res.deinit(a);
-    deletePending(s);
+    // Keep the intent when the restore did not fully apply so restart can
+    // finish it instead of leaving files and conversation permanently split.
+    if (!res.files_failed and !(target_has_kernel and !res.has_kernel)) deletePending(s);
     finish(s, "undo", u, target.id, &res);
 }
 
@@ -343,7 +345,7 @@ fn redo(s: *Session) !void {
 
     var res = apply(s, files_to, files_from, restore_files, if (undo_has_kernel) undo_id else null);
     defer res.deinit(a);
-    deletePending(s);
+    if (!res.files_failed and !(undo_has_kernel and !res.has_kernel)) deletePending(s);
     finish(s, "redo", r, turn_id, &res);
 }
 
@@ -571,9 +573,15 @@ pub fn recoverPending(s: *Session) void {
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const entry = frames.getIntField(parsed.value.object, "entry") orelse return;
-    const leaf = s.event_log.journal.leaf() orelse return;
-    if (entry < 0 or leaf != @as(u64, @intCast(entry))) return; // never committed
-    const n = s.event_log.journal.get(leaf) orelse return;
+    if (entry < 0) return;
+    const entry_id: u64 = @intCast(entry);
+    // Committed means the entry was written and is still on the active path.
+    // Requiring it to be the leaf dropped the intent whenever a later
+    // session_info entry (rename, mode change, ...) was appended.
+    var active_path = s.event_log.journal.pathSet(a) catch return;
+    defer active_path.deinit(a);
+    if (!active_path.contains(entry_id)) return; // never committed (or superseded)
+    const n = s.event_log.journal.get(entry_id) orelse return;
     const pending = pendingFiles(parsed.value.object);
     std.log.info("finishing interrupted {s} of {s}", .{ @tagName(n.kind), s.id });
     const undo_entry = switch (n.kind) {

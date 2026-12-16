@@ -50,6 +50,10 @@ const Turn = struct {
     completed: bool = false,
     clean: bool = true,
     gate_passed: bool = false,
+    // Journal entry ids of the latest edit and passing check. Cell display
+    // order can differ from journal order for cross-cell async host calls.
+    last_edit_id: i64 = 0,
+    last_check_id: i64 = 0,
 
     fn finish(t: Turn, a: Allocator, out: *Analysis) !void {
         var f = t.flow;
@@ -212,9 +216,15 @@ pub fn analyze(a: Allocator, trace: Value) !Analysis {
                 if (user) continue;
                 if (check.result == .passed) {
                     try passes.put(summary, .{ .step = id, .compact = compact });
-                    turn.flow.check = id;
-                    turn.flow.checkCall = call_id;
-                    turn.flow.runner = runner;
+                    if (call_id > turn.last_check_id) turn.last_check_id = call_id;
+                    // A check only verifies an edit that happened before it in
+                    // the journal; a late check from another cell must not
+                    // certify an edit recorded after it.
+                    if (call_id > turn.last_edit_id) {
+                        turn.flow.check = id;
+                        turn.flow.checkCall = call_id;
+                        turn.flow.runner = runner;
+                    }
                 } else {
                     turn.clean = false;
                     if (passes.fetchRemove(summary)) |previous| {
@@ -259,9 +269,12 @@ pub fn analyze(a: Allocator, trace: Value) !Analysis {
             }
             if (j.same(tool, "edit.replace") or j.same(tool, "edit.create") or j.same(tool, "fs.write")) {
                 _ = reads.remove(summary);
-                turn.flow.edit = id;
-                turn.flow.surface = surface(summary);
-                turn.flow.check = 0;
+                if (call_id > turn.last_edit_id) {
+                    turn.last_edit_id = call_id;
+                    turn.flow.edit = id;
+                    turn.flow.surface = surface(summary);
+                    if (call_id > turn.last_check_id) turn.flow.check = 0;
+                }
             }
         }
     }

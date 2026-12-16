@@ -271,7 +271,9 @@ const App = struct {
     }
 
     fn focusedPanel(app: *App) *Panels {
-        if (app.state.panels.hasDecision()) return app.approvals;
+        // An in-progress API key edit keeps the config panel and ignores
+        // queued questions/approvals until it is saved or cancelled.
+        if (app.state.panels.hasDecision() and !app.panels.secretActive(app.state)) return app.approvals;
         return if (app.state.panel == .tasks) app.tasks else app.panels;
     }
 
@@ -281,7 +283,7 @@ const App = struct {
         const modal = app.focusedPanel();
         // Keep typed and pasted credentials away from global shortcuts, side
         // questions and approval prompts that arrive during token entry.
-        if (s.mcp_ui.captures()) {
+        if (s.mcp_ui.captures() or app.panels.secretActive(s)) {
             switch (ev) {
                 .key => |key| try modal.key(s, key, a),
                 .paste => |bytes| {
@@ -468,7 +470,24 @@ const App = struct {
         if (!p.shell and try @import("client_media.zig").command(s, p, app.io, raw)) return;
         const slash: protocol.commands.ParsedSlash = if (!p.shell and !p.hasImages()) protocol.commands.classifySlash(s, raw) else .other;
         if (slash == .command) {
-            switch (try protocol.commands.runBuiltin(s, slash.command, protocol.commands.words(raw).rest)) {
+            const args = protocol.commands.words(raw).rest;
+            const cmd = slash.command;
+            const may_submit = cmd == .search or cmd == .verify or (cmd == .plan and args.len > 0);
+            if (may_submit) {
+                // These builtins start a model turn like a plain prompt, so the
+                // draft follows the same admission lifecycle: kept when busy or
+                // offline, restored if the daemon rejects the request.
+                if (s.connection != .connected or s.busy or s.pending_turn or p.pending != null) {
+                    return s.notice("Wait for the current turn to finish. Your draft was kept.");
+                }
+                try p.markPending();
+                errdefer p.rejected() catch |err| std.log.err("Could not restore the unsent draft: {s}", .{@errorName(err)});
+                const act = try protocol.commands.runBuiltin(s, cmd, args);
+                if (act == .clear_all) p.clearChips();
+                if (s.pending_turn) s.drafts.sent(false) else try p.rejected();
+                return;
+            }
+            switch (try protocol.commands.runBuiltin(s, cmd, args)) {
                 .keep => return,
                 .clear_all => p.clearChips(),
                 .clear_text => {},

@@ -52,6 +52,12 @@ pub const Task = struct {
     background: bool,
     status: TaskStatus = .queued,
     slot_held: bool = false,
+    /// Concurrent wait/collect calls blocking on this task (each yields the
+    /// parent's execution slot once and must not restore it early).
+    waiter_count: u32 = 0,
+    /// A worker thread is still running after the logical status changed
+    /// (for example a killed subagent still unwinding).
+    worker_running: bool = false,
     delegation: delegation.Delegation,
     scope_held: bool = false,
     evidence: ?verification.Evidence = null,
@@ -1208,6 +1214,7 @@ pub const RlmScheduler = struct {
         skill_name: []const u8,
         skill_dir: []const u8,
         rendered_body: []const u8,
+        token: ?*shell.CancelToken,
     ) ![]u8 {
         const t = try self.newTask(owner, .subagent, "rlm", skill_name, rendered_body, false, null);
         {
@@ -1222,7 +1229,7 @@ pub const RlmScheduler = struct {
             self.complete(t, .failed, "daemon is shutting down");
         };
         self.emitUpdates(owner);
-        return self.wait(owner, t.id);
+        return self.wait(owner, t.id, token);
     }
 
     fn runSubagent(self: *RlmScheduler, t: *Task, first_followup: ?[]u8) void {
@@ -1230,6 +1237,16 @@ pub const RlmScheduler = struct {
         const a = self.rt.allocator;
         var followup = first_followup;
         defer if (followup) |text| a.free(text);
+        self.lock();
+        t.worker_running = true;
+        self.unlock();
+        defer {
+            self.lock();
+            t.worker_running = false;
+            self.signalTerminal();
+            self.cond.broadcast(self.rt.io);
+            self.unlock();
+        }
 
         self.lock();
         while (t.status == .queued and !t.owner.isCancelled() and (self.running_subagents >= MAX_PARALLEL_SUBAGENTS or self.blockedLocked(t))) {
@@ -1357,7 +1374,7 @@ pub const RlmScheduler = struct {
     }
 
     /// Runs several subagents concurrently and waits for all of them.
-    pub fn gather(self: *RlmScheduler, owner: *Session, items: []const std.json.Value) ![]u8 {
+    pub fn gather(self: *RlmScheduler, owner: *Session, items: []const std.json.Value, token: ?*shell.CancelToken) ![]u8 {
         const a = self.rt.allocator;
         var ids: std.ArrayList([]u8) = .empty;
         defer {
@@ -1387,7 +1404,7 @@ pub const RlmScheduler = struct {
         errdefer aw.deinit();
         try aw.writer.writeByte('[');
         for (ids.items, 0..) |id, idx| {
-            const res = try self.wait(owner, id);
+            const res = try self.wait(owner, id, token);
             defer a.free(res);
             if (idx > 0) try aw.writer.writeByte(',');
             try aw.writer.writeAll(res);
@@ -1409,6 +1426,7 @@ pub const RlmScheduler = struct {
         if (owner.parent == null) return null;
         for (self.tasks.items) |t| {
             if (t.child == owner and t.status == .running) {
+                t.waiter_count += 1;
                 self.releaseSlotLocked(t);
                 return t;
             }
@@ -1417,6 +1435,10 @@ pub const RlmScheduler = struct {
     }
 
     fn resumeSlotLocked(self: *RlmScheduler, t: *Task) void {
+        if (t.waiter_count > 0) t.waiter_count -= 1;
+        // Another concurrent wait/collect from the same parent still blocks;
+        // restoring the slot now would let it starve the children it waits on.
+        if (t.waiter_count > 0) return;
         while (!t.slot_held and t.status == .running and !t.child.?.isCancelled()) {
             if (self.running_subagents < MAX_PARALLEL_SUBAGENTS) {
                 self.running_subagents += 1;
@@ -1427,9 +1449,9 @@ pub const RlmScheduler = struct {
         }
     }
 
-    /// Blocks until a task finishes (or the caller is interrupted) and
-    /// returns its result JSON.
-    pub fn wait(self: *RlmScheduler, owner: *Session, id: []const u8) ![]u8 {
+    /// Blocks until a task finishes (or the caller is interrupted, including
+    /// a per-call host_cancel token) and returns its result JSON.
+    pub fn wait(self: *RlmScheduler, owner: *Session, id: []const u8, token: ?*shell.CancelToken) ![]u8 {
         self.lock();
         defer self.unlock();
         const t = self.findLocked(owner.root(), id) orelse return error.UnknownTask;
@@ -1442,8 +1464,10 @@ pub const RlmScheduler = struct {
         const parent = if (t.status.active() and t.kind == .subagent) self.yieldSlotLocked(owner) else null;
         defer if (parent) |p| self.resumeSlotLocked(p);
         while (t.status.active()) {
-            if (owner.isCancelled()) return error.Interrupted;
-            self.cond.waitUncancelable(self.rt.io, &self.mutex);
+            if (owner.isCancelled() or (token != null and token.?.isCancelled())) return error.Interrupted;
+            // Wait in short slices so a host-call cancel (without a session
+            // interrupt) releases this host worker and its quota slot.
+            self.cond.waitTimeout(self.rt.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(25), .clock = .awake } }) catch {};
         }
         return self.taskJsonLocked(t, true);
     }
@@ -1490,6 +1514,16 @@ pub const RlmScheduler = struct {
 
     fn waitShell(self: *RlmScheduler, t: *Task, child_in: std.process.Child) void {
         var child = child_in;
+        self.lock();
+        t.worker_running = true;
+        self.unlock();
+        defer {
+            self.lock();
+            t.worker_running = false;
+            self.signalTerminal();
+            self.cond.broadcast(self.rt.io);
+            self.unlock();
+        }
         const term = child.wait(self.rt.io) catch null;
         const ok = if (term) |tm| switch (tm) {
             .exited => |c| c == 0,
@@ -1599,10 +1633,40 @@ pub const RlmScheduler = struct {
     pub fn hasActiveSubagent(self: *RlmScheduler, root: *Session) bool {
         self.lock();
         defer self.unlock();
+        return self.hasActiveSubagentLocked(root);
+    }
+
+    fn hasActiveSubagentLocked(self: *RlmScheduler, root: *Session) bool {
         for (self.tasks.items) |task| {
             if (task.kind == .subagent and task.owner.root() == root and task.status.active()) return true;
         }
         return false;
+    }
+
+    /// Waits until every subagent in `root`'s session tree settles (including
+    /// grandchildren whose parent already finished), or until the timeout,
+    /// cancellation, or the deadline ends the wait.
+    pub fn waitSubagentTree(self: *RlmScheduler, root: *Session, timeout_ms: i64, token: *shell.CancelToken) !void {
+        if (timeout_ms < 0) return error.InvalidTimeout;
+        const io = self.rt.io;
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(timeout_ms));
+        self.lock();
+        defer self.unlock();
+        var parent: ?*Task = null;
+        defer if (parent) |p| self.resumeSlotLocked(p);
+        while (timeout_ms > 0) {
+            if (root.isCancelled() or token.isCancelled()) return error.Interrupted;
+            if (!self.hasActiveSubagentLocked(root)) break;
+            const remaining = std.Io.Clock.awake.now(io).durationTo(deadline);
+            if (remaining.nanoseconds <= 0) break;
+            if (parent == null) parent = self.yieldSlotLocked(root);
+            const seq = self.terminal_seq.load(.acquire);
+            const slice = @min(remaining.nanoseconds, 25 * std.time.ns_per_ms);
+            self.unlock();
+            const waited = io.futexWaitTimeout(u32, &self.terminal_seq.raw, seq, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(slice) } });
+            self.lock();
+            waited catch return error.Interrupted;
+        }
     }
 
     /// Whether a task of `root`'s session tree is still queued or running.
@@ -1611,6 +1675,17 @@ pub const RlmScheduler = struct {
         defer self.unlock();
         for (self.tasks.items) |t| {
             if (t.owner.root() == root and t.status.active()) return true;
+        }
+        return false;
+    }
+
+    /// Whether any worker of `root`'s tree is still unwinding, including a
+    /// killed task whose child session has not finished stopping yet.
+    pub fn hasLiveWorkers(self: *RlmScheduler, root: *Session) bool {
+        self.lock();
+        defer self.unlock();
+        for (self.tasks.items) |t| {
+            if (t.owner.root() == root and (t.status.active() or t.worker_running)) return true;
         }
         return false;
     }
@@ -1957,7 +2032,7 @@ test "rlm coordination gates real host writes and checks the workspace independe
     try std.testing.expect(scheduler.blockedLocked(sibling));
     task.status = .running;
     task.scope_held = true;
-    try std.testing.expectError(error.CannotWaitOnConflictingSibling, scheduler.wait(child, sibling.id));
+    try std.testing.expectError(error.CannotWaitOnConflictingSibling, scheduler.wait(child, sibling.id, null));
 
     const tools = @import("../../kernel/tools.zig");
     const Arguments = @import("../../extensibility/hooks/tool_use.zig").Invocation.Arguments;
@@ -1975,7 +2050,7 @@ test "rlm coordination gates real host writes and checks the workspace independe
     task.evidence = try verification.run(child, task.delegation.verify.?);
     scheduler.complete(task, .done, "All checks passed");
     try std.testing.expect(!scheduler.blockedLocked(sibling));
-    const result = try scheduler.wait(root, task.id);
+    const result = try scheduler.wait(root, task.id, null);
     defer a.free(result);
     var token: shell.CancelToken = .{};
     const collected = try scheduler.collect(root, &.{.{ .string = task.id }}, 0, false, &token);

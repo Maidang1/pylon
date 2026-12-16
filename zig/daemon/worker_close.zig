@@ -39,16 +39,26 @@ fn retire(s: *Session, a: std.mem.Allocator, request: Request) !void {
 pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, request: Request) !void {
     const root = self.attachedSession(conn) orelse return error.NoSession;
     if (root.parent != null) return error.RootSessionRequired;
-    if (root.isBusy()) return error.SessionBusy;
+    if (!root.tryBeginClose()) return error.SessionBusy;
     const rt = self.rt;
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const scheduler = @import("../engine/agent/rlm/runtime_scheduler.zig").forRuntime(rt);
     scheduler.killTree(root);
-    const sessions = try rt.sessions.loadedSnapshot(a);
+    const sessions = rt.sessions.loadedSnapshot(a) catch |err| {
+        root.cancelClose();
+        return err;
+    };
+    var ok = false;
+    defer if (!ok) {
+        for (sessions) |s| {
+            if (s.root() == root) s.cancelClose();
+        }
+    };
     for (sessions) |s| {
         if (s.root() != root) continue;
+        if (s != root) s.beginClose();
         try retire(s, a, request);
         if (s != root and s.isBusy()) s.interrupt();
     }
@@ -64,6 +74,10 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, request: Req
         try s.clearAcpServers();
         s.kernel.stop();
         if (request.reason != .shutdown) try s.setArchived(true);
+    }
+    ok = true;
+    for (sessions) |s| {
+        if (s.root() == root) s.cancelClose();
     }
     self.replyTyped(conn, root.id, .{ .@"session.closed" = .{ .reason = @tagName(request.reason) } });
 }

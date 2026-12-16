@@ -167,7 +167,10 @@ fn start(ctx: *core.Context, process_args: std.process.Args, management: Managem
     if (eq(args[0], "mcp") or eq(args[0], "package") or eq(args[0], "plugin") or eq(args[0], "plugins") or eq(args[0], "hooks")) return @import("manage.zig").run(ctx, management, inspection, args);
     if (eq(args[0], "trace")) return @import("../trace/trace.zig").run(ctx, args);
     if (eq(args[0], "rpc")) return @import("rpc.zig").run(ctx, args);
-    if (eq(args[0], "acp")) return @import("../acp/acp.zig").run(ctx, args);
+    if (eq(args[0], "acp")) {
+        if (ctx.no_session) return ctx.fail("--no-session is not supported with ACP.");
+        return @import("../acp/acp.zig").run(ctx, args);
+    }
     const commands = [_][]const u8{ "session", "sessions", "archive", "unarchive", "list", "agents", "status", "resume", "attach", "-r", "--resume", "-c", "--continue", "--fork", "--goal", "send", "stop", "rename", "goal", "autonomous", "loop", "schedule", "heartbeat", "prompt", "skills", "model", "diff", "review" };
     for (commands) |cmd| if (eq(args[0], cmd)) {
         const code = try @import("commands.zig").run(ctx, args, session_file);

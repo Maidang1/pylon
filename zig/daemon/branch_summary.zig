@@ -125,7 +125,7 @@ const Job = struct {
             job.markCommitting();
             if (s.isCancelled()) return error.Cancelled;
             const copy = try archive.openCopy(a, s, doc, title);
-            server.attach(conn, copy);
+            _ = server.attach(conn, copy);
             server.replyTyped(conn, copy.id, .{ .@"system.notice" = .{ .text = try a.print("Opened an independent session with a fresh Python kernel. Return with /resume {s}.", .{s.id}) } });
         }
     }

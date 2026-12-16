@@ -503,7 +503,8 @@ pub fn summarizeComponents(a: Allocator, io: std.Io, plugin_dir: []const u8, m: 
 
 pub fn parseMarketplaceManifest(a: Allocator, io: std.Io, dir: []const u8) !MarketplaceManifest {
     const manifest_path = (try findManifestFile(a, io, dir, "marketplace.json")) orelse return error.ManifestNotFound;
-    errdefer a.free(manifest_path);
+    var manifest_owned = true;
+    errdefer if (manifest_owned) a.free(manifest_path);
 
     const raw = cwd.readFileAlloc(io, manifest_path, a, .limited(MAX_MANIFEST_BYTES)) catch return error.ManifestUnreadable;
     defer a.free(raw);
@@ -531,6 +532,7 @@ pub fn parseMarketplaceManifest(a: Allocator, io: std.Io, dir: []const u8) !Mark
         .owner_email = if (frames.getStringField(owner_obj, "email")) |e| try a.dupe(u8, e) else null,
         .manifest_path = manifest_path,
     };
+    manifest_owned = false;
     errdefer out.deinit(a);
 
     for (plugins_val.array.items) |item| {
@@ -575,7 +577,8 @@ pub fn parseMarketplaceManifest(a: Allocator, io: std.Io, dir: []const u8) !Mark
             },
             else => return error.InvalidPluginSource,
         };
-        errdefer src.deinit(a);
+        var src_owned = true;
+        errdefer if (src_owned) src.deinit(a);
 
         var entry: MarketplaceEntry = .{
             .name = try a.dupe(u8, pname),
@@ -584,6 +587,7 @@ pub fn parseMarketplaceManifest(a: Allocator, io: std.Io, dir: []const u8) !Mark
             .category = if (frames.getStringField(p, "category")) |c| try a.dupe(u8, c) else null,
             .source = src,
         };
+        src_owned = false;
         errdefer entry.deinit(a);
 
         if (p.get("keywords")) |kw_val| {
@@ -848,6 +852,40 @@ fn updateRegistryEnabled(a: Allocator, io: std.Io, reg_path: []const u8, name: [
     return true;
 }
 
+fn registryContains(a: Allocator, io: std.Io, reg_path: []const u8, name: []const u8) bool {
+    const raw = cwd.readFileAlloc(io, reg_path, a, .limited(MAX_MANIFEST_BYTES)) catch return false;
+    defer a.free(raw);
+    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const arr = parsed.value.object.get("plugins") orelse return false;
+    if (arr != .array) return false;
+    for (arr.array.items) |item| {
+        if (item != .object) continue;
+        if (frames.getStringField(item.object, "name")) |pname| {
+            if (std.mem.eql(u8, pname, name)) return true;
+        }
+    }
+    return false;
+}
+
+/// The scope `setEnabled(null)` would update, resolved before taking a lock.
+pub fn locateScope(
+    a: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    home_dir: []const u8,
+    name: []const u8,
+) !?Scope {
+    const proj_path = try registryPath(a, .project, workspace, home_dir);
+    defer a.free(proj_path);
+    if (registryContains(a, io, proj_path, name)) return .project;
+    const user_path = try registryPath(a, .user, workspace, home_dir);
+    defer a.free(user_path);
+    if (!std.mem.eql(u8, user_path, proj_path) and registryContains(a, io, user_path, name)) return .user;
+    return null;
+}
+
 pub fn setEnabled(
     a: Allocator,
     io: std.Io,
@@ -857,22 +895,10 @@ pub fn setEnabled(
     scope_opt: ?Scope,
     enabled: bool,
 ) !Scope {
-    if (scope_opt) |sc| {
-        const reg_path = try registryPath(a, sc, workspace, home_dir);
-        defer a.free(reg_path);
-        if (try updateRegistryEnabled(a, io, reg_path, name, enabled)) return sc;
-        return error.PluginNotFound;
-    }
-
-    const proj_path = try registryPath(a, .project, workspace, home_dir);
-    defer a.free(proj_path);
-    if (try updateRegistryEnabled(a, io, proj_path, name, enabled)) return .project;
-
-    const user_path = try registryPath(a, .user, workspace, home_dir);
-    defer a.free(user_path);
-    if (!std.mem.eql(u8, user_path, proj_path)) {
-        if (try updateRegistryEnabled(a, io, user_path, name, enabled)) return .user;
-    }
+    const sc = scope_opt orelse try locateScope(a, io, workspace, home_dir, name) orelse return error.PluginNotFound;
+    const reg_path = try registryPath(a, sc, workspace, home_dir);
+    defer a.free(reg_path);
+    if (try updateRegistryEnabled(a, io, reg_path, name, enabled)) return sc;
     return error.PluginNotFound;
 }
 

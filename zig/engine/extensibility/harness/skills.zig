@@ -549,6 +549,23 @@ fn consumeFlowCollection(lines: []const FmLine, start_idx: usize, first_val: []c
     return error.InvalidYamlValue;
 }
 
+fn yamlHexEscape(raw: []const u8, start: usize, digits: usize) !u21 {
+    if (start + digits > raw.len) return error.InvalidYamlValue;
+    var value: u32 = 0;
+    for (raw[start .. start + digits]) |ch| {
+        const d = std.fmt.charToDigit(ch, 16) catch return error.InvalidYamlValue;
+        value = value * 16 + d;
+    }
+    if (value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF)) return error.InvalidYamlValue;
+    return @intCast(value);
+}
+
+fn writeCodepoint(w: *std.Io.Writer, cp: u21) !void {
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &buf) catch return error.InvalidYamlValue;
+    try w.writeAll(buf[0..n]);
+}
+
 fn parseQuotedString(a: Allocator, raw: []const u8, quote: u8) ![]u8 {
     if (raw.len < 2 or raw[0] != quote) return error.InvalidYamlValue;
     var out: std.Io.Writer.Allocating = .init(a);
@@ -562,12 +579,33 @@ fn parseQuotedString(a: Allocator, raw: []const u8, quote: u8) ![]u8 {
                 if (i + 1 >= raw.len) return error.InvalidYamlValue;
                 i += 1;
                 switch (raw[i]) {
-                    '"' => try out.writer.writeByte('"'),
-                    '\\' => try out.writer.writeByte('\\'),
-                    'n' => try out.writer.writeByte('\n'),
-                    'r' => try out.writer.writeByte('\r'),
+                    '0' => try out.writer.writeByte(0),
+                    'a' => try out.writer.writeByte(7),
+                    'b' => try out.writer.writeByte(8),
                     't' => try out.writer.writeByte('\t'),
-                    else => |esc| try out.writer.writeByte(esc),
+                    'n' => try out.writer.writeByte('\n'),
+                    'v' => try out.writer.writeByte(11),
+                    'f' => try out.writer.writeByte(12),
+                    'r' => try out.writer.writeByte('\r'),
+                    'e' => try out.writer.writeByte(27),
+                    ' ' => try out.writer.writeByte(' '),
+                    '"', '/', '\\' => try out.writer.writeByte(raw[i]),
+                    'N' => try writeCodepoint(&out.writer, 0x85),
+                    '_' => try writeCodepoint(&out.writer, 0xA0),
+                    'L' => try writeCodepoint(&out.writer, 0x2028),
+                    'P' => try writeCodepoint(&out.writer, 0x2029),
+                    'x', 'u', 'U' => {
+                        const digits: usize = switch (raw[i]) {
+                            'x' => 2,
+                            'u' => 4,
+                            else => 8,
+                        };
+                        const cp = try yamlHexEscape(raw, i + 1, digits);
+                        try writeCodepoint(&out.writer, cp);
+                        i += 1 + digits;
+                        continue;
+                    },
+                    else => return error.InvalidYamlValue,
                 }
                 i += 1;
                 continue;
@@ -1147,9 +1185,11 @@ pub fn discoverConfigured(a: Allocator, io: std.Io, workspace: []const u8, home_
     // 4. Enabled project plugins
     for (plug_disc.plugins.items) |*p| {
         if (!p.enabled or p.scope != .project) continue;
-        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .skill, p.root_dir, p.manifest.skills_dir, false, p.name, p.root_dir);
-        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .prompt, p.root_dir, p.manifest.prompts_dir, false, p.name, p.root_dir);
-        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .command, p.root_dir, p.manifest.commands_dir, false, p.name, p.root_dir);
+        // Project plugins are workspace-writable: keep the workspace boundary
+        // so a symlinked skill cannot point outside it.
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .skill, p.root_dir, p.manifest.skills_dir, true, p.name, p.root_dir);
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .prompt, p.root_dir, p.manifest.prompts_dir, true, p.name, p.root_dir);
+        try scanDirectory(a, io, workspace, &res, &catalog, .plugin_project, .command, p.root_dir, p.manifest.commands_dir, true, p.name, p.root_dir);
     }
 
     inline for (resource_settings.bundled) |name| {
@@ -1639,14 +1679,25 @@ pub fn formatPromptIndex(a: Allocator, disc: *const DiscoveryResult) !PromptInde
     }
     full.deinit();
 
-    // Budget exceeded: degrade to names only.
+    // Budget exceeded: degrade to names only, still bounded by the same cap.
     var compact: std.Io.Writer.Allocating = .init(a);
     errdefer compact.deinit();
     try compact.writer.writeAll(INDEX_HEADER);
+    var omitted: usize = 0;
     for (visible.items) |sk| {
-        try compact.writer.print("- {s}\n", .{sk.name});
+        const line = try std.fmt.allocPrint(a, "- {s}\n", .{sk.name});
+        defer a.free(line);
+        if (compact.written().len + line.len + 64 > MAX_INDEX_BYTES) {
+            omitted += 1;
+            continue;
+        }
+        try compact.writer.writeAll(line);
     }
-    try compact.writer.writeAll("Descriptions omitted: call `skills.list()`\n");
+    if (omitted > 0) {
+        try compact.writer.print("{d} more skills omitted: call `skills.list()`\n", .{omitted});
+    } else {
+        try compact.writer.writeAll("Descriptions omitted: call `skills.list()`\n");
+    }
     return .{ .text = try compact.toOwnedSlice(), .truncated = true };
 }
 

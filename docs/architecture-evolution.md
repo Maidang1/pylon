@@ -103,7 +103,7 @@ engine 内部的循环引用（session ↔ ptc/bridge、session ↔ agent）不�
 
 | 状态 | 所有者 | 真相源 | 说明 |
 |---|---|---|---|
-| 模型上下文、UI 时间线、seq | `Session` | 会话文件 | seq 分配、写 journal、发布在同一把 `file_mutex` 下完成（`emit`） |
+| 模型上下文、UI 时间线、seq | `Session` | 会话文件 | seq 分配、写 journal、发布在同一把 `event_log.mutex` 下完成（`emit`） |
 | 权限模式、审批队列 | 根 `Session`（`policy_storage`、`approvals`） | 内存 | 子 Agent 的审批会汇总到根会话（`requestApproval`） |
 | 当前轮次的取消 | `Session.cancel`（LLM）、`Session.shell_cancel`（进程组） | 内存 | `tryBeginPrompt` 重置，`interrupt` 触发 |
 | Python 变量、进行中的 host call | `PtcBridge` | 内核进程 + 快照文件 | 每个 host call 有自己的 `CancelToken` |
@@ -270,12 +270,12 @@ engine 内部的循环引用（session ↔ ptc/bridge、session ↔ agent）不�
 
 - `approval.resolved` 改为落盘，并补充 `kind`、截断后的 `command`、`decision`、`source`（`user` / `cancelled`）字段；reviewer 放行时追加一条同类记录。
 - `approval.request` 继续不落盘，这样回放时不会弹出已经过期的审批框。
-- `emitResolved` 当前在持有 `r.mutex` 时发布。落盘后，这把锁下会多一次本地追加写。现有的锁顺序 `mutex → file_mutex` 保持不变，本地单用户场景可以接受。
+- `emitResolved` 当前在持有 `r.mutex` 时发布。落盘后，这把锁下会多一次本地追加写。现有的锁顺序 `mutex → event_log.mutex` 保持不变，本地单用户场景可以接受。
 - 审查结果可以考虑改用独立的落盘事件 `review.result`。`consult.answer` 继续专用于旁路问答，TUI 已经按 `seq` 区分私有和公开回答（`state_timeline.zig:161`）。
 
 ### 5.3 回放与订阅的交界（拆分 Session 时必须保留的不变量）
 
-- `attach` 在 `file_mutex` 内完成两件事：订阅，以及取当前路径集合并安排回放（`enqueueReplay`）。之后的实时帧排在回放任务后面，不重复也不丢失。
+- `attach` 在 `event_log.mutex` 内完成两件事：订阅，以及取当前路径集合并安排回放（`enqueueReplay`）。之后的实时帧排在回放任务后面，不重复也不丢失。
 - attach 之前已经发出的临时帧无法补回，由落盘的 `*_done` 事件兜底。
 - 释放锁之后补发的快照、待审批项、信任请求和子 Agent 树都是回复帧，客户端需要能幂等处理。
 - 任何形式的 EventLog 拆分，都必须让“分配 seq、写 journal、发布”留在同一把锁下（`emit`）。

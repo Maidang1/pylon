@@ -411,8 +411,11 @@ pub fn hydrate(b: anytype, s: anytype) !void {
     try lockQueue(b, s);
     const raw = try dir.readFileAlloc(b.ctx.io, path, b.ctx.allocator, .unlimited);
     const rows = try std.json.parseFromSliceLeaky(Saved, b.ctx.allocator, raw, .{});
-    for (rows.steering) |item| try s.queue.local.steering.append(s.a(), try item.dupe(s.a()));
-    for (rows.followUps) |item| try s.queue.local.followUp.append(s.a(), try item.dupe(s.a()));
+    {
+        const la = s.queue.localAlloc();
+        for (rows.steering) |item| try s.queue.local.steering.append(la, try item.dupe(la));
+        for (rows.followUps) |item| try s.queue.local.followUp.append(la, try item.dupe(la));
+    }
     // Resume is explicit. Reconnecting for inspection never initiates a
     // paid model turn or resurrects a previous client's input leases.
     s.parked = rows.suspended or s.queue.local.count() != 0;
@@ -483,14 +486,14 @@ fn close(b: anytype, p: V, method: Method) !void {
     try s.completion.poll(b);
     if (keep) {
         if (interrupted and s.aborted and core.boolean(p, "daemonShutdown")) {
-            try s.queue.local.steering.insert(s.a(), 0, .{ .body = "The agent restarted after an update. Continue the interrupted task from the saved transcript and current workspace." });
+            try s.queue.local.steering.insert(s.queue.localAlloc(), 0, .{ .body = "The agent restarted after an update. Continue the interrupted task from the saved transcript and current workspace." });
         }
         if (s.queue.local.count() != 0 or s.worker.saved) {
             try durable(b);
             try persist(b);
         }
     } else {
-        s.queue.local = .{};
+        s.queue.clearLocal();
         if (s.worker.saved) try persist(b);
     }
     try b.conn.sendCommand(.{ .@"session.close" = request });

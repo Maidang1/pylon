@@ -292,7 +292,12 @@ pub fn finish(s: *Session) void {
             // Resolve the pending gate before publishing idle. Otherwise the
             // next command can change settings under the preceding boundary.
             @import("auto_refine.zig").checkpoint(s);
-            s.emitEvent(.{ .@"daemon.status" = .{ .state = "idle" } }, false);
+            // A new prompt can claim the busy slot while checkpoint runs.
+            // Publish idle under the same lock that guards busy, so a stale
+            // idle cannot overwrite the new turn's running status.
+            s.mutex.lockUncancelable(s.rt.io);
+            defer s.mutex.unlock(s.rt.io);
+            if (!s.turn.busy) s.emitEvent(.{ .@"daemon.status" = .{ .state = "idle" } }, false);
             return;
         };
         s.emitEvent(.{ .@"daemon.status" = .{ .state = "running" } }, false);

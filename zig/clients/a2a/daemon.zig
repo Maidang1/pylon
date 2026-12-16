@@ -128,6 +128,11 @@ const Turn = struct {
         } else if (direct and eq(kind, "prompt.stopped")) {
             self.stopped = true;
             self.quiet = false;
+        } else if (eq(kind, "approval.request")) {
+            // Background children keep asking after the root turn answered.
+            try conn.sendCommand(.{ .@"approval.resolve" = .{ .call_id = text(p, "call_id"), .decision = .reject } });
+        } else if (eq(kind, "question.request")) {
+            try conn.sendCommand(.{ .@"question.resolve" = .{ .call_id = text(p, "call_id"), .answer = null } });
         } else if (eq(kind, "bg.task_update") and self.checked) {
             // Only the direct bg.list response establishes a barrier. A live
             // update can wake us for a fresh query when the last child exits.
@@ -159,10 +164,6 @@ const Turn = struct {
                 self.outcome = try ctx.allocator.dupe(u8, text(p, "outcome"));
             } else if (eq(kind, "error")) {
                 self.failure = try ctx.allocator.dupe(u8, text(p, "message"));
-            } else if (eq(kind, "approval.request")) {
-                try conn.sendCommand(.{ .@"approval.resolve" = .{ .call_id = text(p, "call_id"), .decision = .reject } });
-            } else if (eq(kind, "question.request")) {
-                try conn.sendCommand(.{ .@"question.resolve" = .{ .call_id = text(p, "call_id"), .answer = null } });
             } else if (eq(kind, "llm.text_delta") or eq(kind, "llm.text_done") or (eq(kind, "system.notice") and core.boolean(p, "reset_stream"))) {
                 task.table.lock();
                 defer task.table.unlock();

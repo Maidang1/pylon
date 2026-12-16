@@ -786,7 +786,7 @@ fn manage(rt: *Runtime, ws: *Workspace, caller: ?*Session, kernel: bool, request
                     if (scoped and rec.view.state != .paused and rec.view.state != .stopped) return error.FactoryRunNotResumable;
                     if (rec.driver(rt) != null) return error.FactoryRunActive;
                     if (rt.sessions.get(rec.view.session_id)) |previous| {
-                        if (schedulerFor(rt).hasActive(previous)) return error.FactoryRunStopping;
+                        if (schedulerFor(rt).hasLiveWorkers(previous)) return error.FactoryRunStopping;
                     }
                     try launch(rt, a, ws, caller, &rec, scoped);
                 },

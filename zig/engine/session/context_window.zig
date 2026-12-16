@@ -691,7 +691,8 @@ pub fn extractRealUserMessage(a: Allocator, item_json: []const u8) !?[]u8 {
     const t = content.string;
     if (std.mem.startsWith(u8, t, "[pylon]") or
         std.mem.startsWith(u8, t, "[Summary of the earlier conversation]") or
-        std.mem.startsWith(u8, t, "[User ran shell command]"))
+        std.mem.startsWith(u8, t, "[User ran shell command]") or
+        std.mem.startsWith(u8, t, "[autonomous-continuation"))
     {
         return null;
     }

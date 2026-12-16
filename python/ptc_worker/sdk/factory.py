@@ -10,6 +10,7 @@ from time import monotonic
 from .factory_files import publish
 from .factory_graph import FactoryGraph, checked_outputs, render
 from .factory_library import MachineLibrary
+from .factory_legacy import resolve_subagents
 from .factory_machine import Machine, MachineError, STATE_ID
 from .factory_runs import FactoryRunsMixin, run_managed
 from .factory_runtime import runtime_machine
@@ -63,7 +64,7 @@ class FactorySDK(FactoryRunsMixin):
     def validate(self, path: str | Path, *, params: dict | None = None) -> dict:
         """Inspect a machine by name or path. Pass params to check start-time bindings too."""
         entry = self._stored(path)
-        machine = runtime_machine(entry.id, entry.spec, self._library.workspace) if entry else self._library.load(path)
+        machine = runtime_machine(entry.id, resolve_subagents(entry.spec, self._library.harness), self._library.workspace) if entry else self._library.load(path)
         if params is not None:
             machine.bind(params)
         return {

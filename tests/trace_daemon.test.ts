@@ -41,7 +41,15 @@ test("trace reads every branch of an unindexed journal in append order without a
       turn, { ...item, context_bytes: itemBytes, context_kind: "user" },
       { ...output, context_bytes: Buffer.byteLength(JSON.stringify(toolItem)), context_kind: "function_call_output" },
       event, python,
-      { ...compaction, context_bytes: messageBytes("user", `[Summary of the earlier conversation]\n${compaction.summary}`) },
+      {
+        ...compaction,
+        context_bytes: messageBytes("user", `[Summary of the earlier conversation]\n${compaction.summary}`),
+        after_items: 1,
+        summary_bytes: messageBytes("user", `[Summary of the earlier conversation]\n${compaction.summary}`),
+        retained_items: 0,
+        retained_bytes: 0,
+        native_bytes: 0,
+      },
       { ...undo, context_bytes: messageBytes("developer", undo.notice) },
       { ...redo, context_bytes: messageBytes("developer", redo.notice) }, info, usage, other,
     ])

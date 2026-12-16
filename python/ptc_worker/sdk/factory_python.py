@@ -13,6 +13,20 @@ import sys
 from pathlib import Path
 
 
+# The node process runs in its own session, so killing the kernel's process
+# group does not reach it. This pipe reader watches the kernel instead: EOF
+# (kernel exited or was SIGKILLed) kills the node's group. Writing one byte
+# disarms it before a normal completion, when the pid could be reused.
+_WATCH = """
+import os, signal, sys
+if not os.read(0, 1):
+    try:
+        os.killpg(int(sys.argv[1]), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+"""
+
+
 class PythonFailure(RuntimeError):
     """The function ran, but its attempt did not produce a usable result."""
 
@@ -34,17 +48,37 @@ async def call_python(rpc, root, target, inputs, timeout):
         *argv, cwd=cwd, env=env, start_new_session=True,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
+    watcher = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", "-S", "-c", _WATCH, str(proc.pid),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+    )
     try:
-        async with asyncio.timeout(timeout):
-            stdout, stderr = await proc.communicate(json.dumps(inputs, allow_nan=False).encode())
-    except BaseException:
-        # A subprocess may still hold a pipe open after its parent exited.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        raise
+            async with asyncio.timeout(timeout):
+                stdout, stderr = await proc.communicate(json.dumps(inputs, allow_nan=False).encode())
+        except BaseException:
+            # A subprocess may still hold a pipe open after its parent exited.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise
+    finally:
+        # Disarm the watcher before the pid can be reused, then reap it.
+        if watcher.stdin is not None:
+            try:
+                watcher.stdin.write(b".")
+                await watcher.stdin.drain()
+                watcher.stdin.close()
+            except (BrokenPipeError, ConnectionError):
+                pass
+        try:
+            await asyncio.wait_for(watcher.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            watcher.kill()
+            await watcher.wait()
     if proc.returncode:
         detail = stderr.decode("utf-8", "replace").strip()[-2000:]
         raise PythonFailure(f"{target} exited with code {proc.returncode}: {detail}")

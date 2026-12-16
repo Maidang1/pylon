@@ -121,13 +121,12 @@ pub const Run = struct {
         // background shell should not occupy the whole continuation budget.
         const scheduler = schedulerFor(s.rt);
         self.elapsed(s.rt.nowMs());
-        if (scheduler.hasActive(s) and self.status.elapsed_ms < cfg.timeout_ms) {
+        if (scheduler.hasActiveSubagent(s) and self.status.elapsed_ms < cfg.timeout_ms) {
             const remaining = cfg.timeout_ms - self.status.elapsed_ms;
             const keep_alive = cfg.subagent_keep_alive_ms;
-            const check = keep_alive != 0 and keep_alive < remaining and scheduler.hasActiveSubagent(s) and self.limit(true) == null;
+            const check = keep_alive != 0 and keep_alive < remaining and self.limit(true) == null;
             const before = self.status.elapsed_ms;
-            const settled = try scheduler.collect(s, null, @intCast(if (check) keep_alive else remaining), false, &s.turn.shell_cancel);
-            s.allocator.free(settled);
+            try scheduler.waitSubagentTree(s, @intCast(if (check) keep_alive else remaining), &s.turn.shell_cancel);
             self.elapsed(s.rt.nowMs());
             if (check and self.status.elapsed_ms -| before >= keep_alive and self.limit(true) == null and scheduler.hasActiveSubagent(s)) {
                 return self.follow(s, a, try a.print("[autonomous-continuation: subagent-keep-alive]\n\nSubagents are still running after {d} ms. Check their status, unblock or stop any that are stuck, and continue the task.", .{keep_alive}));

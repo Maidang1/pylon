@@ -48,25 +48,9 @@ pub fn run(ctx: *Ctx, args: []const []const u8) !u8 {
 
 // A one-shot daemon shares configuration but never opens the user's session store.
 fn privateTurn(ctx: *Ctx, prompt: []const u8, options: TurnOptions) !u8 {
-    const cwd = std.Io.Dir.cwd();
-    const dir = try ctx.allocator.print("/tmp/pylon-{s}", .{try core.uuid(ctx)});
-    try cwd.createDir(ctx.io, dir, .fromMode(0o700));
-    defer cwd.deleteTree(ctx.io, dir) catch |err| std.log.warn("Could not remove temporary state: {s}", .{@errorName(err)});
     var local = ctx.*;
-    local.private_daemon = true;
-    local.paths.socket = try ctx.allocator.print("{s}/d.sock", .{dir});
-    var child = try std.process.spawn(ctx.io, .{
-        .argv = &.{ ctx.paths.binary, "--home", ctx.paths.home, "--workspace", ctx.paths.workspace, "--python-script", ctx.paths.python, "--temporary-state", dir, "--socket", local.paths.socket },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-        .environ_map = ctx.env,
-        .pgid = 0,
-    });
-    defer {
-        std.posix.kill(child.id.?, .TERM) catch {};
-        _ = child.wait(ctx.io) catch {};
-    }
+    var instance = try @import("../shared/private_daemon.zig").Instance.startWith(&local, .{ .set_sock_env = false });
+    defer instance.stop(ctx.io);
     return (try turn(&local, prompt, options)).code;
 }
 
@@ -326,7 +310,13 @@ fn consume(scratch: std.mem.Allocator, ctx: *Ctx, conn: *core.Connection, state:
 }
 
 fn jsonLine(ctx: *Ctx, value: anytype) !void {
-    try ctx.out(try core.stringify(ctx.allocator, value));
+    // Serialize into scratch memory owned by this line: the CLI startup arena
+    // lives for the whole command, so streaming every event into it would grow
+    // without bound on long turns.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const bytes = try core.stringify(scratch.allocator(), value);
+    try ctx.out(bytes);
     try ctx.out("\n");
 }
 

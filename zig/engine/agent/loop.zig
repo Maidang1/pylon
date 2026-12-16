@@ -678,7 +678,7 @@ fn runSkillBody(s: *Session, name: []const u8, args: []const u8, display: []cons
         defer a.free(user_item);
         s.appendHistory(user_item) catch return .failed;
 
-        const fork_json = schedulerFor(s.rt).spawnSkillFork(s, sk.name, sk.dir, rendered) catch |err| {
+        const fork_json = schedulerFor(s.rt).spawnSkillFork(s, sk.name, sk.dir, rendered, &s.turn.shell_cancel) catch |err| {
             if (err == error.Interrupted) return interrupted(s);
             s.emitError("Skill fork failed: {s}", .{@errorName(err)});
             return .failed;

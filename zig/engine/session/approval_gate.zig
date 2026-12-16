@@ -110,11 +110,15 @@ pub const ApprovalGate = struct {
                 recordDecision(r, .{ .session_id = pending.origin.id, .call_id = pending.id, .kind = pending.kind, .command = pending.command, .path = pending.path, .decision = "cancelled", .source = .cancelled });
             }
             r.cond.broadcast(r.rt.io);
+            // Append under the same lock that serialized the in-memory mode
+            // change: concurrent connections must not persist in reverse order.
+            persistModeChangeLocked(r, mode);
         }
-        persistModeChange(r, mode);
+        r.updateIndex();
     }
 
-    fn persistModeChange(r: *Session, mode: frames.PermissionMode) void {
+    /// Caller holds `r.mutex` (or the session is single-connection startup).
+    fn persistModeChangeLocked(r: *Session, mode: frames.PermissionMode) void {
         var o = frames.JsonObject.init(r.allocator) catch return;
         defer o.deinit();
         o.str("mode", mode.toString()) catch return;
@@ -122,7 +126,6 @@ pub const ApprovalGate = struct {
         defer r.allocator.free(extra);
         _ = r.appendEntry(.{ .kind = .session_info }, extra, .leaf) catch |err|
             std.log.warn("session_info append failed for {s}: {s}", .{ r.id, @errorName(err) });
-        r.updateIndex();
     }
 
     /// Policy gate for a side effect. Blocks while the user decides (the
@@ -351,10 +354,11 @@ pub const ApprovalGate = struct {
                 recordDecision(r, .{ .session_id = a.origin.id, .call_id = call_id, .kind = a.kind, .command = a.command, .path = a.path, .decision = @tagName(decision), .source = .user });
                 break;
             }
+            if (upgraded) persistModeChangeLocked(r, .auto_edit);
         }
         if (upgraded) {
-            persistModeChange(r, .auto_edit);
             r.emitEvent(.{ .@"mode.changed" = .{ .mode = "auto_edit" } }, true);
+            r.updateIndex();
         }
         return found;
     }

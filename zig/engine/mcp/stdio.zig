@@ -240,50 +240,57 @@ pub const StdioTransport = struct {
         }
     }
 
+    fn emitStdoutLine(self: *StdioTransport, raw_line: []const u8) void {
+        const trimmed = std.mem.trim(u8, raw_line, " \r\t");
+        if (trimmed.len > 0) self.callbacks.on_line(self.callbacks.ctx, trimmed);
+    }
+
     fn stdoutLoop(self: *StdioTransport, file: std.Io.File) void {
         defer self.readerExited();
         var read_buf: [16 * 1024]u8 = undefined;
         var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer line_buf.deinit();
+        var discarding = false;
         while (true) {
             const n = self.readChunk(file, &read_buf) orelse {
-                const trimmed = std.mem.trim(u8, line_buf.written(), " \r\n\t");
-                if (trimmed.len > 0 and trimmed.len <= MAX_LINE_BYTES) {
-                    self.callbacks.on_line(self.callbacks.ctx, trimmed);
-                }
+                if (!discarding) self.emitStdoutLine(line_buf.written());
                 break;
             };
-            line_buf.writer.writeAll(read_buf[0..n]) catch break;
-            while (std.mem.indexOfScalar(u8, line_buf.written(), '\n')) |nl| {
-                const raw_line = line_buf.written()[0..nl];
-                const trimmed = std.mem.trim(u8, raw_line, " \r\t");
-                if (trimmed.len > 0 and trimmed.len <= MAX_LINE_BYTES) {
-                    self.callbacks.on_line(self.callbacks.ctx, trimmed);
+            var chunk = read_buf[0..n];
+            while (chunk.len > 0) {
+                if (discarding) {
+                    const nl = std.mem.indexOfScalar(u8, chunk, '\n') orelse break;
+                    discarding = false;
+                    chunk = chunk[nl + 1 ..];
+                    continue;
                 }
-                const rest_len = line_buf.written().len - (nl + 1);
-                std.mem.copyForwards(u8, line_buf.written()[0..rest_len], line_buf.written()[nl + 1 ..]);
-                line_buf.shrinkRetainingCapacity(rest_len);
+                if (std.mem.indexOfScalar(u8, chunk, '\n')) |nl| {
+                    const piece = chunk[0..nl];
+                    if (line_buf.written().len + piece.len <= MAX_LINE_BYTES) {
+                        line_buf.writer.writeAll(piece) catch break;
+                        self.emitStdoutLine(line_buf.written());
+                    }
+                    line_buf.clearRetainingCapacity();
+                    chunk = chunk[nl + 1 ..];
+                } else {
+                    if (line_buf.written().len + chunk.len > MAX_LINE_BYTES) {
+                        line_buf.clearRetainingCapacity();
+                        discarding = true;
+                    } else line_buf.writer.writeAll(chunk) catch break;
+                    break;
+                }
             }
         }
     }
 
+    /// stderr is a byte stream, not JSON-RPC lines: keep only the trailing cap
+    /// and never buffer a whole line (which is unbounded for progress output).
     fn stderrLoop(self: *StdioTransport, file: std.Io.File) void {
         defer self.readerExited();
         var read_buf: [4096]u8 = undefined;
-        var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
-        defer line_buf.deinit();
         while (true) {
-            const n = self.readChunk(file, &read_buf) orelse {
-                if (line_buf.written().len > 0) self.appendStderr(line_buf.written());
-                break;
-            };
-            line_buf.writer.writeAll(read_buf[0..n]) catch break;
-            while (std.mem.indexOfScalar(u8, line_buf.written(), '\n')) |nl| {
-                self.appendStderr(line_buf.written()[0 .. nl + 1]);
-                const rest_len = line_buf.written().len - (nl + 1);
-                std.mem.copyForwards(u8, line_buf.written()[0..rest_len], line_buf.written()[nl + 1 ..]);
-                line_buf.shrinkRetainingCapacity(rest_len);
-            }
+            const n = self.readChunk(file, &read_buf) orelse break;
+            self.appendStderr(read_buf[0..n]);
         }
     }
 

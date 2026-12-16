@@ -13,7 +13,7 @@ const toolKinds = new Set(['shell', 'python', 'mcp'])
 const kinds = {
   user: 'User message', assistant: 'Agent response', reasoning: 'Reasoning', python: 'Python',
   shell: 'Shell', mcp: 'MCP', error: 'Error', notice: 'System notice', compaction: 'Compaction', turn: 'Turn', undo: 'Undo', redo: 'Redo',
-  skipped: 'Not executed',
+  skipped: 'Not executed', custom: 'Custom message', branch_summary: 'Branch summary',
 }
 const firstCompaction = byId('first-compaction')
 const nextCompaction = byId('next-compaction')
@@ -521,7 +521,9 @@ function compactionDetails(step) {
   }
   fact('Items before', data.beforeItems?.toLocaleString())
   fact('Before compaction', quantity(data.beforeBytes, 'bytes'))
-  fact('After (summary only)', quantity(data.afterBytes, 'bytes'))
+  fact(data.afterItems != null ? `After (${data.afterItems.toLocaleString()} items)` : 'After (summary only)', quantity(data.afterBytes, 'bytes'))
+  if (data.retainedItems != null && data.retainedItems > 0) fact('Retained messages', `${data.retainedItems.toLocaleString()} items${data.retainedBytes != null ? ` · ${data.retainedBytes.toLocaleString()} bytes` : ''}`)
+  if (data.nativeBytes != null && data.nativeBytes > 0) fact('Provider content', `${data.nativeBytes.toLocaleString()} bytes (excluded from summary)`)
   const change = data.beforeBytes != null && data.afterBytes != null ? data.afterBytes - data.beforeBytes : null
   const delta = quantity(change, 'bytes', true)
   if (change !== null) delta.prepend(change < 0 ? 'Reduction ' : change > 0 ? 'Growth ' : 'No change ')

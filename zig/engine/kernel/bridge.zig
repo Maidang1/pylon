@@ -79,6 +79,9 @@ pub const PtcBridge = struct {
     snapshot_disabled: bool = false,
     snapshot_disabled_notified: bool = false,
     revive_failures: std.atomic.Value(u8) = .init(0),
+    /// Set when reaping a dead worker so the stderr reader stops even when a
+    /// detached descendant still holds the pipe open.
+    stderr_stop: std.atomic.Value(bool) = .init(false),
     current_exec: ?[]u8 = null,
     child_output: std.ArrayList(u8) = .empty,
     child_output_dropped: bool = false,
@@ -173,6 +176,7 @@ pub const PtcBridge = struct {
             self.profile = profile;
             self.readers_running = 2;
             self.stderr_tail.clearRetainingCapacity();
+            self.stderr_stop.store(false, .release);
             self.starts += 1;
         }
         self.write_mutex.lockUncancelable(self.io);
@@ -414,6 +418,7 @@ pub const PtcBridge = struct {
         self.state_mutex.lockUncancelable(self.io);
         // A surviving subprocess can keep stderr open after the worker exits.
         process.killGroup(self.pid);
+        self.stderr_stop.store(true, .release);
         while (self.readers_running > 0) self.state_cond.waitUncancelable(self.io, &self.state_mutex);
         self.pid = 0;
         self.state_mutex.unlock(self.io);
@@ -935,22 +940,42 @@ pub const PtcBridge = struct {
 
     fn stderrLoop(self: *PtcBridge, file: std.Io.File) void {
         defer self.readerExited(false);
-        var read_buf: [4096]u8 = undefined;
-        var fr = file.reader(self.io, &read_buf);
-        var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
-        defer line_buf.deinit();
+        // stderr is a raw byte stream, not NDJSON: forward each read chunk
+        // immediately (bounded by handleStderr) instead of buffering an
+        // arbitrarily long unterminated line. Up to 3 trailing UTF-8 bytes
+        // stay for the next read so a split code point is not replaced.
+        var buf: [4096 + 4]u8 = undefined;
+        var len: usize = 0;
         while (true) {
-            line_buf.clearRetainingCapacity();
-            const eof = blk: {
-                _ = fr.interface.streamDelimiter(&line_buf.writer, '\n') catch break :blk true;
-                fr.interface.toss(1);
-                break :blk false;
-            };
-            line_buf.writer.writeByte('\n') catch {};
-            const line = line_buf.written();
-            if (line.len > 1) self.handleStderr(line);
-            if (eof) break;
+            if (self.stderr_stop.load(.acquire)) break;
+            var pfd = [_]std.c.pollfd{.{ .fd = file.handle, .events = std.c.POLL.IN, .revents = 0 }};
+            const ready = std.c.poll(&pfd, 1, 100);
+            if (ready == 0) continue;
+            if (ready < 0) {
+                if (std.c.errno(ready) == .INTR) continue;
+                break;
+            }
+            const n = file.readStreaming(self.io, &.{buf[len..]}) catch break;
+            if (n == 0) break;
+            len += n;
+            const chunk = buf[0..len];
+            var keep: usize = 0;
+            var scan: usize = 0;
+            while (scan < chunk.len and scan < 4) : (scan += 1) {
+                const b = chunk[chunk.len - 1 - scan];
+                if (b < 0x80) break;
+                if (b >= 0xc0) {
+                    const need = std.unicode.utf8ByteSequenceLength(b) catch 0;
+                    if (need > scan + 1) keep = scan + 1;
+                    break;
+                }
+            }
+            const emit_len = chunk.len - keep;
+            if (emit_len > 0) self.handleStderr(chunk[0..emit_len]);
+            if (keep > 0) std.mem.copyForwards(u8, buf[0..keep], chunk[emit_len..]);
+            len = keep;
         }
+        if (len > 0) self.handleStderr(buf[0..len]);
     }
 
     /// Keeps a bounded tail for crash reports and forwards output of child

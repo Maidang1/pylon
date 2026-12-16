@@ -106,6 +106,17 @@ const Ctx = struct {
         }
     }
 
+    /// Re-resolves a gated path after approval. A directory swapped for a
+    /// symlink while the user decided would otherwise move the write outside
+    /// the path that was shown (and approved). Returns an owned rejection
+    /// message, or null with `out` holding the freshly resolved target.
+    fn recheckTarget(c: Ctx, rel: []const u8, approved: *const policy.ResolvedPath, kind: []const u8, out: *policy.ResolvedPath) !?[]u8 {
+        out.* = try c.resolve(rel);
+        if (out.inside == approved.inside and out.protected_git == approved.protected_git and std.mem.eql(u8, out.real, approved.real)) return null;
+        out.deinit(c.a);
+        return try std.fmt.allocPrint(c.a, "{s} target changed while awaiting approval: {s}; re-read it and retry", .{ kind, c.approvalPath(approved) });
+    }
+
     fn jsonString(c: Ctx, s: []const u8) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(c.a);
         errdefer aw.deinit();
@@ -272,7 +283,7 @@ fn run(c: Ctx, tool: []const u8) !Outcome {
     if (eql(u8, tool, "rlm.messages")) return rlmMessages(c);
     if (eql(u8, tool, "rlm.gather")) return rlmGather(c);
     if (eql(u8, tool, "rlm.spawn")) return rlmSpawn(c);
-    if (eql(u8, tool, "rlm.wait")) return .{ .ok = try schedulerFor(c.s.rt).wait(c.s, try c.need("id")) };
+    if (eql(u8, tool, "rlm.wait")) return .{ .ok = try schedulerFor(c.s.rt).wait(c.s, try c.need("id"), c.token) };
     if (eql(u8, tool, "skills.list")) return skillsList(c);
     if (eql(u8, tool, "skills.invoke")) return skillsInvoke(c);
     if (eql(u8, tool, "mcp.servers")) return .{ .ok = try c.s.mcp.serversJson(c.a) };
@@ -435,7 +446,8 @@ fn recordWorkspaceWrite(c: Ctx, path: *const policy.ResolvedPath, before: ?[]con
 
 fn writeFile(c: Ctx, kind: []const u8) !Outcome {
     const content = try c.need("content");
-    var rp = try c.resolve(try c.need("path"));
+    const rel = try c.need("path");
+    var rp = try c.resolve(rel);
     defer rp.deinit(c.a);
     if (!schedulerFor(c.s.rt).allowsWrite(c.s, &rp)) return fail(c, "Outside delegated owned_paths: {s}", .{c.displayPath(rp.full)});
     const current = try readExisting(c, rp.full);
@@ -455,14 +467,17 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
         .diff = d,
         .escalate = c.escapesSandbox(&rp),
     })) |msg| return .{ .err = msg };
-    if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{c.displayPath(rp.full)});
+    var target: policy.ResolvedPath = undefined;
+    if (try c.recheckTarget(rel, &rp, kind, &target)) |msg| return .{ .err = msg };
+    defer target.deinit(c.a);
+    if (try changedSince(c, target.real, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{c.displayPath(rp.full)});
 
     if (create) {
-        atomicCreateFile(c.a, c.io, rp.full, content, .default_file) catch |err| switch (err) {
+        atomicCreateFile(c.a, c.io, target.real, content, .default_file) catch |err| switch (err) {
             error.PathAlreadyExists => return fail(c, "{s} already exists; read it before editing", .{c.displayPath(rp.full)}),
             else => return err,
         };
-    } else try atomicWriteFile(c.a, c.io, rp.full, content, permissionsOf(c, rp.full));
+    } else try atomicWriteFile(c.a, c.io, target.real, content, permissionsOf(c, target.real));
     recordWorkspaceWrite(c, &rp, current, content);
     return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"bytes\":{d},\"created\":{s}}}", .{ content.len, if (current == null) "true" else "false" }) };
 }
@@ -481,7 +496,8 @@ fn editReplace(c: Ctx) !Outcome {
     const new = try c.need("new");
     const replace_all = c.flag("replace_all") orelse false;
     if (old.len == 0) return fail(c, "edit.replace: `old` must not be empty", .{});
-    var rp = try c.resolve(try c.need("path"));
+    const rel = try c.need("path");
+    var rp = try c.resolve(rel);
     defer rp.deinit(c.a);
     if (!schedulerFor(c.s.rt).allowsWrite(c.s, &rp)) return fail(c, "Outside delegated owned_paths: {s}", .{c.displayPath(rp.full)});
     const display = c.displayPath(rp.full);
@@ -512,9 +528,12 @@ fn editReplace(c: Ctx) !Outcome {
         .diff = d,
         .escalate = c.escapesSandbox(&rp),
     })) |msg| return .{ .err = msg };
-    if (try changedSince(c, rp.full, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{display});
+    var target: policy.ResolvedPath = undefined;
+    if (try c.recheckTarget(rel, &rp, "edit.replace", &target)) |msg| return .{ .err = msg };
+    defer target.deinit(c.a);
+    if (try changedSince(c, target.real, current)) return fail(c, "{s} changed while awaiting approval; re-read it and retry", .{display});
 
-    try atomicWriteFile(c.a, c.io, rp.full, updated, permissionsOf(c, rp.full));
+    try atomicWriteFile(c.a, c.io, target.real, updated, permissionsOf(c, target.real));
     recordWorkspaceWrite(c, &rp, current, updated);
     return .{ .ok = try std.fmt.allocPrint(c.a, "{{\"ok\":true,\"replaced\":{d}}}", .{if (replace_all) count else 1}) };
 }
@@ -806,7 +825,7 @@ fn rlmGather(c: Ctx) !Outcome {
     if (rlmAllowed(c)) |o| return o;
     const tasks = c.args.get("tasks") orelse return error.MissingArgument;
     if (tasks != .array) return fail(c, "rlm.gather: `tasks` must be a list", .{});
-    const out = schedulerFor(c.s.rt).gather(c.s, tasks.array.items) catch |err| switch (err) {
+    const out = schedulerFor(c.s.rt).gather(c.s, tasks.array.items, c.token) catch |err| switch (err) {
         error.UnknownSubagent => return fail(c, "rlm.gather: unknown subagent definition", .{}),
         else => return err,
     };
@@ -826,7 +845,7 @@ fn rlmSpawn(c: Ctx) !Outcome {
         else => return err,
     };
     defer c.a.free(id);
-    if (!background) return .{ .ok = try schedulerFor(c.s.rt).wait(c.s, id) };
+    if (!background) return .{ .ok = try schedulerFor(c.s.rt).wait(c.s, id, c.token) };
     return .{ .ok = try schedulerFor(c.s.rt).statusJson(c.s, id) };
 }
 
@@ -892,7 +911,7 @@ fn skillsInvoke(c: Ctx) !Outcome {
         if (c.s.depth >= c.s.maxDepth()) {
             return fail(c, "Cannot fork skill '{s}' at maximum subagent depth ({d}); execute it inline instead", .{ name, c.s.maxDepth() });
         }
-        const fork_json = schedulerFor(c.s.rt).spawnSkillFork(c.s, sk.name, sk.dir, rendered) catch |err| switch (err) {
+        const fork_json = schedulerFor(c.s.rt).spawnSkillFork(c.s, sk.name, sk.dir, rendered, c.token) catch |err| switch (err) {
             error.Interrupted => return error.Interrupted,
             else => return fail(c, "skills.invoke fork '{s}' failed: {s}", .{ name, @errorName(err) }),
         };

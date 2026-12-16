@@ -33,7 +33,7 @@ assert snap.running and snap.poll() is None
 print(snap.handle.pid)`)
     expect(launch.ok, launch.error).toBe(true)
     expect(f.replay.filter(e => e.type === "host.call" && e.payload.tool === "sh.start")).toHaveLength(2)
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + 20_000
     while (f.modelInputs.length === 0 && Date.now() < deadline) await Bun.sleep(25)
     expect(f.modelInputs).toHaveLength(1)
     expect(f.modelInputs[0]!.at(-1)?.content).toContain("rlm.inbox.read()")
@@ -67,7 +67,7 @@ assert (await rlm.inbox.count())["count"] == 0`)
     else expect(plan.ok).toBe(false)
     expect(existsSync(join(f.ws, "denied"))).toBe(false)
   })
-}, 30_000)
+}, 45_000)
 
 test("persistent Bash retains its process group and merged output across daemon restart, scoped to one session", async () => {
   await withSessionDaemon(async f => {

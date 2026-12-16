@@ -144,6 +144,69 @@ pub const Checkout = struct {
     }
 };
 
+/// npm hoists dependencies to the top-level `node_modules`, but a plugin is
+/// installed by copying only its own package directory. Move every sibling
+/// package under the plugin so Node's resolution still finds it afterwards.
+fn nestHoistedDeps(ctx: *Ctx, node_modules: []const u8, identity: []const u8, pkg_dir: []const u8) !void {
+    const a = ctx.allocator;
+    const io = ctx.io;
+    const dir_handle = std.Io.Dir.cwd();
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |n| a.free(n);
+        names.deinit(a);
+    }
+    {
+        var root = dir_handle.openDir(io, node_modules, .{ .iterate = true }) catch return;
+        defer root.close(io);
+        var it = root.iterate();
+        while (it.next(io) catch return) |entry| {
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            try names.append(a, try a.dupe(u8, entry.name));
+        }
+    }
+
+    const slash = std.mem.indexOfScalar(u8, identity, '/');
+    for (names.items) |name| {
+        if (slash) |si| {
+            const scope = identity[0..si];
+            if (!std.mem.eql(u8, name, scope)) {
+                const dst = try store.join(ctx, &.{ pkg_dir, "node_modules", name });
+                try dir_handle.createDirPath(io, std.fs.path.dirname(dst).?);
+                try dir_handle.rename(try store.join(ctx, &.{ node_modules, name }), dir_handle, dst, io);
+                continue;
+            }
+            const scope_src = try store.join(ctx, &.{ node_modules, scope });
+            const target = identity[si + 1 ..];
+            var siblings: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (siblings.items) |n| a.free(n);
+                siblings.deinit(a);
+            }
+            {
+                var sub = try dir_handle.openDir(io, scope_src, .{ .iterate = true });
+                defer sub.close(io);
+                var sit = sub.iterate();
+                while (try sit.next(io)) |e| {
+                    if (std.mem.eql(u8, e.name, target) or e.name.len == 0 or e.name[0] == '.') continue;
+                    try siblings.append(a, try a.dupe(u8, e.name));
+                }
+            }
+            for (siblings.items) |sib| {
+                const dst = try store.join(ctx, &.{ pkg_dir, "node_modules", scope, sib });
+                try dir_handle.createDirPath(io, std.fs.path.dirname(dst).?);
+                try dir_handle.rename(try store.join(ctx, &.{ scope_src, sib }), dir_handle, dst, io);
+            }
+        } else {
+            if (std.mem.eql(u8, name, identity)) continue;
+            const dst = try store.join(ctx, &.{ pkg_dir, "node_modules", name });
+            try dir_handle.createDirPath(io, std.fs.path.dirname(dst).?);
+            try dir_handle.rename(try store.join(ctx, &.{ node_modules, name }), dir_handle, dst, io);
+        }
+    }
+}
+
 pub fn rejectSymlinks(ctx: *Ctx, dir: []const u8) !void {
     var root = try cwd.openDir(ctx.io, dir, .{ .iterate = true });
     defer root.close(ctx.io);
@@ -161,7 +224,10 @@ pub fn fetch(ctx: *Ctx, src: Source, parent: []const u8) !Checkout {
     errdefer cwd.deleteTree(ctx.io, stage) catch {};
     if (src.kind == .npm) {
         try run(ctx, &.{ "npm", "install", "--prefix", stage, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", "--", src.spec }, stage);
-        return .{ .stage = stage, .dir = try store.join(ctx, &.{ stage, "node_modules", src.identity }) };
+        const node_modules = try store.join(ctx, &.{ stage, "node_modules" });
+        const dir = try store.join(ctx, &.{ node_modules, src.identity });
+        try nestHoistedDeps(ctx, node_modules, src.identity, dir);
+        return .{ .stage = stage, .dir = dir };
     }
     const dir = try store.join(ctx, &.{ stage, std.fs.path.basename(src.identity) });
     try clone(ctx, src.spec, src.ref, dir);

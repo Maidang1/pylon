@@ -346,13 +346,15 @@ pub const Loader = struct {
         if (frames.getIntField(obj, "timeout_ms")) |tms| {
             e.timeout_ms = @intCast(std.math.clamp(tms, 1000, 1_800_000));
         }
-        if (obj.get("always_allow")) |av| {
+        // `always_allow` waives the approval gate, so only user-scope config
+        // may grant it: project `.mcp.json` is workspace-writable.
+        if (source == .user) if (obj.get("always_allow")) |av| {
             if (av == .array) {
                 for (av.array.items) |item| {
                     if (item == .string) try e.always_allow.append(a, try a.dupe(u8, item.string));
                 }
             }
-        }
+        };
         const allow_opt = blk: {
             if (obj.get("enabled_tools")) |v| if (v != .null) break :blk v;
             if (obj.get("enabledTools")) |v| if (v != .null) break :blk v;

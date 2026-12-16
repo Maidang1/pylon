@@ -153,26 +153,12 @@ pub fn prepare(ctx: *Ctx, args: []const S) ![]const S {
 }
 
 pub fn privateTerminal(ctx: *Ctx, argv: []const S) !u8 {
-    const dir = try ctx.allocator.print("/tmp/pylon-{s}", .{try core.uuid(ctx)});
-    try std.Io.Dir.cwd().createDir(ctx.io, dir, .fromMode(0o700));
-    defer std.Io.Dir.cwd().deleteTree(ctx.io, dir) catch {};
-    const sock = try ctx.allocator.print("{s}/d.sock", .{dir});
-    try ctx.env.put("PYLON_SOCK", sock);
-    try ctx.env.put("PYLON_PRIVATE_DAEMON", "1");
-    var env = try ctx.env.clone(ctx.allocator);
-    defer env.deinit();
-    _ = env.swapRemove("PYLON_LAUNCH_OPTIONS");
-    var daemon = try std.process.spawn(ctx.io, .{
-        .argv = &.{ ctx.paths.binary, "--home", ctx.paths.home, "--workspace", ctx.paths.workspace, "--python-script", ctx.paths.python, "--temporary-state", dir, "--socket", sock },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-        .environ_map = &env,
-        .pgid = 0,
+    var local = ctx.*;
+    var instance = try @import("../shared/private_daemon.zig").Instance.startWith(&local, .{
+        .private_daemon = false,
+        .private_env_marker = true,
+        .strip_launch_options = true,
     });
-    defer {
-        std.posix.kill(daemon.id.?, .TERM) catch {};
-        _ = daemon.wait(ctx.io) catch {};
-    }
+    defer instance.stop(ctx.io);
     return @import("host.zig").inherit(ctx, argv);
 }

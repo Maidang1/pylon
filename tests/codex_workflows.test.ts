@@ -37,7 +37,13 @@ test("native review targets the chosen tree, reads callers, and headless search 
   mkdirSync(bindir)
   const realGit = Bun.which("git")!
   writeFileSync(join(bindir, "git"), [
-    "#!/bin/sh", 'if [ -f "$GIT_BARRIER" ] && [ "$3" = "$(cat "$GIT_BARRIER")" ]; then',
+    "#!/bin/sh", 'command=""', 'skip=0',
+    'for arg in "$@"; do',
+    '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+    '  if [ "$arg" = "-c" ]; then skip=1; continue; fi',
+    '  command="$arg"; break',
+    'done',
+    'if [ -f "$GIT_BARRIER" ] && [ "$command" = "$(cat "$GIT_BARRIER")" ]; then',
     '  echo $$ > "$GIT_PID_FILE"', '  exec sleep 60', 'fi', 'exec "$REAL_GIT" "$@"',
   ].join("\n"), { mode: 0o755 })
   const daemonEnv = { ...env, PATH: bindir + ":" + process.env.PATH, GIT_BARRIER: barrier, GIT_PID_FILE: pidFile, REAL_GIT: realGit }

@@ -34,6 +34,13 @@ fn run(host: *Host, argv: []const S, env: *const Env) !std.process.Child.Term {
     const action: std.posix.Sigaction = .{ .handler = .{ .handler = ignoreInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &action, &old);
     defer std.posix.sigaction(.INT, &old, null);
+    // The TUI installs a SIGTSTP handler that only sets a flag for its event
+    // loop. While the editor owns the terminal, Ctrl+Z must stop the whole
+    // foreground job so the shell can resume it with `fg`.
+    var old_tstp: std.posix.Sigaction = undefined;
+    const stop_default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.TSTP, &stop_default, &old_tstp);
+    defer std.posix.sigaction(.TSTP, &old_tstp, null);
     try host.releaseTerminal();
     const outcome = launch(host.io, argv, env);
     try host.resumeTerminal();

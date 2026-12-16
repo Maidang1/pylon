@@ -13,7 +13,7 @@ Implements the core agent execution engine, turn/model loop, mid-turn steering q
 - `[reviewer.zig:Action]`, `[reviewer.zig:Review]`, `[reviewer.zig:exceedsSizeLimit]`, `[reviewer.zig:review]`: Reasoning-blind LLM safety reviewer for escalated host actions.
 - `[consult.zig:Chat]` (`ask`, `cancel`, `clear`, `deinit`): Per-connection private side-question conversation over session history.
 - `[cron.zig:Cron]` (`parse`, `nextAfter`): 5-field UTC cron parser and next-run timestamp calculator.
-- `[long_tasks.zig:Control]`, `[long_tasks.zig:handles]`, `[long_tasks.zig:commandLocked]`, `[long_tasks.zig:interrupt]`, `[long_tasks.zig:restore]`, `[long_tasks.zig:drive]`: Persistent goal/schedule/loop command handler, startup crash recovery, and 200 ms scheduler loop.
+- `[long_tasks.zig:handles]`, `[long_tasks.zig:commandLocked]`, `[long_tasks.zig:interrupt]`, `[long_tasks.zig:restore]`, `[long_tasks.zig:drive]`: Persistent goal/schedule/loop command handler, startup crash recovery, and 200 ms scheduler loop.
 - `[quality_gate.zig:Result]`, `[quality_gate.zig:execute]`: Sandboxed shell verification gate runner.
 
 ## Invariants
