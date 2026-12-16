@@ -488,3 +488,72 @@ test("native TUI preserves drafts, routes modal input and reattaches after a soc
     rmSync(directory, { recursive: true, force: true })
   }
 }, 35_000)
+
+test("native TUI holds intermediate redraws during resume replay and lands on the final message", async () => {
+  const directory = mkdtempSync("/tmp/pylon-pty-resume-")
+  const path = join(directory, "peer.sock")
+  const binary = process.env.PYLON_TUI_BIN ?? resolve(import.meta.dir, "../zig/zig-out/bin/pylon-tui")
+  const received: Envelope[] = []
+  let peer: Socket | undefined
+  const server = createServer(socket => {
+    peer = socket
+    socket.setEncoding("utf8")
+    let rest = ""
+    socket.on("data", chunk => {
+      rest += chunk
+      const lines = rest.split("\n")
+      rest = lines.pop()!
+      for (const line of lines) received.push(JSON.parse(line))
+    })
+  })
+  await new Promise<void>((ready, reject) => server.once("error", reject).listen(path, ready))
+  const send = (type: string, payload: Record<string, unknown>, session_id = "resume-target", seq = 0) =>
+    peer!.write(JSON.stringify({ type, session_id, seq, payload }) + "\n")
+  const screen = new Terminal({ cols: 88, rows: 28, allowProposedApi: true })
+  const frame = () => Array.from({ length: screen.rows }, (_, y) => screen.buffer.active.getLine(screen.buffer.active.viewportY + y)?.translateToString(true)).join("\n")
+  const decoder = new TextDecoder()
+  const proc = Bun.spawn([binary, "--session", "resume-target"], {
+    cwd: directory,
+    env: { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", PYLON_THEME: "light", PYLON_HOME: directory, PYLON_SOCK: path, PYLON_DAEMON_BIN: "/usr/bin/false" },
+    terminal: { cols: 88, rows: 28, data(_tty, bytes) {
+      screen.write(decoder.decode(bytes, { stream: true }))
+    } },
+  })
+  const tty = proc.terminal!
+  const wait = async (condition: () => boolean, name: string) => {
+    const start = Date.now()
+    while (!condition()) {
+      if (proc.exitCode !== null || Date.now() - start > 5000) {
+        throw new Error(`Waiting for ${name}, exit=${proc.exitCode}, requests=${JSON.stringify(received)}, screen=${frame()}`)
+      }
+      await Bun.sleep(10)
+    }
+  }
+  const request = async (type: string) => {
+    await wait(() => received.some(envelope => envelope.type === type), type)
+    return received.find(envelope => envelope.type === type)!.payload
+  }
+  try {
+    await request("workspace.select")
+    send("workspace.selected", {})
+    expect(await request("session.attach")).toEqual({ session_id: "resume-target" })
+    send("session.attached", { session_id: "resume-target" })
+    for (let i = 0; i < 100; i++) send("user.message", { text: `resume-early-${i}` }, "resume-target", i + 1)
+    await Bun.sleep(80)
+    expect(frame()).not.toContain("resume-early-99")
+    send("user.message", { text: "resume-final-999" }, "resume-target", 101)
+    send("session.snapshot", { busy: false, model: "pty-resume" })
+    await wait(() => frame().includes("resume-final-999") && frame().includes("pty-resume"), "final replayed message")
+    expect(frame()).not.toContain("resume-early-0")
+    tty.write("\x03")
+    expect(await proc.exited).toBe(0)
+  } finally {
+    if (proc.exitCode === null) proc.kill()
+    await proc.exited
+    tty.close()
+    screen.dispose()
+    peer?.destroy()
+    await new Promise<void>(done => server.close(() => done()))
+    rmSync(directory, { recursive: true, force: true })
+  }
+}, 20_000)

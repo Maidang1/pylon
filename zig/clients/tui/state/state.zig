@@ -55,6 +55,7 @@ pub const State = struct {
     terminal_status: TerminalStatus = .idle,
     settled_status: TerminalStatus = .idle,
     session_attached: bool = false,
+    replaying: bool = false,
     want_detach: bool = false,
     latest_speed: ?f64 = null,
     show_speed: bool = false,
@@ -241,6 +242,7 @@ pub const State = struct {
         s.drafts.resetAdmission();
         s.protocol_version = null;
         s.session_attached = false;
+        s.replaying = false;
         s.panels.clearDecisions();
         s.terminal_status = .idle;
         s.settled_status = .idle;
@@ -293,6 +295,7 @@ pub const State = struct {
         s.session_browser_error = "";
         s.session_id = new_id;
         s.session_attached = true;
+        s.replaying = true;
         s.terminal_status = .idle;
         s.settled_status = .idle;
         s.max_depth = 2;
@@ -419,6 +422,7 @@ pub const State = struct {
             if (eq(u8, json.text(p, "request_id"), "config.save")) s.awaiting_config_save = true;
             return false;
         } else if (eq(u8, event, "session.snapshot")) {
+            s.replaying = false;
             s.supports_gate = json.flag(p, "turn_gate");
             inline for (.{ "workspace", "model", "subagent_model", "mode", "sandbox", "title" }) |key| {
                 const value = json.get(p, key);
@@ -570,6 +574,7 @@ pub const State = struct {
                 return true;
             }
             if (seq == 0) {
+                s.replaying = false;
                 if (s.pending_turn) s.autonomous.in_flight = false;
                 s.awaiting_config_save = false;
                 s.panels.setting_pending = null;
@@ -886,4 +891,35 @@ test "autonomous startup uses the acknowledged root once and never crosses a ses
     try std.testing.expect(s.autonomous.options != null);
     _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"two\"}}");
     try std.testing.expect(s.autonomous.options == null);
+}
+
+test "replaying tracks history replay until snapshot, direct error, or disconnect" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    try std.testing.expect(!s.replaying);
+
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s1\",\"payload\":{\"session_id\":\"s1\"}}");
+    try std.testing.expect(s.replaying);
+
+    // Replayed timeline items and journal errors (seq > 0) keep replaying active.
+    _ = try s.applyLine("{\"type\":\"user.message\",\"session_id\":\"s1\",\"seq\":1,\"payload\":{\"text\":\"hi\"}}");
+    try std.testing.expect(s.replaying);
+    _ = try s.applyLine("{\"type\":\"error\",\"session_id\":\"s1\",\"seq\":2,\"payload\":{\"message\":\"past failure\"}}");
+    try std.testing.expect(s.replaying);
+
+    // Snapshot for the attached session finishes replay.
+    _ = try s.applyLine("{\"type\":\"session.snapshot\",\"session_id\":\"s1\",\"payload\":{}}");
+    try std.testing.expect(!s.replaying);
+
+    // A direct replay/attach error (seq == 0) also finishes replay.
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s2\",\"payload\":{\"session_id\":\"s2\"}}");
+    try std.testing.expect(s.replaying);
+    _ = try s.applyLine("{\"type\":\"error\",\"session_id\":\"s2\",\"seq\":0,\"payload\":{\"message\":\"Replay failed\"}}");
+    try std.testing.expect(!s.replaying);
+
+    // Disconnecting while replaying clears the flag.
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s3\",\"payload\":{\"session_id\":\"s3\"}}");
+    try std.testing.expect(s.replaying);
+    s.disconnected();
+    try std.testing.expect(!s.replaying);
 }

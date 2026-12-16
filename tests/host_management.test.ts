@@ -215,3 +215,53 @@ test("incident supports daemon text logs and native Pylon turn outcomes without 
     expect(result).not.toContain("secret")
   })
 }, 15_000)
+
+test("doctor, status and daemon restart detect and recover an orphaned pylond holding pylond.lock", async () => {
+  await isolated(async ({ home, socket, start, cli, json }) => {
+    const proc = await start()
+    expect(readFileSync(join(home, "pylond.lock"), "utf8").trim()).toBe(String(proc.pid))
+    rmSync(socket)
+    rmSync(socket + ".pid")
+    expect(await json(["status"])).toMatchObject([{
+      socketPath: socket, pid: proc.pid, pidSource: "lock", status: "unreachable", isDefault: true,
+    }])
+    expect((await json(["daemon", "status"], 1)).status).toBe("unreachable")
+    const doc = await cli(["doctor"], 1)
+    expect(doc.err).toContain("pylond.lock")
+    expect(doc.err).toContain("unreachable")
+    expect(doc.out).not.toContain("status: ok")
+    await cli(["daemon", "restart"])
+    expect(await proc.exited).toBe(0)
+    const rows = await json(["status"])
+    expect(rows).toMatchObject([{ socketPath: socket, status: "current", isDefault: true }])
+    expect(rows[0].pid).not.toBe(proc.pid)
+    await json(["shutdown", "--force"])
+  })
+}, 30_000)
+
+test("doctor and daemon restart report actionable lock diagnostics when lock file has no PID", async () => {
+  await isolated(async ({ home, cli }) => {
+    const lockPath = join(home, "pylond.lock")
+    const holder = Bun.spawn([
+      "python3", "-c",
+      "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600); fcntl.flock(fd, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(30)",
+      lockPath,
+    ], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+    try {
+      const reader = holder.stdout.getReader()
+      const first = await reader.read()
+      reader.releaseLock()
+      expect(Buffer.from(first.value ?? []).toString()).toContain("locked")
+      const doc = await cli(["doctor"], 1)
+      expect(doc.err).toContain(lockPath)
+      expect(doc.err).toContain("lsof")
+      expect(doc.out).not.toContain("status: ok")
+      const restart = await cli(["daemon", "restart"], 1)
+      expect(restart.err).toContain(lockPath)
+      expect(restart.err).toContain("lsof")
+    } finally {
+      holder.kill("SIGKILL")
+      await holder.exited
+    }
+  })
+}, 30_000)

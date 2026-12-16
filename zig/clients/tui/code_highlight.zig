@@ -58,6 +58,10 @@ pub fn token(lang: Language, code: []const u8, i: usize) Token {
     return .{ .end = i + 1 };
 }
 pub fn append(a: std.mem.Allocator, chunks: *std.ArrayList(ot.context.StyledTextChunk), code: []const u8, lang: Language, colors: *const Colors) !void {
+    try appendBg(a, chunks, code, lang, colors, colors.code_bg);
+}
+
+pub fn appendBg(a: std.mem.Allocator, chunks: *std.ArrayList(ot.context.StyledTextChunk), code: []const u8, lang: Language, colors: *const Colors, bg: ?ot.RGBA) !void {
     var i: usize = 0;
     while (i < code.len) {
         const first = if (lang == .plain) Token{ .end = code.len } else token(lang, code, i);
@@ -73,7 +77,7 @@ pub fn append(a: std.mem.Allocator, chunks: *std.ArrayList(ot.context.StyledText
             .string => colors.green,
             .number => colors.amber,
             .comment => colors.code_comment,
-        }, .background = colors.code_bg, .attributes = switch (first.kind) {
+        }, .background = bg, .attributes = switch (first.kind) {
             .keyword => ot.TextAttributes.BOLD,
             .comment => ot.TextAttributes.ITALIC,
             else => 0,

@@ -926,7 +926,8 @@ pub const Bridge = struct {
         }
         var urls: std.ArrayList(S) = .empty;
         for (images) |image| try urls.append(ctx.allocator, try ctx.allocator.print("data:{s};base64,{s}", .{ text(image, "mimeType"), text(image, "data") }));
-        const custom_row = if (batch[0].custom_json.len == 0) null else try std.json.parseFromSliceLeaky(V, ctx.allocator, batch[0].custom_json, .{});
+        // An empty batch carries no queued item, so it has no custom message.
+        const custom_row = if (batch.len == 0 or batch[0].custom_json.len == 0) null else try std.json.parseFromSliceLeaky(V, ctx.allocator, batch[0].custom_json, .{});
         if (skill) |name| {
             try b.conn.sendCommand(.{ .@"skill.invoke" = .{ .name = name, .args = args } });
         } else try b.conn.sendCommand(.{ .@"prompt.submit" = .{

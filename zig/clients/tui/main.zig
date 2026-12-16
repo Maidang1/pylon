@@ -156,7 +156,7 @@ pub fn main(init: std.process.Init, discover: @import("state/mcp_catalog.zig").D
             app.disclosures.resetTools();
             app.disclosures.resetThoughts();
         }
-        if (generation != state.attachment_generation) {
+        if (!state.replaying and generation != state.attachment_generation) {
             if (generation == 0 and state.keybindings.diagnostic.len > 0) try state.notice(state.keybindings.diagnostic);
             generation = state.attachment_generation;
             prompt.resetHistory();
@@ -170,8 +170,8 @@ pub fn main(init: std.process.Init, discover: @import("state/mcp_catalog.zig").D
             try prompt.accepted();
         } else if (!state.pending_turn and !state.queued.submitting) try prompt.rejected();
         try state.queued.sync(&prompt);
-        if (try state.drafts.bind(&prompt, state.session_id) or
-            try state.drafts.restoreAccepted(&prompt, accepted, state.queued.selected != null))
+        if (!state.replaying and (try state.drafts.bind(&prompt, state.session_id) or
+            try state.drafts.restoreAccepted(&prompt, accepted, state.queued.selected != null)))
         {
             try state.notice("Restored stashed prompt");
             dirty = true;
@@ -189,7 +189,7 @@ pub fn main(init: std.process.Init, discover: @import("state/mcp_catalog.zig").D
             } else |err| try state.noticeFmt("Clipboard: {s}", .{@errorName(err)});
             state.clipboard = null;
         }
-        if (dirty) {
+        if (dirty and !state.replaying) {
             if (!state.side.open) app.side.reset();
             if (!state.mcp_ui.captures()) try app.side.captureDraft(&state, &terminal, &prompt);
             const active = if (state.side.open) try app.side.prompt(&state, &terminal) else &prompt;

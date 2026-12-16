@@ -7,10 +7,12 @@ const Allocator = std.mem.Allocator;
 
 const text_utils = @import("../renderer/text.zig");
 
-fn activeActivity(a: Allocator, s: *const state.State) !struct { label: []const u8, amber: bool } {
-    if (s.panels.question() != null) return .{ .label = "Waiting for answer", .amber = false };
+const Activity = struct { verb: []const u8, detail: []const u8 = "", amber: bool = false };
+
+fn activeActivity(a: Allocator, s: *const state.State) !Activity {
+    if (s.panels.question() != null) return .{ .verb = "Waiting for answer" };
     if (s.panels.approval() != null or s.panels.trust() != null) {
-        return .{ .label = "Waiting for approval", .amber = true };
+        return .{ .verb = "Waiting for approval", .amber = true };
     }
     var i = s.entries.items.len;
     while (i > 0) {
@@ -20,34 +22,28 @@ fn activeActivity(a: Allocator, s: *const state.State) !struct { label: []const 
             .user => break,
             .ptc => if (e.ok == null) {
                 const step = try @import("../step_summary.zig").step(a, e.code);
-                return .{
-                    .label = if (step.len > 0) try a.print("Running Python · {s}", .{step}) else "Running Python",
-                    .amber = false,
-                };
+                return .{ .verb = "Running Python", .detail = step };
             },
             .shell => if (e.exit_code == null) {
                 const cmd = text_utils.firstNonEmptyLine(e.command);
-                return .{
-                    .label = if (cmd.len > 0) try a.print("Running ! {s}", .{cmd}) else "Running shell",
-                    .amber = false,
-                };
+                return if (cmd.len > 0)
+                    .{ .verb = "Running", .detail = try a.print("! {s}", .{cmd}) }
+                else
+                    .{ .verb = "Running shell" };
             },
             .mcp => if (e.ok == null) {
-                return .{
-                    .label = try a.print("Calling mcp.{s}.{s}", .{ e.server, e.tool }),
-                    .amber = false,
-                };
+                return .{ .verb = "Calling", .detail = try a.print("mcp.{s}.{s}", .{ e.server, e.tool }) };
             },
             .thinking => if (!e.complete) {
-                return .{ .label = "Thinking", .amber = false };
+                return .{ .verb = "Thinking" };
             },
             .assistant => if (!e.complete) {
-                return .{ .label = "Responding", .amber = false };
+                return .{ .verb = "Responding" };
             },
             else => {},
         }
     }
-    return .{ .label = "Working", .amber = false };
+    return .{ .verb = "Working" };
 }
 
 pub fn working(t: Surface, f: view.Frame, a: Allocator, box_x: u32, box_w: u32, working_y: u32) !void {
@@ -61,7 +57,7 @@ pub fn working(t: Surface, f: view.Frame, a: Allocator, box_x: u32, box_w: u32, 
             try a.print(" ({s} · esc)", .{dur});
     } else if (box_w >= 44) " (esc to interrupt)" else " (esc)";
 
-    const wx = box_x + 1;
+    const wx = box_x;
     const max_w = t.width -| wx -| 1;
     if (max_w > 0) {
         const spin_cells = try text_utils.countLineCells(spin);
@@ -70,14 +66,22 @@ pub fn working(t: Surface, f: view.Frame, a: Allocator, box_x: u32, box_w: u32, 
         if (label_x < wx + max_w) {
             const rem = (wx + max_w) - label_x;
             const suffix_cells = try text_utils.countLineCells(suffix);
-            const label_cells = try text_utils.countLineCells(act.label);
-            if (rem > suffix_cells + 3) {
-                const label_max = rem - suffix_cells;
-                try t.fitted(label_x, working_y, label_max, act.label, t.colors.fg_bright, true);
-                const drawn_label = @min(label_cells, label_max);
-                try t.fitted(label_x + drawn_label, working_y, suffix_cells, suffix, t.colors.dim, false);
-            } else {
-                try t.fitted(label_x, working_y, rem, act.label, t.colors.fg_bright, true);
+            const show_suffix = rem > suffix_cells + 3;
+            const text_max = if (show_suffix) rem - suffix_cells else rem;
+            const verb_cells = try text_utils.countLineCells(act.verb);
+            const verb_color = if (act.amber) t.colors.amber else t.colors.fg_bright;
+            try t.fitted(label_x, working_y, text_max, act.verb, verb_color, true);
+            var cursor_x = label_x + @min(verb_cells, text_max);
+            if (act.detail.len > 0 and cursor_x + 4 < label_x + text_max) {
+                try t.fitted(cursor_x, working_y, 3, " · ", t.colors.dim, false);
+                cursor_x += 3;
+                const detail_max = (label_x + text_max) - cursor_x;
+                const detail_cells = try text_utils.countLineCells(act.detail);
+                try t.fitted(cursor_x, working_y, detail_max, act.detail, t.colors.muted, false);
+                cursor_x += @min(detail_cells, detail_max);
+            }
+            if (show_suffix) {
+                try t.fitted(cursor_x, working_y, suffix_cells, suffix, t.colors.dim, false);
             }
         }
     }
@@ -87,14 +91,15 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
     const s = f.state;
     const compact = t.width < 90;
     const spin = text_utils.spinnerGlyph(f.spinner_frame);
-    const Token = struct { text: []const u8, color: ot.RGBA, bold: bool = false };
+    const Token = struct { text: []const u8, hint: []const u8 = "", color: ot.RGBA, bold: bool = false };
     const Mode = enum { plan, ask, auto_edit, auto, full_access };
-    const mode: Token = if (std.meta.stringToEnum(Mode, s.mode)) |known| switch (known) {
+    const parsed_mode = std.meta.stringToEnum(Mode, s.mode);
+    const mode: Token = if (parsed_mode) |known| switch (known) {
         .plan => .{ .text = "Plan", .color = t.colors.purple },
         .ask => .{ .text = "Ask", .color = t.colors.amber },
         .auto_edit => .{ .text = "Auto-Edit", .color = t.colors.accent },
         .auto => .{ .text = "Auto", .color = t.colors.green },
-        .full_access => .{ .text = "Full Access", .color = t.colors.red },
+        .full_access => .{ .text = "Full Access", .color = t.colors.red, .bold = true },
     } else .{ .text = s.mode, .color = t.colors.fg };
     const missing = std.mem.eql(u8, s.sandbox, "unavailable") and !std.mem.eql(u8, s.mode, "full_access");
     const row = t.height - 1;
@@ -133,7 +138,8 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
     const base_name = if (display_path.len > 0) std.fs.path.basename(display_path) else "";
     const base_path = if (base_name.len > 0) base_name else display_path;
     const ctx_left: u8 = 100 -| s.ctx_percent;
-    const ctx_color = if (ctx_left <= 15) t.colors.red else t.colors.amber;
+    const ctx_color = if (ctx_left <= 15) t.colors.red else if (ctx_left <= 30) t.colors.amber else t.colors.dim;
+    const ctx_bold = ctx_left <= 15;
     const ctx_text = if (t.width < 40)
         try a.print("{d}% left", .{ctx_left})
     else if (compact)
@@ -144,7 +150,7 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
     const sbx_tok: Token = if (missing)
         .{ .text = if (compact) "!sbx" else "无沙箱", .color = t.colors.red, .bold = true }
     else if (!compact)
-        .{ .text = "Standard", .color = t.colors.purple }
+        .{ .text = "Standard", .color = t.colors.dim }
     else
         .{ .text = "", .color = t.colors.dim };
     const conn_tok: Token = if (s.busy or s.pending_turn)
@@ -181,31 +187,32 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
     } else "";
 
     const core_tokens = [_]Token{
-        .{ .text = if (show_model) model_str else "", .color = t.colors.fg },
+        .{ .text = if (show_model) model_str else "", .color = t.colors.fg, .bold = true },
         .{ .text = path_text, .color = t.colors.muted },
-        .{ .text = mode_text, .color = mode.color },
-        .{ .text = ctx_text, .color = ctx_color },
+        .{ .text = mode.text, .hint = if (compact) "" else " ⇧Tab", .color = mode.color, .bold = mode.bold },
+        .{ .text = ctx_text, .color = ctx_color, .bold = ctx_bold },
         sbx_tok,
         conn_tok,
     };
     const cache_pct = s.cacheHitPercent();
     const cache_tok: Token = if (cache_pct) |pct| .{
         .text = try a.print("Cache {d}%", .{pct}),
-        .color = if (pct >= 70) t.colors.green else if (pct >= 30) t.colors.amber else t.colors.muted,
-    } else .{ .text = "", .color = t.colors.muted };
+        .color = if (pct >= 30) t.colors.dim else t.colors.amber,
+    } else .{ .text = "", .color = t.colors.dim };
     const sub_name = std.fs.path.basename(s.subagent_model);
     const sub_tok: Token = if (!compact and sub_name.len > 0)
-        .{ .text = try a.print("sub:{s}", .{sub_name}), .color = t.colors.purple }
+        .{ .text = try a.print("sub:{s}", .{sub_name}), .color = t.colors.muted }
     else
         .{ .text = "", .color = t.colors.muted };
+    const vars_len = s.panels.rows(.vars).len;
 
     const opt_tokens = [_]Token{
         .{ .text = speed, .color = t.colors.green },
         cache_tok,
         sub_tok,
         .{ .text = if (s.mcp_enabled > 0 or s.mcp_failed > 0) try a.print("{d}/{d} MCP", .{ s.mcp_ready, s.mcp_enabled }) else "", .color = if (s.mcp_failed > 0) t.colors.red else t.colors.muted },
-        .{ .text = if (!compact) try a.print("py {d}v", .{s.panels.rows(.vars).len}) else "", .color = t.colors.muted },
-        .{ .text = if (!compact and (s.skills_total > 0 or s.skills_count > 0)) try a.print("{d}/{d} skills", .{ s.skills_count, s.skills_total }) else "", .color = t.colors.muted },
+        .{ .text = if (!compact and vars_len > 0) try a.print("py {d}v", .{vars_len}) else "", .color = t.colors.muted },
+        .{ .text = if (!compact and (s.skills_total > 0 or s.skills_count > 0)) try a.print("{d}/{d} skills", .{ s.skills_count, s.skills_total }) else "", .color = t.colors.dim },
     };
 
     var left_x: u32 = 1;
@@ -214,14 +221,20 @@ pub fn footer(t: Surface, f: view.Frame, a: Allocator, show_working: bool) !void
         fn call(term: Surface, r: u32, lx: *u32, re: u32, first_done: *bool, tok: Token) !void {
             if (tok.text.len == 0) return;
             const sep_w: u32 = if (first_done.*) 3 else 0;
-            const cells = try text_utils.countLineCells(tok.text);
+            const text_cells = try text_utils.countLineCells(tok.text);
+            const hint_cells = if (tok.hint.len > 0) try text_utils.countLineCells(tok.hint) else 0;
+            const cells = text_cells + hint_cells;
             if (lx.* + sep_w + cells > re) return;
             if (first_done.*) {
                 try term.fitted(lx.*, r, 3, " · ", term.colors.dim, false);
                 lx.* += 3;
             }
-            try term.fitted(lx.*, r, cells, tok.text, tok.color, tok.bold);
-            lx.* += cells;
+            try term.fitted(lx.*, r, text_cells, tok.text, tok.color, tok.bold);
+            lx.* += text_cells;
+            if (hint_cells > 0) {
+                try term.fitted(lx.*, r, hint_cells, tok.hint, term.colors.dim, false);
+                lx.* += hint_cells;
+            }
             first_done.* = true;
         }
     }.call;

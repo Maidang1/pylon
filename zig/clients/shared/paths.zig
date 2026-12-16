@@ -5,6 +5,10 @@ const process = @import("../../core/process.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+
 pub const Paths = struct {
     home: []const u8,
     socket: []const u8,
@@ -25,6 +29,26 @@ pub const Paths = struct {
             .binary = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_DAEMON_BIN") orelse try std.fs.path.join(arena, &.{ bin_dir, "pylond" }) }),
             .python = try std.fs.path.resolve(arena, &.{ workspace, env.get("PYLON_PYTHON_SCRIPT") orelse try std.fs.path.resolve(arena, &.{ bin_dir, "../../../python/ptc_worker/runtime.py" }) }),
         };
+    }
+
+    pub fn lockPath(paths: Paths, arena: Allocator) ![]const u8 {
+        const session_dir = if (paths.environ_map) |env| blk: {
+            const val = env.get("PYLON_SESSION_DIR") orelse break :blk null;
+            break :blk if (val.len > 0) val else null;
+        } else null;
+        const dir = if (session_dir) |d|
+            try std.fs.path.resolve(arena, &.{ paths.workspace, d })
+        else
+            paths.home;
+        return std.fs.path.join(arena, &.{ dir, "pylond.lock" });
+    }
+
+    pub fn isHomeLocked(paths: Paths, arena: Allocator, io: Io) bool {
+        const path = paths.lockPath(arena) catch return false;
+        var file = Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return false;
+        defer file.close(io);
+        const rc = flock(file.handle, LOCK_EX | LOCK_NB);
+        return rc != 0 and std.c.errno(rc) == .AGAIN;
     }
 
     pub fn spawn(paths: Paths, io: Io) !void {
@@ -77,8 +101,10 @@ pub const Paths = struct {
             else => return err,
         };
         for (0..100) |_| {
-            const current = cwd.readFileAlloc(io, pidfile, arena, .limited(64)) catch return;
-            if (!std.mem.eql(u8, bytes, current)) return;
+            std.posix.kill(pid, @fromBackingInt(0)) catch |err| switch (err) {
+                error.ProcessNotFound, error.PermissionDenied => return,
+                else => return err,
+            };
             try io.sleep(.fromMilliseconds(50), .awake);
         }
         // A daemon mid-turn can take longer than 5s to shut down. That must not

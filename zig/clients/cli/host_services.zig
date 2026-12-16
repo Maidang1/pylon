@@ -100,7 +100,23 @@ fn inspect(base: *Ctx, path: S) !?Service {
         .marker = try stat(&ctx, marker),
         .marker_path = marker,
     };
-    if (service.socket == null and service.marker == null) return null;
+    if (service.socket == null and service.marker == null) {
+        const standard = try std.fs.path.join(ctx.allocator, &.{ ctx.paths.home, "pylond.sock" });
+        if (service.info.isDefault and eq(path, standard)) {
+            const lock = try host.inspectHomeLock(&ctx);
+            if (lock.held) {
+                if (eq(lock.process.state, "pylond")) {
+                    service.info.pid = lock.process.pid;
+                    service.info.pidSource = "lock";
+                    service.info.executablePath = lock.process.command;
+                    if (lock.process.elapsed) |value| service.info.uptimeSeconds = uptime(value);
+                }
+                service.info.detail = "home lock held without a reachable socket";
+                return service;
+            }
+        }
+        return null;
+    }
     const info = &service.info;
     if ((service.socket != null and service.socket.?.kind != .unix_domain_socket) or
         (service.marker != null and service.marker.?.kind != .file))

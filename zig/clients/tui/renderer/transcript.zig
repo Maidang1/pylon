@@ -35,15 +35,16 @@ pub const PrefixCache = struct {
         }
         if (settled > self.count) {
             var p_content: Content = .{ .a = a };
-            if (self.count > 0 and !self.has_trailing_sep) {
+            if (self.count > 0 and !self.has_trailing_sep and Content.needsSeparatorBetween(f, self.count - 1, self.count)) {
                 try p_content.line("", t.colors.fg, false, self.count - 1);
             }
-            try p_content.renderRange(t, f, width, self.count, settled, settled < f.state.entries.items.len);
+            const trailing = settled < f.state.entries.items.len and Content.needsSeparatorBetween(f, settled - 1, settled);
+            try p_content.renderRange(t, f, width, self.count, settled, trailing);
             try self.text.appendSlice(t.a, p_content.text.items);
             try self.chunks.appendSlice(t.a, p_content.chunks.items);
             try self.owners.appendSlice(t.a, p_content.owners.items);
             self.count = settled;
-            self.has_trailing_sep = settled > 0 and settled < f.state.entries.items.len;
+            self.has_trailing_sep = trailing;
         }
     }
 
@@ -120,7 +121,7 @@ pub const Transcript = struct {
             try c.text.appendSlice(a, t.prefix.text.items);
             try c.chunks.appendSlice(a, t.prefix.chunks.items);
             try c.owners.appendSlice(a, t.prefix.owners.items);
-            if (!t.prefix.has_trailing_sep and t.prefix.count < entries.len) {
+            if (!t.prefix.has_trailing_sep and t.prefix.count < entries.len and Content.needsSeparatorBetween(f, t.prefix.count - 1, t.prefix.count)) {
                 try c.line("", t.colors.fg, false, t.prefix.count - 1);
             }
         }

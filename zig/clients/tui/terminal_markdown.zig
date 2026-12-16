@@ -44,9 +44,13 @@ pub const Reply = struct {
         const ordinals = try tmp.alloc(u32, doc.blocks.items.len);
         @memset(ordinals, 0);
         var i: usize = 0;
+        var prev_was_heading = false;
         while (i < doc.blocks.items.len) : (i += 1) {
             const b = doc.blocks.items[i];
-            if (b.parent_index >= doc.blocks.items.len and out.text.items.len > 0) try out.span("\n", .{});
+            if (b.parent_index >= doc.blocks.items.len) {
+                if (out.text.items.len > 0 and !prev_was_heading) try out.span("\n", .{});
+                prev_was_heading = b.kind == .heading;
+            }
             switch (b.kind) {
                 .list => ordinals[i] = b.payload[0],
                 .item => {
@@ -58,11 +62,18 @@ pub const Reply = struct {
                     const value = try doc.readLeaf(tmp, @intCast(i));
                     if (b.kind == .code and b.flags.fenced) {
                         const lang = source[b.payload[0]..b.payload[1]];
+                        try out.span("  ", .{});
                         try out.span(if (lang.len > 0) lang else "code", .{ .foreground = out.colors.dim });
                         try out.span("\n", .{});
                         const code = @import("code_highlight.zig");
-                        try code.append(out.a, &out.chunks, value.bytes.items, code.language(lang), colors);
-                        try out.text.appendSlice(out.a, value.bytes.items);
+                        const body = std.mem.trimEnd(u8, value.bytes.items, "\n");
+                        var lines = std.mem.splitScalar(u8, body, '\n');
+                        while (lines.next()) |line| {
+                            try out.span("  ", .{});
+                            try code.append(out.a, &out.chunks, line, code.language(lang), colors);
+                            try out.text.appendSlice(out.a, line);
+                            try out.span("\n", .{});
+                        }
                     } else try out.leaf(value, false);
                     if (out.text.getLastOrNull() != '\n') try out.span("\n", .{});
                 },
@@ -112,7 +123,7 @@ const Output = struct {
                 }
                 const list = blocks[parent.parent_index];
                 const marker = if (parent.flags.task) (if (parent.flags.checked) "☑ " else "☐ ") else if (list.flags.ordered) try tmp.print("{d}. ", .{ordinals[b.parent_index]}) else "• ";
-                try out.span(marker, .{ .foreground = out.colors.muted });
+                try out.span(marker, .{ .foreground = out.colors.dim });
             },
             .quote => try out.span("│ ", .{ .foreground = out.colors.dim }),
             else => {},
@@ -248,4 +259,17 @@ test "numbered and nested Markdown lists and styled table cells" {
         offset += chunk.byte_count;
     }
     try std.testing.expect(linked and bold and code);
+}
+
+test "headings bind tightly to following content while separating from preceding blocks" {
+    const a = std.testing.allocator;
+    const colors = @import("theme.zig").Theme.dark.colors();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var reply: Reply = .{ .arena = .init(a) };
+    defer reply.deinit();
+    const source = "intro paragraph\n\n# Heading\n\n- item one\n- item two\n\n```zig\nconst v = 1;\n```";
+    try reply.update(&scratch, source, true, 80, colors);
+    try std.testing.expect(std.mem.indexOf(u8, reply.text, "intro paragraph\n\nHeading\n• item one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply.text, "  zig\n  const v = 1;\n") != null);
 }

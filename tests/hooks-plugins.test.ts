@@ -251,7 +251,7 @@ describe("plugin & hooks CLI", () => {
     const symWork = join(root, "sym-work")
     const symBare = join(root, "sym-bare.git")
     makePlugin(join(symWork, "sub", "sym-kit"), "sym-kit", "1.0.0")
-    Bun.spawnSync(["ln", "-s", secretFile, join(symWork, "sub", "sym-kit", "skills", "sym-kit-skill", "leak.txt")])
+    expect(Bun.spawnSync(["ln", "-s", secretFile, join(symWork, "sub", "sym-kit", "skills", "greet", "leak.txt")]).exitCode).toBe(0)
     mkdirSync(join(symWork, ".claude-plugin"), { recursive: true })
     writeFileSync(
       join(symWork, ".claude-plugin", "marketplace.json"),

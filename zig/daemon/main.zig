@@ -51,6 +51,11 @@ fn lockHome(alloc: std.mem.Allocator, io: std.Io, home_dir: []const u8) !std.Io.
     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .permissions = .fromMode(0o600) });
     errdefer file.close(io);
     if (flock(file.handle, LOCK_EX | LOCK_NB) != 0) return error.HomeLocked;
+    var pbuf: [32]u8 = undefined;
+    if (std.fmt.bufPrint(&pbuf, "{d}\n", .{std.c.getpid()})) |pid_str| {
+        file.setLength(io, 0) catch {};
+        file.writePositionalAll(io, pid_str, 0) catch {};
+    } else |_| {}
     return file;
 }
 

@@ -61,6 +61,7 @@ pub const Context = struct {
     pub fn connectOptions(self: *Context, options: struct { restart_stale: bool = true }) !Connection {
         if (options.restart_stale) try self.paths.stopStale(self.allocator, self.io);
         var spawned_pid: ?std.posix.pid_t = null;
+        var lock_wait_until: ?usize = null;
         for (0..50) |attempt| {
             var conn = Connection.open(self) catch |connect_err| {
                 if (attempt == 0 and !self.private_daemon) {
@@ -74,12 +75,25 @@ pub const Context = struct {
                     if (waited == pid) {
                         const wstatus: u32 = @bitCast(status);
                         if (std.c.W.IFEXITED(wstatus)) {
-                            return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (exit {d}). Run 'pylon-agent doctor' to diagnose.", .{std.c.W.EXITSTATUS(wstatus)}));
+                            const code = std.c.W.EXITSTATUS(wstatus);
+                            if (code == 1 and self.paths.isHomeLocked(self.allocator, self.io)) {
+                                spawned_pid = null;
+                                lock_wait_until = @min(attempt + 15, 49);
+                                try self.io.sleep(.fromMilliseconds(100), .awake);
+                                continue;
+                            }
+                            return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (exit {d}). Run 'pylon-agent daemon logs' or 'pylon-agent doctor' to diagnose.", .{code}));
                         }
                         if (std.c.W.IFSIGNALED(wstatus)) {
-                            return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (signal {d}). Run 'pylon-agent doctor' to diagnose.", .{std.c.W.TERMSIG(wstatus)}));
+                            return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (signal {d}). Run 'pylon-agent daemon logs' or 'pylon-agent doctor' to diagnose.", .{std.c.W.TERMSIG(wstatus)}));
                         }
-                        return self.fail("pylond exited during startup. Run 'pylon-agent doctor' to diagnose.");
+                        return self.fail("pylond exited during startup. Run 'pylon-agent daemon logs' or 'pylon-agent doctor' to diagnose.");
+                    }
+                }
+                if (lock_wait_until) |until| {
+                    if (attempt >= until) {
+                        const lock_path = try self.paths.lockPath(self.allocator);
+                        return self.fail(try std.fmt.allocPrint(self.allocator, "pylond exited during startup (exit 1): another pylond holds {s}, but {s} is unreachable ({s}). Run 'pylon-agent doctor' or 'pylon-agent daemon logs'.", .{ lock_path, self.paths.socket, @errorName(connect_err) }));
                     }
                 }
                 if (attempt == 49) return self.fail(try std.fmt.allocPrint(self.allocator, "Failed to connect to pylond at {s}: {s}", .{ self.paths.socket, @errorName(connect_err) }));

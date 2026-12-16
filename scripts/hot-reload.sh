@@ -28,8 +28,9 @@ Usage: ./scripts/hot-reload.sh [OPTIONS]
 Hot-reload Zig code, restart the background pylond daemon, and refresh the native TUI.
 
 Options:
-  --watch   Build Zig, start pylond, watch zig/ for changes, and run native TUI (default)
-  --once    Build Zig, restart pylond once, and signal an active hot-reload TUI session
+  --watch     Build Zig, start pylond, watch zig/ for changes, and run native TUI (default)
+  --once      Build Zig, restart pylond once, and signal an active hot-reload TUI session
+  --tui-only  Rebuild Zig and reload native TUI only, keeping any existing pylond running
   -h, --help
 EOF
 }
@@ -81,13 +82,34 @@ stop_daemon() {
     done
   fi
 
-  rm -f "$SOCKET_PATH" "$PID_PATH"
+  local still_running=0
+  if [[ -f "$PID_PATH" ]]; then
+    local live_pid
+    live_pid="$(tr -d '[:space:]' < "$PID_PATH" 2>/dev/null || true)"
+    if [[ "$live_pid" =~ ^[0-9]+$ ]] && kill -0 "$live_pid" 2>/dev/null; then
+      still_running=1
+    fi
+  fi
+  if [[ "$still_running" -eq 0 ]] && pgrep -f "pylond.*--socket[= ]${SOCKET_PATH}" >/dev/null 2>&1; then
+    still_running=1
+  fi
+
+  if [[ "$still_running" -eq 0 ]]; then
+    rm -f "$SOCKET_PATH" "$PID_PATH"
+  else
+    log "Another pylond is still running for ${SOCKET_PATH}; keeping socket and PID files."
+  fi
 }
 
 start_daemon() {
   if [[ ! -x "$DAEMON_BIN" ]]; then
     log "Daemon binary not found: $DAEMON_BIN"
     return 1
+  fi
+
+  local log_start=0
+  if [[ -f "$LOG_FILE" ]]; then
+    log_start="$(wc -l < "$LOG_FILE" | tr -d '[:space:]')"
   fi
 
   log "Starting background pylond daemon..."
@@ -104,7 +126,12 @@ start_daemon() {
       return 0
     fi
     if ! kill -0 "$daemon_pid" 2>/dev/null; then
-      log "pylond exited unexpectedly. Check log: $LOG_FILE"
+      if [[ -f "$LOG_FILE" ]] && tail -n "+$((log_start + 1))" "$LOG_FILE" 2>/dev/null | grep -qE 'HomeLocked|another pylond is already using'; then
+        log "pylond failed to lock $PYLON_HOME/pylond.lock (HomeLocked): another pylond is already using $PYLON_HOME (often auto-respawned by other open pylon-tui windows)."
+        log "Use '--tui-only' to keep the existing daemon, close other pylon-tui windows, or isolate with 'PYLON_HOME=/tmp/pylon-dev bash scripts/hot-reload.sh'."
+      else
+        log "pylond exited unexpectedly. Check log: $LOG_FILE"
+      fi
       return 1
     fi
     sleep 0.1
@@ -155,7 +182,9 @@ watch_zig_loop() {
       last_fp="$current_fp"
       log "Detected Zig file change."
       if build_zig; then
-        restart_daemon || true
+        if [[ "$TUI_ONLY" -eq 0 ]]; then
+          restart_daemon || true
+        fi
         refresh_tui
       fi
     fi
@@ -179,7 +208,15 @@ cleanup() {
 
 run_watch_mode() {
   build_zig
-  restart_daemon
+  if [[ "$TUI_ONLY" -eq 1 ]]; then
+    if [[ -S "$SOCKET_PATH" ]]; then
+      log "Reusing existing pylond socket (--tui-only): $SOCKET_PATH"
+    else
+      log "Skipping pylond restart (--tui-only); pylon-agent will auto-start if needed."
+    fi
+  else
+    restart_daemon
+  fi
 
   trap cleanup EXIT INT TERM
 
@@ -210,27 +247,38 @@ run_watch_mode() {
 
 run_once_mode() {
   build_zig
-  restart_daemon
+  if [[ "$TUI_ONLY" -eq 0 ]]; then
+    restart_daemon
+  else
+    log "Reusing existing pylond (--tui-only)."
+  fi
   refresh_tui
 }
 
 MODE="watch"
-case "${1:-}" in
-  ""|--watch)
-    MODE="watch"
-    ;;
-  --once|-1)
-    MODE="once"
-    ;;
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  *)
-    usage >&2
-    exit 1
-    ;;
-esac
+TUI_ONLY=0
+while (($# > 0)); do
+  case "$1" in
+    --watch)
+      MODE="watch"
+      ;;
+    --once|-1)
+      MODE="once"
+      ;;
+    --tui-only)
+      TUI_ONLY=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
 
 if [[ "$MODE" == "once" ]]; then
   run_once_mode

@@ -32,13 +32,31 @@ const ProcessInfo = struct {
     elapsed: ?[]const u8 = null,
     detail: ?[]const u8 = null,
 };
+pub const HomeLock = struct {
+    held: bool = false,
+    path: []const u8,
+    process: ProcessInfo = .{ .state = "missing" },
+};
+pub fn inspectHomeLock(ctx: *Context) !HomeLock {
+    const lock_path = try ctx.paths.lockPath(ctx.allocator);
+    if (!ctx.paths.isHomeLocked(ctx.allocator, ctx.io)) return .{ .path = lock_path };
+    const bytes = cwd().readFileAlloc(ctx.io, lock_path, ctx.allocator, .limited(128)) catch {
+        return .{ .held = true, .path = lock_path };
+    };
+    if (std.mem.trim(u8, bytes, " \t\r\n").len == 0) return .{ .held = true, .path = lock_path };
+    return .{ .held = true, .path = lock_path, .process = try inspectPidBytes(ctx, bytes) };
+}
 pub fn inspectPid(ctx: *Context) !ProcessInfo {
     const file = try std.fmt.allocPrint(ctx.allocator, "{s}.pid", .{ctx.paths.socket});
     const bytes = cwd().readFileAlloc(ctx.io, file, ctx.allocator, .limited(128)) catch |err| return .{
         .state = if (err == error.FileNotFound) "missing" else "unavailable",
         .detail = @errorName(err),
     };
+    return inspectPidBytes(ctx, bytes);
+}
+fn inspectPidBytes(ctx: *Context, bytes: []const u8) !ProcessInfo {
     const raw = std.mem.trim(u8, bytes, " \t\r\n");
+    if (raw.len == 0) return .{ .state = "invalid" };
     for (raw) |c| if (!std.ascii.isDigit(c)) return .{ .state = "invalid" };
     const pid = std.fmt.parseInt(i32, raw, 10) catch return .{ .state = "invalid" };
     if (pid <= 1) return .{ .state = "invalid" };
@@ -69,9 +87,17 @@ fn logPath(ctx: *Context) ![]const u8 {
 }
 fn status(ctx: *Context, args: []const []const u8) !u8 {
     if (args.len > 1 or (args.len == 1 and !eq(args[0], "--json"))) return ctx.fail("Usage: pylon-agent daemon status [--json]");
-    const info = try inspectPid(ctx);
+    var info = try inspectPid(ctx);
     const socket = probe(ctx);
-    const state = if (socket.reachable) "running" else if (eq(socket.detail, "ENOENT") and eq(info.state, "missing")) "stopped" else "unreachable";
+    var lock: ?HomeLock = null;
+    if (!socket.reachable and eq(info.state, "missing")) {
+        const home_lock = try inspectHomeLock(ctx);
+        if (home_lock.held) {
+            lock = home_lock;
+            if (eq(home_lock.process.state, "pylond")) info = home_lock.process;
+        }
+    }
+    const state = if (socket.reachable) "running" else if (eq(socket.detail, "ENOENT") and eq(info.state, "missing") and lock == null) "stopped" else "unreachable";
     const pidfile = try std.fmt.allocPrint(ctx.allocator, "{s}.pid", .{ctx.paths.socket});
     const log = try logPath(ctx);
     if (args.len != 0) {
@@ -80,6 +106,7 @@ fn status(ctx: *Context, args: []const []const u8) !u8 {
         try ctx.print("daemon: {s}\nsocket: {s} ({s})\npid file: {s}\nprocess: {s}", .{ state, ctx.paths.socket, socket.detail, pidfile, info.state });
         if (info.pid) |pid| try ctx.print(" · PID {d}", .{pid});
         if (info.command) |command| try ctx.print(" · {s} · elapsed {s}", .{ command, info.elapsed orelse "" });
+        if (lock) |home_lock| try ctx.print("\nhome lock: held ({s})", .{home_lock.path});
         try ctx.print("\nlog path: {s}\n", .{log});
     }
     return if (socket.reachable) 0 else 1;
@@ -106,6 +133,20 @@ pub fn inherit(ctx: *Context, argv: []const []const u8) !u8 {
     const term = try child.wait(ctx.io);
     return if (term == .exited) term.exited else 1;
 }
+fn stopPylond(ctx: *Context, pid: i32) !void {
+    std.posix.kill(pid, .TERM) catch |err| switch (err) {
+        error.ProcessNotFound => return,
+        else => return err,
+    };
+    for (0..200) |i| {
+        std.posix.kill(pid, @fromBackingInt(0)) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        if (i == 199) return ctx.fail("Timed out stopping pylond");
+        try ctx.io.sleep(.fromMilliseconds(50), .awake);
+    }
+}
 pub fn restart(ctx: *Context) !void {
     cwd().access(ctx.io, ctx.paths.binary, .{}) catch
         return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Missing daemon binary at {s}. Build it with bun run build:zig.", .{ctx.paths.binary}));
@@ -113,14 +154,15 @@ pub fn restart(ctx: *Context) !void {
     if (eq(info.state, "other")) return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "PID {d} is not pylond", .{info.pid.?}));
     if (eq(info.state, "invalid") or eq(info.state, "unavailable")) return ctx.fail("Invalid or unavailable daemon PID");
     if (eq(info.state, "pylond")) {
-        try std.posix.kill(info.pid.?, .TERM);
-        const pidfile = try std.fmt.allocPrint(ctx.allocator, "{s}.pid", .{ctx.paths.socket});
-        for (0..200) |i| {
-            const raw = cwd().readFileAlloc(ctx.io, pidfile, ctx.allocator, .limited(128)) catch break;
-            const pid = std.fmt.parseInt(i32, std.mem.trim(u8, raw, " \r\n"), 10) catch break;
-            if (pid != info.pid.?) break;
-            if (i == 199) return ctx.fail("Timed out stopping pylond");
-            try ctx.io.sleep(.fromMilliseconds(50), .awake);
+        try stopPylond(ctx, info.pid.?);
+    } else {
+        const lock = try inspectHomeLock(ctx);
+        if (lock.held) {
+            if (eq(lock.process.state, "pylond")) {
+                try stopPylond(ctx, lock.process.pid.?);
+            } else {
+                return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "Another pylond is holding {s} without a valid PID file. Inspect with 'lsof {s}' and stop it before retrying.", .{ lock.path, lock.path }));
+            }
         }
     }
     var conn = try ctx.connect();
@@ -177,6 +219,16 @@ fn doctor(ctx: *Context) !u8 {
     }
     var conn = try isolated.connect();
     conn.deinit();
+    const lock = try inspectHomeLock(ctx);
+    if (lock.held) {
+        const socket = probe(ctx);
+        if (!socket.reachable) {
+            if (eq(lock.process.state, "pylond") and lock.process.pid != null) {
+                return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "doctor failed: {s} is locked by pylond (PID {d}), but {s} is unreachable ({s}). Run 'pylon-agent daemon restart' or stop PID {d}.", .{ lock.path, lock.process.pid.?, ctx.paths.socket, socket.detail, lock.process.pid.? }));
+            }
+            return ctx.fail(try std.fmt.allocPrint(ctx.allocator, "doctor failed: {s} is locked by another process, but {s} is unreachable ({s}). Inspect with 'lsof {s}' and stop the orphaned pylond process.", .{ lock.path, ctx.paths.socket, socket.detail, lock.path }));
+        }
+    }
     try ctx.out("status: ok\n");
     return 0;
 }

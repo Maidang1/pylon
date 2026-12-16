@@ -200,7 +200,7 @@ pub const Terminal = struct {
             try t.paintTimelineAndVars(f, a, 0, t.modalBounds(f.modal.?, 0).y);
         } else {
             const layout = try composer.Layout.measure(screen, f, show_working);
-            try t.paintTimelineAndVars(f, a, 0, layout.palette.y);
+            try t.paintTimelineAndVars(f, a, 0, layout.palette.y -| layout.transcript_gap);
             cursor = try t.composer.draw(screen, f, a, layout);
         }
         if (t.height > 1) try status.footer(screen, f, a, !show_working);
@@ -873,4 +873,95 @@ test "terminal settings reload rebinds a selected theme, editor and cached trans
     try settings.reload(&s, io, paths, &t);
     try t.paint(frame);
     try std.testing.expect(s.custom_theme == null and s.themes.len == 0 and t.theme == .light);
+}
+
+test "collapsed thoughts fit one line in dim, work steps tighten spacing, and footer prioritizes critical state" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 100, 18, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 100, .height = 18, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    s.connection = .connected;
+    s.model = "deepseek-v4";
+    s.ctx_percent = 10; // 90% left -> dim
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+
+    // 1. Long single-paragraph collapsed thought stays on 1 visual line and uses dim color.
+    try s.entries.append(a, .{
+        .kind = .thinking,
+        .text = "The user asks something very long that would normally wrap across multiple lines in an eighty-column terminal if not truncated properly.",
+        .complete = true,
+    });
+    try t.paint(.{ .state = &s, .prompt = &p });
+    const native = (try ctx.raw().getTextBufferView(t.viewport)).view;
+    try std.testing.expectEqual(@as(u32, 2), native.getVirtualLineCount());
+    const canvas = try ctx.raw().getBuffer(t.canvas);
+    try std.testing.expectEqual(t.colors.dim, canvas.get(1, 0).?.fg);
+
+    // Footer with healthy context (>30% left) dims Context & Standard and omits py 0v.
+    var screen_buf: [16384]u8 = undefined;
+    const wide1 = screen_buf[0..try canvas.writeResolvedChars(&screen_buf, true)];
+    try std.testing.expect(std.mem.indexOf(u8, wide1, "py 0v") == null);
+    const last_nl1 = std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, wide1, " \n"), '\n').?;
+    const footer1 = wide1[last_nl1 + 1 ..];
+    const ctx_col1: u32 = @intCast(std.mem.indexOf(u8, footer1, "Context 90% left").?);
+    const std_col1: u32 = @intCast(std.mem.indexOf(u8, footer1, "Standard").?);
+    try std.testing.expectEqual(t.colors.dim, canvas.get(ctx_col1, t.height - 1).?.fg);
+    try std.testing.expectEqual(t.colors.dim, canvas.get(std_col1, t.height - 1).?.fg);
+
+    // Low context (<= 15% left) renders in bold red.
+    s.ctx_percent = 90; // 10% left
+    try t.paint(.{ .state = &s, .prompt = &p });
+    const wide2 = screen_buf[0..try canvas.writeResolvedChars(&screen_buf, true)];
+    const last_nl2 = std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, wide2, " \n"), '\n').?;
+    const footer2 = wide2[last_nl2 + 1 ..];
+    const ctx_col2: u32 = @intCast(std.mem.indexOf(u8, footer2, "Context 10% left").?);
+    try std.testing.expectEqual(t.colors.red, canvas.get(ctx_col2, t.height - 1).?.fg);
+    try std.testing.expect((canvas.get(ctx_col2, t.height - 1).?.attributes & ot.TextAttributes.BOLD) != 0);
+
+    // 2. Tight spacing between compact thought & completed ptc, blank line before user/assistant,
+    // and completed ptc uses muted fg while running ptc uses fg_bright.
+    s.entries.clearRetainingCapacity();
+    s.attachment_generation += 1;
+    try s.entries.append(a, .{ .kind = .user, .text = "inspect" });
+    try s.entries.append(a, .{ .kind = .thinking, .text = "checking", .complete = true });
+    try s.entries.append(a, .{ .kind = .ptc, .code = "fs.list('.')", .ok = true, .duration_ms = 5 });
+    try s.entries.append(a, .{ .kind = .thinking, .text = "next", .complete = true });
+    try s.entries.append(a, .{ .kind = .ptc, .code = "fs.read('a')" }); // running
+    try t.paint(.{ .state = &s, .prompt = &p });
+    const doc = (try ctx.raw().getTextBuffer(t.document)).buffer;
+    var doc_buf: [4096]u8 = undefined;
+    const plain = doc_buf[0..doc.getPlainTextIntoBuffer(&doc_buf)];
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\n\n▸ Thought · checking (ctrl+t)\n✓ fs.list('.') · 5ms\n▸ Thought · next (ctrl+t)\n") != null);
+
+    // Verify completed ptc step text is muted while running ptc step text is fg_bright.
+    const ptc_done_y: u32 = 3; // row 0: user, row 1: blank, row 2: thought, row 3: done ptc
+    const ptc_run_y: u32 = 5; // row 4: thought, row 5: running ptc
+    try std.testing.expectEqual(t.colors.muted, canvas.get(3, ptc_done_y).?.fg);
+    try std.testing.expectEqual(t.colors.fg_bright, canvas.get(3, ptc_run_y).?.fg);
+
+    // Verify PrefixCache matches fresh full render.
+    var fresh = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 100, .height = 18, .original = undefined, .handlers = undefined }, "");
+    defer fresh.deinitSurface();
+    var fa = std.heap.ArenaAllocator.init(a);
+    defer fa.deinit();
+    var c_inc: Content = .{ .a = fa.allocator() };
+    try c_inc.text.appendSlice(fa.allocator(), t.prefix.text.items);
+    if (!t.prefix.has_trailing_sep and t.prefix.count < s.entries.items.len and Content.needsSeparatorBetween(.{ .state = &s, .prompt = &p }, t.prefix.count - 1, t.prefix.count)) {
+        try c_inc.line("", t.colors.fg, false, t.prefix.count - 1);
+    }
+    try c_inc.renderRange(&t, .{ .state = &s, .prompt = &p }, 98, t.prefix.count, s.entries.items.len, false);
+    var c_full: Content = .{ .a = fa.allocator() };
+    try fresh.replies.appendNTimes(a, null, s.entries.items.len);
+    try c_full.transcript(&fresh, .{ .state = &s, .prompt = &p }, 98);
+    try std.testing.expectEqualStrings(c_full.text.items, c_inc.text.items);
 }

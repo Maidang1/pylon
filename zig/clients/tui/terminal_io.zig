@@ -152,13 +152,19 @@ pub const Host = struct {
         for (signals, &h.handlers) |sig, *old| std.posix.sigaction(sig, &act, old);
         errdefer for (signals, &h.handlers) |sig, *old| std.posix.sigaction(sig, old, null);
         try h.enterRaw();
-        errdefer std.posix.tcsetattr(0, .FLUSH, original) catch {};
+        errdefer restoreTerminal(original);
         try ctx.sessionInputExpect(session, .{ .replies = true });
         const status_enabled = std.mem.eql(u8, env.get("PYLON_TERMINAL_STATUS") orelse "", "1");
         try ctx.setupSessionTerminal(session, .{ .mouse_movement = false });
         errdefer h.close() catch {};
         try h.drainOutput(status_enabled);
         return h;
+    }
+    /// std.posix.tcsetattr treats EBADF and EINVAL as unreachable, but either
+    /// can happen when the terminal is already gone during shutdown. Restoring
+    /// is best-effort then: panicking would abort the exiting process.
+    fn restoreTerminal(original: std.posix.termios) void {
+        _ = std.c.tcsetattr(0, .FLUSH, &original);
     }
     fn enterRaw(h: *Host) !void {
         var raw = h.original;
@@ -188,7 +194,7 @@ pub const Host = struct {
         };
         // Discard queued TUI input when returning to canonical mode. On Darwin
         // an immediate mode change also leaves the PENDIN flag set.
-        std.posix.tcsetattr(0, .FLUSH, h.original) catch {};
+        restoreTerminal(h.original);
         for (signals, &h.handlers) |sig, *old| std.posix.sigaction(sig, old, null);
         h.ctx.destroy(h.session) catch {};
         h.ctx.deinit() catch {};

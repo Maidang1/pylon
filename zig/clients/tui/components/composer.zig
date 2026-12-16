@@ -25,6 +25,7 @@ pub const Layout = struct {
     composer_h: u32,
     working_y: u32,
     working: bool,
+    transcript_gap: u32 = 0,
     palette: palette.Layout,
     status_row: u32,
 
@@ -79,6 +80,7 @@ pub const Layout = struct {
             .composer_h = composer_h,
             .working_y = working_y,
             .working = show_working_row,
+            .transcript_gap = if (t.height >= 10 and pal_h == 0) 1 else 0,
             .palette = .{ .x = box_x, .y = pal_y, .width = box_w, .rows = palette_h, .header = hdr_h > 0, .footer = slash_foot_h > 0 },
             .status_row = status_row,
         };
@@ -129,13 +131,13 @@ pub const Composer = struct {
             try t.fittedBg(layout.editor_x, layout.chip_y + @as(u32, @intCast(i)), layout.editor_w, try chip.label(a), t.colors.cyan, composer_bg, 0);
         }
         if (layout.editor_y < layout.status_row) {
-            try t.fittedBg(layout.editor_x - 2, layout.editor_y, 1, if (p.shell) "!" else "›", if (p.shell) t.colors.pink else t.colors.muted, composer_bg, Attr.BOLD);
+            try t.fittedBg(layout.editor_x - 2, layout.editor_y, 1, if (p.shell) "!" else "›", if (p.shell) t.colors.pink else t.colors.accent, composer_bg, Attr.BOLD);
             if (self.last_background == null or !std.meta.eql(self.last_background.?, composer_bg)) {
                 try ctx.editSetDefaults(p.editor.edit, .{ .fields = .{ .foreground = true, .background = true }, .foreground = t.colors.fg, .background = composer_bg });
                 self.last_background = composer_bg;
             }
             try ctx.drawEditorView(t.canvas, null, p.view, @intCast(layout.editor_x), @intCast(layout.editor_y));
-            if (p.text().len == 0) try t.fittedBg(layout.editor_x, layout.editor_y, layout.editor_w, if (f.state.side.open) "输入侧问或追问…" else if (p.shell) "输入 Shell 命令…" else "Ask Pylon to do anything", t.colors.muted, composer_bg, 0);
+            if (p.text().len == 0) try t.fittedBg(layout.editor_x, layout.editor_y, layout.editor_w, if (f.state.side.open) "输入侧问或追问…" else if (p.shell) "输入 Shell 命令…" else "Ask Pylon to do anything", t.colors.dim, composer_bg, 0);
             for (0..layout.editor_h) |i| if (layout.editor_y + i < t.hits.len) {
                 t.hits[layout.editor_y + i] = .{ .left = layout.editor_x, .right = layout.editor_x + layout.editor_w, .hit = .{ .prompt = .{ .x = 0, .y = @intCast(i) } } };
             };

@@ -242,7 +242,7 @@ test "Factory files toggle the virtual prompt source without formatting literal 
     var browser: Browser = .{ .open = true };
     var scroll: usize = 4;
     const rendered = try browser.render(a, doc, "job", item, "done", 80, &scroll);
-    try t.expect(std.mem.endsWith(u8, rendered.details, "▌ Saved\n\nSee this."));
+    try t.expect(std.mem.endsWith(u8, rendered.details, "▌ Saved\nSee this."));
     browser.key(.{ .name = "v" }, false, &scroll);
     try t.expectEqual(0, scroll);
     const source = try browser.render(a, doc, "job", item, "done", 80, &scroll);
@@ -255,5 +255,5 @@ test "Factory files toggle the virtual prompt source without formatting literal 
     try t.expect(std.mem.indexOf(u8, literal.hint, "v source") == null);
     browser.key(.{ .name = "down" }, false, &scroll);
     const answer = try browser.render(a, doc, "job", item, "done", 80, &scroll);
-    try t.expect(std.mem.endsWith(u8, answer.details, "▌ Answer\n\n│ Done"));
+    try t.expect(std.mem.endsWith(u8, answer.details, "▌ Answer\n│ Done"));
 }
