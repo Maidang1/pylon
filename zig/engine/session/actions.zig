@@ -72,7 +72,8 @@ fn importFile(a: Allocator, s: *Session, path: []const u8, p: std.json.ObjectMap
     return archive.openAs(a, s, doc, try validateTitle(doc.title), id);
 }
 
-pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Result {
+/// `copy_workspace` receives forks; it defaults to the workspace of `s`.
+pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap, copy_workspace: ?[]const u8) !Result {
     switch (cmd) {
         .info => {
             const snap = try s.snapshotJson();
@@ -100,7 +101,7 @@ pub fn run(a: Allocator, s: *Session, cmd: Command, p: std.json.ObjectMap) !Resu
                 try std.fmt.allocPrint(a, "{s} {s} turn #{d}", .{ doc.title, if (cmd == .tree) "through" else "before", n })
             else
                 try std.fmt.allocPrint(a, "Fork of {s}", .{doc.title});
-            return .{ .attach = try archive.openCopy(a, s, doc, title) };
+            return .{ .attach = try archive.openCopyIn(a, s, copy_workspace orelse s.workspace.path, doc, title) };
         },
         .transcript => {
             const doc = try archive.decode(a, try archive.capture(a, s, .current, true));

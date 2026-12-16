@@ -8,6 +8,32 @@ pub fn fileExists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+
+/// Holds an exclusive advisory lock on `<path>.lock` until `unlock`. Daemon
+/// workers are separate processes, so files they all rewrite take this lock
+/// around each read-modify-write.
+pub const FileLock = struct {
+    file: std.Io.File,
+
+    pub fn acquire(allocator: Allocator, io: std.Io, path: []const u8) !FileLock {
+        const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{path});
+        defer allocator.free(lock_path);
+        const file = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .permissions = .fromMode(0o600) });
+        errdefer file.close(io);
+        const lock_ex = 2;
+        while (flock(file.handle, lock_ex) != 0) {
+            if (std.posix.errno(-1) != .INTR) return error.LockFailed;
+        }
+        return .{ .file = file };
+    }
+
+    /// Closing the descriptor releases the lock.
+    pub fn unlock(self: FileLock, io: std.Io) void {
+        self.file.close(io);
+    }
+};
+
 pub fn chmodPath(allocator: Allocator, path: []const u8, mode: std.posix.mode_t) void {
     const z = allocator.dupeSentinel(u8, path, 0) catch return;
     defer allocator.free(z);

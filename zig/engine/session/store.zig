@@ -71,6 +71,8 @@ pub const SessionStore = struct {
         errdefer allocator.free(sessions);
         var store = SessionStore{ .allocator = allocator, .io = io, .home_dir = dup_home, .sessions_path = sessions };
         try store.ensureBaseDirs();
+        const lock = try store.lockIndex();
+        defer lock.unlock(io);
         if (store.loadIndex()) |_| {
             store.reconcileIndex() catch |e| std.log.warn("index reconcile failed: {s}", .{@errorName(e)});
         } else |err| {
@@ -154,6 +156,26 @@ pub const SessionStore = struct {
 
     fn indexPath(self: *SessionStore) ![]u8 {
         return std.fmt.allocPrint(self.allocator, "{s}/index.json", .{self.sessions_path});
+    }
+
+    /// Worker processes share `index.json`. Every change re-reads it under
+    /// this lock, so one worker never drops rows another one wrote.
+    fn lockIndex(self: *SessionStore) !fs.FileLock {
+        const path = try self.indexPath();
+        defer self.allocator.free(path);
+        return fs.FileLock.acquire(self.allocator, self.io, path);
+    }
+
+    fn reloadIndexLocked(self: *SessionStore) void {
+        for (self.index.items) |*e| e.deinit(self.allocator);
+        self.index.clearRetainingCapacity();
+        self.loadIndex() catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                std.log.info("rebuilding sessions/index.json ({s})", .{@errorName(err)});
+                self.rebuildIndex() catch |e| std.log.warn("index rebuild failed: {s}", .{@errorName(e)});
+            },
+        };
     }
 
     fn loadIndex(self: *SessionStore) !void {
@@ -284,6 +306,9 @@ pub const SessionStore = struct {
     pub fn deleteRoot(self: *SessionStore, id: []const u8, path: []const u8, tree: []const @import("deletion.zig").Node) !void {
         self.index_mutex.lockUncancelable(self.io);
         defer self.index_mutex.unlock(self.io);
+        const lock = try self.lockIndex();
+        defer lock.unlock(self.io);
+        self.reloadIndexLocked();
         try std.Io.Dir.cwd().deleteFile(self.io, path);
         var i: usize = 0;
         while (i < self.index.items.len) {
@@ -312,6 +337,9 @@ pub const SessionStore = struct {
     pub fn upsertIndex(self: *SessionStore, entry: IndexEntry) void {
         self.index_mutex.lockUncancelable(self.io);
         defer self.index_mutex.unlock(self.io);
+        const lock = self.lockIndex() catch |err| return std.log.warn("index lock failed: {s}", .{@errorName(err)});
+        defer lock.unlock(self.io);
+        self.reloadIndexLocked();
         var e = entry.dupe(self.allocator) catch return;
         var replaced = false;
         for (self.index.items) |*old| {
@@ -332,6 +360,11 @@ pub const SessionStore = struct {
     pub fn indexSnapshot(self: *SessionStore) !std.ArrayList(IndexEntry) {
         self.index_mutex.lockUncancelable(self.io);
         defer self.index_mutex.unlock(self.io);
+        {
+            const lock = try self.lockIndex();
+            defer lock.unlock(self.io);
+            self.reloadIndexLocked();
+        }
         var out: std.ArrayList(IndexEntry) = .empty;
         errdefer freeIndexList(self.allocator, &out);
         for (self.index.items) |*e| {

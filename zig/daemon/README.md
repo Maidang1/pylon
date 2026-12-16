@@ -1,9 +1,11 @@
 # zig/daemon
 
 ## Overview
-Implements the `pylon` Unix domain socket RPC daemon server (`DaemonServer`), managing client connections, non-blocking bounded per-client outbound queues, live socket/PID file lifecycle, and dispatch of global and session-scoped protocol commands.
+Implements `pylond`. By default it runs as a supervisor (`Supervisor`) that owns the socket, PID file and home lock, and routes each client connection to a worker process. A worker (`--worker-socket`) runs the `DaemonServer` with the engine for the root sessions it claims, on a private socket. A private `--temporary-state` daemon runs the `DaemonServer` directly in one process. `DaemonServer` manages client connections, non-blocking bounded per-client outbound queues and dispatch of global and session-scoped protocol commands. See [worker processes](../../docs/worker-process-design.md).
 
 ## Interface
+- `[supervisor.zig:Supervisor]`: Accepts clients and worker control connections, forwards one client line at a time, acts on in-band `_sv.done`, `_sv.move`, `_sv.delegate` and `_sv.attached` frames, records root ownership (`claim`, `_sv.owner`, `_sv.roots`) and restarts crashed roots with backoff.
+- `[worker_link.zig:WorkerLink]`: A worker's control connection; implements `ownership.Link` (claims, live roots, forwarded commands and mail) and exits the worker when the supervisor disappears.
 - `[server.zig:DaemonServer]`: Unix domain socket server holding `Runtime`, `socket_path`, `pid_path`, `listen_fd`, `stopping`, `owns_socket`, and mutex-guarded client list.
 - `[server.zig:DaemonServer.init]` & `[server.zig:DaemonServer.deinit]`: Server constructor (registering `publish_ctx`, `publish_fn`, and `publish_ws_fn` on `Runtime`) and destructor.
 - `[server.zig:DaemonServer.requestStop]`, `[server.zig:DaemonServer.closeAllClients]`, & `[server.zig:DaemonServer.listenAndServe]`: Signal-safe shutdown, client teardown, socket bind/accept loop, and startup initialization.

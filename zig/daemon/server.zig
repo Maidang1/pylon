@@ -7,6 +7,8 @@ const skills_mod = @import("../engine/extensibility/harness/skills.zig");
 const Runtime = @import("../engine/runtime.zig").Runtime;
 const Session = @import("../engine/session/session.zig").Session;
 const image_replay = @import("../engine/session/image_replay.zig");
+const ownership = @import("../engine/session/ownership.zig");
+const WorkerLink = @import("worker_link.zig").WorkerLink;
 const Questions = @import("../engine/session/session.zig").Questions;
 
 const models = @import("../engine/llm/models.zig");
@@ -19,6 +21,10 @@ const Allocator = std.mem.Allocator;
 /// chunks (see `ClientConn.streamReplay`), so this bound never caps how much
 /// history a client can receive.
 pub const MAX_QUEUE_BYTES = 64 * 1024 * 1024;
+
+/// How long a supervised worker stays without clients or work before exiting
+/// (`PYLON_WORKER_IDLE_MS` overrides it).
+const WORKER_IDLE_MS = 5 * 60 * 1000;
 
 /// Bytes of session history the writer reads per batch. This bounds both the
 /// memory held during the read and how long the session file lock is held.
@@ -63,6 +69,15 @@ pub const ClientConn = struct {
 
     /// Session this connection is subscribed to (guarded by server.clients_mutex).
     attached: ?*Session = null,
+    /// Set once a supervised worker passed this connection on; the reader
+    /// stops and the writer drains before closing.
+    handed_off: bool = false,
+    /// The writer is sending a batch it already took from `queue`.
+    writing: bool = false,
+    /// Extra command a move to another worker sends after attaching.
+    move_tail: ?[]const u8 = null,
+    /// Replaces the command line a redirect hands to another worker.
+    redirect_line: ?[]u8 = null,
     /// Non-interactive observers must not keep a question waiting after the TUI leaves.
     questions: bool = true,
     refinement_notices: bool = false,
@@ -75,9 +90,17 @@ pub const ClientConn = struct {
         return self.server.rt.io;
     }
 
+    /// Takes ownership of `line`.
+    pub fn setRedirectLine(self: *ClientConn, line: []u8) void {
+        if (self.redirect_line) |old| self.server.allocator.free(old);
+        self.redirect_line = line;
+    }
+
     /// Queues a line for the writer thread. Never blocks on the socket.
     pub fn enqueue(self: *ClientConn, line: []const u8) void {
         const a = self.server.allocator;
+        // A command another worker will run must not answer here first.
+        if (current_conn == self and ownership.redirect != .none) return;
         self.mutex.lockUncancelable(self.io());
         defer self.mutex.unlock(self.io());
         if (self.closed) return;
@@ -92,7 +115,7 @@ pub const ClientConn = struct {
             return;
         };
         self.queued_bytes += dup.len;
-        self.cond.signal(self.io());
+        self.cond.broadcast(self.io());
     }
 
     /// Installs (or replaces) the pending history replay. Called while the
@@ -109,7 +132,7 @@ pub const ClientConn = struct {
         if (self.replay) |old| old.deinit(a);
         job.queued_before = self.queue.items.len;
         self.replay = job;
-        self.cond.signal(self.io());
+        self.cond.broadcast(self.io());
     }
 
     fn isClosed(self: *ClientConn) bool {
@@ -200,12 +223,17 @@ pub const ClientConn = struct {
             self.replay = null;
             std.mem.swap(std.ArrayList([]u8), &batch, &self.queue);
             self.queued_bytes = 0;
+            self.writing = true;
             self.mutex.unlock(self.io());
 
             const ok = self.writeBatch(&sw.interface, batch.items, replay);
             if (replay) |job| job.deinit(a);
             for (batch.items) |line| a.free(line);
             batch.clearRetainingCapacity();
+            self.mutex.lockUncancelable(self.io());
+            self.writing = false;
+            self.cond.broadcast(self.io());
+            self.mutex.unlock(self.io());
             if (!ok) {
                 self.close();
                 break;
@@ -234,8 +262,34 @@ pub const ClientConn = struct {
         return true;
     }
 
+    /// Sends `frame` (a supervisor move) and stops reading. Everything queued
+    /// before it still reaches the client.
+    pub fn handoff(self: *ClientConn, frame: []const u8) void {
+        self.enqueue(frame);
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        if (self.handed_off or self.closed) return;
+        self.handed_off = true;
+        self.stream.shutdown(self.io(), .recv) catch {};
+    }
+
+    fn isHandedOff(self: *ClientConn) bool {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        return self.handed_off;
+    }
+
+    /// Waits until the writer sent everything queued so far.
+    fn drain(self: *ClientConn) void {
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        while (!self.closed and (self.queue.items.len > 0 or self.replay != null or self.writing))
+            self.cond.waitUncancelable(self.io(), &self.mutex);
+    }
+
     fn deinit(self: *ClientConn) void {
         const a = self.server.allocator;
+        if (self.redirect_line) |line| a.free(line);
         self.consult.deinit(self.io(), a);
         if (self.launch) |opts| opts.deinit();
         // The writer has stopped (clientLoop waits for `writer_running`), so a
@@ -258,6 +312,11 @@ pub const DaemonServer = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     /// Set once this process bound the socket (only then may it remove it).
     owns_socket: bool = false,
+    /// Set in a supervised worker: `socket_path` is then private to the
+    /// supervisor, which hands over client connections one at a time.
+    link: ?*WorkerLink = null,
+    /// The first worker finds roots with scheduled jobs or unread messages.
+    restore_on_start: bool = true,
 
     clients_mutex: std.Io.Mutex = .init,
     clients: std.ArrayList(*ClientConn) = .empty,
@@ -386,13 +445,18 @@ pub const DaemonServer = struct {
         self.owns_socket = true;
         self.listen_fd.store(self.server.?.socket.handle, .release);
         chmodPath(self.allocator, self.socket_path, 0o600);
-        self.writePidFile();
+        if (self.link) |link| {
+            try link.connect();
+            try self.rt.tasks.spawn(idleExit, .{self});
+        } else self.writePidFile();
 
         const default_workspace = try self.rt.workspace(self.rt.paths.workspace);
         // A private exec shares settings, never the persistent scheduler or its jobs.
         if (self.rt.paths.temporary_state == null) {
-            try long_tasks.restore(self.rt);
-            try @import("../engine/agent/rlm/messaging.zig").restore(self.rt, default_workspace);
+            if (self.restore_on_start) {
+                try long_tasks.restore(self.rt);
+                try @import("../engine/agent/rlm/messaging.zig").restore(self.rt, default_workspace);
+            }
             try self.rt.tasks.spawn(long_tasks.drive, .{self.rt});
         }
         while (!self.stopping.load(.acquire)) {
@@ -430,6 +494,61 @@ pub const DaemonServer = struct {
         }
     }
 
+    /// A supervised worker exits after `WORKER_IDLE_MS` without clients or
+    /// work. A live kernel counts as work: its variables would be lost.
+    fn idleExit(self: *DaemonServer) void {
+        const limit: i64 = if (self.rt.getEnv("PYLON_WORKER_IDLE_MS")) |raw| std.fmt.parseInt(i64, raw, 10) catch WORKER_IDLE_MS else WORKER_IDLE_MS;
+        var idle_since: ?i64 = null;
+        var tick: u32 = 0;
+        while (!self.stopping.load(.acquire) and !self.rt.isStopping()) : (tick +%= 1) {
+            // Short sleeps keep shutdown prompt; idleness is checked each second.
+            self.rt.io.sleep(.fromMilliseconds(100), .awake) catch return;
+            if (tick % 10 != 0) continue;
+            if (!self.isIdle()) {
+                idle_since = null;
+                continue;
+            }
+            const now = self.rt.nowMs();
+            const since = idle_since orelse now;
+            idle_since = since;
+            if (now - since < limit) continue;
+            std.log.info("worker {d} idle; exiting", .{self.link.?.id});
+            self.requestStop();
+            return;
+        }
+    }
+
+    fn isIdle(self: *DaemonServer) bool {
+        {
+            self.clients_mutex.lockUncancelable(self.rt.io);
+            defer self.clients_mutex.unlock(self.rt.io);
+            if (self.clients.items.len > 0) return false;
+        }
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const loaded = self.rt.sessions.loadedSnapshot(scratch.allocator()) catch return false;
+        for (loaded) |s| {
+            if (s.isBusy() or s.kernel.isAlive()) return false;
+            if (s.long_tasks.due_ms.load(.acquire) != std.math.maxInt(i64)) return false;
+            if (s.parent == null and schedulerFor(self.rt).hasLiveWorkers(s)) return false;
+        }
+        return true;
+    }
+
+    /// Pushes settings another worker saved to this worker's clients.
+    pub fn configReloaded(ctx: *anyopaque) void {
+        const self: *DaemonServer = @ptrCast(@alignCast(ctx));
+        self.rt.reloadConfig();
+        const json = self.rt.configSnapshotJson() catch return;
+        defer self.allocator.free(json);
+        self.broadcastAll("config.snapshot", json);
+    }
+
+    pub fn stopFromLink(ctx: *anyopaque) void {
+        const self: *DaemonServer = @ptrCast(@alignCast(ctx));
+        self.requestStop();
+    }
+
     fn writePidFile(self: *DaemonServer) void {
         var pbuf: [32]u8 = undefined;
         const pid_str = std.fmt.bufPrint(&pbuf, "{d}\n", .{std.c.getpid()}) catch return;
@@ -463,6 +582,7 @@ pub const DaemonServer = struct {
             conn.close();
         }
         defer {
+            if (conn.isHandedOff()) conn.drain();
             conn.close();
             conn.mutex.lockUncancelable(io);
             if (!conn.branch_committing) {
@@ -481,6 +601,7 @@ pub const DaemonServer = struct {
         var sr = conn.stream.reader(io, &read_buf);
         var line_buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer line_buf.deinit();
+        var handshake = self.link != null;
         while (!self.stopping.load(.acquire)) {
             line_buf.clearRetainingCapacity();
             const eof = blk: {
@@ -489,9 +610,77 @@ pub const DaemonServer = struct {
                 break :blk false;
             };
             const trimmed = std.mem.trim(u8, line_buf.written(), " \r\t");
-            if (trimmed.len > 0) self.handleClientFrame(conn, trimmed);
-            if (eof) break;
+            if (handshake and trimmed.len > 0) {
+                // The supervisor opens every connection with its settings.
+                self.acceptHandoff(conn, trimmed) catch |err| {
+                    std.log.warn("rejected connection handoff: {s}", .{@errorName(err)});
+                    break;
+                };
+                handshake = false;
+            } else if (trimmed.len > 0) self.handleClientFrame(conn, trimmed);
+            if (eof or conn.isHandedOff()) break;
         }
+    }
+
+    /// Applies the connection settings a supervisor handoff carries. They
+    /// have the shape of a `workspace.select` payload.
+    fn acceptHandoff(self: *DaemonServer, conn: *ClientConn, line: []const u8) !void {
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidHandoff;
+        const o = parsed.value.object;
+        if (!std.mem.eql(u8, frames.getStringField(o, "type") orelse "", "_sv.conn")) return error.InvalidHandoff;
+        const token = frames.getStringField(o, "token") orelse return error.InvalidHandoff;
+        if (!std.mem.eql(u8, token, self.link.?.token)) return error.InvalidHandoff;
+        const state = o.get("state") orelse return;
+        if (state != .object) return;
+        const p = try wire.decodeCommand(parsed.arena.allocator(), .@"workspace.select", state.object);
+        try @import("dispatch_connection.zig").select(self, conn, p.@"workspace.select", false);
+    }
+
+    /// The connection settings that follow it to another worker.
+    fn connState(self: *DaemonServer, conn: *ClientConn) ![]u8 {
+        self.clients_mutex.lockUncancelable(self.rt.io);
+        defer self.clients_mutex.unlock(self.rt.io);
+        return std.json.Stringify.valueAlloc(self.allocator, .{
+            .path = conn.workspace.path,
+            .launch = if (conn.launch) |opts| opts.value else null,
+            .questions = conn.questions,
+            .refinement_notices = conn.refinement_notices,
+            .tool_images = conn.tool_images,
+        }, .{ .emit_null_optional_fields = false });
+    }
+
+    /// Asks the supervisor to bind this connection to the worker owning
+    /// `root` (or a fresh one) and to replay `lines` there.
+    pub fn moveConnection(self: *DaemonServer, conn: *ClientConn, root: ?[]const u8, lines: []const []const u8) void {
+        const state = self.connState(conn) catch return;
+        defer self.allocator.free(state);
+        const frame = std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "_sv.move",
+            .state = std.json.Value{ .string = "" },
+            .root = root,
+            .lines = lines,
+        }, .{ .emit_null_optional_fields = false }) catch return;
+        defer self.allocator.free(frame);
+        const patched = patchState(self.allocator, frame, state) catch return;
+        defer self.allocator.free(patched);
+        conn.handoff(patched);
+    }
+
+    fn delegateLine(self: *DaemonServer, conn: *ClientConn, root: ?[]const u8, line: []const u8) void {
+        const state = self.connState(conn) catch return;
+        defer self.allocator.free(state);
+        const frame = std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "_sv.delegate",
+            .state = std.json.Value{ .string = "" },
+            .root = root,
+            .line = line,
+        }, .{ .emit_null_optional_fields = false }) catch return;
+        defer self.allocator.free(frame);
+        const patched = patchState(self.allocator, frame, state) catch return;
+        defer self.allocator.free(patched);
+        conn.enqueue(patched);
     }
 
     // ------------------------------------------------------------ commands
@@ -510,24 +699,73 @@ pub const DaemonServer = struct {
         return s;
     }
 
+    /// In a supervised worker every line ends with a control frame: done,
+    /// or a request to run it where the session it needs lives.
     fn handleClientFrame(self: *DaemonServer, conn: *ClientConn, raw_json: []const u8) void {
+        ownership.client_command = true;
+        ownership.redirect = .none;
+        current_conn = conn;
+        const tag = self.runClientFrame(conn, raw_json);
+        current_conn = null;
+        ownership.client_command = false;
+        const target = ownership.take();
+        if (self.link == null or conn.isHandedOff()) return;
+        const root: ?[]const u8 = switch (target) {
+            .none => return conn.enqueue("{\"type\":\"_sv.done\"}"),
+            .fresh => null,
+            .root => |*r| r.slice(),
+        };
+        // Commands that open a session follow it; others run there once.
+        const moves = if (tag) |t| switch (t) {
+            .@"session.create", .@"session.attach", .@"session.fork", .@"session.import", .@"plan.implement" => true,
+            else => false,
+        } else false;
+        const line = conn.redirect_line orelse raw_json;
+        defer if (conn.redirect_line) |l| {
+            self.allocator.free(l);
+            conn.redirect_line = null;
+        };
+        if (moves) self.moveConnection(conn, root, &.{line}) else self.delegateLine(conn, root, line);
+    }
+
+    fn runClientFrame(self: *DaemonServer, conn: *ClientConn, raw_json: []const u8) ?wire.Command {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw_json, .{}) catch {
             self.replyError(conn, null, "Invalid JSON command", .{});
-            return;
+            return null;
         };
         defer parsed.deinit();
-        const header = wire.CommandHeader.parse(parsed.value) catch |err|
-            return self.replyError(conn, null, "Invalid command: {s}", .{@errorName(err)});
+        if (self.link != null and parsed.value == .object) {
+            const o = parsed.value.object;
+            const kind = frames.getStringField(o, "type") orelse "";
+            // A notice that followed a moved connection (see `noticeLine`).
+            if (std.mem.eql(u8, kind, "_sv.notice")) {
+                const sid = frames.getStringField(o, "session_id") orelse return null;
+                self.replyTyped(conn, sid, .{ .@"system.notice" = .{ .text = frames.getStringField(o, "text") orelse "" } });
+                return null;
+            }
+            if (std.mem.eql(u8, kind, "_sv.deliver")) {
+                self.deliverFromWorker(conn, o) catch |err| self.replyError(conn, null, "Delivery failed: {s}", .{@errorName(err)});
+                return null;
+            }
+        }
+        const header = wire.CommandHeader.parse(parsed.value) catch |err| {
+            self.replyError(conn, null, "Invalid command: {s}", .{@errorName(err)});
+            return null;
+        };
         const cmd = header.name;
         const payload = header.payload;
-        const tag = std.meta.stringToEnum(wire.Command, cmd) orelse return self.replyError(conn, null, "Unknown command: {s}", .{cmd});
+        const tag = std.meta.stringToEnum(wire.Command, cmd) orelse {
+            self.replyError(conn, null, "Unknown command: {s}", .{cmd});
+            return null;
+        };
         const command = wire.decodeCommand(parsed.arena.allocator(), tag, payload) catch |err| {
             self.invalidPayload(conn, tag, payload, err);
-            return;
+            return tag;
         };
         self.dispatch(conn, command, payload) catch |err| {
             self.replyError(conn, null, "{s} failed: {s}", .{ cmd, @errorName(err) });
         };
+        return tag;
     }
 
     fn invalidPayload(self: *DaemonServer, conn: *ClientConn, tag: wire.Command, raw: std.json.ObjectMap, err: anyerror) void {
@@ -675,6 +913,10 @@ pub const DaemonServer = struct {
     /// Returns false after replying with an error (launch options could not
     /// be applied), leaving the connection's previous attachment unchanged.
     pub fn attach(self: *DaemonServer, conn: *ClientConn, s: *Session) bool {
+        if (self.link) |link| if (!link.isPrimary(s.root().id)) {
+            if (self.moveAttach(conn, s)) return false;
+            // A root that already started work here stays here.
+        };
         s.applyLaunch(if (conn.launch) |opts| opts.value else null) catch |err| {
             self.replyError(conn, null, "Cannot apply launch options: {s}", .{@errorName(err)});
             return false;
@@ -738,6 +980,64 @@ pub const DaemonServer = struct {
             std.log.warn("cannot read background tasks for {s}: {s}", .{ s.id, @errorName(err) });
             self.replyError(conn, s.id, "Cannot read background tasks: {s}", .{@errorName(err)});
         }
+        // The supervisor reattaches the connection here if this worker crashes.
+        if (self.link != null) {
+            if (std.json.Stringify.valueAlloc(self.allocator, .{ .type = "_sv.attached", .session = s.id, .root = s.root().id }, .{})) |frame| {
+                defer self.allocator.free(frame);
+                conn.enqueue(frame);
+            } else |_| {}
+        }
+        return true;
+    }
+
+    /// The root clients of this worker attach to, when it is in `workspace`.
+    /// A worker that received a moved connection uses it instead of the
+    /// latest chat, which another worker may serve.
+    pub fn servedRoot(self: *DaemonServer, workspace: *@import("../engine/runtime.zig").Workspace) ?*Session {
+        const link = self.link orelse return null;
+        link.mutex.lockUncancelable(self.rt.io);
+        const primary = if (link.primary) |p| self.allocator.dupe(u8, p) catch null else null;
+        link.mutex.unlock(self.rt.io);
+        const id = primary orelse return null;
+        defer self.allocator.free(id);
+        const s = self.rt.sessions.get(id) orelse return null;
+        return if (s.workspace == workspace) s else null;
+    }
+
+    /// Mail another worker sends to a root this worker serves (see
+    /// `messaging.send`). Replies with the receipt.
+    fn deliverFromWorker(self: *DaemonServer, conn: *ClientConn, o: std.json.ObjectMap) !void {
+        const messaging = @import("../engine/agent/rlm/messaging.zig");
+        const id = frames.getStringField(o, "session_id") orelse return error.MissingSession;
+        const recipient = self.rt.sessions.get(id) orelse return error.SessionUnavailable;
+        if (recipient.parent != null) return error.RootSessionRequired;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const row = try std.json.parseFromValueLeaky(@import("../engine/agent/rlm/inbox.zig").Message, arena.allocator(), o.get("row") orelse return error.MissingRow, .{ .ignore_unknown_fields = true });
+        const lane = std.meta.stringToEnum(@import("../engine/agent/rlm/inbox.zig").Lane, frames.getStringField(o, "lane") orelse "") orelse return error.InvalidLane;
+        const receipt = try messaging.deliver(recipient, null, row, lane);
+        self.replyTyped(conn, recipient.id, .{ .@"rlm.sent" = receipt });
+    }
+
+    /// A root this worker created for another client (a fork, an import or
+    /// a new chat) opens in its own worker: unload it here and move there.
+    fn moveAttach(self: *DaemonServer, conn: *ClientConn, s: *Session) bool {
+        const link = self.link.?;
+        if (s.parent != null) return false;
+        s.ensureDurable() catch return false;
+        var id_buf: [64]u8 = undefined;
+        const id = id_buf[0..s.id.len];
+        @memcpy(id, s.id);
+        if (!self.rt.sessions.evict(s)) return false;
+        link.release(id);
+        const attach_line = std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "session.attach",
+            .payload = .{ .session_id = id },
+        }, .{}) catch return false;
+        defer self.allocator.free(attach_line);
+        if (conn.move_tail) |tail| {
+            self.moveConnection(conn, id, &.{ attach_line, tail });
+        } else self.moveConnection(conn, id, &.{attach_line});
         return true;
     }
 
@@ -816,6 +1116,21 @@ pub const DaemonServer = struct {
     }
 };
 
+/// A line the worker that receives a moved connection answers with a notice.
+pub fn noticeLine(a: Allocator, session_id: []const u8, text: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .type = "_sv.notice", .session_id = session_id, .text = text }, .{});
+}
+
+/// The connection whose command runs on this thread (supervised workers).
+threadlocal var current_conn: ?*ClientConn = null;
+
+/// Replaces the placeholder `"state":""` in a control frame with `state`.
+fn patchState(a: Allocator, frame: []const u8, state: []const u8) ![]u8 {
+    const marker = "\"state\":\"\"";
+    const at = std.mem.indexOf(u8, frame, marker) orelse return error.InvalidFrame;
+    return std.mem.concat(a, u8, &.{ frame[0..at], "\"state\":", state, frame[at + marker.len ..] });
+}
+
 /// Writes one NDJSON frame, terminating it when the envelope did not.
 fn writeFrame(w: *std.Io.Writer, line: []const u8) bool {
     w.writeAll(line) catch return false;
@@ -832,7 +1147,7 @@ fn socketExists(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
-fn listenSocket(io: std.Io, path: []const u8) !std.Io.net.Server {
+pub fn listenSocket(io: std.Io, path: []const u8) !std.Io.net.Server {
     const addr = try std.Io.net.UnixAddress.init(path);
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(path)) |parent|
@@ -962,6 +1277,7 @@ test "dispatch accepts legacy and versioned commands on one connection" {
     server.rt = &rt;
     server.allocator = a;
     server.clients_mutex = .init;
+    server.link = null;
     var conn: ClientConn = .{ .server = &server, .id = 1, .workspace = undefined, .stream = undefined };
     defer {
         for (conn.queue.items) |line| a.free(line);

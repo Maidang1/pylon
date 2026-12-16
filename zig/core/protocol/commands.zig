@@ -180,6 +180,8 @@ pub const Command = union(enum) {
         title: S = "New PTC Session",
         factory_cli: bool = false,
         subagent_effort: ?@import("frames.zig").SubagentEffort = null,
+        /// Permission mode for the new root; defaults to the attached session's.
+        mode: ?@import("frames.zig").PermissionMode = null,
     },
     @"session.export": struct { path: ?S = null },
     @"session.fork": Branch,

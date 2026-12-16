@@ -203,17 +203,26 @@ const JournalWriter = struct {
 };
 
 pub fn openCopy(a: Allocator, source: *Session, doc: Document, title: []const u8) !*Session {
+    return openCopyIn(a, source, source.workspace.path, doc, title);
+}
+
+/// Opens the copy in `workspace` rather than the source's own.
+pub fn openCopyIn(a: Allocator, source: *Session, workspace: []const u8, doc: Document, title: []const u8) !*Session {
     var bytes: [12]u8 = undefined;
     source.rt.io.random(&bytes);
     const id: []const u8 = "sess-" ++ std.fmt.bytesToHex(bytes, .lower);
-    return openAs(a, source, doc, title, id);
+    return openAsIn(a, source, workspace, doc, title, id);
 }
 
 pub fn openAs(a: Allocator, source: *Session, doc: Document, title: []const u8, id: []const u8) !*Session {
+    return openAsIn(a, source, source.workspace.path, doc, title, id);
+}
+
+fn openAsIn(a: Allocator, source: *Session, workspace: []const u8, doc: Document, title: []const u8, id: []const u8) !*Session {
     const rt = source.rt;
     const now = rt.nowMs();
     var out: std.Io.Writer.Allocating = .init(a);
-    try line(&out.writer, .{ .type = "session", .id = id, .workspace = source.workspace.path, .created_at_ms = now });
+    try line(&out.writer, .{ .type = "session", .id = id, .workspace = workspace, .created_at_ms = now });
     var j = JournalWriter{ .a = a, .w = &out.writer, .now = now, .seq = doc.sequence_high_water };
     // V1 archives carry only the selected entries. Their span IDs and
     // parent references provide the lower bound for the copy's sequence.
@@ -271,6 +280,8 @@ pub fn openAs(a: Allocator, source: *Session, doc: Document, title: []const u8, 
 
     const path = try rt.store.rootFile(id);
     defer rt.allocator.free(path);
+    // Registers this worker as the copy's writer until a client takes it elsewhere.
+    if (!rt.mayOwn(id, false)) return error.SessionOwnedElsewhere;
     rt.sessions.mutex.lockUncancelable(rt.io);
     defer rt.sessions.mutex.unlock(rt.io);
     try rt.sessions.sessions.ensureUnusedCapacity(rt.allocator, 1);

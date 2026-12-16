@@ -77,10 +77,19 @@ const Record = struct {
         try fs.atomicWriteFile(a, rt.io, try filePath(rt, a, self.view.run_id), try core.stringify(a, self), .fromMode(0o600));
     }
 
+    /// A driver runs only while its session is loaded; checking must not
+    /// reopen an old driver from disk.
     fn driver(self: Record, rt: *Runtime) ?*Session {
-        const s = rt.sessions.get(self.view.session_id) orelse return null;
+        const s = rt.sessions.findLoaded(self.view.session_id) orelse return null;
         const id = s.managed_factory_id orelse return null;
         return if (eq(&id, self.view.run_id)) s else null;
+    }
+
+    /// The driver runs here or in another worker process.
+    fn driverRunning(self: Record, rt: *Runtime) bool {
+        if (self.driver(rt) != null) return true;
+        const link = rt.owner_link orelse return false;
+        return link.elsewhereFn(link.ctx, self.view.session_id);
     }
 
     fn visible(self: Record, ws: *Workspace, owner: ?S) bool {
@@ -105,7 +114,8 @@ const Record = struct {
     }
 
     fn reconcile(rec: *Record, rt: *Runtime, a: Allocator) !void {
-        if ((rec.view.state == .running or rec.view.state == .stopping) and rec.driver(rt) == null) {
+        if (rec.view.state != .running and rec.view.state != .stopping) return;
+        if (!rec.driverRunning(rt)) {
             rec.view.state = rec.terminal orelse .stopped;
             if (rec.terminal == null and rec.view.reason == null) rec.view.reason = "Driver exited. Resume to retry unfinished work.";
             try rec.log.append(a, &.{rec.milestone()});
@@ -124,6 +134,29 @@ const Record = struct {
         return .{ .kind = "milestone", .milestone = kind, .detail = self.view.reason orelse kind, .attempt = self.view.attempt };
     }
 };
+
+/// Run records are shared by every worker process, so transitions hold the
+/// runtime's lock and a file lock beside the records directory.
+const RecordsLock = struct {
+    rt: *Runtime,
+    file: ?fs.FileLock,
+
+    fn release(self: RecordsLock) void {
+        if (self.file) |f| f.unlock(self.rt.io);
+        self.rt.factory_mutex.unlock(self.rt.io);
+    }
+};
+
+fn lockRecords(rt: *Runtime) RecordsLock {
+    rt.factory_mutex.lockUncancelable(rt.io);
+    const path = std.fs.path.join(rt.allocator, &.{ rt.store.home_dir, "factory-runs" }) catch return .{ .rt = rt, .file = null };
+    defer rt.allocator.free(path);
+    const file = fs.FileLock.acquire(rt.allocator, rt.io, path) catch |err| blk: {
+        std.log.warn("factory record lock failed: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    return .{ .rt = rt, .file = file };
+}
 
 fn filePath(rt: *Runtime, a: Allocator, id: S) !S {
     if (id.len != 32) return error.InvalidFactoryRunId;
@@ -290,8 +323,8 @@ fn overview(rt: *Runtime, a: Allocator, ws: *Workspace, caller: S) ![]u8 {
                 .running, .stopping, .paused => {},
                 else => continue,
             }
-            const saved = rec.driver(rt) == null;
-            const name = if (rt.sessions.get(rec.owner)) |s| blk: {
+            const saved = !rec.driverRunning(rt);
+            const name = if (rt.sessions.findLoaded(rec.owner)) |s| blk: {
                 if (s.workspace != ws or s.parent != null or s.factory_cli or s.archived.load(.acquire)) continue;
                 const title = try s.titleDup();
                 defer s.allocator.free(title);
@@ -347,8 +380,8 @@ fn runThread(s: *Session, prompt: []u8) void {
     const rt = s.rt;
     schedulerFor(rt).killTree(s);
     const wake = blk: {
-        rt.factory_mutex.lockUncancelable(rt.io);
-        defer rt.factory_mutex.unlock(rt.io);
+        const records = lockRecords(rt);
+        defer records.release();
         defer s.managed_factory_id = null;
         break :blk retire(s) catch |err| {
             s.emitError("Factory finalization failed: {s}", .{@errorName(err)});
@@ -366,10 +399,8 @@ fn runThread(s: *Session, prompt: []u8) void {
 
 fn notify(s: *Session, a: Allocator, rec: Record, event: ledger.Event) !?*Session {
     if (!rec.notify_parent or rec.owner.len == 0 or s.rt.isStopping()) return null;
-    const parent = s.rt.sessions.get(rec.owner) orelse return null;
-    if (parent.workspace != s.workspace or parent.archived.load(.acquire)) return null;
     const message = try a.print("[factory-progress run:{s}] {s}: {s}", .{ rec.view.run_id, event.milestone.?, event.detail.? });
-    try @import("rlm/inbox.zig").append(parent, null, .{
+    const row: @import("rlm/inbox.zig").Message = .{
         .id = try randomId(s.rt, a),
         .inbox_class = "factory-progress",
         .sender = rec.view.run_id,
@@ -377,7 +408,15 @@ fn notify(s: *Session, a: Allocator, rec: Record, event: ledger.Event) !?*Sessio
         .arrived_at_ms = @intCast(s.rt.nowMs()),
         .message = message,
         .wake = .steer,
-    });
+    };
+    // The owner may run in another worker process, which wakes it itself.
+    if (s.rt.sessions.findLoaded(rec.owner) == null) if (s.rt.owner_link) |link| if (link.elsewhereFn(link.ctx, rec.owner)) {
+        _ = try @import("rlm/messaging.zig").deliverRemote(s.rt, a, rec.owner, row, .steer);
+        return null;
+    };
+    const parent = s.rt.sessions.get(rec.owner) orelse return null;
+    if (parent.workspace != s.workspace or parent.archived.load(.acquire)) return null;
+    try @import("rlm/inbox.zig").append(parent, null, row);
     return parent;
 }
 
@@ -416,8 +455,8 @@ fn active(s: *Session, a: Allocator) !Record {
 pub fn restore(s: *Session) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
-    s.rt.factory_mutex.lockUncancelable(s.rt.io);
-    defer s.rt.factory_mutex.unlock(s.rt.io);
+    const records = lockRecords(s.rt);
+    defer records.release();
     const rec = try active(s, arena.allocator());
     return std.json.Stringify.valueAlloc(s.allocator, .{
         .params = rec.params,
@@ -492,8 +531,8 @@ fn captureAdmission(s: *Session, a: Allocator, rec: *Record, event: ledger.Event
 pub fn progress(s: *Session, args: std.json.ObjectMap) !void {
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
-    s.rt.factory_mutex.lockUncancelable(s.rt.io);
-    defer s.rt.factory_mutex.unlock(s.rt.io);
+    const records = lockRecords(s.rt);
+    defer records.release();
     var rec = try active(s, arena.allocator());
     if (rec.view.state != .running or rec.terminal != null) return error.FactoryRunStopping;
     rec.view.report = args.get("report") orelse return error.MissingArgument;
@@ -518,8 +557,8 @@ pub fn progress(s: *Session, args: std.json.ObjectMap) !void {
 pub fn finish(s: *Session, report: Value) !void {
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
-    s.rt.factory_mutex.lockUncancelable(s.rt.io);
-    defer s.rt.factory_mutex.unlock(s.rt.io);
+    const records = lockRecords(s.rt);
+    defer records.release();
     if (s.managed_factory_id == null) return;
     var rec = try active(s, arena.allocator());
     if (rec.view.state != .running or rec.terminal != null) return;
@@ -541,8 +580,8 @@ pub fn fromKernel(s: *Session, args: std.json.ObjectMap) ![]u8 {
     defer arena.deinit();
     const a = arena.allocator();
     if (std.mem.startsWith(u8, action, "spec_")) {
-        s.rt.factory_mutex.lockUncancelable(s.rt.io);
-        defer s.rt.factory_mutex.unlock(s.rt.io);
+        const records = lockRecords(s.rt);
+        defer records.release();
         return @import("factory_registry.zig").call(s, a, input, try enabledSetting(s.rt, a));
     }
     const request = try std.json.parseFromValueLeaky(Control, a, input, .{ .ignore_unknown_fields = true });
@@ -608,8 +647,8 @@ fn registeredSpec(s: *Session, a: Allocator, request: Control) !Value {
     try lookup.object.put(a, "action", .{ .string = "spec_get" });
     try lookup.object.put(a, "id", .{ .string = id });
     const raw = blk: {
-        s.rt.factory_mutex.lockUncancelable(s.rt.io);
-        defer s.rt.factory_mutex.unlock(s.rt.io);
+        const records = lockRecords(s.rt);
+        defer records.release();
         if (!try enabledSetting(s.rt, a)) return error.FactoryDisabled;
         break :blk try @import("factory_registry.zig").call(s, a, lookup, true);
     };
@@ -670,8 +709,8 @@ fn manage(rt: *Runtime, ws: *Workspace, caller: ?*Session, kernel: bool, request
         s.interrupt();
         schedulerFor(rt).killTree(s);
     };
-    rt.factory_mutex.lockUncancelable(rt.io);
-    defer rt.factory_mutex.unlock(rt.io);
+    const records = lockRecords(rt);
+    defer records.release();
     var enabled = try enabledSetting(rt, a);
     if (scoped and !enabled and (mutation or request.action == .overview)) return error.FactoryDisabled;
     if (kernel and !enabled and (request.action == .start or request.action == .@"resume")) return error.FactoryDisabled;
@@ -768,7 +807,14 @@ fn manage(rt: *Runtime, ws: *Workspace, caller: ?*Session, kernel: bool, request
                 .stop => {
                     if (scoped and rec.view.state == .running and rec.terminal != null) return error.FactoryRunStopping;
                     if (rec.view.state == .running and rec.terminal == null) {
-                        stop = rec.driver(rt) orelse return error.FactoryDriverExited;
+                        stop = rec.driver(rt) orelse {
+                            // The worker process running the driver stops it.
+                            if (rt.owner_link) |link| if (link.elsewhereFn(link.ctx, rec.view.session_id)) {
+                                @import("../session/ownership.zig").noteRoot(rec.view.session_id);
+                                return error.SessionOwnedElsewhere;
+                            };
+                            return error.FactoryDriverExited;
+                        };
                         rec.view.state = .stopping;
                         rec.view.reason = options.reason orelse "Stopped by user";
                         try rec.log.append(a, &.{.{ .kind = "interrupt", .detail = rec.view.reason, .attempt = rec.view.attempt }});
@@ -785,8 +831,14 @@ fn manage(rt: *Runtime, ws: *Workspace, caller: ?*Session, kernel: bool, request
                     if (rec.view.state == .done or rec.stopped_from_terminal) return error.FactoryRunComplete;
                     if (scoped and rec.view.state != .paused and rec.view.state != .stopped) return error.FactoryRunNotResumable;
                     if (rec.driver(rt) != null) return error.FactoryRunActive;
-                    if (rt.sessions.get(rec.view.session_id)) |previous| {
+                    if (rt.sessions.findLoaded(rec.view.session_id)) |previous| {
                         if (schedulerFor(rt).hasLiveWorkers(previous)) return error.FactoryRunStopping;
+                    } else if (rt.owner_link) |link| {
+                        // The previous driver's worker checks its workers and resumes there.
+                        if (link.elsewhereFn(link.ctx, rec.view.session_id)) {
+                            @import("../session/ownership.zig").noteRoot(rec.view.session_id);
+                            return error.SessionOwnedElsewhere;
+                        }
                     }
                     try launch(rt, a, ws, caller, &rec, scoped);
                 },

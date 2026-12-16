@@ -33,17 +33,26 @@ pub fn listExternal(a: Allocator, caller: *Session, out: *std.ArrayList(Agent), 
     for (roots.keys(), roots.values()) |id, row| {
         if (row.archived or eq(u8, id, caller.id)) continue;
         const state = if (include_status and row.loaded != null) @import("family.zig").liveState(row.loaded.?) else null;
+        const remote = if (include_status and row.remote) remoteState(a, caller.rt, id) else null;
         try out.append(a, .{
             .id = try std.fmt.allocPrint(a, "session:{s}", .{id}),
             .session_id = id,
             .name = row.title,
             .relationship = "external",
-            .loaded = row.loaded != null,
-            .status = if (state) |s| if (s.busy) "running" else "idle" else if (include_status) "inactive" else null,
-            .activity = if (state) |s| s.activity else null,
-            .queued_count = if (state) |s| s.queued else null,
+            .loaded = row.loaded != null or row.remote,
+            .status = if (state) |s| (if (s.busy) "running" else "idle") else if (remote) |r| (if (r.busy) "running" else "idle") else if (include_status) "inactive" else null,
+            .activity = if (state) |s| s.activity else if (remote) |r| r.activity else null,
+            .queued_count = if (state) |s| s.queued else if (remote) |r| r.queued else null,
         });
     }
+}
+
+fn remoteState(a: Allocator, rt: *rt_mod.Runtime, id: S) ?@import("../../session/ownership.zig").LiveRoot {
+    const link = rt.owner_link orelse return null;
+    for (link.liveFn(link.ctx, a) catch return null) |row| {
+        if (eq(u8, row.id, id)) return row;
+    }
+    return null;
 }
 
 pub fn validateTarget(raw: S) !S {
@@ -103,8 +112,14 @@ pub fn send(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, source: ?*
         if (s.archived.load(.acquire)) return error.SessionArchived;
     }
     const message = try normalize(body);
-    const recipient = try resolve(a, rt, ws, try validateTarget(target), false);
-    if (recipient == source) return error.CannotMessageSelf;
+    const selector = try validateTarget(target);
+    // A root this worker does not serve gets the mail through its own worker.
+    const remote: ?S = if (rt.owner_link != null) blk: {
+        const match = try selectors.resolveRow(a, rt, ws, selector, false);
+        break :blk if (match.loaded == null) match.id else null;
+    } else null;
+    const recipient = if (remote == null) try resolve(a, rt, ws, selector, false) else null;
+    if (source) |s| if (recipient == s or (remote != null and eq(u8, remote.?, s.id))) return error.CannotMessageSelf;
     const sender_id = if (source) |s| s.id else client.?;
     const title = if (source) |s| try s.titleDup() else null;
     defer if (title) |name| rt.allocator.free(name);
@@ -114,14 +129,31 @@ pub fn send(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, source: ?*
     const hex = std.fmt.bytesToHex(bytes, .lower);
     const id = try a.dupe(u8, &hex);
     const now = rt.nowMs();
-    return deliver(recipient, if (client == null) source else null, .{
+    const row: inbox.Message = .{
         .id = id,
         .sender = name,
         .sender_session_id = sender_id,
         .sender_kind = if (source == null) "client" else "external",
         .arrived_at_ms = @intCast(now),
         .message = message,
-    }, lane);
+    };
+    if (remote) |root| {
+        if (source) |s| if (s.isCancelled()) return error.Interrupted;
+        return deliverRemote(rt, a, root, row, lane);
+    }
+    return deliver(recipient.?, if (client == null) source else null, row, lane);
+}
+
+/// Hands mail to the worker process serving `root`, which commits it and
+/// wakes the root like `deliver` (see `DaemonServer.deliverFromWorker`).
+pub fn deliverRemote(rt: *rt_mod.Runtime, a: Allocator, root: S, row: inbox.Message, lane: inbox.Lane) !Receipt {
+    const link = rt.owner_link orelse return error.SessionUnavailable;
+    const line = try std.json.Stringify.valueAlloc(a, .{ .type = "_sv.deliver", .session_id = root, .row = row, .lane = @tagName(lane) }, .{});
+    const payload = link.commandFn(link.ctx, a, line, "rlm.sent") catch |err| {
+        if (err == error.CommandFailed) return error.SessionUnavailable;
+        return err;
+    };
+    return std.json.parseFromValueLeaky(Receipt, a, payload, .{ .ignore_unknown_fields = true });
 }
 
 /// Both outbound sends and inbound worker deliveries commit the unread
@@ -156,9 +188,30 @@ pub fn restore(rt: *rt_mod.Runtime, ws: *rt_mod.Workspace) !void {
     defer store.freeIndexList(rt.allocator, &index);
     for (index.items) |row| {
         if (row.archived or !journal.sameWorkspace(rt.allocator, rt.io, ws.path, row.workspace)) continue;
+        if (rt.owner_link) |link| {
+            // The worker that owns the root wakes it (see restoreRoot).
+            if (hasPending(rt, row.id)) link.ensureFn(link.ctx, row.id);
+            continue;
+        }
         restoreOne(rt, ws, row.id) catch |err|
             std.log.warn("Could not restore agent messages for {s}: {s}", .{ row.id, @errorName(err) });
     }
+}
+
+fn hasPending(rt: *rt_mod.Runtime, id: S) bool {
+    var arena = std.heap.ArenaAllocator.init(rt.allocator);
+    defer arena.deinit();
+    const path = std.fs.path.join(arena.allocator(), &.{ rt.store.home_dir, "session-artifacts", id, "inbox.json" }) catch return false;
+    const lanes = inbox.pending(arena.allocator(), rt.io, path) catch return false;
+    return lanes.count() != 0;
+}
+
+/// Wakes unread inbox lanes of a root this worker just became the writer of.
+pub fn restoreRoot(rt: *rt_mod.Runtime, id: S) void {
+    if (rt.paths.temporary_state != null or !hasPending(rt, id)) return;
+    const s = rt.sessions.get(id) orelse return;
+    restoreOne(rt, s.workspace, id) catch |err|
+        std.log.warn("Could not restore agent messages for {s}: {s}", .{ id, @errorName(err) });
 }
 
 fn restoreOne(rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, id: S) !void {

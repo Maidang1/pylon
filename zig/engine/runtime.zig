@@ -5,6 +5,8 @@ const Transport = @import("../core/protocol/transport.zig").Transport;
 const TaskGroup = @import("../core/tasks.zig").TaskGroup;
 const SessionStore = @import("session/store.zig").SessionStore;
 const atomicWriteFile = @import("../core/fs.zig").atomicWriteFile;
+const FileLock = @import("../core/fs.zig").FileLock;
+const ownership = @import("session/ownership.zig");
 const Session = @import("session/session.zig").Session;
 const review = @import("policy/review.zig");
 const SessionManager = @import("session/manager.zig").SessionManager;
@@ -132,6 +134,9 @@ pub const Runtime = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     claude_home: ?[]u8 = null,
 
+    /// Set in a supervised worker. Null means this process owns every root.
+    owner_link: ?ownership.Link = null,
+
     config_mutex: std.Io.Mutex = .init,
     global_rlm_max_depth: ?u32 = null,
     transport: std.atomic.Value(Transport) = .init(.auto),
@@ -257,6 +262,35 @@ pub const Runtime = struct {
         return sandbox.Profile.forMode(mode);
     }
 
+    /// Whether this process may write the journal tree of `root`. A refusal
+    /// records the root, so a client command can move to its owner.
+    pub fn mayOwn(self: *Runtime, root: []const u8, exclusive: bool) bool {
+        const link = self.owner_link orelse return true;
+        if (link.claimFn(link.ctx, root, exclusive)) return true;
+        ownership.noteRoot(root);
+        return false;
+    }
+
+    /// Notes a redirect when another worker writes `root` before its
+    /// journal exists on disk.
+    pub fn noteOwnedElsewhere(self: *Runtime, root: []const u8) void {
+        const link = self.owner_link orelse return;
+        if (link.elsewhereFn(link.ctx, root)) ownership.noteRoot(root);
+    }
+
+    /// Re-reads settings another worker saved.
+    pub fn reloadConfig(self: *Runtime) void {
+        self.config_mutex.lockUncancelable(self.io);
+        self.loadPersistedConfig() catch |err| std.log.warn("cannot reload config.json: {s}", .{@errorName(err)});
+        self.config_mutex.unlock(self.io);
+        self.loadTransport();
+    }
+
+    /// Lets other workers pick up a settings file this one rewrote.
+    fn configChanged(self: *Runtime) void {
+        if (self.owner_link) |link| link.configChangedFn(link.ctx);
+    }
+
     pub fn isStopping(self: *Runtime) bool {
         return self.stopping.load(.acquire);
     }
@@ -338,6 +372,7 @@ pub const Runtime = struct {
                 try root.put(a, "transport", .{ .string = @tagName(value) });
             }
         }.mutate);
+        self.configChanged();
         self.transport.store(mode, .release);
     }
 
@@ -361,6 +396,7 @@ pub const Runtime = struct {
                 try root.put(arena, "rlm_max_depth", .{ .integer = value });
             }
         }.mutate);
+        self.configChanged();
         self.global_rlm_max_depth = depth;
     }
 
@@ -473,6 +509,7 @@ pub const Runtime = struct {
                 try root.put(arena, "subagent_model", .{ .string = try arena.dupe(u8, c.subagent_model) });
             }
         }.mutate);
+        self.configChanged();
         self.llm_settings.deinit(self.allocator);
         self.llm_settings = next;
     }
@@ -511,6 +548,7 @@ pub const Runtime = struct {
                 try vis_obj.put(arena, try arena.dupe(u8, c.pattern), .{ .string = try arena.dupe(u8, c.visibility) });
             }
         }.mutate);
+        self.configChanged();
     }
 
     pub fn saveMcpTrust(
@@ -577,6 +615,7 @@ pub const Runtime = struct {
                 try trust_obj.put(arena, try arena.dupe(u8, c.key), .{ .object = entry });
             }
         }.mutate);
+        self.configChanged();
     }
 
     pub fn setMcpServerEnabledConfig(
@@ -607,6 +646,7 @@ pub const Runtime = struct {
                 try srv_v.object.put(arena, "enabled", .{ .bool = c.enabled });
             }
         }.mutate);
+        self.configChanged();
     }
 
     /// Public view of the config (API key masked).
@@ -666,6 +706,8 @@ pub fn patchConfigJson(
     var arena_impl = std.heap.ArenaAllocator.init(allocator);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
+    const lock = try FileLock.acquire(allocator, io, path);
+    defer lock.unlock(io);
 
     var root_obj = blk: {
         const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {

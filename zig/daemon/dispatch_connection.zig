@@ -11,22 +11,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
         },
         .@"workspace.select" => {
             if (self.attachedSession(conn) != null) return error.AlreadyAttached;
-            const path = p.path;
-            if (!std.fs.path.isAbsolute(path)) return error.InvalidWorkspace;
-            var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
-            dir.close(rt.io);
-            const ws = try rt.workspace(path);
-            try @import("../engine/agent/rlm/messaging.zig").restore(rt, ws);
-            const launch = if (p.launch) |opts| try opts.own(self.allocator) else null;
-            if (conn.launch) |old| old.deinit();
-            conn.launch = launch;
-            // publishWorkspaceHook reads `workspace` from other threads.
-            self.clients_mutex.lockUncancelable(rt.io);
-            conn.workspace = ws;
-            conn.questions = p.questions orelse true;
-            conn.refinement_notices = p.refinement_notices and conn.questions;
-            conn.tool_images = p.tool_images orelse false;
-            self.clients_mutex.unlock(rt.io);
+            try select(self, conn, p, true);
             return self.replyTyped(conn, null, .{ .@"workspace.selected" = .{ .session_trace = true, .long_tasks_result = true, .review_target = true, .schedule_catalog = true } });
         },
         .@"config.models.list" => {
@@ -87,4 +72,26 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
         },
         else => @compileError("Unexpected connection command " ++ @tagName(tag)),
     }
+}
+
+/// Applies connection settings. A supervisor handoff replays them without
+/// restoring the workspace inbox again.
+pub fn select(self: *server.DaemonServer, conn: *server.ClientConn, p: @FieldType(wire.CommandPayload, "workspace.select"), restore_inbox: bool) !void {
+    const rt = self.rt;
+    const path = p.path;
+    if (!std.fs.path.isAbsolute(path)) return error.InvalidWorkspace;
+    var dir = try std.Io.Dir.cwd().openDir(rt.io, path, .{});
+    dir.close(rt.io);
+    const ws = try rt.workspace(path);
+    if (restore_inbox) try @import("../engine/agent/rlm/messaging.zig").restore(rt, ws);
+    const launch = if (p.launch) |opts| try opts.own(self.allocator) else null;
+    if (conn.launch) |old| old.deinit();
+    conn.launch = launch;
+    // publishWorkspaceHook reads `workspace` from other threads.
+    self.clients_mutex.lockUncancelable(rt.io);
+    conn.workspace = ws;
+    conn.questions = p.questions orelse true;
+    conn.refinement_notices = p.refinement_notices and conn.questions;
+    conn.tool_images = p.tool_images orelse false;
+    self.clients_mutex.unlock(rt.io);
 }

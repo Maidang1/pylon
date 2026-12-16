@@ -28,8 +28,18 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             }, .{}));
         },
         .@"session.create" => {
+            const mode = p.mode orelse if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
+            // A worker serves one client root; a new chat starts in a new
+            // worker and keeps the mode it would have inherited here.
+            if (self.link) |link| if (link.hasPrimary()) {
+                var copy = try raw.clone(self.allocator);
+                defer copy.deinit(self.allocator);
+                try copy.put(self.allocator, "mode", .{ .string = mode.toString() });
+                const line = try std.json.Stringify.valueAlloc(self.allocator, .{ .type = "session.create", .payload = std.json.Value{ .object = copy } }, .{});
+                conn.setRedirectLine(line);
+                return @import("../engine/session/ownership.zig").noteFresh();
+            };
             const title = p.title;
-            const mode = if (self.attachedSession(conn)) |cur| cur.policy().getMode() else .ask;
             const s = rt.sessions.createRootWithOptions(conn.workspace, p.session_id, title, mode, .{
                 .factory_cli = p.factory_cli,
                 .subagent_effort = p.subagent_effort,
@@ -97,8 +107,11 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             // Imports and cross-session forks copy into this workspace. Avoid
             // replaying or applying launch options to an unrelated latest chat.
             const external = tag == .@"session.import" or (tag == .@"session.fork" and p.source_session_id != null);
+            // A supervised worker that serves a fork's source uses it here; the
+            // copy still lands in the connection's workspace.
+            const fork_source = if (tag == .@"session.fork" and self.link != null) if (p.source_session_id) |id| rt.sessions.findLoaded(id) else null else null;
             const s = if (external)
-                self.attachedSession(conn) orelse try rt.sessions.latest(conn.workspace)
+                self.attachedSession(conn) orelse self.servedRoot(conn.workspace) orelse fork_source orelse try rt.sessions.latest(conn.workspace)
             else
                 self.targetSession(conn) orelse return error.NoSession;
             const action = comptime @field(session_actions.Command, @tagName(tag)["session.".len..]);
@@ -151,11 +164,15 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
                 // Only the client that requested editing should receive the draft.
                 return self.replyTyped(conn, s.id, .{ .@"session.tree_switched" = result });
             }
-            switch (try session_actions.run(arena.allocator(), s, action, raw)) {
+            switch (try session_actions.run(arena.allocator(), s, action, raw, if (external) conn.workspace.path else null)) {
                 .attach => |copy| {
-                    _ = self.attach(conn, copy);
-                    if (tag == .@"session.import" and p.@"resume") return;
+                    const resumed = tag == .@"session.import" and p.@"resume";
                     const note = try std.fmt.allocPrint(arena.allocator(), "Opened an independent session with a fresh Python kernel in the same workspace. Return with /resume {s}.", .{s.id});
+                    // When the copy opens in another worker, the notice follows the connection.
+                    conn.move_tail = if (resumed) null else try server.noticeLine(arena.allocator(), copy.id, note);
+                    const attached = self.attach(conn, copy);
+                    conn.move_tail = null;
+                    if (!attached or resumed) return;
                     self.replyTyped(conn, copy.id, .{ .@"system.notice" = .{ .text = note } });
                 },
                 .reply => |r| {

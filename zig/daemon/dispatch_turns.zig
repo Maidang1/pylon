@@ -24,9 +24,15 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             result = try inbox.control(current, a, p);
         } else {
             const roots = try selectors.catalog(a, rt, conn.workspace, true);
-            for (roots.values()) |row| {
+            for (roots.keys(), roots.values()) |id, row| {
                 if (row.archived) continue;
-                const status = try inbox.control(row.loaded.?, a, p);
+                // A root another worker serves applies the change there.
+                const status = if (row.loaded) |root| try inbox.control(root, a, p) else blk: {
+                    const link = rt.owner_link orelse continue;
+                    const line = try std.json.Stringify.valueAlloc(a, .{ .type = "rlm.messages", .payload = .{ .action = @tagName(p.action), .target = try std.fmt.allocPrint(a, "session:{s}", .{id}) } }, .{});
+                    const payload = try link.commandFn(link.ctx, a, line, "rlm.messages_result");
+                    break :blk try std.json.parseFromValueLeaky(inbox.Result, a, payload, .{ .ignore_unknown_fields = true });
+                };
                 if (result.sessions == 0) result.paused = status.paused;
                 result.sessions += 1;
             }
@@ -51,8 +57,14 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             const target = try rt.sessions.createRoot(conn.workspace, null, "Implement plan", .ask, false);
             // Apply the connection's launch options while the new root is idle,
             // then attach, then claim the turn slot. A failed attach must not
-            // leave a turn running on an unattached session.
-            if (!self.attach(conn, target)) {
+            // leave a turn running on an unattached session. When the new root
+            // opens in another worker, the prompt follows the connection there.
+            const submit = try std.json.Stringify.valueAlloc(self.allocator, .{ .type = "prompt.submit", .payload = .{ .text = prompt } }, .{});
+            defer self.allocator.free(submit);
+            conn.move_tail = submit;
+            const attached = self.attach(conn, target);
+            conn.move_tail = null;
+            if (!attached) {
                 self.allocator.free(prompt);
                 return;
             }

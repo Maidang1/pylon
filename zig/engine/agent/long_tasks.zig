@@ -1,6 +1,7 @@
 //! One durable goal and scheduled prompts per root session. The daemon alone owns
 //! this file; readers and workers serialize changes with the session's task mutex.
 const std = @import("std");
+const ownership = @import("../session/ownership.zig");
 const Session = @import("../session/session.zig").Session;
 const Runtime = @import("../runtime.zig").Runtime;
 const frames = @import("../../core/protocol/frames.zig");
@@ -81,14 +82,18 @@ pub const Schedule = struct {
     }
 
     fn job(task: Schedule, s: *Session, title: []const u8) Job {
+        return task.jobOf(s.id, s.workspace.path, title);
+    }
+
+    fn jobOf(task: Schedule, session_id: []const u8, workspace: []const u8, title: []const u8) Job {
         return .{
             .agent_owned = task.agent_owned,
             .label = task.label,
             .created_at_ms = task.created_at_ms,
             .updated_at_ms = task.updated_at_ms,
-            .session_id = s.id,
+            .session_id = session_id,
             .title = title,
-            .workspace = s.workspace.path,
+            .workspace = workspace,
             .id = task.id,
             .prompt = task.prompt,
             .status = @tagName(task.status),
@@ -381,18 +386,21 @@ fn manageScheduleLocked(s: *Session, a: Allocator, selector: ?[]const u8, action
 }
 
 fn appendHeartbeats(a: Allocator, rows: *std.ArrayList(Heartbeat), s: *Session, st: State) !void {
-    var title: ?[]const u8 = null;
+    const title = blk: {
+        s.mutex.lockUncancelable(s.rt.io);
+        defer s.mutex.unlock(s.rt.io);
+        break :blk try a.dupe(u8, s.title);
+    };
+    return appendOwnerHeartbeats(a, rows, s.id, s.workspace.path, title, st);
+}
+
+fn appendOwnerHeartbeats(a: Allocator, rows: *std.ArrayList(Heartbeat), session_id: []const u8, workspace: []const u8, title: []const u8, st: State) !void {
     for (st.schedules) |task| {
         if (!task.isHeartbeat()) continue;
-        if (title == null) {
-            s.mutex.lockUncancelable(s.rt.io);
-            defer s.mutex.unlock(s.rt.io);
-            title = try a.dupe(u8, s.title);
-        }
         try rows.append(a, .{
-            .session_id = s.id,
-            .title = title.?,
-            .workspace = s.workspace.path,
+            .session_id = session_id,
+            .title = title,
+            .workspace = workspace,
             .id = task.id,
             .status = @tagName(task.status),
             .prompt = task.prompt,
@@ -424,6 +432,14 @@ pub fn heartbeats(rt: *Runtime, a: Allocator, change: ?commands.HeartbeatManage)
         s.long_tasks.mutex.lockUncancelable(rt.io);
         defer s.long_tasks.mutex.unlock(rt.io);
         try appendHeartbeats(a, &rows, s, try load(s, a));
+    }
+    for (try remoteOwners(rt, a)) |o| {
+        if (change != null and eql(u8, o.id, change.?.session_id)) {
+            // Its worker changes the job and lists the catalog.
+            ownership.noteRoot(o.id);
+            return error.SessionOwnedElsewhere;
+        }
+        try appendOwnerHeartbeats(a, &rows, o.id, o.workspace, o.title, try loadFile(rt, a, o.id));
     }
     if (change) |request| {
         const s = target orelse return error.UnknownSession;
@@ -460,6 +476,12 @@ pub fn scheduleList(rt: *Runtime, a: Allocator, owner: ?*Session, include_inacti
             try rows.append(a, task.job(s, name));
         }
     }
+    if (owner == null) for (try remoteOwners(rt, a)) |o| {
+        for ((try loadFile(rt, a, o.id)).schedules) |task| {
+            if (!include_inactive and task.status != .scheduled and task.status != .running and task.status != .paused) continue;
+            try rows.append(a, task.jobOf(o.id, o.workspace, o.title));
+        }
+    };
     std.mem.sort(Job, rows.items, {}, struct {
         fn earlier(_: void, x: Job, y: Job) bool {
             return (x.next_at_ms orelse never) < (y.next_at_ms orelse never);
@@ -472,6 +494,7 @@ pub fn scheduleList(rt: *Runtime, a: Allocator, owner: ?*Session, include_inacti
 /// copied session may have the same job ID as another root.
 pub fn cancelSchedule(rt: *Runtime, a: Allocator, owner: ?*Session, id: []const u8) !Job {
     var match: ?*Session = null;
+    var remote_match: ?[]const u8 = null;
     for (try rt.sessions.loadedSnapshot(a)) |s| {
         if (s.parent != null or (owner != null and owner != s)) continue;
         s.long_tasks.mutex.lockUncancelable(rt.io);
@@ -481,6 +504,18 @@ pub fn cancelSchedule(rt: *Runtime, a: Allocator, owner: ?*Session, id: []const 
             if (match != null) return error.AmbiguousSchedule;
             match = s;
         }
+    }
+    if (owner == null) for (try remoteOwners(rt, a)) |o| {
+        for ((try loadFile(rt, a, o.id)).schedules) |task| {
+            if (!eql(u8, task.id, id) or task.status == .cancelled) continue;
+            if (match != null or remote_match != null) return error.AmbiguousSchedule;
+            remote_match = o.id;
+        }
+    };
+    if (remote_match) |root| {
+        // The worker serving that root cancels it.
+        ownership.noteRoot(root);
+        return error.SessionOwnedElsewhere;
     }
     const s = match orelse return error.UnknownSchedule;
     s.long_tasks.mutex.lockUncancelable(rt.io);
@@ -905,6 +940,27 @@ fn finish(s: *Session, w: *Work, outcome: loop.TurnOutcome) !void {
     try save(s, a, st);
 }
 
+/// A root another worker serves, as catalog queries see it.
+const RemoteOwner = struct { id: []const u8, title: []const u8, workspace: []const u8 };
+
+/// Roots other workers serve. Their saved jobs are read from disk; changing
+/// one is left to its worker.
+fn remoteOwners(rt: *Runtime, a: Allocator) ![]const RemoteOwner {
+    const link = rt.owner_link orelse return &.{};
+    var out: std.ArrayList(RemoteOwner) = .empty;
+    for (try link.liveFn(link.ctx, a)) |row| try out.append(a, .{ .id = row.id, .title = row.title, .workspace = row.workspace });
+    return out.items;
+}
+
+fn loadFile(rt: *Runtime, a: Allocator, id: []const u8) !State {
+    const path = try std.fs.path.join(a, &.{ rt.paths.home_dir, "session-artifacts", id, "long-tasks.json" });
+    const bytes = std.Io.Dir.cwd().readFileAlloc(rt.io, path, a, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    return std.json.parseFromSliceLeaky(State, a, bytes, .{ .ignore_unknown_fields = true });
+}
+
 /// Load only sessions with long-task artifacts. Never replay a claimed turn after a crash.
 pub fn restore(rt: *Runtime) !void {
     const path = try std.fs.path.join(rt.allocator, &.{ rt.paths.home_dir, "session-artifacts" });
@@ -917,12 +973,47 @@ pub fn restore(rt: *Runtime) !void {
         const file = try std.fs.path.join(rt.allocator, &.{ path, entry.name, "long-tasks.json" });
         defer rt.allocator.free(file);
         if (!fs.fileExists(rt.io, file)) continue;
+        if (rt.owner_link) |link| {
+            // A supervised worker only finds the roots. Each root's owner
+            // restores its tree when it loads it (see restoreTree).
+            const root = (rt.sessions.rootOf(rt.allocator, entry.name) catch null) orelse continue;
+            defer rt.allocator.free(root);
+            link.ensureFn(link.ctx, root);
+            continue;
+        }
         const s = rt.sessions.get(entry.name) orelse {
             std.log.warn("Long tasks unavailable: cannot reopen session {s}", .{entry.name});
             continue;
         };
         restoreSession(s) catch |err| s.emitError("Could not restore long tasks: {s}", .{@errorName(err)});
     }
+}
+
+/// Restores the long tasks and unread inbox of every saved session under
+/// `root`, after a supervised worker became its writer.
+pub fn restoreTree(rt: *Runtime, root: []const u8) void {
+    const a = rt.allocator;
+    if (rt.paths.temporary_state != null) return;
+    const path = std.fs.path.join(a, &.{ rt.paths.home_dir, "session-artifacts" }) catch return;
+    defer a.free(path);
+    var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{ .iterate = true }) catch return;
+    defer dir.close(rt.io);
+    var it = dir.iterate();
+    while (it.next(rt.io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const file = std.fs.path.join(a, &.{ path, entry.name, "long-tasks.json" }) catch continue;
+        defer a.free(file);
+        if (!fs.fileExists(rt.io, file)) continue;
+        const owner = (rt.sessions.rootOf(a, entry.name) catch null) orelse continue;
+        defer a.free(owner);
+        if (!std.mem.eql(u8, owner, root)) continue;
+        const s = rt.sessions.get(entry.name) orelse {
+            std.log.warn("Long tasks unavailable: cannot reopen session {s}", .{entry.name});
+            continue;
+        };
+        restoreSession(s) catch |err| s.emitError("Could not restore long tasks: {s}", .{@errorName(err)});
+    }
+    @import("rlm/messaging.zig").restoreRoot(rt, root);
 }
 
 fn restoreSession(s: *Session) !void {

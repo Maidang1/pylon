@@ -4,11 +4,13 @@ const Runtime = @import("../runtime.zig").Runtime;
 const Session = @import("session.zig").Session;
 const store_mod = @import("store.zig");
 const journal_mod = @import("journal.zig");
+const ownership = @import("ownership.zig");
 
 const Workspace = @import("../runtime.zig").Workspace;
 const Allocator = std.mem.Allocator;
 
-/// Owns every loaded Session. Sessions stay loaded until shutdown.
+/// Owns every loaded Session. Sessions stay loaded until shutdown, except a
+/// new idle root that `evict` hands to another worker.
 pub const SessionManager = struct {
     rt: *Runtime,
     mutex: std.Io.Mutex = .init,
@@ -70,6 +72,8 @@ pub const SessionManager = struct {
             if (loaded.workspace != workspace) return error.InvalidSessionJournal;
             return error.ActiveSession;
         }
+        // Another worker process may serve it.
+        if (self.rt.owner_link) |link| if (link.elsewhereFn(link.ctx, id)) return error.ActiveSession;
 
         var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
         defer arena.deinit();
@@ -78,6 +82,13 @@ pub const SessionManager = struct {
             if (self.findLocked(node.id) != null) return error.ActiveSession;
         }
         try store.deleteRoot(id, path, tree);
+    }
+
+    /// A session already loaded here; never reads the disk.
+    pub fn findLoaded(self: *SessionManager, id: []const u8) ?*Session {
+        self.mutex.lockUncancelable(self.rt.io);
+        defer self.mutex.unlock(self.rt.io);
+        return self.findLocked(id);
     }
 
     /// Returns a loaded session or loads it from disk (null if unknown).
@@ -96,13 +107,19 @@ pub const SessionManager = struct {
         var next = id;
         var parent = while (true) {
             if (paths.contains(next)) return null;
-            const path = (self.rt.store.findSessionFile(next) catch return null) orelse return null;
+            const path = (self.rt.store.findSessionFile(next) catch return null) orelse {
+                // A new chat stays in memory until its first entry.
+                if (paths.count() == 0 and ownership.client_command) self.rt.noteOwnedElsewhere(next);
+                return null;
+            };
             defer a.free(path);
             const header = journal_mod.readHeader(scratch, self.rt.io, path) catch return null;
             paths.put(scratch, next, scratch.dupe(u8, path) catch return null) catch return null;
             next = header.parent_id orelse break @as(?*Session, null);
             if (self.findLocked(next)) |s| break s;
         };
+        // A tree that is not loaded here may belong to another worker.
+        if (parent == null and !self.rt.mayOwn(paths.keys()[paths.count() - 1], ownership.client_command)) return null;
         while (paths.pop()) |entry| {
             parent = self.openLocked(entry.key, entry.value, parent) orelse return null;
         }
@@ -150,6 +167,12 @@ pub const SessionManager = struct {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
         if (self.findLocked(id) != null or self.rt.store.exists(id)) return error.SessionExists;
+        // Registers the new journal's writer. Attaching a client decides later
+        // whether this worker keeps it.
+        if (!self.rt.mayOwn(id, false)) {
+            ownership.noteFresh();
+            return error.SessionOwnedElsewhere;
+        }
         const s = try Session.create(self.rt, .{
             .workspace = workspace,
             .id = id,
@@ -210,7 +233,10 @@ pub const SessionManager = struct {
                 }
             }
         }
-        return if (best_id) |id| self.get(id) else null;
+        const id = best_id orelse return null;
+        if (self.get(id)) |s| return s;
+        // Never replace the latest chat with a new one because another worker has it.
+        return if (ownership.redirect != .none) error.SessionOwnedElsewhere else null;
     }
 
     pub fn latest(self: *SessionManager, workspace: *Workspace) !*Session {
@@ -223,6 +249,48 @@ pub const SessionManager = struct {
             error.SessionExists => self.get(id) orelse return err,
             else => return err,
         };
+    }
+
+    /// Root of a saved session, read from journal headers without loading it.
+    pub fn rootOf(self: *SessionManager, a: Allocator, id: []const u8) !?[]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.rt.allocator);
+        defer arena.deinit();
+        var next: []const u8 = id;
+        // Journals form a tree; the bound only stops a corrupt cycle.
+        for (0..256) |_| {
+            if (!frames.isValidSessionId(next)) return null;
+            const path = (try self.rt.store.findSessionFile(next)) orelse return null;
+            defer self.rt.allocator.free(path);
+            const header = try journal_mod.readHeader(arena.allocator(), self.rt.io, path);
+            next = header.parent_id orelse return try a.dupe(u8, next);
+        }
+        return null;
+    }
+
+    /// Unloads a durable root that nothing here uses yet, so the worker that
+    /// serves it can open it from disk. False when it has started work or
+    /// has loaded descendants; the caller then keeps it.
+    pub fn evict(self: *SessionManager, s: *Session) bool {
+        self.mutex.lockUncancelable(self.rt.io);
+        var index: ?usize = null;
+        for (self.sessions.items, 0..) |item, i| {
+            if (item == s) index = i else if (item.root() == s) {
+                self.mutex.unlock(self.rt.io);
+                return false;
+            }
+        }
+        const i = index orelse {
+            self.mutex.unlock(self.rt.io);
+            return false;
+        };
+        if (s.parent != null or s.isBusy() or s.kernel.isAlive() or !s.event_log.journal.exists) {
+            self.mutex.unlock(self.rt.io);
+            return false;
+        }
+        _ = self.sessions.orderedRemove(i);
+        self.mutex.unlock(self.rt.io);
+        s.destroy();
+        return true;
     }
 
     pub fn interruptAll(self: *SessionManager) void {
@@ -342,6 +410,26 @@ pub const SessionManager = struct {
                 .status = if (s.isBusy()) "running" else "idle",
             });
         }
+        if (self.rt.owner_link) |link| for (try link.liveFn(link.ctx, arena)) |row| {
+            if (loaded.contains(row.id)) continue;
+            if (scope == .workspace and !journal_mod.sameWorkspace(a, self.rt.io, workspace.path, row.workspace)) continue;
+            try loaded.put(arena, row.id, {});
+            if (row.archived != archived) continue;
+            try rows.append(arena, .{
+                .id = row.id,
+                .title = row.title,
+                .first_prompt = row.first_prompt,
+                .workspace = row.workspace,
+                .mode = row.mode,
+                .turn_count = row.turn_count,
+                .created_at_ms = row.created_at_ms,
+                .updated_at_ms = row.updated_at_ms,
+                .archived = archived,
+                .loaded = true,
+                .source = "active",
+                .status = if (row.busy) "running" else "idle",
+            });
+        };
         if (!active_only) {
             var index = try self.rt.store.indexSnapshot();
             defer store_mod.freeIndexList(a, &index);
@@ -414,6 +502,19 @@ pub const SessionManager = struct {
                 .children = try self.rt.scheduler.sessionRows(arena, root.id, root),
             });
         }
+        if (self.rt.owner_link) |link| for (try link.liveFn(link.ctx, arena)) |row| {
+            if (loaded_ids.contains(row.id) or !journal_mod.sameWorkspace(a, self.rt.io, row.workspace, workspace.path)) continue;
+            try loaded_ids.put(arena, row.id, {});
+            if (row.archived != archived) continue;
+            try rows.append(arena, .{
+                .id = row.id,
+                .title = row.title,
+                .first_prompt = row.first_prompt,
+                .updated_at_ms = row.updated_at_ms,
+                .status = if (row.busy) "running" else "idle",
+                .children = try self.rt.scheduler.sessionRows(arena, row.id, null),
+            });
+        };
         var saved = try self.rt.store.indexSnapshot();
         defer store_mod.freeIndexList(a, &saved);
         for (saved.items) |entry| {

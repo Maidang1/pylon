@@ -9,7 +9,8 @@ const Allocator = std.mem.Allocator;
 const S = []const u8;
 const eq = std.mem.eql;
 
-const Entry = struct { title: S, loaded: ?*Session, archived: bool };
+/// `remote` marks a root another worker process serves right now.
+const Entry = struct { title: S, loaded: ?*Session, archived: bool, remote: bool = false };
 const Catalog = std.StringArrayHashMapUnmanaged(Entry);
 
 /// Include in-memory roots without a journal. Prefer their current title and
@@ -24,6 +25,11 @@ pub fn catalog(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, live_on
             try roots.put(a, try a.dupe(u8, row.id), .{ .title = try a.dupe(u8, row.title), .loaded = null, .archived = row.archived });
         }
     }
+    // Roots other worker processes serve are live too.
+    if (rt.owner_link) |link| for (try link.liveFn(link.ctx, a)) |row| {
+        if (!journal.sameWorkspace(a, rt.io, ws.path, row.workspace)) continue;
+        try roots.put(a, row.id, .{ .title = row.title, .loaded = null, .archived = row.archived, .remote = true });
+    };
     for (try rt.sessions.loadedSnapshot(a)) |s| {
         if (s.parent != null or s.workspace != ws) continue;
         const title = try s.titleDup();
@@ -44,7 +50,12 @@ fn liveSelector(a: Allocator, id: S) !S {
     return buf[0..n];
 }
 
-pub fn resolve(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, raw: S, live_only: bool) !*Session {
+/// A resolved root: loaded in this process, or only its ID.
+pub const Match = struct { id: S, loaded: ?*Session };
+
+/// Resolves without loading anything, so mail to a root another worker
+/// serves can be routed there.
+pub fn resolveRow(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, raw: S, live_only: bool) !Match {
     const exact = std.mem.startsWith(u8, raw, "session:");
     const selector = std.mem.trim(u8, if (exact) raw["session:".len..] else raw, " \t\r\n");
     if (selector.len == 0) return error.UnknownSession;
@@ -63,7 +74,7 @@ pub fn resolve(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, raw: S,
                 named = i;
                 continue;
             }
-            const matches_id = if (row.loaded != null)
+            const matches_id = if (row.loaded != null or row.remote)
                 suffix.len > 0 and std.mem.endsWith(u8, try liveSelector(a, id), suffix)
             else
                 std.mem.startsWith(u8, id, selector);
@@ -78,8 +89,13 @@ pub fn resolve(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, raw: S,
     };
     const row = roots.values()[index];
     if (row.archived) return error.SessionArchived;
-    const id = roots.keys()[index];
-    const s = row.loaded orelse rt.sessions.get(id) orelse return error.SessionUnavailable;
+    return .{ .id = roots.keys()[index], .loaded = row.loaded };
+}
+
+pub fn resolve(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, raw: S, live_only: bool) !*Session {
+    const match = try resolveRow(a, rt, ws, raw, live_only);
+    const id = match.id;
+    const s = match.loaded orelse rt.sessions.get(id) orelse return error.SessionUnavailable;
     if (s.workspace != ws or s.parent != null or !eq(u8, s.id, id)) return error.UnknownSession;
     if (s.archived.load(.acquire)) return error.SessionArchived;
     return s;

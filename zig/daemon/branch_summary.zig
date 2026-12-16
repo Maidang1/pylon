@@ -125,8 +125,11 @@ const Job = struct {
             job.markCommitting();
             if (s.isCancelled()) return error.Cancelled;
             const copy = try archive.openCopy(a, s, doc, title);
-            _ = server.attach(conn, copy);
-            server.replyTyped(conn, copy.id, .{ .@"system.notice" = .{ .text = try a.print("Opened an independent session with a fresh Python kernel. Return with /resume {s}.", .{s.id}) } });
+            const note = try a.print("Opened an independent session with a fresh Python kernel. Return with /resume {s}.", .{s.id});
+            conn.move_tail = try @import("server.zig").noticeLine(a, copy.id, note);
+            const attached = server.attach(conn, copy);
+            conn.move_tail = null;
+            if (attached) server.replyTyped(conn, copy.id, .{ .@"system.notice" = .{ .text = note } });
         }
     }
 };

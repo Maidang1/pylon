@@ -8,7 +8,7 @@ Zig 的三个可执行文件共用同一套协议和本地 I/O 原语。daemon �
 |---|---|
 | [core](../zig/core) | NDJSON 命令与事件、文件与 Git 操作、进程组取消、期限和流式解析。 |
 | [engine](../zig/engine) | Session、轮次、模型、内核、MCP、权限和扩展。LLM 与 MCP 适配器在这一层访问网络。 |
-| [daemon](../zig/daemon) | 进程锁、信号、Unix socket、连接和订阅。RPC 按连接、会话、轮次、咨询、长任务和扩展分发。 |
+| [daemon](../zig/daemon) | 进程锁、信号、Unix socket、连接和订阅。supervisor 把每个客户端连接路由到 worker 进程，每个客户端打开的根会话在自己的 worker 中运行（见 [worker 进程](worker-process-design.md)）。worker 内的 RPC 按连接、会话、轮次、咨询、长任务和扩展分发。 |
 | [clients](../zig/clients) | TUI、CLI、ACP 与 Trace。前端解析输入、发送命令、渲染结果。本地离线管理入口由 [CLI 组装入口](../zig/cli_main.zig) 注入实现。 |
 
 ### 一次审查如何执行

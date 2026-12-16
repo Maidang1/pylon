@@ -796,6 +796,11 @@ pub const RlmScheduler = struct {
     /// Only an explicit client reply may select a deeper owner. Rehydrate
     /// its ancestors first so each delegation inherits the original scope.
     pub fn clientReplyOwner(self: *RlmScheduler, root: *Session, id: []const u8) !*Session {
+        // A session from another tree is not a reply target. Check before
+        // loading, since another worker may own that tree.
+        const tree = (self.rt.sessions.rootOf(self.rt.allocator, id) catch null) orelse id;
+        defer if (tree.ptr != id.ptr) self.rt.allocator.free(tree);
+        if (!std.mem.eql(u8, tree, root.id)) return error.UnknownTask;
         const owner = self.rt.sessions.get(id) orelse return error.UnknownTask;
         if (owner.workspace != root.workspace or owner.root() != root or root.archived.load(.acquire)) return error.UnknownTask;
         if (owner == root) return root;
