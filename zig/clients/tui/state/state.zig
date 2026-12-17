@@ -14,6 +14,29 @@ const Val = std.json.Value;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
+pub const Breakdown = struct {
+    system_tokens: u64 = 0,
+    tools_tokens: u64 = 0,
+    messages_tokens: u64 = 0,
+};
+
+fn number(value: Val) ?f64 {
+    return switch (value) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+fn parseBreakdown(value: Val) ?Breakdown {
+    if (value != .object) return null;
+    return .{
+        .system_tokens = @intCast(@max(0, json.int(value, "system_tokens"))),
+        .tools_tokens = @intCast(@max(0, json.int(value, "tools_tokens"))),
+        .messages_tokens = @intCast(@max(0, json.int(value, "messages_tokens"))),
+    };
+}
+
 pub const State = struct {
     allocator: Allocator,
     io: ?std.Io = null,
@@ -102,6 +125,13 @@ pub const State = struct {
     /// Row positions can be reused after a transcript is compacted or private entries are removed.
     timeline_generation: usize = 0,
     show_context: bool = false,
+    usage_visible: bool = false,
+    context_tokens: u64 = 0,
+    context_limit_tokens: u64 = 0,
+    context_breakdown: ?Breakdown = null,
+    session_cost_usd: ?f64 = null,
+    usage_history: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
+    usage_history_len: u8 = 0,
     requested_tasks: bool = false,
     requested_heartbeat: bool = false,
     awaiting_config_save: bool = false,
@@ -317,6 +347,13 @@ pub const State = struct {
         s.settled_status = .idle;
         s.max_depth = 2;
         s.vars_visible = false;
+        s.usage_visible = false;
+        s.context_tokens = 0;
+        s.context_limit_tokens = 0;
+        s.context_breakdown = null;
+        s.session_cost_usd = null;
+        s.usage_history = .{ 0, 0, 0, 0, 0, 0, 0 };
+        s.usage_history_len = 0;
         s.workspace = workspace;
         s.requested_session = null;
         s.busy = false;
@@ -378,8 +415,18 @@ pub const State = struct {
         if (s.busy) try s.request("stream.interrupt", .{});
     }
 
+    /// Replay includes audit and trace rows that no TUI panel draws. Their
+    /// payloads can carry full hook commands, so avoid building a JSON tree.
+    fn ignoredLine(line: []const u8) bool {
+        return std.mem.startsWith(u8, line, "{\"type\":\"hook.executed\"") or
+            std.mem.startsWith(u8, line, "{\"type\":\"trace.span_start\"") or
+            std.mem.startsWith(u8, line, "{\"type\":\"trace.span_end\"") or
+            std.mem.startsWith(u8, line, "{\"type\":\"host.call\"");
+    }
+
     /// The parser owns the envelope until this call returns. Reducers retain only display state.
     pub fn applyLine(s: *State, line: []const u8) !bool {
+        if (ignoredLine(line)) return false;
         const parsed = std.json.parseFromSlice(Val, s.allocator, line, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
@@ -477,6 +524,15 @@ pub const State = struct {
                 if (s.autonomous.options != null) {
                     if (s.busy or s.pending_turn) try s.notice("Session busy. Autonomous prompt was not sent.") else try s.autonomous.submit(s, message, &.{});
                 } else try s.request("prompt.submit", .{ .text = message, .literal = true });
+            }
+            if (json.get(p, "context_breakdown") == .object) s.context_breakdown = parseBreakdown(json.get(p, "context_breakdown"));
+            const billing = json.get(p, "billing");
+            if (billing == .object) {
+                const own = json.get(billing, "own");
+                if (own == .object and json.int(own, "requests") > 0) {
+                    const known = json.get(own, "known_cost_usd");
+                    if (number(json.get(known, "total"))) |total| s.session_cost_usd = total;
+                }
             }
             s.updateContext(p);
             try launch.ready(s, p, false);
@@ -633,6 +689,20 @@ pub const State = struct {
         return @as(f64, @floatFromInt(s.measured_tokens)) * 1000 / @as(f64, @floatFromInt(s.measured_ms));
     }
 
+    pub fn recordContext(s: *State, used: i64, limit: i64) void {
+        if (used < 0 or limit <= 0) return;
+        s.context_tokens = @intCast(used);
+        s.context_limit_tokens = @intCast(limit);
+        const pct: u8 = @intCast(@min(100, @divTrunc(@as(i64, used) * 100 + @divTrunc(limit, 2), limit)));
+        if (s.usage_history_len < s.usage_history.len) {
+            s.usage_history[s.usage_history_len] = pct;
+            s.usage_history_len += 1;
+        } else {
+            std.mem.copyForwards(u8, s.usage_history[0 .. s.usage_history.len - 1], s.usage_history[1..]);
+            s.usage_history[s.usage_history.len - 1] = pct;
+        }
+    }
+
     pub fn updateContext(s: *State, p: Val) void {
         const tokens = json.int(p, "compact_threshold_tokens") > 0;
         const threshold = json.int(p, if (tokens) "compact_threshold_tokens" else "compact_threshold");
@@ -641,6 +711,7 @@ pub const State = struct {
         if (threshold > 0 and json.get(p, key) == .integer) {
             const used: i128 = @max(0, json.int(p, key));
             s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(threshold, 2), threshold)));
+            if (tokens) s.recordContext(json.int(p, key), threshold);
         }
     }
 
@@ -866,7 +937,7 @@ test "/context sums each child once across a model switch and labels unknown cos
     _ = try s.applyLine(
         \\{"type":"rlm.tree_update","session_id":"root","payload":{"nodes":[{"name":"child","session_id":"c","parent_session_id":"root","status":"done","billing":{"own":{"input_tokens":100,"output_tokens":4,"requests":1,"known_cost_usd":{"total":0.02}},"by_model":[{"provider":"responses","model":"mo","usage":{"input_tokens":100,"output_tokens":4,"requests":1,"known_cost_usd":{"total":0.02}}}]}},{"name":"leaf","session_id":"d","parent_session_id":"c","status":"done","billing":{"own":{"input_tokens":10,"requests":1,"unpriced_requests":1},"by_model":[{"provider":"anthropic","model":"other","usage":{"input_tokens":10,"requests":1,"unpriced_requests":1}}]}}]}}
     );
-    try s.submit("/usage");
+    try s.submit("/context");
     _ = try s.applyLine(
         \\{"type":"session.snapshot","session_id":"root","payload":{"session_id":"root","input_tokens":50,"output_tokens":2,"total_tokens":52,"billing":{"own":{"input_tokens":50,"output_tokens":2,"cache_read_tokens":12,"cache_creation_tokens":8,"requests":1,"known_cost_usd":{"total":0.1}},"by_model":[{"provider":"responses","model":"mo","usage":{"input_tokens":50,"output_tokens":2,"requests":1,"known_cost_usd":{"total":0.1}}}]}}}
     );
@@ -939,4 +1010,34 @@ test "replaying tracks history replay until snapshot, direct error, or disconnec
     try std.testing.expect(s.replaying);
     s.disconnected();
     try std.testing.expect(!s.replaying);
+}
+
+test "usage panel state captures context breakdown, cost and history from snapshot and llm.usage" {
+    var s = State.init(std.testing.allocator);
+    defer s.deinit();
+    s.connection = .connected;
+    _ = try s.applyLine(
+        \\{"type":"session.attached","session_id":"u","payload":{"session_id":"u"}}
+    );
+    _ = try s.applyLine(
+        \\{"type":"session.snapshot","session_id":"u","payload":{"model":"gpt-5.4","input_tokens":50000,"output_tokens":1000,"cache_read_tokens":20000,"cache_reported":true,"context_input_tokens":79000,"compact_threshold_tokens":128000,"context_breakdown":{"system_tokens":8200,"tools_tokens":3100,"messages_tokens":67700},"billing":{"own":{"requests":1,"known_cost_usd":{"total":0.34}}}}}
+    );
+    try std.testing.expectEqual(@as(u64, 79_000), s.context_tokens);
+    try std.testing.expectEqual(@as(u64, 128_000), s.context_limit_tokens);
+    try std.testing.expectEqual(@as(u8, 62), s.ctx_percent);
+    try std.testing.expectEqual(@as(u64, 8_200), s.context_breakdown.?.system_tokens);
+    try std.testing.expectEqual(@as(u64, 3_100), s.context_breakdown.?.tools_tokens);
+    try std.testing.expectEqual(@as(u64, 67_700), s.context_breakdown.?.messages_tokens);
+    try std.testing.expectEqual(@as(?f64, 0.34), s.session_cost_usd);
+    try std.testing.expectEqual(@as(u8, 1), s.usage_history_len);
+
+    _ = try s.applyLine(
+        \\{"type":"llm.usage","session_id":"u","payload":{"input_tokens":100,"output_tokens":50,"total_input_tokens":94800,"total_output_tokens":1800,"total_cache_read_tokens":31400,"cache_reported":true,"context_input_tokens":80000,"compact_threshold_tokens":128000,"context_breakdown":{"system_tokens":8000,"tools_tokens":3000,"messages_tokens":69000},"billing":{"own":{"requests":2,"known_cost_usd":{"total":0.5}}}}}
+    );
+    try std.testing.expectEqual(@as(u64, 80_000), s.context_tokens);
+    try std.testing.expectEqual(@as(u8, 63), s.ctx_percent);
+    try std.testing.expectEqual(@as(u64, 69_000), s.context_breakdown.?.messages_tokens);
+    try std.testing.expectEqual(@as(?f64, 0.5), s.session_cost_usd);
+    try std.testing.expectEqual(@as(u8, 2), s.usage_history_len);
+    try std.testing.expectEqual(@as(u64, 94_800), s.total_input_tokens);
 }

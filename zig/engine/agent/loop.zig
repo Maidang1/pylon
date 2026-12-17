@@ -1008,6 +1008,13 @@ fn modelStep(s: *Session, managed: ?*ManagedTurn, step_id: spans.Id, allow_compa
         s.emitError("Cannot load continual harness: {s}", .{@errorName(err)});
         return .failed;
     };
+    {
+        // Character shares only; llm.usage scales them to the reported input total.
+        const prompt_chars = std.unicode.utf8CountCodepoints(win.instructions) catch win.instructions.len;
+        const counts = instr_res.breakdown.charCounts(prompt_chars);
+        const schema_chars = std.unicode.utf8CountCodepoints(@import("../llm/responses.zig").PTC_TOOL_SCHEMA_JSON) catch 0;
+        s.context.setPromptChars(counts.system, counts.tools + schema_chars);
+    }
     if (win.delta_notice) |notice| {
         const dev_item = model_io.messageItem(a, "developer", notice) catch return .failed;
         defer a.free(dev_item);
@@ -1219,6 +1226,7 @@ fn emitUsage(s: *Session, threshold: u64, row: ?@import("../llm/pricing.zig").Re
         .compact_threshold = AUTO_COMPACT_BYTES,
         .context_input_tokens = if (usage.last_input) |n| @intCast(n) else null,
         .compact_threshold_tokens = @intCast(threshold),
+        .context_breakdown = s.context.contextBreakdown(),
     } }, false);
 }
 

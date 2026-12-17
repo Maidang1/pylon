@@ -6,6 +6,77 @@ const Allocator = std.mem.Allocator;
 
 extern "c" fn truncate(path: [*:0]const u8, length: std.c.off_t) c_int;
 
+/// Minimal cursor over the compact top-level JSON prefix that `writeEntry` emits.
+const QuickCursor = struct {
+    s: []const u8,
+    i: usize = 0,
+
+    fn take(self: *QuickCursor, lit: []const u8) bool {
+        if (!std.mem.startsWith(u8, self.s[self.i..], lit)) return false;
+        self.i += lit.len;
+        return true;
+    }
+
+    fn readU64(self: *QuickCursor) ?u64 {
+        const start = self.i;
+        while (self.i < self.s.len and std.ascii.isDigit(self.s[self.i])) : (self.i += 1) {}
+        if (self.i == start) return null;
+        return std.fmt.parseInt(u64, self.s[start..self.i], 10) catch null;
+    }
+
+    fn readI64(self: *QuickCursor) ?i64 {
+        const start = self.i;
+        if (self.i < self.s.len and self.s[self.i] == '-') self.i += 1;
+        const digits = self.i;
+        while (self.i < self.s.len and std.ascii.isDigit(self.s[self.i])) : (self.i += 1) {}
+        if (self.i == digits) return null;
+        return std.fmt.parseInt(i64, self.s[start..self.i], 10) catch null;
+    }
+
+    fn readOptU64(self: *QuickCursor, out: *?u64) bool {
+        if (self.take("null")) {
+            out.* = null;
+            return true;
+        }
+        const v = self.readU64() orelse return false;
+        out.* = v;
+        return true;
+    }
+};
+
+pub const CompactEvent = struct {
+    event: []const u8,
+    payload: []const u8,
+};
+
+/// Extracts the event name and raw payload of a compact writer-produced event
+/// line without building a JSON value tree. Returns null for other layouts.
+pub fn compactReplayEvent(line: []const u8) ?CompactEvent {
+    if (line.len < 32 or line[line.len - 1] != '}') return null;
+    var q: QuickCursor = .{ .s = line };
+    if (!q.take("{\"type\":\"event\",")) return null;
+    if (!q.take("\"id\":")) return null;
+    _ = q.readU64() orelse return null;
+    if (!q.take(",\"parent_id\":")) return null;
+    var parent: ?u64 = null;
+    if (!q.readOptU64(&parent)) return null;
+    if (!q.take(",\"ts_ms\":")) return null;
+    _ = q.readI64() orelse return null;
+    if (!q.take(",\"event\":\"")) return null;
+    const name_start = q.i;
+    while (q.i < line.len and line[q.i] != '"') : (q.i += 1) {
+        if (line[q.i] == '\\') return null;
+    }
+    if (q.i == name_start or q.i >= line.len) return null;
+    const event = line[name_start..q.i];
+    q.i += 1;
+    if (!q.take(",\"payload\":")) return null;
+    if (q.i + 1 >= line.len) return null;
+    const payload = line[q.i .. line.len - 1];
+    if (payload.len < 2 or payload[0] != '{' or payload[payload.len - 1] != '}') return null;
+    return .{ .event = event, .payload = payload };
+}
+
 /// Entry types of a session file (see docs/persistence-design.md §5.2).
 pub const Kind = enum {
     item,
@@ -371,6 +442,9 @@ pub const Journal = struct {
 
     /// Parses one line into the header, the index and the folded meta.
     fn ingest(self: *Journal, line: []const u8, header: *?Header, meta: *Meta) !bool {
+        if (header.* != null) {
+            if (try self.ingestCompact(line, meta)) |handled| return handled;
+        }
         const a = self.allocator;
         var parsed = std.json.parseFromSlice(std.json.Value, a, line, .{}) catch return false;
         defer parsed.deinit();
@@ -438,12 +512,72 @@ pub const Journal = struct {
         return true;
     }
 
+    /// Fast path for the compact `writeEntry` layout. Items and most events do
+    /// not need their nested payload parsed just to index the line: their ids,
+    /// parents, timestamps and kind are in the fixed top-level prefix.
+    /// Returns null for anything else so the full JSON parser decides.
+    fn ingestCompact(self: *Journal, line: []const u8, meta: *Meta) !?bool {
+        if (line.len < 32 or line[line.len - 1] != '}') return null;
+        var q: QuickCursor = .{ .s = line };
+        if (q.take("{\"type\":\"item\",")) {
+            if (!q.take("\"id\":")) return null;
+            const id = q.readU64() orelse return null;
+            if (!q.take(",\"parent_id\":")) return null;
+            var parent: ?u64 = null;
+            if (!q.readOptU64(&parent)) return null;
+            if (!q.take(",\"ts_ms\":")) return null;
+            const ts = q.readI64() orelse return null;
+            if (!q.take(",\"item\":")) return null;
+            if (self.by_id.contains(id)) return true;
+            meta.updated_at_ms = @max(meta.updated_at_ms, ts);
+            try self.add(.{ .id = id, .parent = parent, .kind = .item });
+            return true;
+        }
+        if (q.take("{\"type\":\"event\",")) {
+            if (!q.take("\"id\":")) return null;
+            const id = q.readU64() orelse return null;
+            if (!q.take(",\"parent_id\":")) return null;
+            var parent: ?u64 = null;
+            if (!q.readOptU64(&parent)) return null;
+            if (!q.take(",\"ts_ms\":")) return null;
+            const ts = q.readI64() orelse return null;
+            if (!q.take(",\"event\":\"")) return null;
+            const name_start = q.i;
+            while (q.i < line.len and line[q.i] != '"') : (q.i += 1) {
+                if (line[q.i] == '\\') return null;
+            }
+            if (q.i == name_start or q.i >= line.len) return null;
+            const event = line[name_start..q.i];
+            q.i += 1;
+            if (q.i >= line.len or (line[q.i] != ',' and line[q.i] != '}')) return null;
+            // Span events and error transparency depend on payload fields.
+            if (isSpanEvent(event) or std.mem.eql(u8, event, "error")) return null;
+            if (self.by_id.contains(id)) return true;
+            meta.updated_at_ms = @max(meta.updated_at_ms, ts);
+            try self.add(.{ .id = id, .parent = parent, .kind = .event, .flag = preservesRedo(event) });
+            return true;
+        }
+        return null;
+    }
+
     /// Streams the entries whose id is in `set`, in file order (pass 2).
     pub fn forEachIn(
         self: *Journal,
         set: *const IdSet,
         ctx: anytype,
         comptime cb: fn (@TypeOf(ctx), u64, Kind, std.json.ObjectMap) void,
+    ) !void {
+        return self.forEachInFiltered(set, ctx, cb, null);
+    }
+
+    /// Like `forEachIn`, but lets callers reject lines before JSON parsing.
+    /// A filter must only reject lines that cannot match the callback.
+    pub fn forEachInFiltered(
+        self: *Journal,
+        set: *const IdSet,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), u64, Kind, std.json.ObjectMap) void,
+        filter: ?*const fn ([]const u8) bool,
     ) !void {
         if (!self.exists) return;
         const a = self.allocator;
@@ -463,7 +597,7 @@ pub const Journal = struct {
             const line = std.mem.trim(u8, line_buf.written(), " \r\t");
             if (line.len > 0) {
                 if (quickId(line)) |id| {
-                    if (set.contains(id)) {
+                    if (set.contains(id) and (filter == null or filter.?(line))) {
                         if (std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), line, .{})) |val| {
                             if (val == .object) {
                                 const obj = val.object;
@@ -561,6 +695,63 @@ pub const Replay = struct {
                 break;
             }
             if (handed_out >= budget) break;
+        }
+        return !self.done;
+    }
+
+    /// Like `readBatch`, but hands raw entry lines to `cb` after filtering.
+    /// This lets replay skip parsing non-replayable entries and avoids building
+    /// a JSON tree only to serialize the same payload again.
+    pub fn readBatchRaw(
+        self: *Replay,
+        j: *const Journal,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), u64, []const u8) void,
+        filter: ?*const fn ([]const u8) bool,
+        budget: usize,
+    ) !bool {
+        if (self.done or !j.exists) return false;
+        const a = j.allocator;
+        var file = std.Io.Dir.cwd().openFile(j.io, j.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                self.done = true;
+                return false;
+            },
+            else => return err,
+        };
+        defer file.close(j.io);
+        var read_buf: [16 * 1024]u8 = undefined;
+        var fr = file.reader(j.io, &read_buf);
+        fr.seekTo(self.offset) catch |err| switch (err) {
+            error.Unseekable => {
+                self.done = true;
+                return false;
+            },
+            else => return err,
+        };
+
+        var line_buf: std.Io.Writer.Allocating = .init(a);
+        defer line_buf.deinit();
+
+        var scanned: usize = 0;
+        while (true) {
+            const more = try readLine(&fr.interface, &line_buf);
+            const raw = line_buf.written();
+            self.offset += raw.len + @as(u64, @intFromBool(more));
+            scanned += raw.len;
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len > 0) {
+                if (quickId(line)) |id| {
+                    if (self.set.contains(id) and (filter == null or filter.?(line))) {
+                        cb(ctx, id, line);
+                    }
+                }
+            }
+            if (!more) {
+                self.done = true;
+                break;
+            }
+            if (scanned >= budget) break;
         }
         return !self.done;
     }
@@ -1149,4 +1340,43 @@ test "a late approval decision preserves the undo target and its snapshots" {
     var chain = try j.redoChain(a);
     defer chain.deinit(a);
     try std.testing.expect(chain.contains(1));
+}
+
+test "Journal.load fast path keeps compact event and item index fields" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp_buf: [160]u8 = undefined;
+    const tmp_dir = try std.fmt.bufPrint(&tmp_buf, "/tmp/pylon_fast_{d}", .{std.Io.Clock.real.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    const path = try std.fmt.allocPrint(a, "{s}/sess.jsonl", .{tmp_dir});
+    defer a.free(path);
+
+    var j = try Journal.init(a, io, path);
+    defer j.deinit();
+    try j.appendLine("{\"type\":\"session\",\"id\":\"sess-fast\",\"created_at_ms\":10,\"workspace\":\"/ws\",\"parent_id\":null,\"rlm_depth\":0}");
+    try j.appendLine("{\"type\":\"event\",\"id\":1,\"parent_id\":null,\"ts_ms\":1000,\"event\":\"hook.executed\",\"payload\":{\"command\":\"echo \\\"}\\\" && {x}\",\"nested\":{\"a\":[1,2]}}}");
+    try j.appendLine("{\"type\":\"event\",\"id\":2,\"parent_id\":1,\"ts_ms\":1002,\"event\":\"host.call\",\"payload\":{\"tool\":\"fs.read\"}}");
+    try j.appendLine("{\"type\":\"item\",\"id\":3,\"parent_id\":2,\"ts_ms\":1003,\"item\":{\"role\":\"user\",\"content\":\"hi\"}}");
+    try j.appendLine("{\"type\":\"event\",\"id\":4,\"parent_id\":3,\"ts_ms\":1004,\"event\":\"trace.span_end\",\"payload\":{\"span_id\":77}}");
+
+    var loaded = try j.load();
+    defer loaded.header.deinit(a);
+    defer loaded.meta.deinit(a);
+    try std.testing.expectEqual(@as(?u64, 4), j.leaf());
+    try std.testing.expectEqual(Kind.event, j.get(1).?.kind);
+    try std.testing.expect(!j.get(1).?.flag);
+    try std.testing.expect(j.get(2).?.flag); // host.call preserves redo
+    try std.testing.expectEqual(Kind.item, j.get(3).?.kind);
+    try std.testing.expectEqual(@as(?u64, 2), j.get(3).?.parent);
+    try std.testing.expectEqual(@as(u64, 77), loaded.meta.max_span_id);
+    try std.testing.expectEqual(@as(i64, 1004), loaded.meta.updated_at_ms);
+}
+
+test "compactReplayEvent extracts an event name and raw payload without parsing" {
+    const line = "{\"type\":\"event\",\"id\":7,\"parent_id\":6,\"ts_ms\":123,\"event\":\"hook.executed\",\"payload\":{\"command\":\"echo \\\"}\\\"\",\"nested\":{\"x\":1}}}";
+    const ev = compactReplayEvent(line).?;
+    try std.testing.expectEqualStrings("hook.executed", ev.event);
+    try std.testing.expectEqualStrings("{\"command\":\"echo \\\"}\\\"\",\"nested\":{\"x\":1}}", ev.payload);
+    try std.testing.expect(compactReplayEvent("{\"type\":\"item\",\"id\":1,\"parent_id\":null,\"ts_ms\":1,\"item\":{}}") == null);
+    try std.testing.expect(compactReplayEvent("{\"type\":\"event\",\"id\":7,\"parent_id\":6,\"ts_ms\":123,\"event\":\"hook.executed\",\"payload\":{\"x\":1}") == null);
 }

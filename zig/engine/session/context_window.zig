@@ -6,6 +6,7 @@ const EventLog = @import("event_log.zig").EventLog;
 const Session = @import("session.zig").Session;
 const Allocator = std.mem.Allocator;
 const Custom = @import("custom.zig").State;
+const ContextBreakdown = @import("../../core/protocol/events.zig").ContextBreakdown;
 
 /// Legacy UI/trace reference. Decisions use context_budget.
 pub const AUTO_COMPACT_BYTES = 400 * 1024;
@@ -30,6 +31,30 @@ pub const PendingSkill = struct {
     }
 };
 
+/// Events outside this set do not change the rebuilt model context. Skipping
+/// them before JSON parsing keeps large journals (hook audits, spans, tool
+/// traces) cheap to resume.
+fn replayRelevant(line: []const u8) bool {
+    const head = "{\"type\":\"";
+    if (!std.mem.startsWith(u8, line, head)) return true;
+    const rest = line[head.len..];
+    const quote = std.mem.indexOfScalar(u8, rest, '"') orelse return true;
+    const kind = rest[0..quote];
+    if (quote + 1 >= rest.len or rest[quote + 1] != ',') return true;
+    if (std.mem.eql(u8, kind, "event")) {
+        if (std.mem.indexOf(u8, line, "\"event\":\"") == null) return true;
+        return std.mem.indexOf(u8, line, "\"event\":\"session.custom_message\"") != null or
+            std.mem.indexOf(u8, line, "\"event\":\"user.message\"") != null or
+            std.mem.indexOf(u8, line, "\"event\":\"session.anthropic_warning_shown\"") != null;
+    }
+    if (std.mem.eql(u8, kind, "item") or std.mem.eql(u8, kind, "compaction") or
+        std.mem.eql(u8, kind, "branch_summary") or std.mem.eql(u8, kind, "undo") or
+        std.mem.eql(u8, kind, "redo") or std.mem.eql(u8, kind, "session_info")) return true;
+    if (std.mem.eql(u8, kind, "turn") or std.mem.eql(u8, kind, "semantic") or
+        std.mem.eql(u8, kind, "usage") or std.mem.eql(u8, kind, "session")) return false;
+    return true;
+}
+
 pub const ContextWindow = struct {
     allocator: Allocator,
     io: std.Io,
@@ -41,6 +66,11 @@ pub const ContextWindow = struct {
     /// Real user message texts on the current path (survive compaction for reviewer).
     user_messages: std.ArrayList([]u8) = .empty,
     history_bytes: usize = 0,
+    /// Character counts for the last assembled request, used only to estimate
+    /// the live `context_breakdown` token shares.
+    history_chars: usize = 0,
+    prompt_system_chars: usize = 0,
+    prompt_tools_chars: usize = 0,
     /// The prefix before the last successful model response
     /// was measured by the provider, including instructions and cached input.
     measurement: ?Measurement = null,
@@ -182,11 +212,15 @@ pub const ContextWindow = struct {
             defer log.mutex.unlock(self.io);
             var set = try log.journal.pathSet(a);
             defer set.deinit(a);
-            try log.journal.forEachIn(&set, &ctx, Ctx.each);
+            try log.journal.forEachInFiltered(&set, &ctx, Ctx.each, replayRelevant);
         }
         if (ctx.failed) return error.OutOfMemory;
         var bytes: usize = 0;
-        for (ctx.list.items) |h| bytes += journal_mod.contextBytes(h);
+        var chars: usize = 0;
+        for (ctx.list.items) |h| {
+            bytes += journal_mod.contextBytes(h);
+            chars += std.unicode.utf8CountCodepoints(h) catch h.len;
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.history.items) |h| a.free(h);
@@ -198,6 +232,7 @@ pub const ContextWindow = struct {
         self.user_messages.deinit(a);
         self.user_messages = ctx.user_msgs;
         self.history_bytes = bytes;
+        self.history_chars = chars;
         self.measurement = null;
         self.unfreezeInstructionsLocked();
     }
@@ -208,6 +243,7 @@ pub const ContextWindow = struct {
         const a = self.allocator;
         const dup = try a.dupe(u8, item_json);
         errdefer a.free(dup);
+        const dup_chars = std.unicode.utf8CountCodepoints(dup) catch dup.len;
         const umsg = try extractRealUserMessage(a, item_json);
         errdefer if (umsg) |m| a.free(m);
 
@@ -218,6 +254,7 @@ pub const ContextWindow = struct {
         if (umsg != null) try self.user_messages.ensureUnusedCapacity(a, 1);
         self.history.appendAssumeCapacity(dup);
         self.history_bytes += journal_mod.contextBytes(dup);
+        self.history_chars += dup_chars;
         if (umsg) |m| self.user_messages.appendAssumeCapacity(m);
     }
 
@@ -261,7 +298,11 @@ pub const ContextWindow = struct {
             next.appendAssumeCapacity(try a.dupe(u8, item));
         }
         var bytes: usize = 0;
-        for (next.items) |h| bytes += journal_mod.contextBytes(h);
+        var chars: usize = 0;
+        for (next.items) |h| {
+            bytes += journal_mod.contextBytes(h);
+            chars += std.unicode.utf8CountCodepoints(h) catch h.len;
+        }
         const entry = try std.json.Stringify.valueAlloc(a, .{
             .summary = summary,
             .native = if (replacement.native) |n| RawItem{ .json = n } else null,
@@ -287,6 +328,7 @@ pub const ContextWindow = struct {
         self.history.deinit(a);
         self.history = next;
         self.history_bytes = bytes;
+        self.history_chars = chars;
         self.measurement = null;
         self.unfreezeInstructionsLocked();
     }
@@ -474,6 +516,25 @@ pub const ContextWindow = struct {
         };
     }
 
+    /// Records the character counts of the prompt used for the next request.
+    /// `tools_chars` covers the skills, agents and MCP indexes plus the tool schema.
+    pub fn setPromptChars(self: *ContextWindow, system_chars: usize, tools_chars: usize) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.prompt_system_chars = system_chars;
+        self.prompt_tools_chars = tools_chars;
+    }
+
+    /// Estimated share of the provider-reported input tokens per category.
+    /// Character ratios approximate tokens, then scale to the reported total
+    /// so the three categories sum to it exactly.
+    pub fn contextBreakdown(self: *ContextWindow) ?ContextBreakdown {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const tokens = if (self.measurement) |m| m.tokens else return null;
+        return scaleBreakdown(tokens, self.prompt_system_chars, self.prompt_tools_chars, self.history_chars);
+    }
+
     pub const UsageSnapshot = struct {
         billing: @import("../../core/protocol/usage.zig").Billing,
         input_tokens: u64,
@@ -597,6 +658,24 @@ pub const ContextWindow = struct {
     }
 };
 
+/// Scales character shares to `tokens`; the rounding remainder goes to messages.
+pub fn scaleBreakdown(tokens: u64, system_chars: usize, tools_chars: usize, message_chars: usize) ?ContextBreakdown {
+    const total = system_chars + tools_chars + message_chars;
+    if (tokens == 0 or total == 0) return null;
+    const share = struct {
+        fn of(count: usize, of_total: usize, whole: u64) u64 {
+            return @intCast((@as(u128, whole) * @as(u128, count)) / @as(u128, of_total));
+        }
+    };
+    const system_tokens = share.of(system_chars, total, tokens);
+    const tools_tokens = share.of(tools_chars, total, tokens);
+    return .{
+        .system_tokens = @intCast(system_tokens),
+        .tools_tokens = @intCast(tools_tokens),
+        .messages_tokens = @intCast(tokens - system_tokens - tools_tokens),
+    };
+}
+
 pub const ParsedSkillMsg = struct {
     name: []const u8,
     body: []const u8,
@@ -703,4 +782,34 @@ pub fn extractRealUserMessage(a: Allocator, item_json: []const u8) !?[]u8 {
     }
     if (std.mem.startsWith(u8, t, "<skill ")) return null;
     return try a.dupe(u8, t);
+}
+
+test "context breakdown scales character shares to reported input tokens" {
+    const b = scaleBreakdown(2000, 400, 100, 500).?;
+    try std.testing.expectEqual(@as(i64, 800), b.system_tokens);
+    try std.testing.expectEqual(@as(i64, 200), b.tools_tokens);
+    try std.testing.expectEqual(@as(i64, 1000), b.messages_tokens);
+    try std.testing.expectEqual(@as(i64, 2000), b.system_tokens + b.tools_tokens + b.messages_tokens);
+    // Flooring leaves the rounding remainder with messages.
+    const r = scaleBreakdown(100, 1, 1, 1).?;
+    try std.testing.expectEqual(@as(i64, 33), r.system_tokens);
+    try std.testing.expectEqual(@as(i64, 33), r.tools_tokens);
+    try std.testing.expectEqual(@as(i64, 34), r.messages_tokens);
+    try std.testing.expect(scaleBreakdown(0, 10, 10, 10) == null);
+    try std.testing.expect(scaleBreakdown(100, 0, 0, 0) == null);
+}
+
+test "context breakdown requires a measured input total" {
+    const a = std.testing.allocator;
+    var mutex: std.Io.Mutex = .init;
+    var window = try ContextWindow.init(a, undefined, &mutex);
+    defer window.deinit();
+    window.setPromptChars(60, 20);
+    window.history_chars = 20;
+    try std.testing.expect(window.contextBreakdown() == null);
+    window.measurement = .{ .key = 0, .items = 0, .tokens = 1000 };
+    const b = window.contextBreakdown().?;
+    try std.testing.expectEqual(@as(i64, 600), b.system_tokens);
+    try std.testing.expectEqual(@as(i64, 200), b.tools_tokens);
+    try std.testing.expectEqual(@as(i64, 200), b.messages_tokens);
 }

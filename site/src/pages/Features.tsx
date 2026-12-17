@@ -45,9 +45,9 @@ const FEATURES: { tag: string; title: string; body: string; detail: string }[] =
   },
   {
     tag: "pylond",
-    title: "守护进程常驻",
-    body: "会话、内核和正在运行的任务都托管在 Zig 写的 pylond 里。关掉终端不影响它们，重新打开 TUI 会从断开处接上。",
-    detail: "/sessions 按标题、首条 prompt、工作区找回旧会话；/detach 主动断开。",
+    title: "守护进程与会话隔离",
+    body: "Zig 写的 pylond supervisor 持有本地 socket，把每个根会话放进独立的 worker 进程。会话、内核和运行中的任务继续留在后台，关掉终端不受影响。",
+    detail: "一个 worker 崩溃不拖累其他会话；重启后按退避从 journal 与内核快照恢复，失败时报告真实原因。/sessions 接回旧会话，/detach 主动断开。",
   },
   {
     tag: "/refine",
@@ -109,7 +109,7 @@ export function Features() {
             用测试验收结果<span className="hero-caret" aria-hidden="true" />
           </h2>
           <p className="hero-lede" style={stagger(2)}>
-            在终端或 ACP 编辑器里，交给 pylon 一个任务。它用常驻 Python 内核搜索代码、修改文件、运行测试。你可以逐项审批 diff，也可以用 <code>/goal</code> 让它跟进失败的测试。
+            在终端或 ACP 编辑器里，交给 pylon 一个任务。它用常驻 Python 内核搜索代码、修改文件、运行测试；每个根会话在 <code>pylond</code> 的独立 worker 里运行，关掉终端也会继续。你可以逐项审批 diff，也可以用 <code>/goal</code> 让它跟进失败的测试。
           </p>
           <div className="hero-actions" style={stagger(3)}>
             <a className="primary" href="#start">快速开始 <Icon name="arrow" /></a>

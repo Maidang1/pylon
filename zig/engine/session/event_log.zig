@@ -184,21 +184,50 @@ pub const EventLog = struct {
             session_id: []const u8,
             out: *std.ArrayList([]u8),
             failed: bool = false,
-            fn each(c: *@This(), id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) void {
-                const frame = (replayFrame(c.allocator, c.session_id, id, kind, obj) catch {
-                    c.failed = true;
-                    return;
-                }) orelse return;
+            fn push(c: *@This(), frame: []u8) void {
                 c.out.append(c.allocator, frame) catch {
                     c.allocator.free(frame);
                     c.failed = true;
                 };
             }
+            fn each(c: *@This(), id: u64, line: []const u8) void {
+                if (journal_mod.compactReplayEvent(line)) |compact| {
+                    // Pending requests are re-sent from live state after replay.
+                    if (std.mem.eql(u8, compact.event, "approval.request")) return;
+                    const frame = frames.formatEnvelope(c.allocator, compact.event, c.session_id, id, compact.payload) catch {
+                        c.failed = true;
+                        return;
+                    };
+                    c.push(frame);
+                    return;
+                }
+                var parsed = std.json.parseFromSlice(std.json.Value, c.allocator, line, .{}) catch return;
+                defer parsed.deinit();
+                if (parsed.value != .object) return;
+                const kind = journal_mod.Kind.parse(frames.getStringField(parsed.value.object, "type") orelse "") orelse return;
+                const frame = (replayFrame(c.allocator, c.session_id, id, kind, parsed.value.object) catch {
+                    c.failed = true;
+                    return;
+                }) orelse return;
+                c.push(frame);
+            }
         };
         var ctx = Ctx{ .allocator = self.journal.allocator, .session_id = session_id, .out = out };
-        const more = try replay.readBatch(&self.journal, &ctx, Ctx.each, budget);
+        const more = try replay.readBatchRaw(&self.journal, &ctx, Ctx.each, replayableLine, budget);
         if (ctx.failed) return error.OutOfMemory;
         return more;
+    }
+
+    fn replayableLine(line: []const u8) bool {
+        const head = "{\"type\":\"";
+        if (!std.mem.startsWith(u8, line, head)) return true;
+        const rest = line[head.len..];
+        const quote = std.mem.indexOfScalar(u8, rest, '"') orelse return true;
+        const kind = rest[0..quote];
+        if (quote + 1 >= rest.len or rest[quote + 1] != ',') return true;
+        return std.mem.eql(u8, kind, "event") or std.mem.eql(u8, kind, "compaction") or
+            std.mem.eql(u8, kind, "undo") or std.mem.eql(u8, kind, "redo") or
+            std.mem.eql(u8, kind, "branch_summary");
     }
 
     fn replayFrame(a: Allocator, session_id: []const u8, id: u64, kind: journal_mod.Kind, obj: std.json.ObjectMap) !?[]u8 {

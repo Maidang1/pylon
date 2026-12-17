@@ -1,0 +1,1209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>pylon · TUI Layout Prototype</title>
+<style>
+  :root {
+    --stage-bg: #0e0f12;
+    --stage-panel: #15171c;
+    --stage-border: #242731;
+    --stage-text: #c9cdd8;
+    --stage-dim: #747989;
+
+    --mono: 'JetBrains Mono', 'SF Mono', 'Menlo', 'Cascadia Code', 'Fira Code', ui-monospace, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif;
+
+    --bg: #16171b;
+    --panel: #1a1b20;
+    --surface: #1f2127;
+    --surface-2: #262830;
+    --surface-3: #2f323c;
+    --line: #30333e;
+    --line-soft: #252730;
+
+    --fg: #d7dae2;
+    --fg-bright: #f2f3f7;
+    --muted: #8c91a1;
+    --dim: #5f6474;
+
+    --accent: #7aa8f5;
+    --cyan: #7dcfff;
+    --green: #7ec88b;
+    --amber: #d99d66;
+    --red: #e0647e;
+    --purple: #a98ae6;
+    --pink: #d97694;
+
+    --sel: #72a8e8;
+    --sel-fg: #0e1219;
+    --code-bg: #1b1d23;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--stage-bg);
+    color: var(--stage-text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .workbench { max-width: 1180px; margin: 0 auto; padding: 20px 18px 46px; }
+
+  /* ── Outer demo chrome (kept flat/mono so it doesn't fight the TUI) ── */
+  .page-head { display:flex; align-items:flex-end; justify-content:space-between; gap:16px; margin-bottom:12px; }
+  .kicker { font-family: var(--mono); font-size: 10.5px; letter-spacing: .12em; color: var(--accent); margin-bottom: 4px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; color: #eef0f5; }
+  h1 .ver { font-family: var(--mono); font-size: 10.5px; font-weight: 500; color: var(--accent); border: 1px solid rgba(122,168,245,.35); padding: 1px 5px; vertical-align: 2px; margin-left: 6px; letter-spacing: .06em; }
+  .lede { margin: 3px 0 0; color: var(--stage-dim); font-size: 12px; }
+  .legend { display:flex; gap:14px; font-family: var(--mono); font-size: 10.5px; color: var(--stage-dim); }
+  .legend i { display:inline-block; width:8px; height:8px; margin-right:5px; vertical-align:-0.5px; }
+
+  .controls {
+    background: var(--stage-panel);
+    border: 1px solid var(--stage-border);
+    padding: 8px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+  }
+  .ctrl-group { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+  .ctrl-group.right { margin-left:auto; }
+  .ctrl-label { font-family:var(--mono); font-size: 10.5px; color: var(--stage-dim); letter-spacing:.04em; }
+  .seg { display:flex; flex-wrap:wrap; gap:4px; }
+  .seg button {
+    appearance:none; background:transparent; color:#aeb3c1;
+    border:1px solid #2b2e38; border-radius:2px;
+    padding: 2px 8px; font-family: var(--mono); font-size: 11px;
+    cursor:pointer;
+  }
+  .seg button:hover { color: #f0f2f6; border-color:#454957; }
+  .seg button.active { background: var(--sel); border-color: var(--sel); color: var(--sel-fg); font-weight:600; }
+  .ctrl-note { font-family:var(--mono); font-size: 10.5px; color: var(--stage-dim); }
+
+  /* ── Terminal frame ── */
+  .term-stage { display:flex; justify-content:center; }
+  .terminal-window {
+    width: min(1120px, 100%);
+    background: var(--bg);
+    border: 1px solid #343846;
+    overflow: hidden;
+    container-type: inline-size;
+  }
+  .terminal-window[data-width="mid"] { width: min(860px, 100%); }
+  .terminal-window[data-width="narrow"] { width: min(620px, 100%); }
+
+  .win-bar {
+    height: 26px; padding: 0 10px;
+    display:flex; align-items:center; gap:10px;
+    background: #1b1d23; border-bottom: 1px solid #262933;
+    font-family: var(--mono); font-size: 10.5px; color: var(--dim);
+    user-select:none;
+  }
+  .dots { display:flex; gap:5px; }
+  .dot { width:8px; height:8px; border-radius:50%; }
+  .dot.r{background:#e06c75;} .dot.y{background:#e5c07b;} .dot.g{background:#98c379;}
+  .win-title { flex:1; text-align:center; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  #winMeta { color: var(--stage-dim); }
+
+  /* ── Terminal canvas: flat, cell-based, no web cards ── */
+  .terminal {
+    position: relative;
+    display:flex; flex-direction:column;
+    height: 648px;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.52;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0;
+    overflow: hidden;
+  }
+  .muted { color: var(--muted); }
+  .dim { color: var(--dim); }
+  .ok { color: var(--green); }
+  .warn { color: var(--amber); }
+  .err { color: var(--red); }
+  .acc { color: var(--accent); }
+  .spin { display:inline-block; width: 1em; text-align:center; color: var(--accent); animation: spin 1s steps(10) infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .pulse { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:.35;} 50%{opacity:1;} }
+  .k { color: var(--fg); }
+
+  /* Top context line */
+  .tbar {
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 10px;
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line-soft);
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .tbar-left, .tbar-right { display:flex; align-items:center; gap:8px; min-width:0; }
+  .brand { color: var(--accent); font-weight:700; }
+  .sep { color: var(--dim); }
+  .session-name { color: var(--fg-bright); font-weight:500; overflow:hidden; text-overflow:ellipsis; }
+  .branch { color: var(--muted); font-size:11.5px; }
+  .workspace { color: var(--dim); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; }
+  .model-pill { color: var(--fg); font-size:11.5px; }
+  .model-pill .effort { color: var(--amber); margin-left: 3px; }
+  .ctx-meter { display:flex; align-items:center; gap:5px; font-size:11px; color: var(--muted); }
+  .ctx-bars { letter-spacing: -0.06em; font-size:11px; }
+  .ctx-bars .on { color: var(--accent); }
+  .ctx-bars .off { color: var(--surface-3); }
+  .wb-btn {
+    display:none; align-items:center;
+    background: transparent; border:1px solid var(--line); color: var(--fg);
+    padding: 0 6px; font-family:var(--mono); font-size:11px; line-height: 18px;
+    cursor:pointer;
+  }
+  .wb-btn:hover { border-color: var(--accent); color: var(--fg-bright); }
+
+  /* Panes */
+  .shell { flex:1; min-height:0; display:flex; position:relative; overflow:hidden; }
+  .main { flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; }
+  .transcript {
+    flex:1; min-height:0; overflow-y:auto;
+    padding: 10px 12px 8px;
+    scrollbar-width: thin; scrollbar-color: #343845 transparent;
+  }
+  .transcript::-webkit-scrollbar { width:6px; }
+  .transcript::-webkit-scrollbar-thumb { background:#343845; }
+  .rail-backdrop { display:none; }
+
+  /* Workbench */
+  .rail {
+    flex: 0 0 338px; width: 338px;
+    display:flex; flex-direction:column; min-height:0;
+    background: var(--panel);
+    border-left: 1px solid var(--line-soft);
+  }
+  .rail-tabs {
+    flex:0 0 auto; height: 30px;
+    display:flex; align-items:center; gap:4px;
+    padding: 0 8px;
+    border-bottom: 1px solid var(--line-soft);
+    white-space: nowrap;
+  }
+  .rail-tab {
+    appearance:none; background:transparent; border:0;
+    color: var(--muted); font-family:var(--mono); font-size:11.5px;
+    padding: 1px 5px; cursor:pointer; display:inline-flex; align-items:center; gap:4px;
+  }
+  .rail-tab:hover { color: var(--fg-bright); }
+  .rail-tab.active { background: var(--sel); color: var(--sel-fg); font-weight:600; }
+  .rail-tab .cnt { font-size:10px; opacity:.75; }
+  .rail-close {
+    display:none; margin-left:auto;
+    appearance:none; background:transparent; border:1px solid var(--line);
+    color:var(--muted); font-family:var(--mono); font-size:10.5px;
+    padding: 0 5px; line-height: 17px; cursor:pointer;
+  }
+  .rail-body { flex:1; min-height:0; overflow-y:auto; padding: 9px 0 8px; scrollbar-width:thin; scrollbar-color:#343845 transparent; }
+  .rail-foot { flex:0 0 auto; padding: 5px 10px; border-top:1px solid var(--line-soft); font-size:10.5px; color:var(--dim); display:flex; justify-content:space-between; gap:8px; white-space:nowrap; overflow:hidden; }
+  .sec-title { font-size:10.5px; letter-spacing:.08em; color:var(--dim); padding: 0 10px 4px; margin-top: 8px; display:flex; justify-content:space-between; align-items:center; border-bottom: 1px solid var(--line-soft); }
+  .sec-title:first-child { margin-top: 0; }
+  .rail-sec { margin-top: 10px; }
+  .marker { color: var(--accent); width: 1ch; flex:none; }
+  .sel .marker { color: var(--sel-fg); }
+
+  .task-row { padding: 4px 10px 5px; }
+  .task-row.sel { background: var(--sel); color: var(--sel-fg); }
+  .task-top { display:flex; align-items:baseline; gap:6px; white-space:nowrap; min-width:0; }
+  .task-name { color: var(--fg-bright); font-weight:500; overflow:hidden; text-overflow:ellipsis; }
+  .task-row.sel .task-name { color: var(--sel-fg); }
+  .task-time { margin-left:auto; color: var(--dim); font-size:10.5px; flex:none; }
+  .task-row.sel .task-time, .task-row.sel .task-sub, .task-row.sel .task-note { color: rgba(14,18,25,.7); }
+  .task-sub { color: var(--muted); font-size:11px; padding-left: 11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .task-bar { padding-left: 11px; font-size:11px; letter-spacing:-0.02em; }
+  .task-bar .on { color: var(--accent); }
+  .task-bar .on.green { color: var(--green); }
+  .task-row.sel .task-bar .on { color: var(--sel-fg); }
+  .task-bar .off { color: var(--surface-3); }
+  .task-row.sel .task-bar .off { color: rgba(14,18,25,.25); }
+  .task-note { color: var(--dim); font-size:10.5px; padding-left: 11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  .var-row { display:grid; grid-template-columns: 1ch minmax(0,1fr) 72px 46px; gap: 6px; align-items:baseline; padding: 2px 10px; white-space:nowrap; }
+  .var-row.sel { background: var(--sel); color: var(--sel-fg); }
+  .var-name { color: var(--fg-bright); font-weight:500; overflow:hidden; text-overflow:ellipsis; }
+  .var-row.sel .var-name { color: var(--sel-fg); }
+  .var-type { color: var(--cyan); font-size:11px; overflow:hidden; text-overflow:ellipsis; }
+  .var-row.sel .var-type { color: rgba(14,18,25,.78); }
+  .var-size { color: var(--dim); font-size:10.5px; text-align:right; }
+  .var-row.sel .var-size { color: rgba(14,18,25,.65); }
+  .var-prev { color: var(--muted); font-size:11px; padding: 1px 10px 5px 28px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  .chg-row { padding: 3px 10px 4px; }
+  .chg-row.sel { background: var(--sel); color: var(--sel-fg); }
+  .chg-top { display:flex; align-items:baseline; gap:6px; white-space:nowrap; }
+  .chg-path { color: var(--fg); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; flex:1; direction:rtl; text-align:left; }
+  .chg-row.sel .chg-path { color: var(--sel-fg); font-weight:600; }
+  .chg-stat { font-size:10.5px; flex:none; }
+  .chg-stat .plus { color: var(--green); }
+  .chg-stat .minus { color: var(--red); }
+  .chg-row.sel .chg-stat span { color: var(--sel-fg); }
+  .chg-bar { padding-left: 17px; font-size:10.5px; letter-spacing:-0.02em; }
+  .chg-bar .p { color: var(--green); }
+  .chg-bar .m { color: var(--red); }
+  .chg-bar .rest { color: var(--surface-3); }
+  .chg-row.sel .chg-bar span { color: rgba(14,18,25,.55); }
+  .chg-total { color: var(--dim); font-size:10.5px; }
+
+  .usage-big { padding: 2px 10px 0; display:flex; align-items:baseline; gap:8px; }
+  .usage-big b { font-size:17px; font-weight:600; color: var(--fg-bright); letter-spacing:-0.02em; }
+  .usage-big span { color: var(--muted); font-size:10.5px; }
+  .usage-barline { padding: 3px 10px 7px; letter-spacing:-0.06em; font-size:12px; }
+  .legend-row { display:flex; align-items:baseline; gap:6px; padding: 1px 10px; font-size:11px; color: var(--fg); white-space:nowrap; }
+  .legend-row .sw { width:1ch; flex:none; }
+  .legend-row .val { margin-left:auto; color: var(--muted); font-size:10.5px; }
+  .kv { display:flex; justify-content:space-between; gap:10px; padding: 1px 10px; font-size:11px; color: var(--muted); }
+  .kv b { color: var(--fg); font-weight:500; }
+  .sparkline { padding: 6px 10px 0; font-size:13px; letter-spacing:.12em; color: var(--dim); }
+  .sparkline .hi { color: var(--accent); }
+  .rail-empty { padding: 16px 10px; color: var(--dim); font-size:11px; line-height:1.7; }
+  .rail-empty b { display:block; color: var(--muted); font-weight:500; }
+
+  /* Transcript: plain streaming text flow */
+  .user-prompt { display:flex; align-items:baseline; gap:8px; margin: 0 0 7px; color: var(--fg-bright); }
+  .user-prompt .pmark { color: var(--accent); font-weight:700; flex:none; }
+  .user-prompt .utext { min-width:0; }
+
+  .assistant { padding-left: 2ch; margin-bottom: 16px; }
+  .prose { color: var(--fg); }
+  .prose p { margin: 0 0 5px; }
+  .prose p:last-child { margin-bottom: 0; }
+  .prose ul { margin: 2px 0 5px; padding-left: 16px; }
+  .prose li { margin: 1px 0; }
+  .prose code, .inline-code {
+    font-family: var(--mono);
+    background: var(--code-bg);
+    padding: 0 3px;
+    color: #a7d8b6;
+    font-size: 12px;
+  }
+
+  .steps { margin: 5px 0 7px; }
+  .steps-head { display:flex; align-items:baseline; gap:8px; color: var(--dim); font-size:11px; margin-bottom: 1px; }
+  .steps-head .rule-hint { margin-left:auto; font-size:10.5px; }
+  .step-row { display:flex; align-items:baseline; gap:7px; font-size:11.5px; white-space:nowrap; min-width:0; }
+  .step-row .ico { width: 1ch; flex:none; text-align:center; }
+  .step-row .ico.ok { color: var(--green); }
+  .step-row .ico.run { color: var(--accent); }
+  .step-row .ico.fail { color: var(--red); }
+  .step-row .ico.pending { color: var(--dim); }
+  .step-row .tool { color: var(--fg); flex:none; }
+  .step-row .arg { color: var(--muted); overflow:hidden; text-overflow:ellipsis; flex:1; min-width:0; }
+  .step-row .dur { color: var(--dim); font-size:10.5px; flex:none; }
+  .step-row.running .tool { color: var(--accent); }
+  .step-row.running .arg { color: var(--fg); }
+  .step-row.pending { opacity:.6; }
+
+  /* Dock */
+  .dock { flex:0 0 auto; padding: 0 12px 8px; display:flex; flex-direction:column; gap:5px; }
+  .activity-strip {
+    display:flex; align-items:center; gap:7px;
+    padding: 2px 8px;
+    background: var(--surface);
+    border-left: 2px solid var(--accent);
+    font-size: 11.5px; color: var(--muted);
+  }
+  .activity-strip .act-main { color: var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .activity-strip .act-right { margin-left:auto; color: var(--dim); font-size:10.5px; flex:none; }
+  .queue-strip {
+    display:flex; align-items:center; gap:7px;
+    padding: 1px 8px;
+    font-size: 11px; color: var(--muted);
+    border-left: 2px solid var(--line);
+  }
+  .queue-strip .q-label { color: var(--cyan); flex:none; }
+  .queue-strip .q-text { color: var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .queue-strip .q-right { margin-left:auto; color: var(--dim); font-size:10.5px; flex:none; }
+
+  /* Approval panel: flat rules, reverse selection */
+  .approval {
+    background: #1b1c22;
+    border-top: 1px solid var(--amber);
+    border-bottom: 1px solid var(--line);
+  }
+  .approval-head {
+    display:flex; align-items:baseline; gap:6px;
+    padding: 3px 8px;
+    background: rgba(217,157,102,.08);
+    color: var(--amber); font-size: 11.5px; white-space: nowrap;
+  }
+  .approval-head .ap-target { color: var(--fg); overflow:hidden; text-overflow:ellipsis; }
+  .approval-head .ap-stat { margin-left:auto; font-size:10.5px; flex:none; }
+  .diff { background: var(--code-bg); padding: 3px 0; font-size:11px; line-height:1.48; overflow:auto; max-height: 152px; }
+  .diff-line { display:flex; padding: 0 8px; white-space: pre; }
+  .diff-line .ln { width: 4ch; flex:none; color: var(--dim); user-select:none; text-align:right; padding-right: 1ch; }
+  .diff-line.hunk { color: var(--cyan); }
+  .diff-line.add { background: rgba(126,200,139,.10); color: #a9dcb3; }
+  .diff-line.del { background: rgba(224,100,126,.10); color: #ef9bb0; }
+  .diff-line.ctx { color: var(--muted); }
+  .choices { padding: 3px 0 2px; }
+  .choice { display:flex; align-items:baseline; gap:7px; padding: 1px 8px; color: var(--fg); font-size:11.5px; cursor:pointer; white-space:nowrap; }
+  .choice .num { width: 1ch; flex:none; color: var(--dim); }
+  .choice.sel { background: var(--sel); color: var(--sel-fg); font-weight:600; }
+  .choice.sel .num { color: var(--sel-fg); opacity:.7; }
+  .approval-foot { padding: 2px 8px 4px; display:flex; justify-content:space-between; gap:10px; font-size:10.5px; color:var(--dim); white-space:nowrap; overflow:hidden; }
+
+  /* Palette */
+  .palette {
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    overflow:hidden;
+  }
+  .palette-head {
+    display:flex; justify-content:space-between;
+    padding: 2px 8px;
+    font-size:10.5px; color: var(--dim);
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .palette-row { display:flex; align-items:baseline; gap:12px; padding: 1px 8px; cursor:pointer; white-space:nowrap; }
+  .palette-row .cmd { width: 9ch; flex:none; font-weight:600; font-size:11.5px; color: var(--fg-bright); }
+  .palette-row .desc { color: var(--muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; }
+  .palette-row.sel { background: var(--sel); color: var(--sel-fg); }
+  .palette-row.sel .cmd, .palette-row.sel .desc { color: var(--sel-fg); }
+  .palette-row.sel .desc { opacity:.78; }
+  .palette-foot { padding: 2px 8px 4px; border-top:1px solid var(--line-soft); font-size:10.5px; color:var(--dim); display:flex; gap:12px; }
+
+  /* Composer: terminal input band, square */
+  .composer {
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .composer.busy { border-top-color: rgba(122,168,245,.5); }
+  .composer.disabled { opacity:.62; }
+  .composer-top { display:flex; align-items:flex-start; gap:8px; padding: 6px 8px 3px; }
+  .caret { color: var(--accent); font-weight:700; line-height: 1.5; }
+  .composer textarea {
+    flex:1; min-width:0;
+    background: transparent; border:0; outline:0; resize:none;
+    color: var(--fg-bright);
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+    height: 19px; padding: 0; margin: 0;
+  }
+  .composer textarea::placeholder { color: var(--dim); }
+  .composer-bottom {
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+    padding: 1px 8px 5px 23px;
+    font-size: 10.5px; color: var(--dim);
+    white-space: nowrap; overflow:hidden;
+  }
+  .klist { display:flex; gap:9px; overflow:hidden; }
+  .klist span { display:inline-flex; gap:4px; align-items:baseline; }
+  .klist .kk { color: var(--muted); }
+  .klist .ksep { color: #3c404c; }
+  .composer-right { color: var(--dim); flex:none; }
+
+  /* Status line */
+  .statusbar {
+    flex:0 0 auto; height: 26px;
+    padding: 0 8px;
+    display:flex; align-items:center; justify-content:space-between; gap:14px;
+    background: var(--panel);
+    border-top: 1px solid var(--line-soft);
+    font-family: var(--mono); font-size:10.5px; color:var(--muted);
+    white-space: nowrap; overflow:hidden;
+  }
+  .sb-left, .sb-right { display:flex; align-items:center; gap:8px; overflow:hidden; }
+  .sb-block { padding: 1px 6px; font-weight:700; line-height: 1.5; }
+  .sb-block.mode { background: #8fb7f7; color: var(--sel-fg); }
+  .sb-block.sbx { background: rgba(126,200,139,.16); color: var(--green); }
+  .sb-warn { color: var(--amber); }
+  .sb-sep { color: #3b3f4b; }
+  .sb-hint { color: var(--dim); }
+  .sb-hint .k { color: var(--muted); }
+  .sb-busy { color: var(--accent); }
+  .sb-right .hide-sm { display:inline-flex; align-items:center; gap:4px; }
+
+  /* Empty state */
+  .empty { padding: 14px 2px 0; }
+  .empty-brand { font-size: 11.5px; color: var(--muted); margin-bottom: 12px; }
+  .empty-brand b { color: var(--fg-bright); font-weight:600; }
+  .empty-ws { color: var(--dim); font-size:11.5px; margin-bottom: 16px; }
+  .empty-prompt { color: var(--fg-bright); font-size: 13px; margin-bottom: 12px; }
+  .empty-prompt .pmark { color: var(--accent); font-weight:700; margin-right: 6px; }
+  .sugg-row { display:flex; align-items:baseline; gap:8px; padding: 2px 6px; color: var(--fg); font-size:12px; cursor:pointer; white-space:nowrap; }
+  .sugg-row:hover { background: var(--surface); }
+  .sugg-row .arr { color: var(--muted); flex:none; }
+  .sugg-row .sugg-key { margin-left:auto; color: var(--dim); font-size:10.5px; flex:none; }
+  .empty-foot { margin-top: 18px; padding-top: 8px; border-top: 1px solid var(--line-soft); font-size:10.5px; color: var(--dim); }
+
+  /* Full page overlay (sessions) */
+  .terminal.page-mode .rail { display:none; }
+  .terminal.page-mode .workbench-btn { display:none !important; }
+  .terminal.page-mode .dock { display:none; }
+  .terminal.page-mode .transcript { padding: 10px 12px; overflow:hidden; }
+  .page { height:100%; display:flex; flex-direction:column; min-height:0; }
+  .page-head { display:flex; align-items:baseline; gap:10px; margin-bottom: 7px; flex:0 0 auto; }
+  .page-back { color: var(--dim); font-size:11px; }
+  .page-title { color: var(--fg-bright); font-weight:600; font-size:12.5px; }
+  .page-search { margin-left:auto; display:flex; align-items:baseline; gap:6px; background: var(--surface); border:1px solid var(--line); padding: 0 6px; color: var(--dim); font-size:11px; min-width: 190px; }
+  .page-search .cursor { width:1ch; height:12px; background: var(--accent); display:inline-block; animation: pulse 1.2s infinite; }
+  .page-cols { flex:1; min-height:0; display:flex; min-height:0; }
+  .page-list { flex:1; min-width:0; overflow:auto; padding-right: 10px; }
+  .page-detail { flex: 0 0 230px; border-left:1px solid var(--line-soft); padding: 2px 0 0 14px; align-self:flex-start; }
+  .sess-row { padding: 3px 6px; cursor:pointer; }
+  .sess-row:hover { background: var(--surface); }
+  .sess-row.sel { background: var(--sel); color: var(--sel-fg); }
+  .sess-top { display:flex; align-items:baseline; gap:6px; white-space:nowrap; }
+  .sess-title { font-weight:600; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; }
+  .sess-time { margin-left:auto; font-size:10.5px; opacity:.65; flex:none; }
+  .sess-sub { font-size:10.5px; opacity:.7; padding-left: 2ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .page-group { font-size:10px; letter-spacing:.09em; color:var(--dim); margin: 9px 6px 3px; border-bottom: 1px solid var(--line-soft); padding-bottom: 2px; }
+  .page-group:first-child { margin-top: 0; }
+  .pd-title { color:var(--fg-bright); font-weight:600; margin-bottom: 1px; }
+  .pd-sub { color:var(--dim); font-size:10.5px; margin-bottom: 8px; }
+  .pd-row { display:flex; justify-content:space-between; gap:10px; font-size:11px; color:var(--muted); padding: 2px 0; border-bottom:1px solid var(--line-soft); }
+  .pd-row b { color: var(--fg); font-weight:500; }
+  .pd-actions { margin-top: 8px; font-size:10.5px; color:var(--dim); display:flex; flex-direction:column; gap:2px; }
+  .pd-actions .k { color: var(--muted); }
+
+  /* Responsive tiers */
+  @container (max-width: 920px) {
+    .rail {
+      position:absolute; top:0; right:0; bottom:0;
+      width: min(338px, 90%);
+      transform: translateX(104%);
+      transition: transform .15s ease;
+      z-index: 30;
+      border-left: 1px solid var(--line);
+      box-shadow: -12px 0 28px rgba(0,0,0,.42);
+    }
+    .terminal.rail-open .rail { transform: translateX(0); }
+    .rail-backdrop {
+      display:block; position:absolute; inset:0; z-index:25;
+      background: rgba(8,9,12,.5);
+      opacity:0; pointer-events:none; transition: opacity .15s;
+    }
+    .terminal.rail-open .rail-backdrop { opacity:1; pointer-events:auto; }
+    .rail-close { display:inline-block; }
+    .wb-btn { display:inline-flex; }
+    .tbar .workspace, .tbar .ws-sep { display:none; }
+    .page-detail { display:none; }
+  }
+  @container (max-width: 700px) {
+    .terminal { height: 620px; }
+    .tbar { padding: 0 8px; gap:6px; }
+    .tbar .branch, .tbar .branch-sep { display:none; }
+    .tbar .model-pill .effort { display:none; }
+    .ctx-meter .ctx-label { display:none; }
+    .transcript { padding: 8px 10px 6px; }
+    .dock { padding: 0 10px 6px; }
+    .composer-bottom { padding-left: 18px; }
+    .klist .hide-sm { display:none; }
+    .statusbar { padding: 0 6px; }
+    .sb-right .hide-sm { display:none; }
+    .empty { padding-top: 8px; }
+    .page-search { min-width: 110px; }
+  }
+
+  /* Notes below */
+  .notes { margin-top: 22px; display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; }
+  .note-card { background: var(--stage-panel); border: 1px solid var(--stage-border); padding: 12px; }
+  .note-card h3 { margin: 0 0 7px; font-family: var(--mono); font-size: 10.5px; font-weight:600; color:#dfe2ea; letter-spacing:.08em; }
+  .note-card p { margin: 0 0 6px; font-size: 11.5px; color:#888e9e; line-height:1.6; }
+  .note-card p:last-child { margin-bottom:0; }
+  .note-card ul { margin: 0; padding-left: 16px; color:#888e9e; font-size: 11.5px; line-height:1.65; }
+  .note-card li { margin-bottom: 3px; }
+  .note-card code { font-family: var(--mono); font-size: 10.5px; color:#a7d8b6; background:#191b20; padding:0 3px; }
+  .map-table { width:100%; border-collapse:collapse; font-family: var(--mono); font-size:10.5px; }
+  .map-table td { padding: 3px 0; vertical-align: top; border-bottom:1px solid #1f222a; color:#888e9e; }
+  .map-table tr:last-child td { border-bottom:0; }
+  .map-table td:first-child { color:#aeb3c1; width: 44%; }
+  .map-table td:last-child { color:#9bb7e8; }
+  .ascii {
+    font-family: var(--mono); font-size: 10px; line-height: 1.5;
+    color: #8f96a8; white-space: pre; background:#111317;
+    border:1px solid #22252e; padding: 8px 9px; margin-top: 6px;
+    overflow-x:auto;
+  }
+  @media (max-width: 900px) { .notes { grid-template-columns: 1fr; } .legend { display:none; } }
+</style>
+</head>
+<body>
+<div class="workbench">
+  <header class="page-head">
+    <div>
+      <div class="kicker">PYLON · TUI LAYOUT PROTOTYPE</div>
+      <h1>Agent 布局原型 <span class="ver">TUI</span></h1>
+      <p class="lede">终端字符网格与键盘交互：顶部上下文行 · 主列流式输出 + Workbench 侧栏 · 底部输入条与状态行。</p>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--sel)"></i>焦点 / 选中</span>
+      <span><i style="background:var(--amber)"></i>审批 / 模式</span>
+      <span><i style="background:var(--green)"></i>完成 / 沙箱</span>
+      <span><i style="background:var(--dim)"></i>次要信息</span>
+    </div>
+  </header>
+
+  <section class="controls">
+    <div class="ctrl-group">
+      <span class="ctrl-label">场景</span>
+      <div class="seg" id="scenarioBtns"></div>
+    </div>
+    <div class="ctrl-group">
+      <span class="ctrl-label">宽度</span>
+      <div class="seg" id="widthBtns">
+        <button data-width="wide" class="active">118 列</button>
+        <button data-width="mid">96 列</button>
+        <button data-width="narrow">78 列</button>
+      </div>
+    </div>
+    <div class="ctrl-group right">
+      <span class="ctrl-note">键盘：1–6 场景 · w 切宽度 · Tab 切 Workbench 标签 · j/k 审批项 · b 抽屉</span>
+    </div>
+  </section>
+
+  <div class="term-stage">
+    <div class="terminal-window" id="win" data-width="wide">
+      <div class="win-bar">
+        <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+        <span class="win-title">pylon — ~/codes/myself/zig-agent</span>
+        <span id="winMeta">118 × 40</span>
+      </div>
+
+      <div class="terminal" id="terminal">
+        <header class="tbar">
+          <div class="tbar-left">
+            <span class="brand">◆ pylon</span>
+            <span class="sep">│</span>
+            <span class="session-name" id="sessionName">daemon-worker-isolation</span>
+            <span class="sep branch-sep">│</span>
+            <span class="branch" id="branchName">feat/supervisor</span>
+            <span class="sep ws-sep">│</span>
+            <span class="workspace" id="workspaceName">~/codes/myself/zig-agent</span>
+          </div>
+          <div class="tbar-right">
+            <span class="model-pill" id="modelPill">gpt-5.4<span class="effort">·high</span></span>
+            <span class="ctx-meter" id="ctxMeter"></span>
+            <button class="wb-btn" id="wbBtn">workbench</button>
+          </div>
+        </header>
+
+        <div class="shell">
+          <main class="main">
+            <div class="transcript" id="transcript"></div>
+            <div class="dock" id="dock"></div>
+          </main>
+          <aside class="rail" id="rail">
+            <div class="rail-tabs" id="railTabs"></div>
+            <div class="rail-body" id="railBody"></div>
+            <div class="rail-foot" id="railFoot"></div>
+          </aside>
+          <div class="rail-backdrop" id="railBackdrop"></div>
+        </div>
+
+        <footer class="statusbar">
+          <div class="sb-left" id="sbLeft"></div>
+          <div class="sb-right" id="sbRight"></div>
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <div class="note-card">
+      <h3>LAYOUT</h3>
+      <div class="ascii">┌─ tbar: session │ branch │ path     model ctx ─┐
+│ conversation (stream)   │ workbench            │
+│ ❯ input                 │ Tasks Vars Changes   │
+│   output / steps        │ Usage                │
+├─────────────────────────┤                      │
+│ approval / palette      │                      │
+│ activity / queue        │                      │
+│ ❯ composer              │                      │
+└─────────────────────────┴──────────────────────┤
+│ AUTO-EDIT  sbx on    ctrl+b workbench  ? help  │
+└────────────────────────────────────────────────┘</div>
+    </div>
+    <div class="note-card">
+      <h3>MAPPING</h3>
+      <table class="map-table">
+        <tr><td>/vars drawer</td><td>workbench › Vars</td></tr>
+        <tr><td>/tasks, subagents</td><td>workbench › Tasks</td></tr>
+        <tr><td>workspace diff</td><td>workbench › Changes</td></tr>
+        <tr><td>usage / context</td><td>tbar + workbench › Usage</td></tr>
+        <tr><td>approval modal</td><td>dock 上方，保留时间线</td></tr>
+        <tr><td>/models /config /skills /mcp</td><td>full-page overlay, Esc back</td></tr>
+        <tr><td>queue / steer</td><td>composer 上方单行</td></tr>
+        <tr><td>role cards / timestamps</td><td>去掉；❯ 回显输入，输出直接流式接续</td></tr>
+      </table>
+    </div>
+    <div class="note-card">
+      <h3>KEYS & RESPONSIVE</h3>
+      <ul>
+        <li><b>≥100 列</b>：主列 + 33ch Workbench 并排。</li>
+        <li><b>80–99 列</b>：Workbench 收为右侧抽屉，header 显示 <code>workbench</code>，<code>b</code>/<code>ctrl+b</code> 开关。</li>
+        <li><b>&lt;80 列</b>：隐藏分支、effort、次要键位提示；审批与补全仍贴 composer 上方。</li>
+        <li>选中、表单、列表都用终端惯用的反色条与 <code>❯</code> 光标，不用卡片、圆角、阴影。</li>
+        <li>快捷键保持：<code>ctrl+b</code> 任务、<code>ctrl+o</code> 步骤、<code>ctrl+t</code> 思考、<code>shift+tab</code> 模式；建议 <code>alt+1..4</code> 直达 Workbench 标签。</li>
+        <li>假设：只调整布局与交互呈现，不改配色体系、不新增 daemon 能力。</li>
+      </ul>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const SCENARIOS = [
+    { id: "empty",    label: "空态" },
+    { id: "chat",     label: "对话" },
+    { id: "running",  label: "运行中" },
+    { id: "approval", label: "审批" },
+    { id: "palette",  label: "补全" },
+    { id: "sessions", label: "会话页" },
+  ];
+  const WIDTHS = ["wide", "mid", "narrow"];
+
+  const RAIL_TABS = [
+    { id: "tasks",   label: "Tasks" },
+    { id: "vars",    label: "Vars" },
+    { id: "changes", label: "Changes" },
+    { id: "usage",   label: "Usage" },
+  ];
+
+  const state = {
+    scenario: "chat",
+    railTab: "tasks",
+    width: "wide",
+    approvalSel: 0,
+    railOpen: false,
+  };
+
+  const META = {
+    empty:    { title: "new session",            branch: "main",           ctx: 0  },
+    chat:     { title: "daemon-worker-isolation", branch: "feat/supervisor", ctx: 62 },
+    running:  { title: "daemon-worker-isolation", branch: "feat/supervisor", ctx: 68 },
+    approval: { title: "layout-workbench",       branch: "feat/tui-layout", ctx: 71 },
+    palette:  { title: "new session",            branch: "main",           ctx: 34 },
+    sessions: { title: "daemon-worker-isolation", branch: "feat/supervisor", ctx: 62 },
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const term = $("terminal");
+  const transcriptEl = $("transcript");
+  const dockEl = $("dock");
+  const railBody = $("railBody");
+  const railTabs = $("railTabs");
+  const railFoot = $("railFoot");
+
+  const esc = (s) => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const blocks = (n, total = 10) => "▰".repeat(n) + "▱".repeat(Math.max(0, total - n));
+
+  // ── chrome ──────────────────────────────────────────────────
+  function renderScenarioButtons() {
+    $("scenarioBtns").innerHTML = SCENARIOS.map((s, i) =>
+      `<button data-scenario="${s.id}" class="${state.scenario === s.id ? "active" : ""}" title="${i + 1}">${s.label}</button>`
+    ).join("");
+  }
+
+  function renderHeader() {
+    const m = META[state.scenario];
+    $("sessionName").textContent = m.title;
+    $("branchName").textContent = m.branch;
+    const pct = m.ctx;
+    const onCount = pct === 0 ? 0 : Math.max(1, Math.round(pct / 20));
+    let bars = "";
+    for (let i = 0; i < 5; i++) {
+      bars += `<span class="${i < onCount ? "on" : "off"}">${i < onCount ? "▰" : "▱"}</span>`;
+    }
+    $("ctxMeter").innerHTML = `<span class="ctx-label">ctx</span><span class="ctx-bars">${bars}</span><span>${pct}%</span>`;
+    $("winMeta").textContent = state.width === "wide" ? "118 × 40" : state.width === "mid" ? "96 × 40" : "78 × 40";
+  }
+
+  function renderRailTabs() {
+    const fresh = state.scenario === "empty";
+    let html = RAIL_TABS.map(t => {
+      const cnt = fresh ? 0 : t.id === "tasks" ? 2 : t.id === "changes" ? 3 : 0;
+      const live = (t.id === "tasks" && state.scenario === "running") ? `<span class="ok">●</span>` : "";
+      return `<button class="rail-tab ${state.railTab === t.id ? "active" : ""}" data-tab="${t.id}">${t.label}${cnt ? ` ${cnt}` : ""}${live ? " " + live : ""}</button>`;
+    }).join("");
+    html += `<button class="rail-close" id="railClose">esc</button>`;
+    railTabs.innerHTML = html;
+  }
+
+  // ── transcript ──────────────────────────────────────────────
+  function stepsCard(rows) {
+    const rowsHtml = rows.map(r => {
+      const ico = r.state === "ok" ? `<span class="ico ok">✓</span>`
+                : r.state === "run" ? `<span class="ico run spin">⠹</span>`
+                : r.state === "fail" ? `<span class="ico fail">✗</span>`
+                : `<span class="ico pending">○</span>`;
+      return `<div class="step-row ${r.state}">${ico}<span class="tool">${esc(r.tool)}</span><span class="arg">${esc(r.arg)}</span><span class="dur">${esc(r.dur || "")}</span></div>`;
+    }).join("");
+    const done = rows.some(r => r.state === "ok") ? " · 18.4s" : "";
+    return `<div class="steps">
+      <div class="steps-head"><span>▾ steps · ${rows.length}${done}</span><span class="rule-hint">ctrl+o</span></div>
+      <div class="steps-body">${rowsHtml}</div>
+    </div>`;
+  }
+
+  function userMsg(text) {
+    return `<div class="user-prompt"><span class="pmark">❯</span><span class="utext">${text}</span></div>`;
+  }
+
+  function transcriptEmpty() {
+    return `<div class="empty">
+      <div class="empty-brand"><span class="dim">&gt;_</span> <b>pylon</b> <span class="dim">v0.2.0</span></div>
+      <div class="empty-ws">~/codes/myself/zig-agent · main</div>
+      <div class="empty-prompt"><span class="pmark">❯</span>今天想改点什么？</div>
+      <div class="sugg-row" data-sugg="chat"><span class="arr">&gt;</span><span>解释这个仓库的 daemon 架构</span><span class="sugg-key">alt+1</span></div>
+      <div class="sugg-row" data-sugg="chat"><span class="arr">&gt;</span><span>修复最近的失败测试并说明原因</span><span class="sugg-key">alt+2</span></div>
+      <div class="sugg-row" data-sugg="sessions"><span class="arr">&gt;</span><span>继续上次的会话</span><span class="sugg-key">ctrl+r</span></div>
+      <div class="empty-foot">AGENTS.md loaded · 6 skills · 2 MCP servers · sandbox on</div>
+    </div>`;
+  }
+
+  function transcriptChat() {
+    return `
+      ${userMsg("帮我把 daemon worker 的会话隔离检查补上，顺便跑一下相关测试。")}
+      <div class="assistant">
+        <div class="prose"><p>我先看一下 <code>supervisor.zig</code> 和现有的隔离测试，再补上缺失的用例。</p></div>
+        ${stepsCard([
+          { state:"ok", tool:"python_repl", arg:"inspect supervisor + daemon tests", dur:"0.8s" },
+          { state:"ok", tool:"edit", arg:"zig/daemon/supervisor.zig", dur:"+42 −8" },
+          { state:"ok", tool:"edit", arg:"zig/daemon/server.zig", dur:"+15 −4" },
+          { state:"ok", tool:"sh.run", arg:"bun test daemon/supervisor", dur:"12.1s" },
+        ])}
+        <div class="prose">
+          <p>已补上会话隔离检查：</p>
+          <ul>
+            <li>根会话各自运行在独立 worker 进程里，父进程只转发 <code>attach</code> 与 turn 事件。</li>
+            <li>新增 3 个 E2E 用例，覆盖 worker 重启、孤儿进程回收和并发 attach。</li>
+          </ul>
+          <p>测试通过：<span class="ok">14 passed · 0 failed</span>（<code>bun test tests/daemon-worker.test.ts</code>）。</p>
+        </div>
+      </div>
+      ${userMsg("很好，把状态栏里的沙箱提示也顺手统一一下。")}
+      <div class="assistant">
+        <div class="prose"><p>已把沙箱状态统一为 <span class="inline-code">sbx on</span> / <span class="inline-code">sbx off</span> 两种文案，颜色与权限模式对齐；状态栏不再单独占用长文案。</p></div>
+      </div>`;
+  }
+
+  function transcriptRunning() {
+    return `
+      ${userMsg("重构 terminal 的布局分区，并实时给我看进度。")}
+      <div class="assistant">
+        <div class="prose"><p>我先把现有布局拆成 <span class="inline-code">header / transcript / workbench / dock</span> 四块，再逐个迁移。</p></div>
+        ${stepsCard([
+          { state:"ok",  tool:"python_repl", arg:"read terminal.zig · composer.zig", dur:"0.6s" },
+          { state:"ok",  tool:"edit", arg:"zig/clients/tui/terminal.zig", dur:"+12 −4" },
+          { state:"run", tool:"edit", arg:"zig/clients/tui/components/composer.zig", dur:"" },
+          { state:"pending", tool:"sh.run", arg:"bun run test:zig", dur:"" },
+        ])}
+        <div class="prose"><p>正在修改 <code>composer.zig</code> 的底部 hint 行与输入区边界…<span class="acc pulse">▍</span></p></div>
+      </div>`;
+  }
+
+  function transcriptApproval() {
+    return `
+      ${userMsg("把顶部上下文行和右侧 Workbench 的分隔弱化一点，和输入条对齐。")}
+      <div class="assistant">
+        <div class="prose"><p>接下来会修改 <code>terminal.zig</code> 的布局入口，并调整 <code>theme.zig</code> 里的分隔线色阶；涉及工作区文件写入，需要你确认一次。</p></div>
+        ${stepsCard([
+          { state:"ok", tool:"python_repl", arg:"inspect layout constants", dur:"0.5s" },
+          { state:"run", tool:"edit", arg:"zig/clients/tui/terminal.zig", dur:"waiting" },
+        ])}
+      </div>`;
+  }
+
+  function transcriptPalette() {
+    return `
+      ${userMsg("帮我选一个更省 context 的模型，然后看下当前有哪些后台任务。")}
+      <div class="assistant">
+        <div class="prose"><p>可以直接用 <code>/model</code> 切换模型；后台任务和子 Agent 已收进右侧 <span class="inline-code">Workbench › Tasks</span>，按 <span class="inline-code">ctrl+b</span> 可随时展开。</p></div>
+      </div>`;
+  }
+
+  function pageSessions() {
+    const rows = [
+      { g: "TODAY" },
+      { title: "daemon-worker-isolation", sel: true, time: "2m ago", sub: "~/codes/myself/zig-agent · 12 turns · 62% ctx" },
+      { title: "layout-workbench", time: "1h ago", sub: "~/codes/myself/zig-agent · 8 turns · 41% ctx" },
+      { title: "tui-status-badges", time: "3h ago", sub: "~/codes/myself/zig-agent · 21 turns · 74% ctx" },
+      { g: "YESTERDAY" },
+      { title: "mcp-trust-request", time: "18h ago", sub: "~/codes/myself/pylon-site · 5 turns" },
+      { title: "kernel-snapshot-restore", time: "22h ago", sub: "~/codes/myself/zig-agent · 16 turns" },
+    ];
+    const list = rows.map(r => {
+      if (r.g) return `<div class="page-group">${r.g}</div>`;
+      return `<div class="sess-row ${r.sel ? "sel" : ""}">
+        <div class="sess-top"><span class="sess-title">${r.sel ? "❯ " : "  "}${esc(r.title)}</span><span class="sess-time">${esc(r.time)}</span></div>
+        <div class="sess-sub">${esc(r.sub)}</div>
+      </div>`;
+    }).join("");
+    return `<div class="page">
+      <div class="page-head">
+        <span class="page-back">pylon ›</span>
+        <span class="page-title">Sessions</span>
+        <div class="page-search"><span>search:</span><span>sessions…</span><span class="cursor"></span></div>
+      </div>
+      <div class="page-cols">
+        <div class="page-list">${list}</div>
+        <div class="page-detail">
+          <div class="pd-title">daemon-worker-isolation</div>
+          <div class="pd-sub">~/codes/myself/zig-agent</div>
+          <div class="pd-row"><span>branch</span><b>feat/supervisor</b></div>
+          <div class="pd-row"><span>turns</span><b>12</b></div>
+          <div class="pd-row"><span>context</span><b>62%</b></div>
+          <div class="pd-row"><span>updated</span><b>2m ago</b></div>
+          <div class="pd-actions">
+            <span><span class="k">enter</span> attach</span>
+            <span><span class="k">ctrl+n</span> new session</span>
+            <span><span class="k">ctrl+r</span> resume latest</span>
+            <span><span class="k">esc</span> back</span>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderTranscript() {
+    const s = state.scenario;
+    term.classList.toggle("page-mode", s === "sessions");
+    if (s === "empty") transcriptEl.innerHTML = transcriptEmpty();
+    else if (s === "chat") transcriptEl.innerHTML = transcriptChat();
+    else if (s === "running") transcriptEl.innerHTML = transcriptRunning();
+    else if (s === "approval") transcriptEl.innerHTML = transcriptApproval();
+    else if (s === "palette") transcriptEl.innerHTML = transcriptPalette();
+    else transcriptEl.innerHTML = pageSessions();
+  }
+
+  // ── dock ────────────────────────────────────────────────────
+  function composerHtml(opts = {}) {
+    return `<div class="composer ${opts.busy ? "busy" : ""} ${opts.disabled ? "disabled" : ""}">
+      <div class="composer-top">
+        <span class="caret">❯</span>
+        <textarea id="promptInput" rows="1" placeholder="${opts.placeholder || "Ask Pylon to do anything…"}" ${opts.disabled ? "disabled" : ""}>${opts.value || ""}</textarea>
+      </div>
+      <div class="composer-bottom">
+        <div class="klist">
+          ${opts.busy
+            ? `<span><span class="kk">enter</span> queue</span><span><span class="kk">alt+enter</span> follow-up</span><span class="hide-sm"><span class="kk">esc</span> interrupt</span>`
+            : `<span><span class="kk">enter</span> send</span><span><span class="kk">shift+enter</span> newline</span><span><span class="kk">/</span> commands</span><span class="hide-sm"><span class="kk">@</span> files</span><span class="hide-sm"><span class="kk">shift+tab</span> mode</span>`}
+        </div>
+        <div class="composer-right">${opts.busy ? "auto-edit" : "auto-edit · sbx on"}</div>
+      </div>
+    </div>`;
+  }
+
+  function approvalHtml() {
+    const lines = [
+      ["hunk", "", "@@ -148,7 +148,9 @@ pub fn paint(t: *Terminal, f: view.Frame)"],
+      ["ctx",  "148", "      const screen = t.surface();"],
+      ["del",  "149", "-     const layout = try composer.Layout.measure(screen, f, show_working);"],
+      ["del",  "150", "-     try t.paintTimelineAndVars(f, a, 0, layout.palette.y);"],
+      ["add",  "149", "+     const layout = try layout.measure(screen, f, show_working);"],
+      ["add",  "150", "+     try t.paintChrome(f, a, layout);"],
+      ["add",  "151", "+     try t.paintMain(f, a, layout);"],
+      ["ctx",  "152", "      try t.paintWorkbench(f, a, layout);"],
+    ].map(([cls, ln, text]) =>
+      `<div class="diff-line ${cls}"><span class="ln">${ln}</span>${esc(text)}</div>`
+    ).join("");
+    const choices = ["允许本次修改", "本会话自动允许编辑工作区文件", "拒绝并填写反馈"];
+    const sel = state.approvalSel;
+    return `<div class="approval">
+      <div class="approval-head">
+        <span>⚠</span><span>需要审批</span><span class="dim">·</span>
+        <span class="ap-target">edit zig/clients/tui/terminal.zig</span>
+        <span class="ap-stat"><span class="ok">+3</span> <span class="err">−2</span></span>
+      </div>
+      <div class="diff">${lines}</div>
+      <div class="choices">
+        ${choices.map((c, i) => `<div class="choice ${i === sel ? "sel" : ""}" data-choice="${i}"><span class="num">${i + 1}</span><span>${c}</span></div>`).join("")}
+      </div>
+      <div class="approval-foot">
+        <span>↑↓ 选择 · 1/2/3 快捷选择 · Enter 确认</span>
+        <span>Esc 拒绝</span>
+      </div>
+    </div>`;
+  }
+
+  function paletteHtml() {
+    const rows = [
+      ["/model", "choose model and reasoning effort"],
+      ["/config", "configure provider, base URL and API key"],
+      ["/vars", "open Workbench › Vars"],
+      ["/tasks", "open Workbench › Tasks (ctrl+b)"],
+      ["/skills", "inspect & toggle discovered skills"],
+      ["/mcp", "inspect MCP servers and trust status"],
+      ["/sessions", "list sessions and attach / create"],
+    ];
+    return `<div class="palette">
+      <div class="palette-head"><span>Commands · 7 matches</span><span>esc close</span></div>
+      ${rows.map((r, i) => `<div class="palette-row ${i === 0 ? "sel" : ""}"><span class="cmd">${r[0]}</span><span class="desc">${r[1]}</span></div>`).join("")}
+      <div class="palette-foot"><span>↑↓ 选择</span><span>Enter 运行</span><span>Tab 补全</span></div>
+    </div>`;
+  }
+
+  function renderDock() {
+    const s = state.scenario;
+    if (s === "sessions") { dockEl.style.display = "none"; dockEl.innerHTML = ""; return; }
+    dockEl.style.display = "flex";
+    let html = "";
+    if (s === "approval") {
+      html += approvalHtml();
+      html += composerHtml({ disabled: true, placeholder: "处理审批后继续输入…" });
+    } else if (s === "palette") {
+      html += paletteHtml();
+      html += composerHtml({ value: "/mod" });
+    } else if (s === "running") {
+      html += `<div class="activity-strip">
+        <span class="spin">⠹</span>
+        <span class="act-main">Working · 14s · edit <span class="muted">zig/clients/tui/components/composer.zig</span></span>
+        <span class="act-right">esc interrupt</span>
+      </div>`;
+      html += `<div class="queue-strip">
+        <span class="q-label">↳ Queue 1</span>
+        <span class="q-text">"更新 docs/DESIGN.md 的目录说明"</span>
+        <span class="q-right">alt+↑ edit</span>
+      </div>`;
+      html += composerHtml({ busy: true, value: "顺便把测试也跑一下", placeholder: "输入会排队，Alt+Enter 追加…" });
+    } else {
+      html += composerHtml({});
+    }
+    dockEl.innerHTML = html;
+    const ta = $("promptInput");
+    if (ta) {
+      const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(76, ta.scrollHeight) + "px"; };
+      ta.addEventListener("input", fit);
+      fit();
+    }
+  }
+
+  // ── workbench ───────────────────────────────────────────────
+  function railTasks() {
+    if (state.scenario === "empty") {
+      return `<div class="rail-empty"><b>no background tasks</b>子 Agent 与后台 shell 会出现在这里<br>ctrl+b 打开全页</div>`;
+    }
+    return `
+      <div class="sec-title"><span>RUNNING</span><span>2</span></div>
+      <div class="task-row sel">
+        <div class="task-top"><span class="marker">❯</span><span class="spin">⠹</span><span class="task-name">rlm · explore layout</span><span class="task-time">42s</span></div>
+        <div class="task-sub">child session · 3 steps · 62% ctx</div>
+        <div class="task-bar"><span class="on">${blocks(4)}</span></div>
+        <div class="task-note">scanning terminal.zig / composer.zig layout entry</div>
+      </div>
+      <div class="task-row">
+        <div class="task-top"><span class="marker"> </span><span class="spin">⠹</span><span class="task-name">sh · bun test</span><span class="task-time">1m 18s</span></div>
+        <div class="task-sub">bg-3.log · 1.2k lines · exit pending</div>
+        <div class="task-bar"><span class="on green">${blocks(8)}</span></div>
+        <div class="task-note">last line: zig build test … (running)</div>
+      </div>
+      <div class="sec-title"><span>COMPLETED</span><span>1</span></div>
+      <div class="task-row">
+        <div class="task-top"><span class="marker"> </span><span class="ok">✓</span><span class="task-name">rlm · review diff</span><span class="task-time">2m ago</span></div>
+        <div class="task-sub">4 steps · 18.4s · 2 files</div>
+      </div>`;
+  }
+
+  function railVars() {
+    if (state.scenario === "empty") {
+      return `<div class="rail-empty"><b>python kernel not started</b>第一次执行 python_repl 或 !&lt;python&gt; 后<br>变量会实时列在这里</div>`;
+    }
+    return `
+      <div class="sec-title"><span>PYTHON KERNEL</span><span>3 vars · 17.2 KB</span></div>
+      <div class="var-row sel"><span class="marker">❯</span><span class="var-name">df</span><span class="var-type">DataFrame</span><span class="var-size">12.4 KB</span></div>
+      <div class="var-prev">shape=(184, 6) cols=[file, kind, rows, …]</div>
+      <div class="var-row"><span class="marker"> </span><span class="var-name">diffs</span><span class="var-type">list[str]</span><span class="var-size">4.1 KB</span></div>
+      <div class="var-prev">['zig/clients/tui/terminal.zig', …]</div>
+      <div class="var-row"><span class="marker"> </span><span class="var-name">layout</span><span class="var-type">dict</span><span class="var-size">680 B</span></div>
+      <div class="var-prev">{'rail': 32, 'dock': True, 'header': 1}</div>`;
+  }
+
+  function railChanges() {
+    if (state.scenario === "empty") {
+      return `<div class="rail-empty"><b>working tree clean</b>本轮修改的文件与 diff 统计会出现在这里</div>`;
+    }
+    const files = [
+      ["zig/daemon/supervisor.zig", 42, 8, 5, 1],
+      ["zig/clients/tui/terminal.zig", 15, 4, 4, 1],
+      ["zig/clients/tui/components/composer.zig", 5, 3, 2, 1],
+    ];
+    const rows = files.map(([p, a, d, pa, da], i) => {
+      const rest = Math.max(0, 10 - pa - da);
+      return `<div class="chg-row ${i === 0 ? "sel" : ""}">
+        <div class="chg-top"><span class="marker">${i === 0 ? "❯" : " "}</span><span class="chg-path">${p}</span><span class="chg-stat"><span class="plus">+${a}</span> <span class="minus">−${d}</span></span></div>
+        <div class="chg-bar"><span class="p">${"▰".repeat(pa)}</span><span class="m">${"▰".repeat(da)}</span><span class="rest">${"▱".repeat(rest)}</span></div>
+      </div>`;
+    }).join("");
+    return `
+      <div class="sec-title"><span>WORKING TREE</span><span class="chg-total">3 files · +62 −15</span></div>
+      ${rows}`;
+  }
+
+  function railUsage() {
+    const pct = META[state.scenario].ctx;
+    const windowK = 128;
+    const usedK = Math.round(windowK * pct / 100);
+    const sys = 8.2, tools = 3.1;
+    const msgs = Math.max(0, +(usedK - sys - tools).toFixed(1));
+    const ratio = pct / 100;
+    const filled = Math.max(0, Math.round(ratio * 20));
+    const bars = `<span class="on" style="color:var(--accent)">${"█".repeat(filled)}</span><span class="off" style="color:var(--surface-3)">${"░".repeat(20 - filled)}</span>`;
+    const spark = `<span class="hi">▂</span>▄▂<span class="hi">▅</span>▇▄<span class="hi">▆</span>`;
+    return `
+      <div class="sec-title"><span>CONTEXT</span><span>${usedK}k / ${windowK}k</span></div>
+      <div class="usage-big"><b>${pct}%</b><span>used · auto-compact at 85%</span></div>
+      <div class="usage-barline">${bars}</div>
+      <div class="legend-row"><span class="sw" style="color:var(--purple)">●</span>system + instructions<span class="val">${sys.toFixed(1)}k</span></div>
+      <div class="legend-row"><span class="sw" style="color:var(--cyan)">●</span>tools / skills / mcp<span class="val">${tools.toFixed(1)}k</span></div>
+      <div class="legend-row"><span class="sw" style="color:var(--accent)">●</span>messages<span class="val">${msgs.toFixed(1)}k</span></div>
+      <div class="sec-title" style="margin-top:10px"><span>SESSION</span><span></span></div>
+      <div class="kv"><span>cost</span><b>$0.34</b></div>
+      <div class="kv"><span>tokens in / out</span><b>${(usedK*1.2).toFixed(1)}k / 1.8k</b></div>
+      <div class="kv"><span>cached</span><b>31.4k</b></div>
+      <div class="sparkline">${spark}</div>`;
+  }
+
+  function renderRail() {
+    const tab = state.railTab;
+    if (tab === "tasks") railBody.innerHTML = railTasks();
+    else if (tab === "vars") railBody.innerHTML = railVars();
+    else if (tab === "changes") railBody.innerHTML = railChanges();
+    else railBody.innerHTML = railUsage();
+    const foots = {
+      tasks: ["ctrl+b  /tasks 全页", "alt+1..4 切标签"],
+      vars: ["↑↓ 预览值", "! 直接执行"],
+      changes: ["enter 查看 diff", "ctrl+s 暂存草稿"],
+      usage: ["src: llm.usage", "/usage 全页"],
+    };
+    railFoot.innerHTML = foots[tab].map(x => `<span>${x}</span>`).join("");
+    renderRailTabs();
+  }
+
+  // ── statusbar ───────────────────────────────────────────────
+  function renderStatus() {
+    const s = state.scenario;
+    let left = `<span class="sb-block mode">AUTO-EDIT</span><span class="sb-block sbx">sbx on</span>`;
+    if (s === "approval") left += `<span class="sb-warn">⚠ 等待审批</span>`;
+    if (s === "running") left += `<span class="muted">1 queued</span>`;
+    let right = "";
+    const hk = (k, label) => `<span><span class="k">${k}</span> ${label}</span>`;
+    if (s === "running") right = `<span class="sb-busy">⠹ Working 14s</span><span class="sb-sep">│</span>${hk("esc", "interrupt")}<span class="hide-sm">${hk("ctrl+b", "workbench")}</span>`;
+    else if (s === "approval") right = `<span class="hide-sm">↑↓ select</span><span>1/2/3 quick</span><span><span class="k">enter</span> confirm</span><span><span class="k">esc</span> reject</span>`;
+    else if (s === "palette") right = `<span>↑↓ move</span><span><span class="k">enter</span> run</span><span><span class="k">esc</span> close</span>`;
+    else if (s === "sessions") right = `<span>↑↓ select</span><span><span class="k">enter</span> attach</span><span><span class="k">esc</span> back</span>`;
+    else right = `<span class="hide-sm">${hk("ctrl+b", "workbench")}</span><span class="hide-sm">${hk("ctrl+o", "steps")}</span><span>${hk("?", "help")}</span>`;
+    $("sbLeft").innerHTML = left;
+    $("sbRight").innerHTML = right;
+  }
+
+  // ── render ─────────────────────────────────────────────────
+  function render() {
+    renderHeader();
+    renderDock();
+    renderTranscript();
+    renderRail();
+    renderStatus();
+    renderScenarioButtons();
+    term.classList.toggle("rail-open", state.railOpen && state.width !== "wide" && state.scenario !== "sessions");
+    $("win").dataset.width = state.width;
+    document.querySelectorAll("#widthBtns button").forEach(b => b.classList.toggle("active", b.dataset.width === state.width));
+    requestAnimationFrame(() => {
+      if (state.scenario === "empty" || state.scenario === "sessions") transcriptEl.scrollTop = 0;
+      else transcriptEl.scrollTop = transcriptEl.scrollHeight;
+    });
+  }
+
+  // ── actions ────────────────────────────────────────────────
+  function setScenario(id) {
+    state.scenario = id;
+    state.railOpen = false;
+    state.approvalSel = 0;
+    if (id === "running") state.railTab = "vars";
+    else if (id === "approval") state.railTab = "changes";
+    else state.railTab = "tasks";
+    render();
+  }
+  function setWidth(w) {
+    state.width = w;
+    state.railOpen = false;
+    render();
+  }
+  function cycleRail() {
+    const i = RAIL_TABS.findIndex(t => t.id === state.railTab);
+    state.railTab = RAIL_TABS[(i + 1) % RAIL_TABS.length].id;
+    if (state.width !== "wide" && state.scenario !== "sessions") state.railOpen = true;
+    renderRail();
+    renderRailTabs();
+    renderStatus();
+    term.classList.toggle("rail-open", state.railOpen && state.width !== "wide" && state.scenario !== "sessions");
+  }
+  function toggleRail() {
+    if (state.width === "wide" || state.scenario === "sessions") { cycleRail(); return; }
+    state.railOpen = !state.railOpen;
+    term.classList.toggle("rail-open", state.railOpen);
+  }
+
+  $("scenarioBtns").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-scenario]");
+    if (b) setScenario(b.dataset.scenario);
+  });
+  $("widthBtns").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-width]");
+    if (b) setWidth(b.dataset.width);
+  });
+  railTabs.addEventListener("click", (e) => {
+    if (e.target.closest("#railClose")) { state.railOpen = false; render(); return; }
+    const b = e.target.closest("button[data-tab]");
+    if (!b) return;
+    state.railTab = b.dataset.tab;
+    renderRail();
+    renderRailTabs();
+  });
+  $("wbBtn").addEventListener("click", toggleRail);
+  $("railBackdrop").addEventListener("click", () => { state.railOpen = false; term.classList.remove("rail-open"); });
+  dockEl.addEventListener("click", (e) => {
+    const ch = e.target.closest(".choice");
+    if (ch) { state.approvalSel = Number(ch.dataset.choice); renderDock(); }
+  });
+  transcriptEl.addEventListener("click", (e) => {
+    const s = e.target.closest(".sugg-row");
+    if (s) setScenario(s.dataset.sugg === "sessions" ? "sessions" : "chat");
+  });
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
+    if (e.key === "Escape") {
+      if (state.railOpen) { state.railOpen = false; render(); }
+      e.preventDefault(); return;
+    }
+    if (e.key === "Tab") { e.preventDefault(); cycleRail(); return; }
+    if (e.key === "b") { toggleRail(); return; }
+    if (e.key === "w") { setWidth(WIDTHS[(WIDTHS.indexOf(state.width) + 1) % WIDTHS.length]); return; }
+    if (/^[1-6]$/.test(e.key)) { setScenario(SCENARIOS[Number(e.key) - 1].id); return; }
+    if (state.scenario === "approval" && (e.key === "j" || e.key === "k" || e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      const dir = (e.key === "j" || e.key === "ArrowDown") ? 1 : -1;
+      state.approvalSel = (state.approvalSel + dir + 3) % 3;
+      renderDock();
+      e.preventDefault();
+    }
+  });
+
+  // deep link: ?scenario=running&width=mid&tab=vars&railopen=1
+  const params = new URLSearchParams(location.search);
+  if (params.get("scenario") && SCENARIOS.some(s => s.id === params.get("scenario"))) state.scenario = params.get("scenario");
+  if (params.get("width") && WIDTHS.includes(params.get("width"))) state.width = params.get("width");
+  if (params.get("tab") && RAIL_TABS.some(t => t.id === params.get("tab"))) state.railTab = params.get("tab");
+  else if (state.scenario === "running") state.railTab = "vars";
+  else if (state.scenario === "approval") state.railTab = "changes";
+  if (params.get("railopen") === "1") state.railOpen = true;
+  render();
+})();
+</script>
+</body>
+</html>

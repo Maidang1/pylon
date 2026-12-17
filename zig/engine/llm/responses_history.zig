@@ -68,7 +68,12 @@ pub fn writeInput(w: *std.Io.Writer, cfg: llm.Config, items: []const []const u8)
     try w.writeByte('[');
     var comma = false;
     var i: usize = 0;
+    // Reuse one arena across wrappers; resetting keeps its capacity instead
+    // of mapping and unmapping heap pages for every history item.
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     while (i < items.len) {
+        _ = scratch.reset(.retain_capacity);
         const raw = items[i];
         i += 1;
         if (!isResponses(raw) and llm.isNativeHistory(raw)) continue;
@@ -79,9 +84,7 @@ pub fn writeInput(w: *std.Io.Writer, cfg: llm.Config, items: []const []const u8)
             continue;
         }
 
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
+        const a = scratch.allocator();
         const wrapper = try parseObject(a, raw);
         const native = parts(wrapper, "items");
         if (!compatible(cfg, wrapper) or native.len == 0) continue;

@@ -98,21 +98,53 @@ pub const Content = struct {
         try emit(c, slice, color, bg_color, rail_color, entry);
         if (!tail) try emit(c, note, t.colors.dim, null, rail_color, entry);
     }
-    pub fn markdown(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, bullet: bool) !void {
+    fn appendSpaces(c: *Content, t: Context, count: u32) !void {
+        if (count == 0) return;
+        const pad = try c.a.alloc(u8, count);
+        @memset(pad, ' ');
+        try c.span(pad, t.colors.fg, null, 0);
+    }
+    pub fn markdownAligned(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, indent: u32) !void {
         const slot = &t.replies[i];
         if (slot.* == null) slot.* = .{ .arena = .init(t.a) };
         const reply = &slot.*.?;
-        reply.update(t.markdown_scratch, e.text, e.complete, width, t.colors) catch |err| switch (err) {
+        const wrap_width = width -| indent;
+        reply.update(t.markdown_scratch, e.text, e.complete, wrap_width, t.colors) catch |err| switch (err) {
             error.SourceLimit, error.BlockLimit => {
-                if (bullet and e.text.len > 0) try c.span("• ", t.colors.fg_bright, null, Attr.BOLD);
+                try appendSpaces(c, t, indent);
                 return c.line(e.text, t.colors.fg, false, i);
             },
             else => return err,
         };
-        if (bullet and reply.text.len > 0) try c.span("• ", t.colors.fg_bright, null, Attr.BOLD);
-        try c.text.appendSlice(c.a, reply.text);
-        try c.chunks.appendSlice(c.a, reply.chunks);
+        var pos: usize = 0;
+        var at_line_start = true;
+        for (reply.chunks) |chunk| {
+            const chunk_end = @min(reply.text.len, pos + chunk.byte_count);
+            const bytes = reply.text[pos..chunk_end];
+            pos = chunk_end;
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                if (at_line_start and bytes[offset] != '\n') try appendSpaces(c, t, indent);
+                at_line_start = false;
+                const nl = std.mem.indexOfScalarPos(u8, bytes, offset, '\n');
+                const line_end = if (nl) |n| n + 1 else bytes.len;
+                try c.text.appendSlice(c.a, bytes[offset..line_end]);
+                try c.chunks.append(c.a, .{
+                    .byte_count = @intCast(line_end - offset),
+                    .foreground = chunk.foreground,
+                    .background = chunk.background,
+                    .attributes = chunk.attributes,
+                    .link_url = chunk.link_url,
+                });
+                if (nl != null) at_line_start = true;
+                offset = line_end;
+            }
+        }
         try c.owners.appendNTimes(c.a, .{ .entry = i }, std.mem.count(u8, reply.text, "\n"));
+    }
+    pub fn markdown(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, bullet: bool) !void {
+        if (bullet) try c.span("• ", t.colors.fg_bright, null, Attr.BOLD);
+        try c.markdownAligned(t, e, i, width, 0);
     }
     fn thought(c: *Content, t: Context, f: view.Frame, i: usize, width: u32) !void {
         const e = f.state.entries.items[i];
@@ -153,12 +185,65 @@ pub const Content = struct {
         if (code.len == 0) return;
         var lines = std.mem.splitScalar(u8, code, '\n');
         while (lines.next()) |raw_line| {
-            try c.span("  │ ", t.colors.border_dim, null, 0);
+            try appendSpaces(c, t, 2);
+            try c.span("│ ", t.colors.border_dim, null, 0);
             try c.text.appendSlice(c.a, raw_line);
             try @import("../code_highlight.zig").appendBg(c.a, &c.chunks, raw_line, .python, t.colors, null);
             try c.span("\n", t.colors.fg, null, 0);
             try c.owners.append(c.a, .{ .entry = i });
         }
+    }
+    fn stepDetails(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, open: bool, running: bool) !void {
+        if (open) try c.pythonCode(t, e.code, i);
+        if (open or running) {
+            const trimmed = std.mem.trimEnd(u8, e.stdout, "\r\n");
+            if (trimmed.len > 0) {
+                try c.previewRail(t, trimmed, width, if (open) 0 else 4, running, if (open) t.colors.muted else t.colors.dim, null, t.colors.border_dim, i);
+            }
+        }
+        if (e.error_text.len > 0) try c.appendRailLines(e.error_text, t.colors.red, t.colors.red, null, i);
+        if (e.truncated and open) {
+            try appendSpaces(c, t, 2);
+            try c.span("│ ", t.colors.amber, null, 0);
+            try c.line("[output truncated]", t.colors.amber, false, i);
+        }
+    }
+    fn stepRow(c: *Content, t: Context, e: state.Entry, i: usize, width: u32, running: bool, err: bool, spin: []const u8) !void {
+        const summary = @import("../step_summary.zig");
+        const parts = try summary.stepParts(c.a, e.code);
+        const status_text = if (running) "running" else try text_utils.formatElapsed(c.a, e.duration_ms);
+        const glyph = if (running) spin else if (err) "✕" else "✓";
+        const glyph_color = if (err) t.colors.red else if (running) t.colors.cyan else t.colors.green;
+        const tool_color = if (err) t.colors.red else if (running) t.colors.fg_bright else t.colors.fg;
+        const arg_color = if (err) t.colors.red else if (running) t.colors.fg else t.colors.muted;
+        const meta_color = if (running) t.colors.cyan else t.colors.dim;
+        const indent: u32 = 2;
+        const tool_cells = try text_utils.countLineCells(parts.tool);
+        const status_cells = try text_utils.countLineCells(status_text);
+        const reserve: u32 = indent + 1 + 1 + tool_cells + 1 + status_cells + 2;
+        try appendSpaces(c, t, indent);
+        try c.span(glyph, glyph_color, null, if (running or err) Attr.BOLD else 0);
+        try c.span(" ", arg_color, null, 0);
+        try c.span(parts.tool, tool_color, null, 0);
+        if (width > reserve + 3) {
+            const arg = if (parts.arg.len > 0) try fitCells(t, c.a, parts.arg, width - reserve) else "";
+            try c.span(" ", arg_color, null, 0);
+            try c.span(arg, arg_color, null, 0);
+            const arg_cells = try text_utils.countLineCells(arg);
+            const used: u32 = indent + 1 + 1 + tool_cells + 1 + arg_cells;
+            const pad: u32 = if (width > used + status_cells) width - used - status_cells else 0;
+            try appendSpaces(c, t, pad);
+            try c.span(status_text, meta_color, null, 0);
+        } else {
+            const avail: u32 = width -| (indent + 1 + 1 + tool_cells + 1 + 3 + status_cells);
+            const arg = if (parts.arg.len > 0 and avail > 0) try fitCells(t, c.a, parts.arg, avail) else "";
+            try c.span(" ", arg_color, null, 0);
+            try c.span(arg, arg_color, null, 0);
+            try c.span(" · ", meta_color, null, 0);
+            try c.span(status_text, meta_color, null, 0);
+        }
+        try c.span("\n", t.colors.fg, null, 0);
+        try c.owners.append(c.a, .{ .entry = i });
     }
     fn pythonGroup(c: *Content, t: Context, f: view.Frame, width: u32, start: usize, folded_thought: bool) !usize {
         const summary = @import("../step_summary.zig");
@@ -167,13 +252,11 @@ pub const Content = struct {
         var end = start;
         var done: usize = 0;
         var elapsed: i64 = 0;
-        var failed = false;
         var any_open = false;
         while (end < entries.len and entries[end].kind == .ptc) : (end += 1) {
             const e = entries[end];
             if (e.ok != null) done += 1;
             elapsed += e.duration_ms;
-            failed = failed or e.ok == false or e.error_text.len != 0;
             any_open = any_open or f.toolOpen(end, start);
         }
         const n = end - start;
@@ -184,80 +267,48 @@ pub const Content = struct {
             const running = e.ok == null;
             const err = e.ok == false or e.error_text.len != 0;
             const open = f.toolOpen(start, start);
-            const status_text = if (running) "running" else try c.a.print("{d}ms", .{e.duration_ms});
-            const step_glyph = if (running) spin else if (err) "✕" else "✓";
-            const raw_step = try summary.step(c.a, e.code);
-            const reserve: u32 = @intCast(5 + status_text.len);
-            const step_text = if (!open and width > reserve + 4) try fitCells(t, c.a, raw_step, width -| reserve) else raw_step;
-            try c.span(step_glyph, if (err) t.colors.red else if (running) t.colors.cyan else t.colors.green, null, if (err or running) Attr.BOLD else 0);
-            try c.span(try c.a.print(" {s}", .{step_text}), if (err) t.colors.red else if (running) t.colors.fg_bright else t.colors.muted, null, 0);
-            try c.span(try c.a.print(" · {s}\n", .{status_text}), if (running) t.colors.cyan else t.colors.dim, null, 0);
-            try c.owners.append(c.a, .{ .entry = start });
-            if (open) try c.pythonCode(t, e.code, start);
-            if (open or running) {
-                const trimmed = std.mem.trimEnd(u8, e.stdout, "\r\n");
-                if (trimmed.len > 0) {
-                    try c.previewRail(t, trimmed, width, if (open) 0 else 4, running, if (open) t.colors.muted else t.colors.dim, null, t.colors.border_dim, start);
-                }
-            }
-            if (e.error_text.len > 0) try c.appendRailLines(e.error_text, t.colors.red, t.colors.red, null, start);
-            if (e.truncated and open) {
-                try c.span("  │ ", t.colors.amber, null, 0);
-                try c.line("[output truncated]", t.colors.amber, false, start);
-            }
+            try stepRow(c, t, e, start, width, running, err, spin);
+            try stepDetails(c, t, e, start, width, open, running);
             return end;
         }
-        const bullet_color = if (done < n) t.colors.cyan else if (failed) t.colors.red else t.colors.green;
-        const header_color = if (done < n) t.colors.fg_bright else if (failed) t.colors.red else t.colors.muted;
-        const hint = if (width < 64) "" else if (f.steps == .code) " (ctrl+o to fold)" else " (ctrl+o to expand)";
-        try c.span(if (done < n) spin else "•", bullet_color, null, Attr.BOLD);
-        if (compact) {
-            try c.span(try c.a.print(" Python · {s}", .{try summary.group(c.a, entries[start..end], folded_thought)}), header_color, null, Attr.BOLD);
-            if (elapsed != 0) try c.span(try c.a.print(" · {d}ms", .{elapsed}), t.colors.dim, null, 0);
-        } else if (done < n) {
-            try c.span(try c.a.print(" Python · running ({d}/{d})", .{ done, n }), t.colors.fg_bright, null, Attr.BOLD);
-        } else {
-            try c.span(try c.a.print(" Python ({d} {s}", .{ n, if (n == 1) "step" else "steps" }), header_color, null, Attr.BOLD);
-            try c.span(try c.a.print(" · {d}ms)", .{elapsed}), t.colors.dim, null, 0);
+        const running_group = done < n;
+        const header_color = if (running_group) t.colors.fg_bright else t.colors.dim;
+        const glyph = if (running_group) spin else if (compact) "▸" else "▾";
+        const elapsed_text = if (elapsed > 0) try text_utils.formatElapsed(c.a, elapsed) else "";
+        const head_text = if (running_group)
+            try c.a.print("steps · {d}/{d}", .{ done, n })
+        else if (compact)
+            try c.a.print("steps · {d}{s}{s} · {s}", .{
+                n,
+                if (elapsed_text.len > 0) " · " else "",
+                elapsed_text,
+                try summary.group(c.a, entries[start..end], folded_thought),
+            })
+        else if (elapsed_text.len > 0)
+            try c.a.print("steps · {d} · {s}", .{ n, elapsed_text })
+        else
+            try c.a.print("steps · {d}", .{n});
+        const hint = "ctrl+o";
+        const head_cells = try text_utils.countLineCells(head_text);
+        const hint_cells: u32 = @intCast(hint.len);
+        try appendSpaces(c, t, 2);
+        try c.span(glyph, if (running_group) t.colors.cyan else t.colors.dim, null, 0);
+        try c.span(" ", header_color, null, 0);
+        try c.span(head_text, header_color, null, if (running_group) Attr.BOLD else 0);
+        if (width > 2 + 1 + 1 + head_cells + hint_cells + 2) {
+            try appendSpaces(c, t, width - (2 + 1 + 1 + head_cells + hint_cells));
+            try c.span(hint, t.colors.dim, null, 0);
         }
-        try c.span(hint, t.colors.dim, null, 0);
         try c.span("\n", t.colors.dim, null, 0);
         try c.owners.append(c.a, .{ .group = start });
 
-        var last_visible: ?usize = null;
-        for (entries[start..end], start..) |e, i| {
-            const running = e.ok == null;
-            const err = e.ok == false or e.error_text.len != 0;
-            if (!compact or running or err) last_visible = i;
-        }
         for (entries[start..end], start..) |e, i| {
             const running = e.ok == null;
             const err = e.ok == false or e.error_text.len != 0;
             if (compact and !running and !err) continue;
             const open = f.toolOpen(i, start);
-            const status_text = if (running) "running" else try c.a.print("{d}ms", .{e.duration_ms});
-            const step_glyph = if (running) spin else if (err) "✕" else "✓";
-            const branch = if (last_visible != null and i == last_visible.?) "  └ " else "  ├ ";
-            const raw_step = try summary.step(c.a, e.code);
-            const reserve: u32 = @intCast(9 + status_text.len);
-            const step_text = if (!open and width > reserve + 4) try fitCells(t, c.a, raw_step, width -| reserve) else raw_step;
-            try c.span(branch, t.colors.dim, null, 0);
-            try c.span(step_glyph, if (err) t.colors.red else if (running) t.colors.cyan else t.colors.green, null, if (err or running) Attr.BOLD else 0);
-            try c.span(try c.a.print(" {s}", .{step_text}), if (err) t.colors.red else if (running) t.colors.fg_bright else t.colors.muted, null, 0);
-            try c.span(try c.a.print(" · {s}\n", .{status_text}), if (running) t.colors.cyan else t.colors.dim, null, 0);
-            try c.owners.append(c.a, .{ .entry = i });
-            if (open) try c.pythonCode(t, e.code, i);
-            if (open or running) {
-                const trimmed = std.mem.trimEnd(u8, e.stdout, "\r\n");
-                if (trimmed.len > 0) {
-                    try c.previewRail(t, trimmed, width, if (open) 0 else 4, running, if (open) t.colors.muted else t.colors.dim, null, t.colors.border_dim, i);
-                }
-            }
-            if (e.error_text.len > 0) try c.appendRailLines(e.error_text, t.colors.red, t.colors.red, null, i);
-            if (e.truncated and open) {
-                try c.span("  │ ", t.colors.amber, null, 0);
-                try c.line("[output truncated]", t.colors.amber, false, i);
-            }
+            try stepRow(c, t, e, i, width, running, err, spin);
+            try stepDetails(c, t, e, i, width, open, running);
         }
         return end;
     }
@@ -308,20 +359,9 @@ pub const Content = struct {
     pub fn needsSeparatorBetween(frame: view.Frame, prev_idx: usize, next_idx: usize) bool {
         const entries = frame.state.entries.items;
         if (prev_idx >= entries.len or next_idx >= entries.len) return false;
-        const prev = entries[prev_idx];
-        const next = entries[next_idx];
-        if (prev.kind == .user or next.kind == .user or prev.kind == .assistant or next.kind == .assistant) return true;
-        return switch (prev.kind) {
-            .thinking => !prev.complete or frame.thoughtOpen(prev_idx),
-            .ptc => blk: {
-                var g = prev_idx;
-                while (g > 0 and entries[g - 1].kind == .ptc) g -= 1;
-                break :blk prev_idx > g or prev.ok == null or prev.error_text.len > 0 or frame.toolOpen(prev_idx, g);
-            },
-            .shell => true,
-            .mcp => prev.error_text.len > 0 or prev.args_summary.len > 0,
-            else => false,
-        };
+        // Keep one blank cell row between transcript blocks so dense
+        // thought/step sequences stay readable in a terminal grid.
+        return true;
     }
     pub fn transcript(c: *Content, terminal: anytype, frame: view.Frame, width: u32) !void {
         try c.renderRange(terminal, frame, width, 0, frame.state.entries.items.len, false);
@@ -343,19 +383,11 @@ pub const Content = struct {
                         var line_idx: usize = 0;
                         while (lines.next()) |raw_line| : (line_idx += 1) {
                             if (line_idx == 0) {
-                                try c.span(" › ", t.colors.accent, t.colors.user_bg, Attr.BOLD);
+                                try c.span("› ", t.colors.accent, null, Attr.BOLD);
                             } else {
-                                try c.span("   ", t.colors.muted, t.colors.user_bg, 0);
+                                try c.span("  ", t.colors.muted, null, 0);
                             }
-                            try c.span(raw_line, t.colors.fg_bright, t.colors.user_bg, 0);
-                            const cells = 3 + (try text_utils.countLineCells(raw_line));
-                            if (cells < width) {
-                                const pad = try c.a.alloc(u8, width - cells);
-                                @memset(pad, ' ');
-                                try c.span(pad, t.colors.fg_bright, t.colors.user_bg, 0);
-                            } else {
-                                try c.span(" ", t.colors.fg_bright, t.colors.user_bg, 0);
-                            }
+                            try c.span(raw_line, t.colors.fg_bright, null, 0);
                             try c.span("\n", t.colors.fg, null, 0);
                             try c.owners.append(c.a, .{ .entry = i });
                         }
@@ -363,17 +395,9 @@ pub const Content = struct {
                     .assistant => {
                         if (e.private) {
                             try c.lineStyled("┆ private (/btw)", t.colors.purple, t.colors.purple_bg, Attr.BOLD, i);
-                            try c.markdown(t, e, i, width, false);
+                            try c.markdownAligned(t, e, i, width, 2);
                         } else {
-                            if (e.worked_ms >= 1000 or (e.worked_steps > 1 and e.worked_ms > 0)) {
-                                const dur = try text_utils.formatDurationSec(c.a, @intCast(@max(1, @divTrunc(e.worked_ms + 500, 1000))));
-                                const summary_line = if (e.worked_steps > 1)
-                                    try c.a.print("• Worked for {s} · {d} steps", .{ dur, e.worked_steps })
-                                else
-                                    try c.a.print("• Worked for {s}", .{dur});
-                                try c.line(summary_line, t.colors.dim, false, i);
-                            }
-                            try c.markdown(t, e, i, width, false);
+                            try c.markdownAligned(t, e, i, width, 2);
                         }
                     },
                     .thinking => try c.thought(t, frame, i, width),

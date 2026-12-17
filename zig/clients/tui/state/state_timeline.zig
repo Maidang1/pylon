@@ -51,6 +51,42 @@ pub const Entry = struct {
 /// Consume one live or replayed event. The parsed payload can be freed on return.
 pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
     const tag = std.meta.stringToEnum(wire.Event, event) orelse return false;
+    // Decode only events the timeline switch consumes. High-volume audit and
+    // trace events still arrive during replay; allocating their strings only
+    // to discard them costs more than the rest of this function on long runs.
+    switch (tag) {
+        .@"session.custom_message",
+        .@"user.message",
+        .@"llm.text_delta",
+        .@"llm.text_done",
+        .@"llm.reasoning_delta",
+        .@"llm.reasoning_done",
+        .@"llm.usage",
+        .@"ptc.exec_start",
+        .@"shell.exec_start",
+        .@"mcp.call_start",
+        .@"ptc.stdout_delta",
+        .@"shell.output_delta",
+        .@"ptc.exec_end",
+        .@"shell.exec_end",
+        .@"mcp.call_end",
+        .@"skill.loaded",
+        .@"compact.summary",
+        .@"prompt.instructions",
+        .@"search.activity",
+        .@"system.notice",
+        .@"prompt.received",
+        .@"review.result",
+        .@"consult.answer",
+        .@"consult.cancelled",
+        .@"consult.cleared",
+        .@"consult.error",
+        .@"ptc.kernel_started",
+        .@"session.restore_result",
+        .@"turn.outcome",
+        => {},
+        else => return false,
+    }
     var arena = std.heap.ArenaAllocator.init(s.allocator);
     defer arena.deinit();
     const ev = wire.decodeEvent(arena.allocator(), tag, payload) catch |err| switch (err) {
@@ -107,6 +143,19 @@ pub fn apply(s: anytype, event: []const u8, payload: Value, seq: i64) !bool {
             if (limit > 0 and current != null) {
                 const used: i128 = @max(0, current.?);
                 s.ctx_percent = @intCast(@min(100, @divTrunc(used * 100 + @divTrunc(limit, 2), limit)));
+            }
+            if (@hasDecl(@TypeOf(s.*), "recordContext")) {
+                if (token_budget and limit > 0 and p.context_input_tokens != null) s.recordContext(p.context_input_tokens.?, limit);
+                if (p.context_breakdown) |b| s.context_breakdown = .{
+                    .system_tokens = @intCast(@max(0, b.system_tokens)),
+                    .tools_tokens = @intCast(@max(0, b.tools_tokens)),
+                    .messages_tokens = @intCast(@max(0, b.messages_tokens)),
+                };
+                if (p.billing) |billing| {
+                    if (billing.own.requests > 0) s.session_cost_usd = billing.own.known_cost_usd.total;
+                } else if (p.cost_usd) |cost| {
+                    s.session_cost_usd = (s.session_cost_usd orelse 0) + cost.total;
+                }
             }
             if (@hasField(@TypeOf(s.*), "total_input_tokens")) {
                 inline for (.{ "total_input_tokens", "total_output_tokens", "total_cache_read_tokens", "total_cache_creation_tokens" }) |name| {

@@ -393,8 +393,9 @@ const App = struct {
                     if (status.exited != 0) return s.noticeFmt("External editor exited with status {d}. Your draft was kept.", .{status.exited});
                     return;
                 }
-                if (action_id == .interrupt and s.vars_visible and (p.palette == .none or !p.hasMatches(try app.context(a, false)))) {
+                if (action_id == .interrupt and (s.vars_visible or s.usage_visible) and (p.palette == .none or !p.hasMatches(try app.context(a, false)))) {
                     s.vars_visible = false;
+                    s.usage_visible = false;
                     return;
                 }
                 if (action_id == .expandTools) {

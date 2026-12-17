@@ -4,6 +4,8 @@ const diff = @import("../../../core/diff.zig");
 const atomicWriteFile = @import("../../../core/fs.zig").atomicWriteFile;
 const sandbox = @import("../../policy/sandbox/sandbox.zig");
 const context = @import("context.zig");
+const file_watch = @import("../../../core/file_watch.zig");
+const plugins_mod = @import("../plugins/store.zig");
 pub const skills = @import("skills.zig");
 pub const agents = @import("agents.zig");
 
@@ -182,7 +184,25 @@ pub const Breakdown = struct {
         copy.segments = try self.segments.clone(a);
         return copy;
     }
+
+    /// Splits prompt character counts into system/instructions and tools-side
+    /// sections. Skill, subagent and MCP indexes count as tools-side.
+    pub fn charCounts(self: *const Breakdown, prompt_chars: usize) struct { system: usize, tools: usize } {
+        var tools: usize = 0;
+        for (self.segments.items) |seg| {
+            if (isToolsSegment(seg.name)) tools += seg.chars;
+        }
+        tools = @min(tools, prompt_chars);
+        return .{ .system = prompt_chars - tools, .tools = tools };
+    }
 };
+
+fn isToolsSegment(name: []const u8) bool {
+    return std.mem.eql(u8, name, "skills") or
+        std.mem.eql(u8, name, "agents") or
+        std.mem.eql(u8, name, "mcp") or
+        std.mem.eql(u8, name, "python_skills");
+}
 
 pub const InstructionsResult = struct {
     selector: []u8 = &.{},
@@ -229,6 +249,69 @@ pub fn readPrior(a: Allocator, io: std.Io, path: []const u8) !?[]u8 {
         error.FileNotFound => null,
         else => return err,
     };
+}
+
+const skills_cache_a = std.heap.smp_allocator;
+var skills_cache_mutex: std.Io.Mutex = .init;
+var prompt_skills_cache: ?PromptSkillsCache = null;
+
+const PromptSkillsCache = struct {
+    workspace: []u8,
+    home_dir: []u8,
+    claude_home: ?[]u8,
+    resources_key: []u8,
+    rules_key: []u8,
+    watch: file_watch.List,
+    text: []u8,
+    diagnostics: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *PromptSkillsCache) void {
+        skills_cache_a.free(self.workspace);
+        skills_cache_a.free(self.home_dir);
+        if (self.claude_home) |ch| skills_cache_a.free(ch);
+        skills_cache_a.free(self.resources_key);
+        skills_cache_a.free(self.rules_key);
+        self.watch.deinit();
+        skills_cache_a.free(self.text);
+        for (self.diagnostics.items) |d| skills_cache_a.free(d);
+        self.diagnostics.deinit(skills_cache_a);
+        self.* = undefined;
+    }
+};
+
+const SkillsIndex = struct {
+    text: []u8,
+    diagnostics: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *SkillsIndex, a: Allocator) void {
+        a.free(self.text);
+        for (self.diagnostics.items) |d| a.free(d);
+        self.diagnostics.deinit(a);
+        self.* = undefined;
+    }
+};
+
+fn visibilityRulesKey(a: Allocator, rules: []const skills.VisibilityRule) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    for (rules) |rule| {
+        try aw.writer.print("{s}\t{s}\n", .{ @tagName(rule.value), rule.pattern });
+    }
+    return aw.toOwnedSlice();
+}
+
+fn resourcesKey(a: Allocator, res: @import("../../../core/protocol/launch.zig").Resources) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    try aw.writer.print("{d}{d}", .{ @intFromBool(res.no_skills), @intFromBool(res.no_templates) });
+    for (res.skills) |path| try aw.writer.print("\nskill:{s}", .{path});
+    for (res.templates) |path| try aw.writer.print("\ntemplate:{s}", .{path});
+    return aw.toOwnedSlice();
+}
+
+fn sameOptional(lhs: ?[]const u8, rhs: ?[]const u8) bool {
+    if (lhs == null or rhs == null) return lhs == null and rhs == null;
+    return std.mem.eql(u8, lhs.?, rhs.?);
 }
 
 pub const HarnessManager = struct {
@@ -306,6 +389,151 @@ pub const HarnessManager = struct {
         };
     }
 
+    fn addSkillsWatch(self: *HarnessManager, watch: *file_watch.List, disc: *const skills.DiscoveryResult) !void {
+        const a = self.allocator;
+        try watch.addJoin(a, &.{ self.home_dir, "config.json" });
+        try watch.addJoin(a, &.{ self.workspace, ".pylon", "settings.json" });
+        const user_registry = try plugins_mod.registryPath(a, .user, self.workspace, self.home_dir);
+        defer a.free(user_registry);
+        try watch.add(user_registry);
+        const project_registry = try plugins_mod.registryPath(a, .project, self.workspace, self.home_dir);
+        defer a.free(project_registry);
+        try watch.add(project_registry);
+
+        try watch.addJoin(a, &.{ self.home_dir, "skills" });
+        try watch.addJoin(a, &.{ self.home_dir, "prompts" });
+        if (self.claude_home) |ch| {
+            try watch.addJoin(a, &.{ ch, "skills" });
+            try watch.addJoin(a, &.{ ch, "commands" });
+        }
+        try watch.addJoin(a, &.{ self.workspace, ".pylon", "skills" });
+        try watch.addJoin(a, &.{ self.workspace, ".pylon", "prompts" });
+        try watch.addJoin(a, &.{ self.workspace, ".agents", "skills" });
+        try watch.addJoin(a, &.{ self.workspace, ".claude", "skills" });
+        try watch.addJoin(a, &.{ self.workspace, ".claude", "commands" });
+        try watch.addJoin(a, &.{ self.workspace, ".prime", "agent", "prompts" });
+
+        for (disc.skills.items) |sk| {
+            try watch.add(sk.path);
+            const root = if (sk.directory_backed) (std.fs.path.dirname(sk.dir) orelse sk.dir) else sk.dir;
+            try watch.add(root);
+            if (sk.source == .user and sk.kind == .skill) try watch.addJoin(a, &.{ sk.dir, "run.py" });
+        }
+        if (plugins_mod.discoverInstalled(a, self.io, self.workspace, self.home_dir)) |found| {
+            var pd = found;
+            defer pd.deinit(a);
+            for (pd.plugins.items) |*p| {
+                try watch.add(p.manifest.manifest_path);
+                try watch.add(p.root_dir);
+                if (p.manifest.skills_dir.len > 0) try watch.addJoin(a, &.{ p.root_dir, p.manifest.skills_dir });
+                if (p.manifest.prompts_dir.len > 0) try watch.addJoin(a, &.{ p.root_dir, p.manifest.prompts_dir });
+                if (p.manifest.commands_dir.len > 0) try watch.addJoin(a, &.{ p.root_dir, p.manifest.commands_dir });
+            }
+        } else |_| {}
+        for (self.resources.skills) |path| try watch.add(path);
+        for (self.resources.templates) |path| try watch.add(path);
+    }
+
+    fn storeSkillsCache(
+        self: *HarnessManager,
+        watch: *const file_watch.List,
+        out: *const SkillsIndex,
+        resources_key: []const u8,
+        rules_key: []const u8,
+    ) !void {
+        const ws = try skills_cache_a.dupe(u8, self.workspace);
+        errdefer skills_cache_a.free(ws);
+        const hm = try skills_cache_a.dupe(u8, self.home_dir);
+        errdefer skills_cache_a.free(hm);
+        const ch: ?[]u8 = if (self.claude_home) |value| try skills_cache_a.dupe(u8, value) else null;
+        errdefer if (ch) |value| skills_cache_a.free(value);
+        const res_key = try skills_cache_a.dupe(u8, resources_key);
+        errdefer skills_cache_a.free(res_key);
+        const r_key = try skills_cache_a.dupe(u8, rules_key);
+        errdefer skills_cache_a.free(r_key);
+        const text = try skills_cache_a.dupe(u8, out.text);
+        errdefer skills_cache_a.free(text);
+        var entry: PromptSkillsCache = .{
+            .workspace = ws,
+            .home_dir = hm,
+            .claude_home = ch,
+            .resources_key = res_key,
+            .rules_key = r_key,
+            .watch = file_watch.List.init(skills_cache_a),
+            .text = text,
+        };
+        errdefer entry.deinit();
+        try entry.watch.entries.ensureTotalCapacity(skills_cache_a, watch.entries.items.len);
+        for (watch.entries.items) |w| {
+            entry.watch.entries.appendAssumeCapacity(.{
+                .path = try skills_cache_a.dupe(u8, w.path),
+                .exists = w.exists,
+                .inode = w.inode,
+                .size = w.size,
+                .mtime_ns = w.mtime_ns,
+            });
+        }
+        try entry.diagnostics.ensureTotalCapacity(skills_cache_a, out.diagnostics.items.len);
+        for (out.diagnostics.items) |d| entry.diagnostics.appendAssumeCapacity(try skills_cache_a.dupe(u8, d));
+        prompt_skills_cache = entry;
+    }
+
+    fn skillsIndex(self: *HarnessManager, session_rules: []const skills.VisibilityRule) !SkillsIndex {
+        const a = self.allocator;
+        const io = self.io;
+        const resources_key = try resourcesKey(a, self.resources);
+        defer a.free(resources_key);
+        const rules_key = try visibilityRulesKey(a, session_rules);
+        defer a.free(rules_key);
+        {
+            skills_cache_mutex.lockUncancelable(io);
+            defer skills_cache_mutex.unlock(io);
+            if (prompt_skills_cache) |*cached| {
+                if (std.mem.eql(u8, cached.workspace, self.workspace) and
+                    std.mem.eql(u8, cached.home_dir, self.home_dir) and
+                    sameOptional(cached.claude_home, self.claude_home) and
+                    std.mem.eql(u8, cached.resources_key, resources_key) and
+                    std.mem.eql(u8, cached.rules_key, rules_key) and
+                    cached.watch.matches(io))
+                {
+                    var out: SkillsIndex = .{ .text = try a.dupe(u8, cached.text) };
+                    errdefer out.deinit(a);
+                    try out.diagnostics.ensureTotalCapacity(a, cached.diagnostics.items.len);
+                    for (cached.diagnostics.items) |d| out.diagnostics.appendAssumeCapacity(try a.dupe(u8, d));
+                    return out;
+                }
+            }
+        }
+
+        var discovered = true;
+        var disc = self.discoverSkills(session_rules) catch blk: {
+            discovered = false;
+            break :blk skills.DiscoveryResult{};
+        };
+        defer disc.deinit(a);
+        var idx_res = try skills.formatPromptIndex(a, &disc);
+        defer idx_res.deinit(a);
+        var out: SkillsIndex = .{ .text = try a.dupe(u8, idx_res.text) };
+        errdefer out.deinit(a);
+        try out.diagnostics.ensureTotalCapacity(a, disc.diagnostics.items.len);
+        for (disc.diagnostics.items) |d| out.diagnostics.appendAssumeCapacity(try a.dupe(u8, d));
+
+        if (discovered) {
+            var watch = file_watch.List.init(a);
+            defer watch.deinit();
+            try self.addSkillsWatch(&watch, &disc);
+            watch.snapshot(io);
+            skills_cache_mutex.lockUncancelable(io);
+            defer skills_cache_mutex.unlock(io);
+            if (prompt_skills_cache != null) {
+                prompt_skills_cache.?.deinit();
+                prompt_skills_cache = null;
+            }
+            self.storeSkillsCache(&watch, &out, resources_key, rules_key) catch {};
+        }
+        return out;
+    }
+
     /// System prompt for one model call: base SDK guide + AGENTS.md + memory +
     /// the skill index + MCP index.
     pub fn buildInstructions(
@@ -336,13 +564,17 @@ pub const HarnessManager = struct {
         var breakdown: Breakdown = .{};
         errdefer breakdown.segments.deinit(a);
         try breakdown.mark(a, aw.written(), "base", "system prompt", true);
-        var disc = self.discoverSkills(session_rules) catch skills.DiscoveryResult{};
-        defer disc.deinit(a);
+        var skills_ctx = try self.skillsIndex(session_rules);
+        defer skills_ctx.deinit(a);
         var diags: std.ArrayList([]u8) = .empty;
-        std.mem.swap(std.ArrayList([]u8), &diags, &disc.diagnostics);
         errdefer {
             for (diags.items) |d| a.free(d);
             diags.deinit(a);
+        }
+        for (skills_ctx.diagnostics.items) |d| {
+            const copy = try a.dupe(u8, d);
+            errdefer a.free(copy);
+            try diags.append(a, copy);
         }
         if (session) |opts| {
             if (opts.selector) |selector| try @import("model_prompts.zig").write(a, self.io, w, &diags, self.home_dir, selector);
@@ -373,9 +605,7 @@ pub const HarnessManager = struct {
         }
 
         try breakdown.mark(a, aw.written(), "memory", "memory.md", false);
-        var idx_res = try skills.formatPromptIndex(self.allocator, &disc);
-        defer idx_res.deinit(self.allocator);
-        const skills_index = try self.allocator.dupe(u8, idx_res.text);
+        const skills_index = try self.allocator.dupe(u8, skills_ctx.text);
         errdefer self.allocator.free(skills_index);
         if (skills_index.len > 0) {
             try w.writeByte('\n');

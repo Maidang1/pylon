@@ -78,7 +78,7 @@ pub const Colors = struct {
         .border_shell = ot.rgbColor(217, 118, 148, 255),
         .border_purple = ot.rgbColor(169, 138, 230, 255),
         .code_bg = ot.rgbColor(49, 49, 55, 255),
-        .inline_code = ot.rgbColor(142, 192, 224, 255),
+        .inline_code = ot.rgbColor(156, 214, 173, 255),
         .code_text = ot.rgbColor(226, 228, 234, 255),
         .code_comment = ot.rgbColor(123, 126, 138, 255),
     };
@@ -114,7 +114,7 @@ pub const Colors = struct {
         .border_shell = ot.rgbColor(190, 24, 93, 255),
         .border_purple = ot.rgbColor(109, 40, 217, 255),
         .code_bg = ot.rgbColor(237, 237, 240, 255),
-        .inline_code = ot.rgbColor(19, 98, 134, 255),
+        .inline_code = ot.rgbColor(21, 112, 61, 255),
         .code_text = ot.rgbColor(36, 39, 48, 255),
         .code_comment = ot.rgbColor(122, 127, 140, 255),
     };

@@ -3,6 +3,7 @@ const frames = @import("../../../core/protocol/frames.zig");
 const shell = @import("../../../core/process.zig");
 const plugins = @import("../plugins/store.zig");
 const sandbox = @import("../../policy/sandbox/sandbox.zig");
+const file_watch = @import("../../../core/file_watch.zig");
 
 const Allocator = std.mem.Allocator;
 const cwd = std.Io.Dir.cwd();
@@ -301,13 +302,140 @@ fn loadPluginHooks(a: Allocator, io: std.Io, res: *DiscoveryResult, p: *const pl
     }
 }
 
-pub fn discover(
+const cache_a = std.heap.smp_allocator;
+var hooks_cache_mutex: std.Io.Mutex = .init;
+var hooks_cache: ?CachedHooks = null;
+
+const CachedHooks = struct {
+    workspace: []u8,
+    home_dir: []u8,
+    claude_home: ?[]u8,
+    claude_compat: bool,
+    watch: file_watch.List,
+    hooks: std.ArrayList(HookDef) = .empty,
+    diagnostics: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *CachedHooks) void {
+        cache_a.free(self.workspace);
+        cache_a.free(self.home_dir);
+        if (self.claude_home) |ch| cache_a.free(ch);
+        for (self.hooks.items) |*h| h.deinit(cache_a);
+        self.hooks.deinit(cache_a);
+        for (self.diagnostics.items) |d| cache_a.free(d);
+        self.diagnostics.deinit(cache_a);
+        self.watch.deinit();
+        self.* = undefined;
+    }
+};
+
+fn cloneHookDef(a: Allocator, h: HookDef) !HookDef {
+    const matcher = try a.dupe(u8, h.matcher);
+    errdefer a.free(matcher);
+    const command = try a.dupe(u8, h.command);
+    errdefer a.free(command);
+    const source_path = try a.dupe(u8, h.source_path);
+    errdefer a.free(source_path);
+    const plugin_name: ?[]u8 = if (h.plugin_name) |v| try a.dupe(u8, v) else null;
+    errdefer if (plugin_name) |v| a.free(v);
+    const plugin_root: ?[]u8 = if (h.plugin_root) |v| try a.dupe(u8, v) else null;
+    return .{
+        .event = h.event,
+        .matcher = matcher,
+        .command = command,
+        .timeout_s = h.timeout_s,
+        .source = h.source,
+        .source_path = source_path,
+        .plugin_name = plugin_name,
+        .plugin_root = plugin_root,
+    };
+}
+
+fn cloneCached(a: Allocator, cached: *const CachedHooks) !DiscoveryResult {
+    var res: DiscoveryResult = .{};
+    errdefer res.deinit(a);
+    try res.hooks.ensureTotalCapacity(a, cached.hooks.items.len);
+    for (cached.hooks.items) |h| res.hooks.appendAssumeCapacity(try cloneHookDef(a, h));
+    try res.diagnostics.ensureTotalCapacity(a, cached.diagnostics.items.len);
+    for (cached.diagnostics.items) |d| res.diagnostics.appendAssumeCapacity(try a.dupe(u8, d));
+    return res;
+}
+
+fn storeCached(
+    watch: *const file_watch.List,
+    workspace: []const u8,
+    home_dir: []const u8,
+    claude_home: ?[]const u8,
+    claude_compat: bool,
+    res: *const DiscoveryResult,
+) !void {
+    const ws = try cache_a.dupe(u8, workspace);
+    errdefer cache_a.free(ws);
+    const hm = try cache_a.dupe(u8, home_dir);
+    errdefer cache_a.free(hm);
+    const ch: ?[]u8 = if (claude_home) |value| try cache_a.dupe(u8, value) else null;
+    errdefer if (ch) |value| cache_a.free(value);
+    var entry: CachedHooks = .{
+        .workspace = ws,
+        .home_dir = hm,
+        .claude_home = ch,
+        .claude_compat = claude_compat,
+        .watch = file_watch.List.init(cache_a),
+    };
+    errdefer entry.deinit();
+    try entry.watch.entries.ensureTotalCapacity(cache_a, watch.entries.items.len);
+    for (watch.entries.items) |w| {
+        entry.watch.entries.appendAssumeCapacity(.{ .path = try cache_a.dupe(u8, w.path), .exists = w.exists, .inode = w.inode, .size = w.size, .mtime_ns = w.mtime_ns });
+    }
+    try entry.hooks.ensureTotalCapacity(cache_a, res.hooks.items.len);
+    for (res.hooks.items) |h| entry.hooks.appendAssumeCapacity(try cloneHookDef(cache_a, h));
+    try entry.diagnostics.ensureTotalCapacity(cache_a, res.diagnostics.items.len);
+    for (res.diagnostics.items) |d| entry.diagnostics.appendAssumeCapacity(try cache_a.dupe(u8, d));
+    hooks_cache = entry;
+}
+
+fn addWatchPath(watch: *file_watch.List, a: Allocator, parts: []const []const u8) !void {
+    const path = try std.fs.path.join(a, parts);
+    defer a.free(path);
+    try watch.add(path);
+}
+
+fn addFixedWatchPaths(
+    watch: *file_watch.List,
+    a: Allocator,
+    workspace: []const u8,
+    home_dir: []const u8,
+    claude_home: ?[]const u8,
+    claude_compat: bool,
+) !void {
+    try addWatchPath(watch, a, &.{ home_dir, "config.json" });
+    try addWatchPath(watch, a, &.{ home_dir, "hooks.json" });
+    try addWatchPath(watch, a, &.{ workspace, ".pylon", "settings.json" });
+    if (claude_compat) {
+        if (claude_home) |ch| try addWatchPath(watch, a, &.{ ch, "settings.json" });
+        try addWatchPath(watch, a, &.{ workspace, ".claude", "settings.json" });
+        try addWatchPath(watch, a, &.{ workspace, ".claude", "settings.local.json" });
+    }
+    const user_registry = try plugins.registryPath(a, .user, workspace, home_dir);
+    defer a.free(user_registry);
+    try watch.add(user_registry);
+    const project_registry = try plugins.registryPath(a, .project, workspace, home_dir);
+    defer a.free(project_registry);
+    try watch.add(project_registry);
+}
+
+fn sameOptional(lhs: ?[]const u8, rhs: ?[]const u8) bool {
+    if (lhs == null or rhs == null) return lhs == null and rhs == null;
+    return std.mem.eql(u8, lhs.?, rhs.?);
+}
+
+fn discoverUncached(
     a: Allocator,
     io: std.Io,
     workspace: []const u8,
     home_dir: []const u8,
     claude_home: ?[]const u8,
     claude_compat: bool,
+    watch: *file_watch.List,
 ) !DiscoveryResult {
     var res: DiscoveryResult = .{};
     errdefer res.deinit(a);
@@ -316,6 +444,14 @@ pub fn discover(
     defer plug_disc.deinit(a);
     for (plug_disc.diagnostics.items) |d| {
         try res.diagnostics.append(a, try a.dupe(u8, d));
+    }
+    for (plug_disc.plugins.items) |*p| {
+        try watch.add(p.manifest.manifest_path);
+        if (p.manifest.hooks_path.len > 0) {
+            const hooks_file = try std.fs.path.join(a, &.{ p.root_dir, p.manifest.hooks_path });
+            defer a.free(hooks_file);
+            try watch.add(hooks_file);
+        }
     }
 
     // 1. User Pylon configs
@@ -373,6 +509,45 @@ pub fn discover(
     return res;
 }
 
+pub fn discover(
+    a: Allocator,
+    io: std.Io,
+    workspace: []const u8,
+    home_dir: []const u8,
+    claude_home: ?[]const u8,
+    claude_compat: bool,
+) !DiscoveryResult {
+    {
+        hooks_cache_mutex.lockUncancelable(io);
+        defer hooks_cache_mutex.unlock(io);
+        if (hooks_cache) |*cached| {
+            if (cached.claude_compat == claude_compat and
+                std.mem.eql(u8, cached.workspace, workspace) and
+                std.mem.eql(u8, cached.home_dir, home_dir) and
+                sameOptional(cached.claude_home, claude_home) and
+                cached.watch.matches(io))
+            {
+                return cloneCached(a, cached);
+            }
+        }
+    }
+
+    var watch = file_watch.List.init(a);
+    defer watch.deinit();
+    try addFixedWatchPaths(&watch, a, workspace, home_dir, claude_home, claude_compat);
+    var res = try discoverUncached(a, io, workspace, home_dir, claude_home, claude_compat, &watch);
+    watch.snapshot(io);
+    {
+        hooks_cache_mutex.lockUncancelable(io);
+        defer hooks_cache_mutex.unlock(io);
+        if (hooks_cache != null) {
+            hooks_cache.?.deinit();
+            hooks_cache = null;
+        }
+        storeCached(&watch, workspace, home_dir, claude_home, claude_compat, &res) catch {};
+    }
+    return res;
+}
 // ------------------------------------------------------------------ matchers
 
 fn wildcardMatch(pat: []const u8, str: []const u8) bool {

@@ -59,37 +59,40 @@ pub const ApprovalDecision = enum {
 pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
     try writer.writeByte('"');
     var i: usize = 0;
+    var run_start: usize = 0;
     while (i < s.len) {
         const c = s[i];
-        if (c >= 0x80) {
-            const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
-            if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + n])) {
-                try writer.writeAll(s[i .. i + n]);
-                i += n;
+        if (c < 0x80) {
+            if (c == '"' or c == '\\' or c == '\n' or c == '\r' or c == '\t' or c == 0x08 or c == 0x0c or c < 0x20) {
+                if (i > run_start) try writer.writeAll(s[run_start..i]);
+                switch (c) {
+                    '"' => try writer.writeAll("\\\""),
+                    '\\' => try writer.writeAll("\\\\"),
+                    '\n' => try writer.writeAll("\\n"),
+                    '\r' => try writer.writeAll("\\r"),
+                    '\t' => try writer.writeAll("\\t"),
+                    0x08 => try writer.writeAll("\\b"),
+                    0x0c => try writer.writeAll("\\f"),
+                    else => try writer.print("\\u{x:0>4}", .{c}),
+                }
+                i += 1;
+                run_start = i;
             } else {
-                try writer.writeAll("\u{FFFD}");
                 i += 1;
             }
             continue;
         }
-        i += 1;
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            0x08 => try writer.writeAll("\\b"),
-            0x0c => try writer.writeAll("\\f"),
-            else => {
-                if (c < 0x20) {
-                    try writer.print("\\u{x:0>4}", .{c});
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
+        const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+        if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+            i += n;
+        } else {
+            if (i > run_start) try writer.writeAll(s[run_start..i]);
+            try writer.writeAll("\u{FFFD}");
+            i += 1;
+            run_start = i;
         }
     }
+    if (i > run_start) try writer.writeAll(s[run_start..i]);
     try writer.writeByte('"');
 }
 

@@ -17,6 +17,7 @@ const specs = .{
     .@"subagent-model" = Spec{ .desc = "Show or set subagent/compaction model (or 'inherit')", .takes_args = true },
     .theme = Spec{ .desc = "Select a built-in or discovered terminal theme", .takes_args = true },
     .vars = Spec{ .desc = "Toggle Python 3.12 persistent namespace inspector" },
+    .usage = Spec{ .desc = "Toggle Usage workbench panel" },
     .tasks = Spec{ .desc = "Toggle Background Tasks & Subagents panel" },
     .shells = Spec{ .desc = "List kernel Bash jobs, inspect their output or stop a running job" },
     .sessions = Spec{ .desc = "Manage workspace sessions [/sessions archived]", .takes_args = true },
@@ -109,7 +110,7 @@ fn builtin(name: []const u8) ?Command {
 fn resolve(name: []const u8, args: []const u8) ?Command {
     if (eq(name, "name")) return if (args.len == 0) .session else .rename;
     if (eq(name, "heartbeats") and args.len != 0) return .schedule;
-    const aliases = .{ .settings = .config, .model = .models, .thinking = .effort, .usage = .context, .side = .btw, .quit = .detach, .plugin = .plugins };
+    const aliases = .{ .settings = .config, .model = .models, .thinking = .effort, .side = .btw, .quit = .detach, .plugin = .plugins };
     inline for (comptime std.meta.fieldNames(@TypeOf(aliases))) |alias| {
         if (eq(name, alias)) return @field(aliases, alias);
     }
@@ -545,7 +546,14 @@ fn dispatch(s: anytype, cmd: Command, args: []const u8) !void {
         .tier, .fast, .effort, .provider, .@"subagent-model", .logout => return configCommand(s, cmd, args),
         .vars => {
             s.vars_visible = !s.vars_visible;
+            if (s.vars_visible) s.usage_visible = false;
             if (s.vars_visible and s.connection == .connected) try s.request("vars.request", .{});
+            return;
+        },
+        .usage => {
+            s.usage_visible = !s.usage_visible;
+            if (s.usage_visible) s.vars_visible = false;
+            if (s.usage_visible and s.connection == .connected) try s.request("session.inspect", .{});
             return;
         },
         .tasks, .sessions, .skills, .mcp, .@"resume" => {
@@ -1369,6 +1377,12 @@ test "submitted commands track requested snapshots and start a fresh session" {
     s.connection = .connected;
     _ = try s.applyLine("{\"type\":\"session.attached\",\"session_id\":\"s\",\"payload\":{\"session_id\":\"s\"}}");
     try s.submit("/usage");
+    try std.testing.expect(s.usage_visible);
+    try std.testing.expect(!s.show_context);
+    try s.submit("/vars");
+    try std.testing.expect(s.vars_visible and !s.usage_visible);
+    try s.submit("/vars");
+    try s.submit("/context");
     try std.testing.expect(s.show_context);
     _ = try s.applyLine("{\"type\":\"session.snapshot\",\"session_id\":\"s\",\"payload\":{}}");
     try std.testing.expect(!s.show_context);

@@ -50,6 +50,56 @@ fn shortened(a: Allocator, s: []const u8, limit: usize) ![]const u8 {
     }
     return s;
 }
+pub const StepParts = struct { tool: []const u8, arg: []const u8 };
+
+fn firstArgument(a: Allocator, text: []const u8) ![]const u8 {
+    const open = std.mem.indexOfScalar(u8, text, '(') orelse return shortened(a, text, 56);
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse text.len;
+    if (close <= open + 1) return "";
+    const inner = text[open + 1 .. close];
+    var quote: u8 = 0;
+    var depth: usize = 0;
+    var cut = inner.len;
+    for (inner, 0..) |c, i| {
+        if (quote != 0) {
+            if (c == quote and (i == 0 or inner[i - 1] != '\\')) quote = 0;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+            continue;
+        }
+        if (c == '(' or c == '[' or c == '{') {
+            depth += 1;
+            continue;
+        }
+        if (c == ')' or c == ']' or c == '}') {
+            if (depth > 0) depth -= 1;
+            continue;
+        }
+        if (c == ',' and depth == 0) {
+            cut = i;
+            break;
+        }
+    }
+    var arg = std.mem.trim(u8, inner[0..cut], " \t\r\n");
+    if (arg.len >= 2 and ((arg[0] == '\'' and arg[arg.len - 1] == '\'') or (arg[0] == '"' and arg[arg.len - 1] == '"'))) arg = arg[1 .. arg.len - 1];
+    return shortened(a, arg, 56);
+}
+
+pub fn stepParts(a: Allocator, code: []const u8) !StepParts {
+    var calls: Calls = .{ .code = code };
+    const first = calls.next() orelse return .{ .tool = "python_repl", .arg = try step(a, code) };
+    if (calls.next() != null) return .{ .tool = "python_repl", .arg = try step(a, code) };
+    if (eq(u8, first.name, "edit.replace") or eq(u8, first.name, "edit.create") or eq(u8, first.name, "fs.write")) {
+        return .{ .tool = "edit", .arg = try firstArgument(a, first.text) };
+    }
+    if (std.mem.startsWith(u8, first.name, "sh.") or std.mem.startsWith(u8, first.name, "fs.") or std.mem.startsWith(u8, first.name, "search.") or std.mem.startsWith(u8, first.name, "rlm.")) {
+        return .{ .tool = first.name, .arg = try firstArgument(a, first.text) };
+    }
+    return .{ .tool = "python_repl", .arg = try step(a, code) };
+}
+
 pub fn step(a: Allocator, code: []const u8) ![]const u8 {
     var calls: Calls = .{ .code = code };
     if (calls.next()) |first| {
@@ -98,4 +148,16 @@ test "Python summaries count completed children and exclude examples in strings 
     try std.testing.expectEqualStrings("Read 1 file, searched 1 time, spawned 0 subagents", try group(a, &.{.{ .kind = .ptc, .code = "if False: rlm.gather([])\nfs.read('search.glob(x)')\nsearch.rg('dir') # sh.run('x')", .ok = true, .spawned_subagents = 0 }}, false));
     try std.testing.expectEqualStrings("Thought, RLM activity", try group(a, &.{.{ .kind = .ptc, .code = "await rlm.spawn(task)" }}, true));
     try std.testing.expectEqualStrings("fs.list('目录'), sh.run('pwd')", try step(a, "print(fs.list('目录'))\nsh.run('pwd')"));
+    const read = try stepParts(a, "fs.read('one')\nprint('first')");
+    try std.testing.expectEqualStrings("fs.read", read.tool);
+    try std.testing.expectEqualStrings("one", read.arg);
+    const edit = try stepParts(a, "edit.replace('zig/daemon/supervisor.zig', old, new)");
+    try std.testing.expectEqualStrings("edit", edit.tool);
+    try std.testing.expectEqualStrings("zig/daemon/supervisor.zig", edit.arg);
+    const sh = try stepParts(a, "sh.run('bun test daemon/supervisor')");
+    try std.testing.expectEqualStrings("sh.run", sh.tool);
+    try std.testing.expectEqualStrings("bun test daemon/supervisor", sh.arg);
+    const pure = try stepParts(a, "print('hello')\nprint('world')");
+    try std.testing.expectEqualStrings("python_repl", pure.tool);
+    try std.testing.expectEqualStrings("print('hello')", pure.arg);
 }

@@ -1,6 +1,8 @@
 # Usage and estimated costs
 
-Run `/context` or `/usage` in the TUI. The first lines show the selected model, latest input size, automatic compaction threshold and cache hit rate. The remaining lines show this session's accumulated usage, each descendant, the tree total and a breakdown by provider and model. Opening a child session shows that session's own usage.
+Run `/usage` in the TUI to toggle the right-side Usage panel. It shows the current context window, an estimated prompt breakdown (system + instructions, tools / skills / mcp, messages), session cost, token in/out totals, cached tokens and a recent-turn sparkline. Unknown values render as `—` instead of guessing. The panel closes with `Esc` or `/usage`.
+
+Run `/context` for the text summary in the transcript. The first lines show the selected model, latest input size, automatic compaction threshold and cache hit rate. The remaining lines show this session's accumulated usage, each descendant, the tree total and a breakdown by provider and model. Opening a child session shows that session's own usage.
 
 Amounts are estimated USD for model tokens. Tool fees, subscriptions, negotiated discounts and taxes are outside this estimate. A partial total shows the known subtotal and the number of unpriced requests. `cost unknown` means no request in the group had a usable price. A configured zero price counts as known.
 

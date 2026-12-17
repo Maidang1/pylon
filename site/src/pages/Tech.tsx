@@ -26,7 +26,8 @@ const SOURCE: { paths: string[]; role: string }[] = [
   { paths: ["zig/tui_main.zig", "zig/clients/tui/main.zig", "zig/clients/tui/state/state.zig", "zig/clients/tui/view.zig"], role: "native OpenTUI 输入与渲染循环、客户端状态和面板，Zig 构建在 zig/build.zig 引入 opentui 模块" },
   { paths: ["zig/clients/cli/streaming.zig", "zig/clients/acp/acp.zig", "zig/clients/cli/rpc.zig", "zig/clients/rpc/prime.zig", "zig/clients/a2a/a2a.zig", "zig/clients/trace/trace.zig"], role: "headless、ACP、原生 NDJSON / 兼容 RPC、A2A 和本地 trace 查看入口" },
   { paths: ["zig/clients/shared/client.zig", "zig/clients/shared/paths.zig", "zig/clients/shared/private_daemon.zig"], role: "客户端连接、安装包或源码目录中的 daemon 路径，以及临时会话使用的私有 daemon" },
-  { paths: ["zig/main.zig", "zig/daemon/main.zig", "zig/daemon/server.zig", "zig/daemon/dispatch_turns.zig", "zig/daemon/dispatch_sessions.zig"], role: "daemon 启停、Unix socket、连接队列、回放和命令路由" },
+  { paths: ["zig/main.zig", "zig/daemon/main.zig", "zig/daemon/supervisor.zig", "zig/daemon/worker_link.zig"], role: "daemon 启停、home 锁、连接路由与 worker 监督；worker 认领根会话、崩溃后退避重启" },
+  { paths: ["zig/daemon/server.zig", "zig/daemon/dispatch_turns.zig", "zig/daemon/dispatch_sessions.zig"], role: "worker 内的 Unix socket 服务、连接队列、回放和命令路由" },
   { paths: ["zig/engine/composition.zig", "zig/engine/runtime.zig"], role: "组装运行时，管理工作区资源、会话、调度器、MCP、配置和 TaskGroup" },
   { paths: ["zig/engine/session/session.zig", "zig/engine/session/turn_controller.zig", "zig/engine/session/task_control.zig"], role: "Session 聚合状态，TurnController 管理忙闲、取消、steering，task_control 协调目标和定时任务" },
   { paths: ["zig/engine/session/event_log.zig", "zig/engine/session/context_window.zig", "zig/engine/session/approval_gate.zig", "zig/engine/session/kernel.zig"], role: "分别管理日志与序号、模型上下文、根会话审批、内核接口，Session 对外协调这些组件" },
@@ -41,7 +42,7 @@ const SOURCE: { paths: string[]; role: string }[] = [
   { paths: ["zig/engine/policy/policy.zig", "zig/engine/policy/sandbox/sandbox.zig", "zig/engine/agent/reviewer.zig"], role: "Policy.check(Query)、规范化路径、OS 沙箱配置、auto 审查模型" },
   { paths: ["zig/engine/mcp/config.zig", "zig/engine/mcp/registry.zig", "zig/engine/mcp/discovery.zig", "zig/engine/mcp/acp.zig"], role: "MCP 配置与信任、工作区注册表和会话覆盖、工具发现、ACP 注入的连接" },
   { paths: ["zig/engine/extensibility/harness/harness.zig", "zig/engine/extensibility/harness/skills.zig", "zig/engine/extensibility/hooks/tool_use.zig", "zig/core/resource_settings.zig"], role: "AGENTS.md / Memory / Skills、工具前后 hooks、用户与项目资源启停" },
-  { paths: ["zig/engine/session/journal.zig", "zig/engine/session/store.zig", "zig/engine/session/manager.zig", "zig/engine/session/archive.zig"], role: "树形 JSONL、目录与索引、会话加载、导入导出" },
+  { paths: ["zig/engine/session/journal.zig", "zig/engine/session/store.zig", "zig/engine/session/manager.zig", "zig/engine/session/ownership.zig", "zig/engine/session/archive.zig"], role: "树形 JSONL、目录与索引、会话加载与根会话认领、导入导出" },
   { paths: ["zig/engine/session/rewind.zig", "zig/engine/session/shadow_git.zig", "python/ptc_worker/rewind.py"], role: "撤销 / 重做、pending 恢复、文件快照及写入归属记录" },
   { paths: ["zig/engine/agent/rlm/scheduler.zig", "zig/engine/agent/rlm/child_options.zig", "python/ptc_worker/sdk/rlm.py"], role: "子会话并发、委派参数、模型继承、Python handles 与汇合 API" },
   { paths: ["python/ptc_worker/runtime.py", "python/ptc_worker/rpc.py", "python/ptc_worker/state.py", "python/ptc_worker/sdk/factory.py", "python/ptc_worker/sdk/factory_machine.py"], role: "Python 3.12 async REPL、RPC、dill 快照、Factory 任务图与运行控制" },
@@ -111,9 +112,10 @@ export function Tech() {
         <p className="eyebrow">技术速查</p>
         <h1>pylon 是怎么搭起来的</h1>
         <p className="lede">
-          原生 Zig CLI 和 OpenTUI 客户端连接 <code>pylond</code>，daemon 内的 engine 管理会话、模型请求、审批与持久化。
-          每个需要执行代码的会话惰性启动一个 Python 3.12 常驻内核。Host SDK 通过 RPC 调用 daemon，
-          Python 自身的文件与子进程操作受当前 OS 沙箱约束。安装后的命令不依赖 Bun，TypeScript 用于开发测试、构建工具与本站。
+          原生 Zig CLI 和 OpenTUI 客户端连接 <code>pylond</code> 的 supervisor，由它把连接路由到各个 worker 进程。
+          每个根会话在自己的 worker 里运行 engine，管理会话、模型请求、审批与持久化；会话需要执行代码时再惰性启动一个 Python 3.12 常驻内核。
+          Host SDK 通过 RPC 调用所在 worker 的引擎，Python 自身的文件与子进程操作受当前 OS 沙箱约束。
+          安装后的命令不依赖 Bun，TypeScript 用于开发测试、构建工具与本站。
         </p>
         <p>下面按当前仓库实现解释入口、状态归属和失败边界。参数逐项说明见<a href="#tech/configuration">配置字典</a>。</p>
         <p className="muted">源码链接指向 GitHub main，尚未同步的本地改动请查看工作区同名文件。</p>
@@ -129,12 +131,15 @@ export function Tech() {
             <ArchDiagram />
             <ul className="bullets">
               <li><strong>客户端</strong>由 Zig 0.17.1 构建。<code>zig/cli_main.zig</code> 分派 CLI、headless、ACP、RPC、A2A 与 trace 命令，<code>zig/tui_main.zig</code> 启动 native OpenTUI。TUI 保存显示状态，daemon 持有执行与会话状态。</li>
-              <li><strong>daemon</strong>按 socket 做单实例检查，默认监听 <code>$PYLON_HOME/pylond.sock</code>。共享客户端代码负责连接与拉起 daemon，路径来自安装包提取结果、同目录二进制或显式环境覆盖。</li>
-              <li><strong>Python 内核</strong>使用独立进程组、持久命名空间和 async REPL。bridge 实际启动 PATH 中的 <code>python3</code>，开发环境应配置为项目要求的 Python 3.12，并安装快照所需的 dill。崩溃后的下一次执行会重启内核并报告状态。</li>
+              <li><strong>supervisor</strong>是 <code>pylond</code> 主进程，持有 home 锁、PID 文件并监听 <code>$PYLON_HOME/pylond.sock</code>。它不运行 agent 循环，也不调用模型，只把客户端连接路由到对应的 worker，并在跨根会话操作时转发请求。</li>
+              <li><strong>worker</strong>与 supervisor 是同一个二进制，以 <code>--worker-socket</code> 启动。每个客户端打开的根会话在自己的 worker 中运行完整的 <code>Runtime</code> 与 <code>DaemonServer</code>；子 Agent 仍在所属根会话的 worker 内以线程运行。</li>
+              <li><strong>故障与恢复</strong>由 supervisor 监督。一个 worker 崩溃不影响其他根会话；它负责的根会话按 1、2、4、8、16 秒退避重启，从 journal 和内核快照恢复，附着的客户端收到真实退出原因并自动重新打开。supervisor 退出时 worker 随之退出，空闲 worker 5 分钟后正常退出。</li>
+              <li><strong>共享状态</strong>中的 <code>sessions/index.json</code> 与 <code>config.json</code> 在文件锁内重新读取和改写，跨根会话消息与调度操作交给 owner worker。所有客户端仍连接同一个 socket，协议保持不变。</li>
+              <li><strong>Python 内核</strong>是 worker 的子进程，每个会话一个，使用独立进程组、持久命名空间和 async REPL。bridge 实际启动 PATH 中的 <code>python3</code>，开发环境应配置为项目要求的 Python 3.12，并安装快照所需的 dill。崩溃后的下一次执行会重启内核并报告状态。</li>
               <li><strong>线程与退出</strong>由 TaskGroup 追踪连接 reader / writer、回合与 host call 等工作。广播先入队。关闭时停止接入与客户端，取消会话、后台任务和 MCP，停止内核，等待线程结束后释放资源。</li>
             </ul>
             <h3>会话内部如何分工</h3>
-            <p><code>Session</code> 组合 <code>TurnController</code>、<code>EventLog</code>、<code>ContextWindow</code>、<code>ApprovalGate</code> 和 <code>Kernel</code>。它们分别管理回合互斥与取消、日志序号、模型上下文、根会话审批和内核生命周期。工作区级 Harness、ShadowGit 与 MCP 由 Runtime 管理。</p>
+            <p><code>Session</code> 组合 <code>TurnController</code>、<code>EventLog</code>、<code>ContextWindow</code>、<code>ApprovalGate</code> 和 <code>Kernel</code>。它们分别管理回合互斥与取消、日志序号、模型上下文、根会话审批和内核生命周期。工作区级 Harness、ShadowGit 与 MCP 由 worker 内的 Runtime 管理。每个根会话树只有一个写入者，加载会话前先向 supervisor 认领。</p>
           </Section>
 
           <Section id="workflows" eyebrow="02 · 能力入口" title="从操作走到实现">
@@ -220,7 +225,7 @@ await mcp.call("server_name", "tool_name", {"query": "example"})`}</Code>
           </Section>
 
           <Section id="protocol" eyebrow="08 · core/protocol" title="协议与回放">
-            <p>本地客户端与 daemon 使用 Unix socket 上的 NDJSON，信封为 <code>{"{type, session_id, seq, payload}"}</code>。会话事件序号递增，持久事件关联 journal entry id，直接回复使用 <code>seq: 0</code>。daemon 与 Python 也使用 NDJSON，但采用 exec、host_call 等内核专用帧格式。ACP、兼容 RPC 和 A2A 在各自适配层转换协议。</p>
+            <p>本地客户端与 <code>pylond</code> supervisor 使用 Unix socket 上的 NDJSON，信封为 <code>{"{type, session_id, seq, payload}"}</code>。supervisor 对客户端保持同一个连接：客户端打开属于其他 worker 的根会话时，它把连接换绑到 owner worker；只顺带访问其他根会话的命令则由 supervisor 转发。会话事件序号递增，持久事件关联 journal entry id，直接回复使用 <code>seq: 0</code>。worker 与 Python 也使用 NDJSON，但采用 exec、host_call 等内核专用帧格式。ACP、兼容 RPC 和 A2A 在各自适配层转换协议。</p>
             <div className="split">
               <div><h3>客户端命令</h3><Code>{`session.create / session.attach / session.list
 session.undo / session.redo / turn.list
@@ -406,7 +411,7 @@ bun run typecheck  # 开发工具的 TypeScript 检查
 cd site
 npm run build`}</Code>
             <p>可按能力阅读对应的测试文件，核对命令、协议和实际断言。provider 测试包含本地模拟服务，不能作为外部账号与真实云端服务的连通性证明。</p>
-            <Sources paths={["tests/native-launcher.test.ts", "tests/native-tui.test.ts", "tests/e2e_daemon.test.ts", "tests/launch_options.test.ts", "tests/provider_login.test.ts", "tests/mcp_registration.test.ts", "tests/session_actions.test.ts", "tests/turn_harness.test.ts", "python/tests/test_rlm_handles.py", "package.json", "site/package.json"]} />
+            <Sources paths={["tests/native-launcher.test.ts", "tests/native-tui.test.ts", "tests/e2e_daemon.test.ts", "tests/supervisor_workers.test.ts", "tests/launch_options.test.ts", "tests/provider_login.test.ts", "tests/mcp_registration.test.ts", "tests/session_actions.test.ts", "tests/turn_harness.test.ts", "python/tests/test_rlm_handles.py", "docs/worker-process-design.md", "package.json", "site/package.json"]} />
           </Section>
         </div>
       </div>

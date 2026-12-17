@@ -20,6 +20,7 @@ const modal_view = @import("components/modal.zig");
 const status = @import("components/status.zig");
 const sessions = @import("components/sessions.zig");
 const Drawer = @import("components/variables.zig").Drawer;
+const UsagePanel = @import("components/usage_panel.zig").Panel;
 
 pub const Terminal = struct {
     a: Allocator,
@@ -36,6 +37,7 @@ pub const Terminal = struct {
     max_scroll: u32 = 0,
     home: []const u8,
     drawer: Drawer = .{},
+    usage: UsagePanel = .{},
     hits: std.ArrayList(?Target) = .empty,
     transcript: transcript.Transcript,
     replies: std.ArrayList(?Reply) = .empty,
@@ -147,6 +149,7 @@ pub const Terminal = struct {
     }
     pub fn wheel(t: *Terminal, x: u32, y: u32, up: bool) void {
         if (t.drawer.wheel(x, y, up)) return;
+        if (t.usage.wheel(x, y, up)) return;
         t.scroll(if (up) 3 else -3);
     }
     pub fn click(t: *Terminal, x: u32, y: u32) ?view.Hit {
@@ -215,10 +218,23 @@ pub const Terminal = struct {
     fn paintTimelineAndVars(t: *Terminal, f: view.Frame, a: Allocator, chat_top: u32, room: u32) !void {
         const s = f.state;
         t.drawer.bounds = null;
+        t.usage.bounds = null;
         if (!s.vars_visible) t.drawer.top = 0;
+        if (!s.usage_visible) t.usage.top = 0;
         const drawer_width: u32 = if (s.vars_visible and t.width >= 100) 32 else 0;
-        const drawer_rows: u32 = if (s.vars_visible and drawer_width == 0) @intCast(@min(9, room / 2, @max(3, 2 + s.panels.rows(.vars).len * 2))) else 0;
-        try transcript.draw(t, f, a, chat_top, room -| drawer_rows, @max(1, t.width -| drawer_width -| 2));
+        const usage_width: u32 = if (s.usage_visible and t.width >= 100) 34 else 0;
+        const drawer_rows: u32 = if (s.vars_visible and drawer_width == 0) @intCast(@min(room, @as(u32, 9), @max(@as(u32, 3), room / 2), @max(@as(u32, 3), 2 + @as(u32, @intCast(s.panels.rows(.vars).len)) * 2))) else 0;
+        const usage_rows: u32 = if (s.usage_visible and usage_width == 0) @min(room, @as(u32, 15), @max(@as(u32, 3), room / 2)) else 0;
+        const right_width = drawer_width + usage_width;
+        const bottom_rows = drawer_rows + usage_rows;
+        try transcript.draw(t, f, a, chat_top, room -| bottom_rows, @max(1, t.width -| right_width -| 2));
+        if (s.usage_visible and room != 0) {
+            if (usage_width > 0) {
+                try t.usage.draw(t.surface(), s, a, t.width - usage_width, chat_top, room, true);
+            } else if (usage_rows > 0) {
+                try t.usage.draw(t.surface(), s, a, 0, chat_top + (room -| usage_rows), usage_rows, false);
+            }
+        }
         if (s.vars_visible and room != 0) {
             if (drawer_width > 0) {
                 try t.drawer.draw(t.surface(), s, a, t.width - drawer_width, chat_top, room, true);
@@ -285,7 +301,7 @@ test "native transcript previews, mouse targets, cursor and reflow share visual 
     try std.testing.expectEqual(t.colors.surface, canvas.get(5, 11).?.bg);
     try p.editor.setText("");
     const head = buf[0..doc.getPlainTextIntoBuffer(&buf)];
-    try std.testing.expect(std.mem.indexOf(u8, head, "✓ print(42)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "✓ python_repl print(42)") != null);
     try std.testing.expect(std.mem.indexOf(u8, head, "START") == null);
     try std.testing.expect(std.mem.indexOf(u8, head, "END") == null);
     try std.testing.expect(std.mem.indexOf(u8, head, "more rows") == null);
@@ -744,7 +760,8 @@ test "live status row reflects active phase and turn.outcome renders worked summ
     _ = try s.applyLine("{\"type\":\"turn.outcome\",\"payload\":{\"duration_ms\":4200,\"model_steps\":2}}");
     try t.paint(.{ .state = &s, .prompt = &p });
     const done_screen = screen[0..try canvas.writeResolvedChars(&screen, true)];
-    try std.testing.expect(std.mem.indexOf(u8, done_screen, "• Worked for 4s · 2 steps") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_screen, "Worked for") == null);
+    try std.testing.expect(std.mem.indexOf(u8, done_screen, "✓ fs.list") != null);
 }
 
 test "single-step Python renders one clickable command line and expands on click" {
@@ -781,9 +798,9 @@ test "single-step Python renders one clickable command line and expands on click
     var buf: [2048]u8 = undefined;
     const collapsed = buf[0..doc.getPlainTextIntoBuffer(&buf)];
     try std.testing.expectEqual(@as(u32, 2), native.getVirtualLineCount()); // 1 line + trailing newline
-    try std.testing.expect(std.mem.indexOf(u8, collapsed, "Python (1 step") == null);
-    try std.testing.expect(std.mem.indexOf(u8, collapsed, "✓ fs.list('.')") != null);
-    try std.testing.expect(std.mem.indexOf(u8, collapsed, "… · 160ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "steps · 1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "✓ python_repl fs.list(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, collapsed, "160ms") != null);
     try std.testing.expect(std.mem.indexOf(u8, collapsed, "row 1") == null);
     try std.testing.expect(std.mem.indexOf(u8, collapsed, "[output truncated]") == null);
 
@@ -941,13 +958,14 @@ test "collapsed thoughts fit one line in dim, work steps tighten spacing, and fo
     const doc = (try ctx.raw().getTextBuffer(t.document)).buffer;
     var doc_buf: [4096]u8 = undefined;
     const plain = doc_buf[0..doc.getPlainTextIntoBuffer(&doc_buf)];
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\n\n▸ Thought · checking (ctrl+t)\n✓ fs.list('.') · 5ms\n▸ Thought · next (ctrl+t)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "› inspect\n\n▸ Thought · checking (ctrl+t)\n\n  ✓ fs.list .") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "5ms\n\n▸ Thought · next (ctrl+t)\n\n  ") != null);
 
-    // Verify completed ptc step text is muted while running ptc step text is fg_bright.
-    const ptc_done_y: u32 = 3; // row 0: user, row 1: blank, row 2: thought, row 3: done ptc
-    const ptc_run_y: u32 = 5; // row 4: thought, row 5: running ptc
-    try std.testing.expectEqual(t.colors.muted, canvas.get(3, ptc_done_y).?.fg);
-    try std.testing.expectEqual(t.colors.fg_bright, canvas.get(3, ptc_run_y).?.fg);
+    // Verify completed ptc uses fg for its tool label while running ptc uses fg_bright.
+    const ptc_done_y: u32 = 4; // row 0: user, 1: blank, 2: thought, 3: blank, 4: done ptc
+    const ptc_run_y: u32 = 8; // row 5: blank, 6: thought, 7: blank, 8: running ptc
+    try std.testing.expectEqual(t.colors.fg, canvas.get(5, ptc_done_y).?.fg);
+    try std.testing.expectEqual(t.colors.fg_bright, canvas.get(5, ptc_run_y).?.fg);
 
     // Verify PrefixCache matches fresh full render.
     var fresh = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 100, .height = 18, .original = undefined, .handlers = undefined }, "");
@@ -964,4 +982,76 @@ test "collapsed thoughts fit one line in dim, work steps tighten spacing, and fo
     try fresh.replies.appendNTimes(a, null, s.entries.items.len);
     try c_full.transcript(&fresh, .{ .state = &s, .prompt = &p }, 98);
     try std.testing.expectEqualStrings(c_full.text.items, c_inc.text.items);
+}
+
+test "usage workbench panel renders context breakdown, session totals and honest unknowns" {
+    const a = std.testing.allocator;
+    const ctx = try ot.Context.init(a, std.testing.io, .{});
+    defer ctx.deinit() catch unreachable;
+    const session = try ctx.createSession(.{});
+    defer {
+        ctx.cancelSession(session) catch unreachable;
+        ctx.destroy(session) catch unreachable;
+    }
+    try ctx.attachSessionRenderer(session, 120, 30, .{ .remote_mode = .remote, .forwarded_env = &.{} });
+    var t = try Terminal.initSurface(a, .{ .a = a, .io = std.testing.io, .ctx = ctx, .session = session, .width = 120, .height = 30, .original = undefined, .handlers = undefined }, "");
+    defer t.deinitSurface();
+    var s = state.State.init(a);
+    defer s.deinit();
+    s.connection = .connected;
+    s.model = "gpt-5.4";
+    s.ctx_percent = 62;
+    s.total_input_tokens = 94_800;
+    s.total_output_tokens = 1_800;
+    s.total_cache_read_tokens = 31_400;
+    s.cache_reported = true;
+    s.context_breakdown = .{ .system_tokens = 8_200, .tools_tokens = 3_100, .messages_tokens = 67_700 };
+    s.session_cost_usd = 0.34;
+    s.recordContext(79_000, 128_000);
+    s.usage_visible = true;
+    try s.entries.append(a, .{ .kind = .user, .text = "hello" });
+    var p = try prompt.Prompt.init(a, ctx);
+    defer p.deinit();
+    try t.paint(.{ .state = &s, .prompt = &p });
+    const canvas = try ctx.raw().getBuffer(t.canvas);
+    var screen: [32768]u8 = undefined;
+    const visible = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    for ([_][]const u8{
+        "Usage",
+        "CONTEXT",
+        "79k / 128k",
+        "62%",
+        "system + instructions",
+        "8.2k",
+        "tools / skills / mcp",
+        "3.1k",
+        "messages",
+        "67.7k",
+        "SESSION",
+        "cost",
+        "$0.34",
+        "tokens in / out",
+        "94.8k / 1.8k",
+        "cached",
+        "31.4k",
+        "src: llm.usage",
+    }) |part| try std.testing.expect(std.mem.indexOf(u8, visible, part) != null);
+
+    // Unknown breakdown/totals never fabricate values.
+    s.usage_visible = true;
+    s.context_breakdown = null;
+    s.session_cost_usd = null;
+    s.ctx_percent = 0;
+    s.context_tokens = 0;
+    s.context_limit_tokens = 0;
+    s.total_input_tokens = 0;
+    s.total_output_tokens = 0;
+    s.total_cache_read_tokens = 0;
+    s.cache_reported = false;
+    s.usage_history_len = 0;
+    s.transcript_revision += 1;
+    try t.paint(.{ .state = &s, .prompt = &p });
+    const empty_view = screen[0..try canvas.writeResolvedChars(&screen, true)];
+    try std.testing.expect(std.mem.indexOf(u8, empty_view, "$0.00") == null);
+    try std.testing.expect(std.mem.indexOf(u8, empty_view, "—") != null);
 }

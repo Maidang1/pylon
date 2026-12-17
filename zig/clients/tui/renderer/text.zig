@@ -23,6 +23,15 @@ pub fn formatDurationSec(a: Allocator, total_s: u64) ![]const u8 {
     return a.print("{d}h {d}m", .{ total_s / 3600, (total_s % 3600) / 60 });
 }
 
+/// Compact elapsed labels used by transcript steps: 160ms, 0.8s, 18.4s.
+pub fn formatElapsed(a: Allocator, ms: i64) ![]const u8 {
+    const clamped: i64 = @max(0, ms);
+    if (clamped < 1000) return a.print("{d}ms", .{clamped});
+    const tenths = @divTrunc(clamped + 50, 100);
+    if (tenths < 600) return a.print("{d}.{d}s", .{ @divTrunc(tenths, 10), @rem(tenths, 10) });
+    return formatDurationSec(a, @intCast(@divTrunc(clamped, 1000)));
+}
+
 // OpenTUI's rope treats CR, CRLF and LF as one logical line break. Use the
 // same representation for text ranges, visual previews and mouse hit mapping.
 pub fn normalized(a: Allocator, bytes: []const u8) ![]const u8 {

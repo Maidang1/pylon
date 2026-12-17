@@ -4,6 +4,15 @@ const std = @import("std");
 const S = []const u8;
 const Strings = []const S;
 pub const PromptSegment = struct { name: S, kind: S, source: S, chars: usize };
+/// Estimated share of `context_input_tokens` per prompt category. The engine
+/// scales prompt, skill/MCP index and message character counts to the
+/// provider-reported input total, so the fields are approximations and their
+/// sum matches `context_input_tokens`. Absent until an input total is known.
+pub const ContextBreakdown = struct {
+    system_tokens: i64 = 0,
+    tools_tokens: i64 = 0,
+    messages_tokens: i64 = 0,
+};
 pub const TreeEntry = struct {
     id: u64,
     parent_id: ?u64,
@@ -79,6 +88,7 @@ pub const Snapshot = struct {
     compact_threshold: i64 = 0,
     context_input_tokens: ?i64 = null,
     compact_threshold_tokens: ?i64 = null,
+    context_breakdown: ?ContextBreakdown = null,
     turn_count: i64 = 0,
     redo_available: bool = false,
     journal_degraded: bool = false,
@@ -132,6 +142,7 @@ pub const Usage = struct {
     compact_threshold: i64 = 0,
     context_input_tokens: ?i64 = null,
     compact_threshold_tokens: ?i64 = null,
+    context_breakdown: ?ContextBreakdown = null,
 };
 pub const Outcome = struct {
     outcome: ?S = null,
@@ -599,3 +610,20 @@ pub const Event = union(enum) {
     @"workspace.reloaded": struct { ok: bool },
     @"workspace.selected": Capabilities,
 };
+
+test "context breakdown is optional for legacy usage and snapshot payloads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const legacy = try std.json.parseFromSliceLeaky(Usage, a, "{\"input_tokens\":100}", .{});
+    try std.testing.expect(legacy.context_breakdown == null);
+    const snap = try std.json.parseFromSliceLeaky(Snapshot, a, "{\"session_id\":\"s\",\"context_input_tokens\":900}", .{});
+    try std.testing.expect(snap.context_breakdown == null);
+    const current = try std.json.parseFromSliceLeaky(Usage, a,
+        \\{"context_input_tokens":1000,"compact_threshold_tokens":2000,"context_breakdown":{"system_tokens":600,"tools_tokens":200,"messages_tokens":200}}
+    , .{});
+    const breakdown = current.context_breakdown.?;
+    try std.testing.expectEqual(@as(i64, 600), breakdown.system_tokens);
+    try std.testing.expectEqual(@as(i64, 200), breakdown.tools_tokens);
+    try std.testing.expectEqual(@as(i64, 200), breakdown.messages_tokens);
+}

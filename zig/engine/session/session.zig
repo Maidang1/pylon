@@ -45,6 +45,18 @@ const Node = journal_mod.Node;
 /// Everything durable lives in one append-only session file (`journal`):
 /// UI events and model items are entries of the same tree, and the model
 /// history is rebuilt from the entries on the current path.
+const MAX_HOOK_EVENT_FIELD = 1024;
+
+/// Hook command and reason text is usually short. Keep an explicit bound in
+/// journaled audit events so huge wrapper scripts do not dominate sessions.
+fn appendHookField(o: *frames.JsonObject, key: []const u8, value: []const u8, a: Allocator) !void {
+    if (value.len <= MAX_HOOK_EVENT_FIELD) return o.str(key, value);
+    const prefix = journal_mod.utf8Prefix(value, MAX_HOOK_EVENT_FIELD);
+    const bounded = try std.fmt.allocPrint(a, "{s}...(truncated)", .{prefix});
+    defer a.free(bounded);
+    return o.str(key, bounded);
+}
+
 pub const Session = struct {
     rt: *Runtime,
     workspace: *@import("../runtime.zig").Workspace,
@@ -626,6 +638,9 @@ pub const Session = struct {
         const limits = @import("../llm/context_limits.zig").limits(cfg, self.rt.paths.environ_map);
         try o.int("compact_threshold_tokens", @intCast(limits.threshold));
         if (usage.last_input) |n| try o.int("context_input_tokens", @intCast(n));
+        if (self.context.contextBreakdown()) |breakdown| {
+            try o.raw("context_breakdown", try std.json.Stringify.valueAlloc(scratch.allocator(), breakdown, .{}));
+        }
         try o.int("turn_count", @intCast(self.root().turnCount()));
         try o.boolean("redo_available", self.root().redoAvailable());
         if (self.event_log.degraded.load(.acquire)) try o.boolean("journal_degraded", true);
@@ -937,14 +952,14 @@ pub const Session = struct {
             defer o.deinit();
             o.str("event", event.toString()) catch continue;
             o.optStr("tool", tool_name) catch continue;
-            o.str("command", r.command) catch continue;
+            appendHookField(&o, "command", r.command, self.allocator) catch continue;
             o.str("source", r.source.toString()) catch continue;
             o.optStr("plugin", r.plugin_name) catch continue;
             o.int("exit_code", r.exit_code) catch continue;
             o.boolean("timed_out", r.timed_out) catch continue;
             o.int("duration_ms", r.duration_ms) catch continue;
             o.str("decision", @tagName(r.decision)) catch continue;
-            o.str("reason", r.reason) catch continue;
+            appendHookField(&o, "reason", r.reason, self.allocator) catch continue;
             const json = o.finish() catch continue;
             defer self.allocator.free(json);
             self.emitJson(.@"hook.executed", json, true);
