@@ -140,8 +140,8 @@ pub const Terminal = struct {
     pub fn copy(t: *Terminal, bytes: []const u8) !void {
         try t.host.copy(bytes);
     }
-    pub fn setStatus(t: *Terminal, value: state.TerminalStatus) !void {
-        try t.host.setStatus(value);
+    pub fn setStatus(t: *Terminal, s: *const state.State) !void {
+        try t.host.setStatus(@import("terminal_io.zig").report(s));
     }
     /// Positive lines move toward older entries. Zero offset follows the latest output.
     pub fn scroll(t: *Terminal, delta: i32) void {

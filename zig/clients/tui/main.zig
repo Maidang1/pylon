@@ -150,7 +150,7 @@ pub fn main(init: std.process.Init, discover: @import("state/mcp_catalog.zig").D
             try settings.reload(&state, init.io, active_paths, &terminal);
             dirty = true;
         }
-        try terminal.setStatus(state.terminal_status);
+        try terminal.setStatus(&state);
         if (generation != state.attachment_generation or timeline_generation != state.timeline_generation) {
             timeline_generation = state.timeline_generation;
             app.disclosures.resetTools();

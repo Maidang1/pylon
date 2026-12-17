@@ -312,7 +312,6 @@ display.image(png_bytes)`}</Example>
 }`}</Example>
       <p>name 是选择名，base 决定基础色板，省略时走 dark。vars 可被颜色字段引用，colors 接受原生调色板键和兼容别名，颜色可以是 #RRGGBB 或 0–255 索引。省略或空颜色保留基础值。变量循环、非法颜色和缺失 colors 对象会报错。<code>--theme NAME|FILE.json</code> 可重复提供，最后选择生效，<code>--no-themes</code> 关闭自动发现但保留显式文件。</p>
       <Example>{`pylon-agent --theme ./river.json
-PYLON_TERMINAL_STATUS=1 pylon-agent
 
 # TUI
 /theme light
@@ -327,7 +326,7 @@ PYLON_TERMINAL_STATUS=1 pylon-agent
   "app.hotkeys": "f2",
   "tui.input.newLine": ["shift+enter", "ctrl+j"]
 }`}</Example>
-      <p>原生状态栏按终端字符单元宽度排布模型、effort、fast、权限、沙箱和用量。小于 90 列时采用紧凑布局，执行区依据事件显示 Python、MCP、思考、输出或等待审批。终端角标上报需在启动 TUI 时设 <code>PYLON_TERMINAL_STATUS=1</code>，并通过终端状态集合和 OpenTUI 能力探测，相同状态不重复写出。</p>
+      <p>原生状态栏按终端字符单元宽度排布模型、effort、fast、权限、沙箱和用量。小于 90 列时采用紧凑布局，执行区依据事件显示 Python、MCP、思考、输出或等待审批。终端角标通过 OSC 7501 Program Status Protocol 上报：OpenTUI 启动探测到终端应答后，按终端声明的状态集合发布 idle、working、done、blocked、error 状态，审批或信任提示记为 blocked/permission，提问记为 blocked/question，相同状态不重复写出。</p>
       <p>turn.finished 先保存 done 或 error，daemon 仍 busy 时继续显示 working，等 idle 才显示结束状态。排队轮次接手时因此保持工作状态。断开或切换会话会重置状态，其他会话的事件不会改写当前角标。配置重载失败时保留原有有效键位或颜色，并显示诊断。</p>
       <Sources paths={["zig/clients/tui/themes.zig", "zig/clients/tui/keybindings.zig", "zig/clients/tui/components/status.zig", "zig/clients/tui/state/state.zig", "zig/clients/tui/terminal_io.zig", "docs/terminal-bindings.md", "tests/terminal_bindings.test.ts", "tests/native-tui.test.ts"]} />
     </> },

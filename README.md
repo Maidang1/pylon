@@ -54,6 +54,10 @@ For a one-off run, use `npx @madinah/pylon-agent`. npm installs the binary for y
 
 Pylon starts in `dark` by default. Run `/theme light` or `/theme dark` in the TUI to change the appearance immediately, or `/theme` to see the current theme. To choose a theme at startup, run `PYLON_THEME=light pylon-agent` or export `PYLON_THEME` in your shell. Changes made with `/theme` apply until you close the TUI.
 
+## Terminal status (OSC 7501)
+
+Pylon speaks the OSC 7501 Program Status Protocol, so terminal runtimes such as [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) can detect it without reading the screen. When the terminal answers the startup support query, the TUI reports `idle`, `working`, `done`, `error`, and `blocked` (with `kind=permission` for approval or trust prompts and `kind=question` for questions), identified as `app=pylon`. Terminals that do not answer the query receive no reports.
+
 ## Select a model provider
 
 Pylon defaults to OpenAI Responses. Use `/provider` in the terminal or pass a provider to the launcher. See [Chat Completions](docs/chat-completions.md), [Mistral](docs/mistral.md), [Codex HTTP](docs/codex-responses.md), [Gemini and native video](docs/gemini.md), [Bedrock](docs/bedrock.md), [Azure and Vertex](docs/azure-vertex.md), [model routing](docs/model-routing.md), [saved credentials](docs/provider-login.md) and [quota recovery](docs/quota-recovery.md).

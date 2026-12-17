@@ -219,9 +219,9 @@ const features: Feature[] = [
   {
     name: "终端输入和个性化", status: "部分支持", change: "本次扩展",
     delta: "输入历史、文件补全、草稿暂存、外部编辑与按键帮助共用当前会话。",
-    entry: "Ctrl+S · Ctrl+G · Alt+M · Shift+Alt+M · Ctrl+P/N · @文件 · /hotkeys · /reload · PYLON_TERMINAL_STATUS=1",
+    entry: "Ctrl+S · Ctrl+G · Alt+M · Shift+Alt+M · Ctrl+P/N · @文件 · /hotkeys · /reload · OSC 7501",
     reason: "编写长提示时，可以先把当前草稿连同附件收好，处理另一件事后再恢复。外部编辑器便于修改多行文本。",
-    scope: "输入框中 Ctrl+S 暂存或恢复，Ctrl+G 打开外部编辑器。Alt+M 切换模型。/hotkeys 展示实际绑定与冲突。/reload 重读主题与键位，配置解析失败时保留可用设置。启用 PYLON_TERMINAL_STATUS=1 后可在支持的终端发布状态。",
+    scope: "输入框中 Ctrl+S 暂存或恢复，Ctrl+G 打开外部编辑器。Alt+M 切换模型。/hotkeys 展示实际绑定与冲突。/reload 重读主题与键位，配置解析失败时保留可用设置。终端应答 OSC 7501 探测后自动发布 idle、working、done、blocked、error 状态，审批或信任提示和提问分别标记 permission 与 question，相同状态不重复写出。",
     file: "zig/clients/tui/keybindings.zig", reference: prime + "crates/pa-tui/src/enhanced_keys.rs",
   },
   {

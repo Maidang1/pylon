@@ -56,8 +56,43 @@ fn keyName(code: u32, raw: []const u8, name: *[1]u8) []const u8 {
         else => "",
     };
 }
-pub const Status = @import("state/state.zig").TerminalStatus;
-const States = std.enums.EnumSet(Status);
+/// What Pylon tells the terminal it is doing through OSC 7501 (Program
+/// Status Protocol). Terminal runtimes such as herdr-core read this instead
+/// of guessing from screen text.
+pub const ReportState = enum { idle, working, done, blocked, @"error" };
+pub const ReportKind = enum { permission, question, auth };
+pub const Report = struct {
+    state: ReportState = .idle,
+    /// Only meaningful while blocked.
+    kind: ?ReportKind = null,
+};
+
+const States = std.enums.EnumSet(ReportState);
+
+/// Derive the report from the TUI state. Pending user decisions win over the
+/// turn lifecycle: an approval or question dialog means the agent is blocked
+/// even while the engine still considers the turn busy.
+pub fn report(s: *const @import("state/state.zig").State) Report {
+    if (s.panels.question() != null) return .{ .state = .blocked, .kind = .question };
+    if (s.panels.approval() != null or s.panels.trust() != null) return .{ .state = .blocked, .kind = .permission };
+    return .{ .state = switch (s.terminal_status) {
+        .idle => .idle,
+        .working => .working,
+        .done => .done,
+        .@"error" => .@"error",
+    } };
+}
+
+/// Pick the report to send: an advertised state, or idle when the terminal
+/// does not accept ours. Kinds only travel with a blocked report.
+fn effective(value: Report, accepted: States) ?Report {
+    const state: ReportState = if (accepted.contains(value.state)) value.state else if (accepted.contains(.idle)) .idle else return null;
+    return .{ .state = state, .kind = if (state == .blocked) value.kind else null };
+}
+
+fn sameReport(a: Report, b: Report) bool {
+    return a.state == b.state and a.kind == b.kind;
+}
 
 // OpenTUI handles the capability reply. Pylon additionally honors the states
 // the terminal advertises, retaining only the last states= field of a reply.
@@ -74,25 +109,18 @@ fn acceptedStates(raw: []const u8) ?States {
         states = .empty;
         var names = std.mem.splitScalar(u8, field[eq + 1 ..], ',');
         while (names.next()) |name| {
-            if (std.meta.stringToEnum(Status, std.mem.trim(u8, name, " "))) |state| states.insert(state);
+            if (std.meta.stringToEnum(ReportState, std.mem.trim(u8, name, " "))) |state| states.insert(state);
         }
     }
     return states;
 }
 
 // The pinned native setup batches OSC 7501 with the other capability queries.
-// Start the reply window only for a query we actually send. Some terminals
-// receive a smaller native query batch that omits program status entirely.
-fn prepareStatusQuery(packet: []u8, enabled: bool, now_ns: u64, probe_until: *?u64) []u8 {
-    const query = ot.ansi.ANSI.programStatusQuery;
-    const at = std.mem.find(u8, packet, query) orelse return packet;
-    if (enabled) {
+// Start the reply window only when the startup packet actually carries it.
+fn observeStartupQuery(packet: []const u8, now_ns: u64, probe_until: *?u64) void {
+    if (std.mem.find(u8, packet, ot.ansi.ANSI.programStatusQuery) != null) {
         probe_until.* = now_ns + 250 * std.time.ns_per_ms;
-        return packet;
     }
-    const tail = packet[at + query.len ..];
-    std.mem.copyForwards(u8, packet[at..][0..tail.len], tail);
-    return packet[0 .. packet.len - query.len];
 }
 
 pub const Host = struct {
@@ -119,8 +147,8 @@ pub const Host = struct {
     owned_env: ?*std.process.Environ.Map = null,
     probe_until: ?u64 = null,
     accepted: ?States = null,
-    status: Status = .idle,
-    reported: ?Status = null,
+    status: Report = .{},
+    reported: ?Report = null,
 
     pub fn init(a: Allocator, io: std.Io) !Host {
         const process_env: std.process.Environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
@@ -154,10 +182,9 @@ pub const Host = struct {
         try h.enterRaw();
         errdefer restoreTerminal(original);
         try ctx.sessionInputExpect(session, .{ .replies = true });
-        const status_enabled = std.mem.eql(u8, env.get("PYLON_TERMINAL_STATUS") orelse "", "1");
         try ctx.setupSessionTerminal(session, .{ .mouse_movement = false });
         errdefer h.close() catch {};
-        try h.drainOutput(status_enabled);
+        try h.drainOutput(true);
         return h;
     }
     /// std.posix.tcsetattr treats EBADF and EINVAL as unreachable, but either
@@ -212,16 +239,16 @@ pub const Host = struct {
         return @intCast(std.Io.Clock.awake.now(h.io).toNanoseconds());
     }
     pub fn drain(h: *Host) !void {
-        try h.drainOutput(null);
+        try h.drainOutput(false);
     }
-    fn drainOutput(h: *Host, startup_status_enabled: ?bool) !void {
+    fn drainOutput(h: *Host, startup: bool) !void {
         // One native startup control packet fits in a single output ticket.
         var bytes: [@max(16384, ot.session.control_packet_bytes_max)]u8 = undefined;
         while (true) {
             const result = try h.ctx.pumpSession(h.session, h.now(), 64);
             while (try h.ctx.readOutput(h.session, &bytes)) |ticket| {
-                const packet = bytes[0..ticket.len];
-                const output = if (startup_status_enabled) |enabled| prepareStatusQuery(packet, enabled, h.now(), &h.probe_until) else packet;
+                const output = bytes[0..ticket.len];
+                if (startup) observeStartupQuery(output, h.now(), &h.probe_until);
                 std.Io.File.stdout().writeStreamingAll(h.io, output) catch |err| {
                     try h.ctx.completeOutput(h.session, ticket, .failed);
                     return err;
@@ -242,19 +269,28 @@ pub const Host = struct {
         if (!try h.ctx.writeSessionClipboard(h.session, .clipboard, bytes)) return error.TerminalClipboardUnavailable;
         try h.drain();
     }
-    pub fn setStatus(h: *Host, status: Status) !void {
-        h.status = status;
+    pub fn setStatus(h: *Host, value: Report) !void {
+        h.status = value;
         const accepted = h.accepted orelse return;
-        const state: Status = if (accepted.contains(status)) status else .idle;
-        if (!accepted.contains(state) or h.reported == state) return;
-        try h.ctx.controlSession(h.session, .{ .program_status = .{ .state = switch (state) {
-            .idle => .idle,
-            .working => .working,
-            .done => .done,
-            .@"error" => .@"error",
-        }, .app = "pylon" } });
+        const report_value = effective(value, accepted) orelse return;
+        if (h.reported) |previous| if (sameReport(previous, report_value)) return;
+        try h.ctx.controlSession(h.session, .{ .program_status = .{
+            .state = switch (report_value.state) {
+                .idle => .idle,
+                .working => .working,
+                .done => .done,
+                .blocked => .blocked,
+                .@"error" => .@"error",
+            },
+            .kind = if (report_value.kind) |kind| switch (kind) {
+                .permission => .permission,
+                .question => .question,
+                .auth => .auth,
+            } else null,
+            .app = "pylon",
+        } });
         try h.drain();
-        h.reported = state;
+        h.reported = report_value;
     }
     fn feed(h: *Host, now_ns: u64) !void {
         var sink: Sink = .{ .events = &h.records, .payload = &h.payload };
@@ -416,28 +452,51 @@ test "terminal input preserves key modifiers, mouse coordinates, and fragmented 
     try std.testing.expect((try h.event(h.records[0])).key.is("escape"));
 }
 
-test "only an enabled native program status query opens a reply window" {
+test "the startup packet arms the program status reply window only when it carries the query" {
     const ansi = ot.ansi.ANSI;
     var until: ?u64 = null;
-    var foot = ansi.capabilityQueriesFootIsBroken.*;
-    try std.testing.expectEqualStrings(ansi.capabilityQueriesFootIsBroken, prepareStatusQuery(&foot, true, 1, &until));
+    observeStartupQuery(ansi.capabilityQueriesFootIsBroken, 1, &until);
     try std.testing.expectEqual(null, until);
-    const queries = ansi.capabilityQueries ++ ansi.primaryDeviceAttrs;
-    var startup = queries.*;
-    try std.testing.expectEqualStrings(ansi.capabilityQueriesBase ++ ansi.csiUQuery ++ ansi.notificationQueries ++ ansi.primaryDeviceAttrs, prepareStatusQuery(&startup, false, 1, &until));
-    try std.testing.expectEqual(null, until);
-    startup = queries.*;
-    try std.testing.expectEqualStrings(queries, prepareStatusQuery(&startup, true, 1, &until));
+    observeStartupQuery(ansi.capabilityQueries ++ ansi.primaryDeviceAttrs, 1, &until);
     try std.testing.expectEqual(1 + 250 * std.time.ns_per_ms, until.?);
 }
 
 test "terminal status reply honors advertised states, empty lists and terminators" {
     const full = acceptedStates("\x1b]7501;?\x1b\\").?;
-    try std.testing.expect(full.contains(.@"error") and full.contains(.done));
+    try std.testing.expect(full.contains(.@"error") and full.contains(.done) and full.contains(.blocked));
     const restricted = acceptedStates("\x1b]7501; ? :states=done:future=1: states = working, idle\x07").?;
     try std.testing.expect(restricted.contains(.idle) and restricted.contains(.working));
-    try std.testing.expect(!restricted.contains(.done));
+    try std.testing.expect(!restricted.contains(.done) and !restricted.contains(.blocked));
     try std.testing.expect(!acceptedStates("\x1b]7501;?:states=\x07").?.contains(.idle));
     try std.testing.expectEqual(null, acceptedStates("\x1b]7501;state=done\x1b\\"));
     try std.testing.expectEqual(null, acceptedStates("\x1b]7501;?"));
+}
+
+test "program status reports turn state, and decisions block the agent" {
+    var s = @import("state/state.zig").State.init(std.testing.allocator);
+    defer s.deinit();
+    _ = try s.applyLine("{\"type\":\"session.attached\",\"payload\":{\"session_id\":\"s\"}}");
+    try std.testing.expectEqual(Report{ .state = .idle }, report(&s));
+    _ = try s.applyLine("{\"type\":\"daemon.status\",\"session_id\":\"s\",\"payload\":{\"state\":\"running\"}}");
+    try std.testing.expectEqual(Report{ .state = .working }, report(&s));
+    _ = try s.applyLine("{\"type\":\"approval.request\",\"session_id\":\"s\",\"payload\":{\"call_id\":\"a\"}}");
+    try std.testing.expectEqual(Report{ .state = .blocked, .kind = .permission }, report(&s));
+    _ = try s.applyLine("{\"type\":\"approval.resolved\",\"session_id\":\"s\",\"payload\":{\"call_id\":\"a\"}}");
+    try std.testing.expectEqual(Report{ .state = .working }, report(&s));
+    _ = try s.applyLine("{\"type\":\"question.request\",\"session_id\":\"s\",\"payload\":{\"call_id\":\"q\",\"question\":\"which?\",\"options\":[\"a\",\"b\"]}}");
+    try std.testing.expectEqual(Report{ .state = .blocked, .kind = .question }, report(&s));
+    _ = try s.applyLine("{\"type\":\"question.resolved\",\"session_id\":\"s\",\"payload\":{\"call_id\":\"q\"}}");
+    _ = try s.applyLine("{\"type\":\"turn.finished\",\"session_id\":\"s\",\"payload\":{\"outcome\":\"completed\"}}");
+    _ = try s.applyLine("{\"type\":\"daemon.status\",\"session_id\":\"s\",\"payload\":{\"state\":\"idle\"}}");
+    try std.testing.expectEqual(Report{ .state = .done }, report(&s));
+}
+
+test "effective program status falls back to an advertised state and drops stray kinds" {
+    const herdr = acceptedStates("\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\").?;
+    try std.testing.expectEqual(Report{ .state = .blocked, .kind = .question }, effective(.{ .state = .blocked, .kind = .question }, herdr).?);
+    try std.testing.expectEqual(Report{ .state = .working }, effective(.{ .state = .working, .kind = .permission }, herdr).?);
+    try std.testing.expectEqual(null, effective(.{ .state = .working }, acceptedStates("\x1b]7501;?:states=\x1b\\").?));
+    const no_error = acceptedStates("\x1b]7501;?:states=idle,working\x1b\\").?;
+    try std.testing.expectEqual(Report{ .state = .idle }, effective(.{ .state = .@"error" }, no_error).?);
+    try std.testing.expectEqual(Report{ .state = .idle }, effective(.{ .state = .blocked, .kind = .permission }, no_error).?);
 }
