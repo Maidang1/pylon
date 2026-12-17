@@ -91,7 +91,7 @@ supervisor 记录每个根会话由哪个 worker 写入，并在 worker 的控�
 1. 计算退避：1、2、4、8、16 秒。同一根会话 10 分钟内崩溃 5 次后不再自动重启，记为放弃。
 2. 延迟到期后，由新 worker 加载该根会话，这会恢复它的定时任务和未读邮件。
 3. 附着在这个根会话上的客户端先收到 `system.notice`，内容包括退出原因和「正在从已保存的历史重新打开」。等新 worker 就绪后，supervisor 替客户端重新执行 `session.attach`，客户端会收到一次完整的回放。
-4. 进行中的回合会中断，未写盘的新会话会丢失。放弃重启时，客户端会收到提示，并被绑回 lobby。
+4. 进行中的回合会中断，未写盘的新会话会丢失：新 worker 加载失败时回报 `_sv.unavailable`，supervisor 不再等待它，客户端立即收到「没有可加载的历史」的提示。放弃重启时，客户端会收到提示，并被绑回 lobby。
 
 **supervisor 退出**：worker 的控制连接一断开，worker 就立即退出（退出码 70），不做有序关闭，因为新的 supervisor 可能马上加载同一批 journal。内核在 stdin 关闭后自行退出。重启后的恢复逻辑会把未完成的子任务标记为「Daemon stopped before the task finished.」。
 

@@ -51,6 +51,7 @@ const Worker = struct {
     reserved: ?[]u8 = null,
     /// Roots whose journals this worker writes. Guarded by `Supervisor.mutex`.
     roots: std.ArrayList([]u8) = .empty,
+    /// Closed by the reader in `connLoop` once it ends. Guarded by `control_mutex`.
     control: ?Stream = null,
     control_mutex: std.Io.Mutex = .init,
     ready: bool = false,
@@ -65,10 +66,19 @@ const Worker = struct {
         return false;
     }
 
+    /// Unblocks the control reader, which then closes the connection.
+    fn shutdownControl(self: *Worker, io: std.Io) void {
+        self.control_mutex.lockUncancelable(io);
+        defer self.control_mutex.unlock(io);
+        if (self.control) |c| c.shutdown(io, .both) catch {};
+    }
+
     fn idle(self: *const Worker) bool {
         return !self.exited and self.reserved == null and self.roots.items.len == 0;
     }
 };
+
+const GiveUp = enum { crashed, unloadable };
 
 const Gather = struct {
     id: i64,
@@ -87,6 +97,8 @@ const Client = struct {
     awaiting: bool = false,
     closed: bool = false,
     pair: ?Stream = null,
+    /// True until `pumpLoop` returned; the client is freed only after that.
+    pumping: bool = true,
     worker: ?*Worker = null,
     /// The line the worker is handling, resent if that worker exits idle.
     inflight: ?[]u8 = null,
@@ -207,8 +219,9 @@ pub const Supervisor = struct {
     next_client: u64 = 1,
     /// Recent crash times per root, for the restart backoff.
     crashes: std.StringHashMapUnmanaged(std.ArrayList(i64)) = .empty,
-    /// Roots that crashed too often; a client opening them clears the entry.
-    abandoned: std.StringHashMapUnmanaged(void) = .empty,
+    /// Roots that are not restarted: they crashed too often, or the restarted
+    /// worker could not load them. A client opening them clears the entry.
+    abandoned: std.StringHashMapUnmanaged(GiveUp) = .empty,
     /// Pending `_sv.roots` requests waiting for worker descriptions.
     gathers: std.ArrayList(*Gather) = .empty,
     next_gather: i64 = 1,
@@ -325,7 +338,7 @@ pub const Supervisor = struct {
                 std.posix.kill(w.pid, .KILL) catch {};
             }
         }
-        for (self.workers.items) |w| if (w.control) |c| c.shutdown(io, .both) catch {};
+        for (self.workers.items) |w| w.shutdownControl(io);
         self.mutex.unlock(io);
         self.tasks.close();
         self.tasks.wait();
@@ -407,7 +420,7 @@ pub const Supervisor = struct {
             std.mem.swap(std.ArrayList([]u8), &lost, &w.roots);
             if (w.reserved) |r| a.free(r);
             w.reserved = null;
-            if (w.control) |c| c.shutdown(self.io, .both) catch {};
+            w.shutdownControl(self.io);
             self.cond.broadcast(self.io);
         }
         if (self.stopping.load(.acquire) or term.success()) {
@@ -449,16 +462,35 @@ pub const Supervisor = struct {
             if (now - times.items[i] > RESTART_WINDOW_MS) _ = times.orderedRemove(i) else i += 1;
         }
         if (times.items.len >= MAX_RESTARTS) {
-            if (!self.abandoned.contains(root)) {
-                const key = a.dupe(u8, root) catch return null;
-                self.abandoned.put(a, key, {}) catch a.free(key);
-            }
-            self.cond.broadcast(self.io);
+            self.giveUpLocked(root, .crashed);
             return null;
         }
         const delay = @as(u64, 1000) << @intCast(times.items.len);
         times.append(a, now) catch return null;
         return delay;
+    }
+
+    fn giveUpLocked(self: *Supervisor, root: []const u8, why: GiveUp) void {
+        const a = self.allocator;
+        if (self.abandoned.getPtr(root)) |v| {
+            v.* = why;
+        } else {
+            const key = a.dupe(u8, root) catch return;
+            self.abandoned.put(a, key, why) catch a.free(key);
+        }
+        self.cond.broadcast(self.io);
+    }
+
+    /// The worker `root` was assigned to could not load it, e.g. a new chat
+    /// that crashed before its first entry was saved. Nobody waits for it.
+    fn unavailable(self: *Supervisor, w: *Worker, root: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (w.reserved) |r| if (eql(u8, r, root)) {
+            self.allocator.free(r);
+            w.reserved = null;
+        };
+        if (self.ownerLocked(root) == null) self.giveUpLocked(root, .unloadable);
     }
 
     fn restartRoot(self: *Supervisor, root: []u8, delay_ms: u64) void {
@@ -470,13 +502,15 @@ pub const Supervisor = struct {
         self.ensureRoot(root);
     }
 
-    /// Waits for the restarted owner of `root`. Null when it was given up.
+    /// Waits until a restarted worker loaded `root`. A worker that is only
+    /// reserved for it may still fail to load it. Null when it was given up.
     fn waitOwner(self: *Supervisor, root: []const u8) ?*Worker {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromMilliseconds(60_000));
         while (true) {
-            if (self.ownerLocked(root)) |w| {
+            if (self.ownerLocked(root)) |w| loaded: {
+                if (w.reserved) |r| if (eql(u8, r, root)) break :loaded;
                 self.waitReadyLocked(w) catch return null;
                 return w;
             }
@@ -639,9 +673,9 @@ pub const Supervisor = struct {
     }
 
     fn sendControl(self: *Supervisor, w: *Worker, line: []const u8) void {
-        const c = w.control orelse return;
         w.control_mutex.lockUncancelable(self.io);
         defer w.control_mutex.unlock(self.io);
+        const c = w.control orelse return;
         writeLine(self.io, c, line) catch {};
     }
 
@@ -703,6 +737,8 @@ pub const Supervisor = struct {
                 self.sendControl(w, msg);
             } else if (eql(u8, t, "_sv.release")) {
                 if (frames.getStringField(o, "root")) |root| self.release(w, root);
+            } else if (eql(u8, t, "_sv.unavailable")) {
+                if (frames.getStringField(o, "root")) |root| self.unavailable(w, root);
             } else if (eql(u8, t, "_sv.ensure")) {
                 const root = frames.getStringField(o, "root") orelse continue;
                 if (!frames.isValidSessionId(root)) continue;
@@ -727,6 +763,12 @@ pub const Supervisor = struct {
         if (std.mem.startsWith(u8, first, "{\"type\":\"_sv.worker\"")) {
             const w = self.acceptWorker(stream, first) orelse return stream.close(self.io);
             self.controlLoop(w, &sr.interface);
+            // Close it here, not at shutdown: every worker that ever ran
+            // would otherwise keep a descriptor open.
+            w.control_mutex.lockUncancelable(self.io);
+            w.control = null;
+            w.control_mutex.unlock(self.io);
+            stream.close(self.io);
             return;
         }
         const c = a.create(Client) catch return stream.close(self.io);
@@ -738,7 +780,10 @@ pub const Supervisor = struct {
         self.mutex.unlock(self.io);
         if (!added) return c.deinit();
         c.push(first);
-        self.tasks.spawn(pumpLoop, .{ self, c }) catch c.close();
+        self.tasks.spawn(pumpLoop, .{ self, c }) catch {
+            c.pumping = false;
+            c.close();
+        };
         while (readLine(&sr.interface, &line_buf)) |line| c.push(line);
         c.close();
         self.dropClient(c);
@@ -754,6 +799,8 @@ pub const Supervisor = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.workers.items) |w| {
+            w.control_mutex.lockUncancelable(self.io);
+            defer w.control_mutex.unlock(self.io);
             if (w.id != id or w.exited or w.control != null) continue;
             w.control = stream;
             w.ready = true;
@@ -763,7 +810,8 @@ pub const Supervisor = struct {
         return null;
     }
 
-    /// Waits for the pump and frees the client after its reader stopped.
+    /// Waits for the pump and frees the client after its reader stopped. The
+    /// pump may still be waiting for a worker before it binds a pair.
     fn dropClient(self: *Supervisor, c: *Client) void {
         self.mutex.lockUncancelable(self.io);
         for (self.clients.items, 0..) |item, i| {
@@ -774,7 +822,7 @@ pub const Supervisor = struct {
         }
         self.mutex.unlock(self.io);
         c.mutex.lockUncancelable(self.io);
-        while (c.pair != null) c.cond.waitUncancelable(self.io, &c.mutex);
+        while (c.pumping) c.cond.waitUncancelable(self.io, &c.mutex);
         c.mutex.unlock(self.io);
         c.deinit();
     }
@@ -811,6 +859,7 @@ pub const Supervisor = struct {
             c.mutex.lockUncancelable(self.io);
             if (c.pair) |pair| pair.close(self.io);
             c.pair = null;
+            c.pumping = false;
             c.cond.broadcast(self.io);
             c.mutex.unlock(self.io);
         }
@@ -913,7 +962,13 @@ pub const Supervisor = struct {
                 c.rebind(owner, pair, state, &.{line}) catch return false;
                 return true;
             }
-            self.notice(out, session.?, "The session kept crashing and was not restarted. Open it again with /resume {s}.", .{session.?});
+            self.mutex.lockUncancelable(self.io);
+            const gave_up = self.abandoned.get(root.?);
+            self.mutex.unlock(self.io);
+            if (gave_up == .unloadable)
+                self.notice(out, session.?, "The session could not be reopened: no saved history could be loaded. A new chat is saved after its first prompt.", .{})
+            else
+                self.notice(out, session.?, "The session kept crashing and was not restarted. Open it again with /resume {s}.", .{session.?});
         }
         const lobby = self.lobbyWorker() catch return false;
         const pair = self.connectWorker(c, lobby, state) catch return false;

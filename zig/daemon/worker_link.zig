@@ -331,7 +331,10 @@ pub const WorkerLink = struct {
     fn load(self: *WorkerLink, root: []u8) void {
         defer self.rt.allocator.free(root);
         ownership.client_command = false;
-        if (self.rt.sessions.get(root) == null) std.log.warn("cannot load session {s}", .{root});
+        if (self.rt.sessions.get(root) != null) return;
+        std.log.warn("cannot load session {s}", .{root});
+        // Clients waiting for it to reopen are told at once.
+        self.sendRoot("_sv.unavailable", root, null);
     }
 
     fn readerLoop(self: *WorkerLink) void {

@@ -15,6 +15,9 @@ pub const SessionManager = struct {
     rt: *Runtime,
     mutex: std.Io.Mutex = .init,
     sessions: std.ArrayList(*Session) = .empty,
+    /// Evicted roots. Other threads may still hold their pointers from a
+    /// snapshot, so they are freed only at shutdown.
+    retired: std.ArrayList(*Session) = .empty,
     next_child: u64 = 1,
 
     pub fn init(rt: *Runtime) SessionManager {
@@ -50,6 +53,8 @@ pub const SessionManager = struct {
             self.sessions.items[i].destroy();
         }
         self.sessions.deinit(self.rt.allocator);
+        for (self.retired.items) |s| s.destroy();
+        self.retired.deinit(self.rt.allocator);
     }
 
     fn findLocked(self: *SessionManager, id: []const u8) ?*Session {
@@ -287,9 +292,9 @@ pub const SessionManager = struct {
             self.mutex.unlock(self.rt.io);
             return false;
         }
+        defer self.mutex.unlock(self.rt.io);
+        self.retired.append(self.rt.allocator, s) catch return false;
         _ = self.sessions.orderedRemove(i);
-        self.mutex.unlock(self.rt.io);
-        s.destroy();
         return true;
     }
 

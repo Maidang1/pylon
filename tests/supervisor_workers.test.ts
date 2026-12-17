@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { DaemonClient } from "./helpers/daemon-client"
@@ -222,6 +222,47 @@ describe("supervised session workers", () => {
     } finally {
       again.close()
     }
+  }, T)
+
+  const workerCount = () => Bun.spawnSync(["pgrep", "-P", String(daemon!.pid)]).stdout.toString().trim().split(/\s+/).filter(Boolean).length
+
+  /** Waits until idle workers have exited; workers with live kernels stay. */
+  async function settledWorkers(): Promise<number> {
+    let count = workerCount()
+    let stableSince = Date.now()
+    while (Date.now() - stableSince < 3_000) {
+      await Bun.sleep(100)
+      const now = workerCount()
+      if (now !== count) {
+        count = now
+        stableSince = Date.now()
+      }
+    }
+    return count
+  }
+
+  test("clients that leave before their worker is ready do not stop the supervisor", async () => {
+    // Without an idle lobby, each connection waits for a fresh worker.
+    await settledWorkers()
+    const select = JSON.stringify({ type: "workspace.select", payload: { path: workspace } }) + "\n"
+    for (let i = 0; i < 5; i++) {
+      const sock = await Bun.connect({ unix: sockPath, socket: { data() {} } })
+      sock.write(select)
+      sock.end()
+    }
+    await Bun.sleep(500)
+    expect(alive(daemon!.pid)).toBe(true)
+    const c = await session("sv-early-close")
+    c.close()
+  }, T)
+
+  test.skipIf(!existsSync("/proc/self/fd"))("workers that exit leave no supervisor descriptors behind", async () => {
+    const fds = () => readdirSync(`/proc/${daemon!.pid}/fd`).length
+    const workers = await settledWorkers()
+    const before = fds()
+    for (const id of ["sv-fd-1", "sv-fd-2"]) (await session(id)).close()
+    expect(await settledWorkers()).toBe(workers)
+    expect(fds()).toBe(before)
   }, T)
 
   test("stopping the supervisor stops every worker and kernel", async () => {

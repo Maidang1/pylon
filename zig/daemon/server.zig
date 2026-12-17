@@ -1024,6 +1024,14 @@ pub const DaemonServer = struct {
     fn moveAttach(self: *DaemonServer, conn: *ClientConn, s: *Session) bool {
         const link = self.link.?;
         if (s.parent != null) return false;
+        {
+            // Another client already uses it here, so it stays.
+            self.clients_mutex.lockUncancelable(self.rt.io);
+            defer self.clients_mutex.unlock(self.rt.io);
+            for (self.clients.items) |other| {
+                if (other != conn and other.attached != null and other.attached.?.root() == s) return false;
+            }
+        }
         s.ensureDurable() catch return false;
         var id_buf: [64]u8 = undefined;
         const id = id_buf[0..s.id.len];
