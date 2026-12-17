@@ -79,10 +79,23 @@ const Record = struct {
 
     /// A driver runs only while its session is loaded; checking must not
     /// reopen an old driver from disk.
+    fn driverRef(self: Record, rt: *Runtime) ?@import("../session/manager.zig").SessionManager.LoadedRef {
+        var ref = rt.sessions.findLoadedRef(self.view.session_id) orelse return null;
+        const id = ref.session.managed_factory_id orelse {
+            ref.deinit();
+            return null;
+        };
+        if (!eq(&id, self.view.run_id)) {
+            ref.deinit();
+            return null;
+        }
+        return ref;
+    }
+
     fn driver(self: Record, rt: *Runtime) ?*Session {
-        const s = rt.sessions.findLoaded(self.view.session_id) orelse return null;
-        const id = s.managed_factory_id orelse return null;
-        return if (eq(&id, self.view.run_id)) s else null;
+        var ref = self.driverRef(rt) orelse return null;
+        defer ref.deinit();
+        return ref.session;
     }
 
     /// The driver runs here or in another worker process.
@@ -324,7 +337,10 @@ fn overview(rt: *Runtime, a: Allocator, ws: *Workspace, caller: S) ![]u8 {
                 else => continue,
             }
             const saved = !rec.driverRunning(rt);
-            const name = if (rt.sessions.findLoaded(rec.owner)) |s| blk: {
+            var owner_ref = rt.sessions.findLoadedRef(rec.owner);
+            defer if (owner_ref) |*r| r.deinit();
+            const name = if (owner_ref) |ref| blk: {
+                const s = ref.session;
                 if (s.workspace != ws or s.parent != null or s.factory_cli or s.archived.load(.acquire)) continue;
                 const title = try s.titleDup();
                 defer s.allocator.free(title);
@@ -410,7 +426,12 @@ fn notify(s: *Session, a: Allocator, rec: Record, event: ledger.Event) !?*Sessio
         .wake = .steer,
     };
     // The owner may run in another worker process, which wakes it itself.
-    if (s.rt.sessions.findLoaded(rec.owner) == null) if (s.rt.owner_link) |link| if (link.elsewhereFn(link.ctx, rec.owner)) {
+    const owner_loaded = blk: {
+        var ref = s.rt.sessions.findLoadedRef(rec.owner) orelse break :blk false;
+        ref.deinit();
+        break :blk true;
+    };
+    if (!owner_loaded) if (s.rt.owner_link) |link| if (link.elsewhereFn(link.ctx, rec.owner)) {
         _ = try @import("rlm/messaging.zig").deliverRemote(s.rt, a, rec.owner, row, .steer);
         return null;
     };
@@ -760,9 +781,13 @@ fn manage(rt: *Runtime, ws: *Workspace, caller: ?*Session, kernel: bool, request
             if (kernel) return error.UserSetting;
             const flag = try std.fs.path.join(a, &.{ rt.paths.home_dir, "factory-tui.enabled" });
             enabled = request.action == .enable;
-            if (!enabled) for (try rt.sessions.loadedSnapshot(a)) |s| {
-                if (s.managed_factory_id != null or (s.factory_cli and s.isBusy())) return error.StopActiveFactoryRunsFirst;
-            };
+            if (!enabled) {
+                var snapshot = try rt.sessions.loadedSnapshot(a);
+                defer snapshot.deinit(a);
+                for (snapshot.items) |s| {
+                    if (s.managed_factory_id != null or (s.factory_cli and s.isBusy())) return error.StopActiveFactoryRunsFirst;
+                }
+            }
             try fs.atomicWriteFile(a, rt.io, flag, if (enabled) "on\n" else "off\n", .fromMode(0o600));
             rows = &.{};
         },
@@ -831,8 +856,10 @@ fn manage(rt: *Runtime, ws: *Workspace, caller: ?*Session, kernel: bool, request
                     if (rec.view.state == .done or rec.stopped_from_terminal) return error.FactoryRunComplete;
                     if (scoped and rec.view.state != .paused and rec.view.state != .stopped) return error.FactoryRunNotResumable;
                     if (rec.driver(rt) != null) return error.FactoryRunActive;
-                    if (rt.sessions.findLoaded(rec.view.session_id)) |previous| {
-                        if (schedulerFor(rt).hasLiveWorkers(previous)) return error.FactoryRunStopping;
+                    var previous_ref = rt.sessions.findLoadedRef(rec.view.session_id);
+                    defer if (previous_ref) |*r| r.deinit();
+                    if (previous_ref) |ref| {
+                        if (schedulerFor(rt).hasLiveWorkers(ref.session)) return error.FactoryRunStopping;
                     } else if (rt.owner_link) |link| {
                         // The previous driver's worker checks its workers and resumes there.
                         if (link.elsewhereFn(link.ctx, rec.view.session_id)) {

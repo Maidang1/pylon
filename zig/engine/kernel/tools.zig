@@ -16,6 +16,8 @@ const wire = @import("../../core/protocol/tool_events.zig");
 const Allocator = std.mem.Allocator;
 
 const MAX_READ_BYTES = 4 * 1024 * 1024;
+/// Existing files may be rewritten or edited up to this size (diff/approval needs content).
+const MAX_EDIT_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_GLOB_RESULTS = 500;
 const MAX_SEARCH_MATCHES = 200;
 const MAX_SEARCH_PER_FILE = 50;
@@ -427,10 +429,17 @@ fn fsExists(c: Ctx) !Outcome {
 }
 
 fn readExisting(c: Ctx, full: []const u8) !?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(c.io, full, c.a, .limited(MAX_READ_BYTES)) catch |err| switch (err) {
+    return std.Io.Dir.cwd().readFileAlloc(c.io, full, c.a, .limited(MAX_EDIT_FILE_BYTES)) catch |err| switch (err) {
         error.FileNotFound => null,
+        error.StreamTooLong => error.FileTooLarge,
         else => err,
     };
+}
+
+fn existingReadError(c: Ctx, full: []const u8, err: anyerror) anyerror!Outcome {
+    if (err == error.FileTooLarge)
+        return fail(c, "{s} is larger than {d} bytes; use sh.run to rewrite it", .{ c.displayPath(full), MAX_EDIT_FILE_BYTES });
+    return err;
 }
 
 fn permissionsOf(c: Ctx, full: []const u8) std.Io.File.Permissions {
@@ -450,7 +459,7 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
     var rp = try c.resolve(rel);
     defer rp.deinit(c.a);
     if (!schedulerFor(c.s.rt).allowsWrite(c.s, &rp)) return fail(c, "Outside delegated owned_paths: {s}", .{c.displayPath(rp.full)});
-    const current = try readExisting(c, rp.full);
+    const current = readExisting(c, rp.full) catch |err| return existingReadError(c, rp.full, err);
     defer if (current) |cur| c.a.free(cur);
 
     const create = std.mem.eql(u8, kind, "edit.create");
@@ -484,7 +493,10 @@ fn writeFile(c: Ctx, kind: []const u8) !Outcome {
 
 /// True if the file no longer matches what the approval diff was built from.
 fn changedSince(c: Ctx, full: []const u8, before: ?[]const u8) !bool {
-    const now = try readExisting(c, full);
+    const now = readExisting(c, full) catch |err| {
+        if (err == error.FileTooLarge) return true;
+        return err;
+    };
     defer if (now) |n| c.a.free(n);
     if (before == null and now == null) return false;
     if (before == null or now == null) return true;
@@ -502,7 +514,7 @@ fn editReplace(c: Ctx) !Outcome {
     if (!schedulerFor(c.s.rt).allowsWrite(c.s, &rp)) return fail(c, "Outside delegated owned_paths: {s}", .{c.displayPath(rp.full)});
     const display = c.displayPath(rp.full);
 
-    const current = (try readExisting(c, rp.full)) orelse return fail(c, "edit.replace: {s} does not exist", .{display});
+    const current = (readExisting(c, rp.full) catch |err| return existingReadError(c, rp.full, err)) orelse return fail(c, "edit.replace: {s} does not exist", .{display});
     defer c.a.free(current);
     const count = std.mem.count(u8, current, old);
     if (count == 0) return fail(c, "edit.replace: `old` text not found in {s}", .{display});

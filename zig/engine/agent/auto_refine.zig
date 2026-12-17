@@ -24,7 +24,9 @@ pub fn configure(s: *Session, a: A, enabled: ?bool) !S {
         break :blk try auto.load(a, rt.io, home);
     };
     if (!settings.allows()) {
-        for (try rt.sessions.loadedSnapshot(a)) |session| session.discardAutoRefine();
+        var snapshot = try rt.sessions.loadedSnapshot(a);
+        defer snapshot.deinit(a);
+        for (snapshot.items) |session| session.discardAutoRefine();
     }
     s.mutex.lockUncancelable(rt.io);
     defer s.mutex.unlock(rt.io);
@@ -101,7 +103,9 @@ pub fn checkpoint(s: *Session) void {
 }
 
 fn idle(s: *Session, a: A) bool {
-    for (s.rt.sessions.loadedSnapshot(a) catch return false) |other| {
+    var snapshot = s.rt.sessions.loadedSnapshot(a) catch return false;
+    defer snapshot.deinit(a);
+    for (snapshot.items) |other| {
         if (other.isBusy()) return false;
     }
     return true;

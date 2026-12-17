@@ -227,8 +227,9 @@ pub const WorkerLink = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         var rows: std.ArrayList(ownership.LiveRoot) = .empty;
-        const loaded = self.rt.sessions.loadedSnapshot(a) catch &.{};
-        for (loaded) |s| {
+        var loaded = self.rt.sessions.loadedSnapshot(a) catch null;
+        defer if (loaded) |*snap| snap.deinit(a);
+        for (if (loaded) |snap| snap.items else &.{}) |s| {
             if (s.parent != null or !self.owns(s.id)) continue;
             const state = @import("../engine/agent/rlm/family.zig").liveState(s);
             const title = s.titleDup() catch continue;

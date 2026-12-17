@@ -109,7 +109,12 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, comptime tag
             const external = tag == .@"session.import" or (tag == .@"session.fork" and p.source_session_id != null);
             // A supervised worker that serves a fork's source uses it here; the
             // copy still lands in the connection's workspace.
-            const fork_source = if (tag == .@"session.fork" and self.link != null) if (p.source_session_id) |id| rt.sessions.findLoaded(id) else null else null;
+            var fork_source_ref: ?@import("../engine/session/manager.zig").SessionManager.LoadedRef = if (tag == .@"session.fork" and self.link != null)
+                (if (p.source_session_id) |id| rt.sessions.findLoadedRef(id) else null)
+            else
+                null;
+            defer if (fork_source_ref) |*ref| ref.deinit();
+            const fork_source: ?*@import("../engine/session/session.zig").Session = if (fork_source_ref) |ref| ref.session else null;
             const s = if (external)
                 self.attachedSession(conn) orelse self.servedRoot(conn.workspace) orelse fork_source orelse try rt.sessions.latest(conn.workspace)
             else

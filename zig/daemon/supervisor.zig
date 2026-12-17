@@ -234,13 +234,26 @@ pub const Supervisor = struct {
         const pid_path = try std.fmt.allocPrint(allocator, "{s}.pid", .{opts.socket_path});
         errdefer allocator.free(pid_path);
         const dir = std.fs.path.dirname(opts.socket_path) orelse ".";
+        const preferred_dir = try std.fmt.allocPrint(allocator, "{s}/pylond-workers", .{dir});
+        // Worker socket names add "<pid>-<id>.sock"; on macOS a deep session
+        // dir can push that past sockaddr_un's limit even when pylond.sock fits.
+        const worker_dir = if (preferred_dir.len + 1 + 24 <= std.Io.net.UnixAddress.max_len)
+            preferred_dir
+        else blk: {
+            allocator.free(preferred_dir);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(opts.socket_path, &digest, .{});
+            const hex = std.fmt.bytesToHex(digest[0..12].*, .lower);
+            break :blk try std.fmt.allocPrint(allocator, "/tmp/pylon-workers-{s}", .{&hex});
+        };
+        errdefer allocator.free(worker_dir);
         self.* = .{
             .allocator = allocator,
             .io = io,
             .opts = opts,
             .token = std.fmt.bytesToHex(secret, .lower),
             .pid_path = pid_path,
-            .worker_dir = try std.fmt.allocPrint(allocator, "{s}/pylond-workers", .{dir}),
+            .worker_dir = worker_dir,
             .tasks = TaskGroup.init(io),
         };
         return self;

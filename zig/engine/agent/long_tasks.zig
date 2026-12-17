@@ -6,6 +6,7 @@ const Session = @import("../session/session.zig").Session;
 const Runtime = @import("../runtime.zig").Runtime;
 const frames = @import("../../core/protocol/frames.zig");
 const fs = @import("../../core/fs.zig");
+const store_mod = @import("../session/store.zig");
 const rewind = @import("../session/rewind.zig");
 const loop = @import("loop.zig");
 const Cron = @import("cron.zig").Cron;
@@ -423,8 +424,12 @@ fn appendOwnerHeartbeats(a: Allocator, rows: *std.ArrayList(Heartbeat), session_
 pub fn heartbeats(rt: *Runtime, a: Allocator, change: ?commands.HeartbeatManage) ![]const Heartbeat {
     var rows: std.ArrayList(Heartbeat) = .empty;
     var target: ?*Session = null;
-    for (try rt.sessions.loadedSnapshot(a)) |s| {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var loaded = try rt.sessions.loadedSnapshot(a);
+    defer loaded.deinit(a);
+    for (loaded.items) |s| {
         if (s.parent != null) continue;
+        try seen.put(a, s.id, {});
         if (change != null and eql(u8, s.id, change.?.session_id)) {
             target = s;
             continue;
@@ -434,6 +439,7 @@ pub fn heartbeats(rt: *Runtime, a: Allocator, change: ?commands.HeartbeatManage)
         try appendHeartbeats(a, &rows, s, try load(s, a));
     }
     for (try remoteOwners(rt, a)) |o| {
+        try seen.put(a, o.id, {});
         if (change != null and eql(u8, o.id, change.?.session_id)) {
             // Its worker changes the job and lists the catalog.
             ownership.noteRoot(o.id);
@@ -442,11 +448,33 @@ pub fn heartbeats(rt: *Runtime, a: Allocator, change: ?commands.HeartbeatManage)
         try appendOwnerHeartbeats(a, &rows, o.id, o.workspace, o.title, try loadFile(rt, a, o.id));
     }
     if (change) |request| {
-        const s = target orelse return error.UnknownSession;
-        s.long_tasks.mutex.lockUncancelable(rt.io);
-        defer s.long_tasks.mutex.unlock(rt.io);
-        const st = try manageScheduleLocked(s, a, request.id, request.action, .heartbeat);
-        try appendHeartbeats(a, &rows, s, st);
+        var s = target;
+        if (s == null and !seen.contains(request.session_id)) {
+            const file = try std.fs.path.join(a, &.{ rt.paths.home_dir, "session-artifacts", request.session_id, "long-tasks.json" });
+            if (fs.fileExists(rt.io, file)) {
+                if (rt.sessions.get(request.session_id)) |loaded_session| {
+                    s = loaded_session;
+                } else if (rt.owner_link != null) {
+                    ownership.noteRoot(request.session_id);
+                    return error.SessionOwnedElsewhere;
+                }
+            }
+        }
+        const session = s orelse return error.UnknownSession;
+        session.long_tasks.mutex.lockUncancelable(rt.io);
+        defer session.long_tasks.mutex.unlock(rt.io);
+        const st = try manageScheduleLocked(session, a, request.id, request.action, .heartbeat);
+        try appendHeartbeats(a, &rows, session, st);
+    } else {
+        const meta = try rootMeta(rt, a);
+        for (try artifactRoots(rt, a)) |id| {
+            if (seen.contains(id)) continue;
+            try seen.put(a, id, {});
+            const state = loadFile(rt, a, id) catch continue;
+            if (state.schedules.len == 0) continue;
+            const m = meta.get(id) orelse RootMeta{ .title = "", .workspace = "" };
+            try appendOwnerHeartbeats(a, &rows, id, m.workspace, m.title, state);
+        }
     }
     // Keep jobs in creation order within each session, even after a mutation.
     std.mem.sort(Heartbeat, rows.items, {}, struct {
@@ -458,12 +486,49 @@ pub fn heartbeats(rt: *Runtime, a: Allocator, change: ?commands.HeartbeatManage)
     return rows.items;
 }
 
+const RootMeta = struct { title: []const u8, workspace: []const u8 };
+
+/// Metadata for roots not loaded in this worker, from the shared index.
+fn rootMeta(rt: *Runtime, a: Allocator) !std.StringHashMapUnmanaged(RootMeta) {
+    var map: std.StringHashMapUnmanaged(RootMeta) = .empty;
+    var index = try rt.store.indexSnapshot();
+    defer store_mod.freeIndexList(rt.allocator, &index);
+    for (index.items) |e| {
+        try map.put(a, try a.dupe(u8, e.id), .{
+            .title = try a.dupe(u8, e.title),
+            .workspace = try a.dupe(u8, e.workspace),
+        });
+    }
+    return map;
+}
+
+/// Root artifact directories that have durable long-task state on disk. A
+/// catalog query must see them even before supervisor workers load them.
+fn artifactRoots(rt: *Runtime, a: Allocator) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const path = try std.fs.path.join(a, &.{ rt.paths.home_dir, "session-artifacts" });
+    var dir = std.Io.Dir.cwd().openDir(rt.io, path, .{ .iterate = true }) catch return out.items;
+    defer dir.close(rt.io);
+    var it = dir.iterate();
+    while (try it.next(rt.io)) |entry| {
+        if (entry.kind != .directory or !frames.isValidSessionId(entry.name)) continue;
+        const file = try std.fs.path.join(a, &.{ path, entry.name, "long-tasks.json" });
+        if (!fs.fileExists(rt.io, file)) continue;
+        try out.append(a, try a.dupe(u8, entry.name));
+    }
+    return out.items;
+}
+
 /// restore() has reopened all roots with durable schedules. A detached
 /// catalog query never attaches a client or changes its current conversation.
 pub fn scheduleList(rt: *Runtime, a: Allocator, owner: ?*Session, include_inactive: bool) ![]Job {
     var rows: std.ArrayList(Job) = .empty;
-    for (try rt.sessions.loadedSnapshot(a)) |s| {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var loaded = try rt.sessions.loadedSnapshot(a);
+    defer loaded.deinit(a);
+    for (loaded.items) |s| {
         if (s.parent != null or (owner != null and owner != s)) continue;
+        try seen.put(a, s.id, {});
         s.long_tasks.mutex.lockUncancelable(rt.io);
         defer s.long_tasks.mutex.unlock(rt.io);
         const state = try load(s, a);
@@ -476,12 +541,27 @@ pub fn scheduleList(rt: *Runtime, a: Allocator, owner: ?*Session, include_inacti
             try rows.append(a, task.job(s, name));
         }
     }
-    if (owner == null) for (try remoteOwners(rt, a)) |o| {
-        for ((try loadFile(rt, a, o.id)).schedules) |task| {
-            if (!include_inactive and task.status != .scheduled and task.status != .running and task.status != .paused) continue;
-            try rows.append(a, task.jobOf(o.id, o.workspace, o.title));
+    if (owner == null) {
+        for (try remoteOwners(rt, a)) |o| {
+            try seen.put(a, o.id, {});
+            for ((try loadFile(rt, a, o.id)).schedules) |task| {
+                if (!include_inactive and task.status != .scheduled and task.status != .running and task.status != .paused) continue;
+                try rows.append(a, task.jobOf(o.id, o.workspace, o.title));
+            }
         }
-    };
+        const meta = try rootMeta(rt, a);
+        for (try artifactRoots(rt, a)) |id| {
+            if (seen.contains(id)) continue;
+            try seen.put(a, id, {});
+            const state = loadFile(rt, a, id) catch continue;
+            if (state.schedules.len == 0) continue;
+            const m = meta.get(id) orelse RootMeta{ .title = "", .workspace = "" };
+            for (state.schedules) |task| {
+                if (!include_inactive and task.status != .scheduled and task.status != .running and task.status != .paused) continue;
+                try rows.append(a, task.jobOf(id, m.workspace, m.title));
+            }
+        }
+    }
     std.mem.sort(Job, rows.items, {}, struct {
         fn earlier(_: void, x: Job, y: Job) bool {
             return (x.next_at_ms orelse never) < (y.next_at_ms orelse never);
@@ -495,8 +575,13 @@ pub fn scheduleList(rt: *Runtime, a: Allocator, owner: ?*Session, include_inacti
 pub fn cancelSchedule(rt: *Runtime, a: Allocator, owner: ?*Session, id: []const u8) !Job {
     var match: ?*Session = null;
     var remote_match: ?[]const u8 = null;
-    for (try rt.sessions.loadedSnapshot(a)) |s| {
+    var disk_match: ?[]const u8 = null;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var loaded = try rt.sessions.loadedSnapshot(a);
+    defer loaded.deinit(a);
+    for (loaded.items) |s| {
         if (s.parent != null or (owner != null and owner != s)) continue;
+        try seen.put(a, s.id, {});
         s.long_tasks.mutex.lockUncancelable(rt.io);
         defer s.long_tasks.mutex.unlock(rt.io);
         for ((try load(s, a)).schedules) |task| {
@@ -505,17 +590,43 @@ pub fn cancelSchedule(rt: *Runtime, a: Allocator, owner: ?*Session, id: []const 
             match = s;
         }
     }
-    if (owner == null) for (try remoteOwners(rt, a)) |o| {
-        for ((try loadFile(rt, a, o.id)).schedules) |task| {
-            if (!eql(u8, task.id, id) or task.status == .cancelled) continue;
-            if (match != null or remote_match != null) return error.AmbiguousSchedule;
-            remote_match = o.id;
+    if (owner == null) {
+        for (try remoteOwners(rt, a)) |o| {
+            try seen.put(a, o.id, {});
+            for ((try loadFile(rt, a, o.id)).schedules) |task| {
+                if (!eql(u8, task.id, id) or task.status == .cancelled) continue;
+                if (match != null or remote_match != null or disk_match != null) return error.AmbiguousSchedule;
+                remote_match = o.id;
+            }
         }
-    };
+        for (try artifactRoots(rt, a)) |root| {
+            if (seen.contains(root)) continue;
+            try seen.put(a, root, {});
+            for ((loadFile(rt, a, root) catch continue).schedules) |task| {
+                if (!eql(u8, task.id, id) or task.status == .cancelled) continue;
+                if (match != null or remote_match != null or disk_match != null) return error.AmbiguousSchedule;
+                disk_match = root;
+            }
+        }
+    }
     if (remote_match) |root| {
         // The worker serving that root cancels it.
         ownership.noteRoot(root);
         return error.SessionOwnedElsewhere;
+    }
+    if (disk_match) |root| {
+        // The owner may be between workers after a daemon restart. Load it
+        // here when this worker can claim it; otherwise let the supervisor
+        // route the command to its owner.
+        if (rt.sessions.get(root)) |s| {
+            match = s;
+        } else {
+            if (rt.owner_link != null) {
+                ownership.noteRoot(root);
+                return error.SessionOwnedElsewhere;
+            }
+            return error.UnknownSchedule;
+        }
     }
     const s = match orelse return error.UnknownSchedule;
     s.long_tasks.mutex.lockUncancelable(rt.io);

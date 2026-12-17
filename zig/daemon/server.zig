@@ -526,8 +526,9 @@ pub const DaemonServer = struct {
         }
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        const loaded = self.rt.sessions.loadedSnapshot(scratch.allocator()) catch return false;
-        for (loaded) |s| {
+        var loaded = self.rt.sessions.loadedSnapshot(scratch.allocator()) catch return false;
+        defer loaded.deinit(scratch.allocator());
+        for (loaded.items) |s| {
             if (s.isBusy() or s.kernel.isAlive()) return false;
             if (s.long_tasks.due_ms.load(.acquire) != std.math.maxInt(i64)) return false;
             if (s.parent == null and schedulerFor(self.rt).hasLiveWorkers(s)) return false;

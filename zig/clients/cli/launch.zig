@@ -145,7 +145,13 @@ pub fn prepare(ctx: *Ctx, args: []const S) ![]const S {
         if (ctx.no_session) return ctx.fail("--session-dir conflicts with --no-session");
         const dir = try core.path(ctx, raw);
         try ctx.env.put("PYLON_SESSION_DIR", dir);
-        ctx.paths.socket = try std.fs.path.join(ctx.allocator, &.{ dir, "pylond.sock" });
+        const socket = try std.fs.path.join(ctx.allocator, &.{ dir, "pylond.sock" });
+        if (socket.len > std.Io.net.UnixAddress.max_len) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(dir, &digest, .{});
+            const hex = std.fmt.bytesToHex(digest[0..12].*, .lower);
+            ctx.paths.socket = try std.fmt.allocPrint(ctx.allocator, "/tmp/pylon-{s}.sock", .{&hex});
+        } else ctx.paths.socket = socket;
         try ctx.env.put("PYLON_SOCK", ctx.paths.socket);
     }
     if (ctx.verbose) try ctx.err(try ctx.allocator.print("pylon {s} · workspace {s} · socket {s} · {s}\n", .{ ctx.version, ctx.paths.workspace, ctx.paths.socket, if (ctx.no_session) "temporary session" else "saved sessions" }));

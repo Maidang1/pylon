@@ -46,17 +46,18 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, request: Req
     const a = arena.allocator();
     const scheduler = @import("../engine/agent/rlm/runtime_scheduler.zig").forRuntime(rt);
     scheduler.killTree(root);
-    const sessions = rt.sessions.loadedSnapshot(a) catch |err| {
+    var sessions = rt.sessions.loadedSnapshot(a) catch |err| {
         root.cancelClose();
         return err;
     };
+    defer sessions.deinit(a);
     var ok = false;
     defer if (!ok) {
-        for (sessions) |s| {
+        for (sessions.items) |s| {
             if (s.root() == root) s.cancelClose();
         }
     };
-    for (sessions) |s| {
+    for (sessions.items) |s| {
         if (s.root() != root) continue;
         if (s != root) s.beginClose();
         try retire(s, a, request);
@@ -65,7 +66,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, request: Req
     // A scheduler task can be terminal before its in-flight turn has
     // unwound. Never stop a kernel under a live turn.
     const until = rt.nowMs() + 10_000;
-    for (sessions) |s| {
+    for (sessions.items) |s| {
         if (s.root() != root) continue;
         while (s.isBusy()) {
             if (rt.nowMs() >= until) return error.SessionBusy;
@@ -76,7 +77,7 @@ pub fn handle(self: *server.DaemonServer, conn: *server.ClientConn, request: Req
         if (request.reason != .shutdown) try s.setArchived(true);
     }
     ok = true;
-    for (sessions) |s| {
+    for (sessions.items) |s| {
         if (s.root() == root) s.cancelClose();
     }
     self.replyTyped(conn, root.id, .{ .@"session.closed" = .{ .reason = @tagName(request.reason) } });

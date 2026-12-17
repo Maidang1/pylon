@@ -15,21 +15,40 @@ pub const SessionManager = struct {
     rt: *Runtime,
     mutex: std.Io.Mutex = .init,
     sessions: std.ArrayList(*Session) = .empty,
-    /// Evicted roots. Other threads may still hold their pointers from a
-    /// snapshot, so they are freed only at shutdown.
-    retired: std.ArrayList(*Session) = .empty,
     next_child: u64 = 1,
+
+    pub const Snapshot = struct {
+        items: []*Session,
+
+        pub fn deinit(self: *Snapshot, a: Allocator) void {
+            for (self.items) |s| s.release();
+            a.free(self.items);
+            self.* = undefined;
+        }
+    };
+
+    pub const LoadedRef = struct {
+        session: *Session,
+
+        pub fn deinit(self: *LoadedRef) void {
+            self.session.release();
+            self.* = undefined;
+        }
+    };
 
     pub fn init(rt: *Runtime) SessionManager {
         return .{ .rt = rt };
     }
 
-    /// Session pointers remain valid until shutdown. Release the manager lock
+    /// Snapshots and findLoadedRef hold references, so evicted sessions stay
+    /// valid until their last holder releases them. Release the manager lock
     /// before reading session state or taking an individual task lock.
-    pub fn loadedSnapshot(self: *SessionManager, a: Allocator) ![]*Session {
+    pub fn loadedSnapshot(self: *SessionManager, a: Allocator) !Snapshot {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
-        return a.dupe(*Session, self.sessions.items);
+        const items = try a.dupe(*Session, self.sessions.items);
+        for (items) |s| s.retain();
+        return .{ .items = items };
     }
 
     pub fn stopKernels(self: *SessionManager) void {
@@ -50,11 +69,9 @@ pub const SessionManager = struct {
         var i = self.sessions.items.len;
         while (i > 0) {
             i -= 1;
-            self.sessions.items[i].destroy();
+            self.sessions.items[i].release();
         }
         self.sessions.deinit(self.rt.allocator);
-        for (self.retired.items) |s| s.destroy();
-        self.retired.deinit(self.rt.allocator);
     }
 
     fn findLocked(self: *SessionManager, id: []const u8) ?*Session {
@@ -89,11 +106,14 @@ pub const SessionManager = struct {
         try store.deleteRoot(id, path, tree);
     }
 
-    /// A session already loaded here; never reads the disk.
-    pub fn findLoaded(self: *SessionManager, id: []const u8) ?*Session {
+    /// A session already loaded here; never reads the disk. The reference
+    /// keeps the pointer alive even if another thread evicts it.
+    pub fn findLoadedRef(self: *SessionManager, id: []const u8) ?LoadedRef {
         self.mutex.lockUncancelable(self.rt.io);
         defer self.mutex.unlock(self.rt.io);
-        return self.findLocked(id);
+        const s = self.findLocked(id) orelse return null;
+        s.retain();
+        return .{ .session = s };
     }
 
     /// Returns a loaded session or loads it from disk (null if unknown).
@@ -292,9 +312,11 @@ pub const SessionManager = struct {
             self.mutex.unlock(self.rt.io);
             return false;
         }
-        defer self.mutex.unlock(self.rt.io);
-        self.retired.append(self.rt.allocator, s) catch return false;
         _ = self.sessions.orderedRemove(i);
+        self.mutex.unlock(self.rt.io);
+        // Drop the manager's reference; active snapshots keep it alive and
+        // the last release destroys it.
+        s.release();
         return true;
     }
 
@@ -392,7 +414,9 @@ pub const SessionManager = struct {
         const arena = scratch.allocator();
         var rows: std.ArrayList(Row) = .empty;
         var loaded: std.StringHashMapUnmanaged(void) = .empty;
-        for (try self.loadedSnapshot(arena)) |s| {
+        var snapshot = try self.loadedSnapshot(arena);
+        defer snapshot.deinit(arena);
+        for (snapshot.items) |s| {
             if (s.parent != null or (scope == .workspace and s.workspace != workspace)) continue;
             try loaded.put(arena, s.id, {});
             if (s.archived.load(.acquire) != archived) continue;
@@ -486,10 +510,11 @@ pub const SessionManager = struct {
         };
         var rows: std.ArrayList(Row) = .empty;
         var loaded_ids: std.StringHashMapUnmanaged(void) = .empty;
-        const loaded = try self.loadedSnapshot(arena);
+        var loaded = try self.loadedSnapshot(arena);
+        defer loaded.deinit(arena);
         var config = try self.rt.llmSnapshot();
         defer config.deinit(a);
-        for (loaded) |root| {
+        for (loaded.items) |root| {
             if (root.parent != null or root.workspace != workspace) continue;
             try loaded_ids.put(arena, root.id, {});
             if (root.archived.load(.acquire) != archived) continue;

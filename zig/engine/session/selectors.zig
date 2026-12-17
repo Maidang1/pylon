@@ -30,7 +30,9 @@ pub fn catalog(a: Allocator, rt: *rt_mod.Runtime, ws: *rt_mod.Workspace, live_on
         if (!journal.sameWorkspace(a, rt.io, ws.path, row.workspace)) continue;
         try roots.put(a, row.id, .{ .title = row.title, .loaded = null, .archived = row.archived, .remote = true });
     };
-    for (try rt.sessions.loadedSnapshot(a)) |s| {
+    var snapshot = try rt.sessions.loadedSnapshot(a);
+    defer snapshot.deinit(a);
+    for (snapshot.items) |s| {
         if (s.parent != null or s.workspace != ws) continue;
         const title = try s.titleDup();
         defer s.allocator.free(title);

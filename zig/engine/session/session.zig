@@ -82,6 +82,8 @@ pub const Session = struct {
     max_depth: std.atomic.Value(u32) = .init(2),
     max_depth_source: enum { default, env, global, inherited, chat } = .default, // event_log.mutex
     created_at_ms: i64,
+    /// Manager owns one reference; snapshots/findLoadedRef add temporary ones.
+    refs: std.atomic.Value(usize) = .init(1),
 
     event_log: EventLog,
     context: ContextWindow,
@@ -261,6 +263,14 @@ pub const Session = struct {
         defer self.mutex.unlock(self.rt.io);
         const owner = self.mcp.owner orelse return;
         try self.mcp.replaceAcp(owner, &.{});
+    }
+
+    pub fn retain(self: *Session) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *Session) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.destroy();
     }
 
     pub fn destroy(self: *Session) void {

@@ -13,7 +13,9 @@ pub fn call(s: *Session, method: S, args: std.json.ObjectMap) ![]u8 {
     const saved_root = s.parent == null and !s.factory_cli and s.rt.paths.temporary_state == null;
     if (core.eq(method, "context")) {
         var active: usize = 0;
-        for (try s.rt.sessions.loadedSnapshot(a)) |child| {
+        var snapshot = try s.rt.sessions.loadedSnapshot(a);
+        defer snapshot.deinit(a);
+        for (snapshot.items) |child| {
             if (child.parent == s and child.isBusy()) active += 1;
         }
         return std.json.Stringify.valueAlloc(s.allocator, .{
