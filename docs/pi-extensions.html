@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pi 插件生态图谱</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: pi coding-agent extensions (>200 stars) that change agent behaviour, grouped by the agent-loop stage they hook into; loop strip → filter bar → one table per category → observations → exclusions. Shares the visual system of docs/agent-modules.html. */
+:root {
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --sunk: #eceef2;
+  --ink: #1a1e26;
+  --muted: #5a6371;
+  --line: #d6dae2;
+  --l1: #2d68d2;      --l1-tint: #e7effc;
+  --l2: #b8680f;      --l2-tint: #fbf0e1;
+  --l3: #12806a;      --l3-tint: #e1f3ee;
+  --ext: #7354c0;     --ext-tint: #eee9f9;
+  --hl: #e0451f;      --hl-tint: #fde9e3;
+  --on-hl: #ffffff;
+  --code-bg: #f6f7f9;
+  --f-display: "Bricolage Grotesque", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+    --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+    --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --hl-tint: #2e1a13; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11141a; --surface: #191d25; --sunk: #151920; --ink: #e5e8ee; --muted: #98a1b0; --line: #2b313c;
+  --l1: #6c9ffb; --l1-tint: #18243a; --l2: #ef9f43; --l2-tint: #2a2115; --l3: #3cc3a2; --l3-tint: #112c27;
+  --ext: #a68af0; --ext-tint: #221c36; --hl: #ff7a52; --hl-tint: #2e1a13; --on-hl: #1c0e08; --code-bg: #141820; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--f-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+.wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 48px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 22px; font-weight: 700; }
+h3 { font-size: 16px; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--f-mono); font-size: 0.86em; }
+code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+a { color: var(--l1); }
+a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--hl); outline-offset: 2px; }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { color: var(--muted); max-width: 72ch; }
+.note { font-size: 13px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 12px; max-width: 90ch; }
+section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.sec-head { display: flex; flex-direction: column; gap: 6px; }
+
+header { display: flex; flex-direction: column; gap: 16px; }
+
+/* agent loop strip */
+.loop { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; }
+.stage {
+  flex: 1 1 130px; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+}
+.stage .st { font-family: var(--f-mono); font-size: 12px; font-weight: 600; }
+.stage .hk { font-family: var(--f-mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.stage .cats { display: flex; flex-wrap: wrap; gap: 4px; margin-top: auto; }
+.tag {
+  font-family: var(--f-mono); font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid;
+  white-space: nowrap; text-decoration: none; cursor: pointer; background: none;
+}
+.c-l1 { color: var(--l1); border-color: var(--l1); background: var(--l1-tint); }
+.c-l2 { color: var(--l2); border-color: var(--l2); background: var(--l2-tint); }
+.c-l3 { color: var(--l3); border-color: var(--l3); background: var(--l3-tint); }
+.c-ext { color: var(--ext); border-color: var(--ext); background: var(--ext-tint); }
+.c-hl { color: var(--hl); border-color: var(--hl); background: var(--hl-tint); }
+.c-mu { color: var(--muted); border-color: var(--line); background: var(--sunk); }
+
+/* filter bar */
+.toolbar {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5;
+  background: var(--bg); padding-block: 10px; border-bottom: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 10px;
+}
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg); }
+.search-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+#q {
+  flex: 1 1 260px; min-width: 0; font: inherit; font-size: 14px; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px;
+}
+.count { font-family: var(--f-mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  font: inherit; font-size: 13px; cursor: pointer; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.chip:hover { border-color: var(--muted); }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.chip .n { font-family: var(--f-mono); font-size: 11px; opacity: 0.7; font-variant-numeric: tabular-nums; }
+.chip .dot { width: 8px; height: 8px; border-radius: 50%; }
+.dot.c-l1 { background: var(--l1); } .dot.c-l2 { background: var(--l2); } .dot.c-l3 { background: var(--l3); }
+.dot.c-ext { background: var(--ext); } .dot.c-hl { background: var(--hl); } .dot.c-mu { background: var(--muted); }
+
+/* category sections */
+.cat { scroll-margin-top: 140px; }
+.cat-head { display: flex; flex-direction: column; gap: 6px; padding-left: 12px; border-left: 4px solid var(--cat); }
+.cat-head .meta { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); }
+.cat-head .meta code { white-space: normal; }
+.tbl-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font-family: var(--f-mono); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); background: var(--sunk); white-space: nowrap; }
+td.stars { font-family: var(--f-mono); font-variant-numeric: tabular-nums; white-space: nowrap; width: 92px; }
+.bar { display: block; height: 3px; border-radius: 2px; background: var(--cat); opacity: 0.55; margin-top: 4px; }
+td.repo { white-space: nowrap; font-family: var(--f-mono); font-size: 13px; }
+td.repo a { text-decoration: none; }
+td.repo a:hover { text-decoration: underline; }
+td.repo .own { color: var(--muted); }
+td.how { color: var(--muted); font-size: 13px; min-width: 150px; }
+.key { display: inline-block; margin-left: 6px; font-family: var(--f-mono); font-size: 10px; font-weight: 600; padding: 0 6px; border-radius: 4px; background: var(--hl); color: var(--on-hl); vertical-align: 2px; }
+mark { background: var(--l2-tint); color: inherit; border-radius: 2px; }
+.empty { color: var(--muted); font-size: 14px; padding: 24px; text-align: center; background: var(--surface); border: 1px dashed var(--line); border-radius: 10px; }
+
+/* observations, exclusions */
+.obs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.obs div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+.obs b { font-family: var(--f-display); font-size: 16px; font-weight: 600; }
+.obs span { color: var(--muted); }
+.excl { display: grid; grid-template-columns: minmax(0, 180px) minmax(0, 1fr); gap: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-size: 14px; }
+.excl > * { padding: 9px 14px; border-bottom: 1px solid var(--line); min-width: 0; }
+.excl > :nth-last-child(-n+2) { border-bottom: 0; }
+.excl dt { font-weight: 600; background: var(--sunk); }
+.excl dd { margin: 0; color: var(--muted); font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+ul.plain { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); max-width: 90ch; }
+
+@media (max-width: 640px) {
+  .excl { grid-template-columns: minmax(0, 1fr); }
+  .excl dt { border-bottom: 0; padding-bottom: 2px; }
+  .excl > :nth-last-child(2) { border-bottom: 0; }
+  td.how { display: none; }
+  th.how { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">GitHub 检索 · star &gt; 200 · 2026-12-18</div>
+  <h1>pi 插件生态图谱</h1>
+  <p class="lede">pi coding agent 社区里 star 超过 200、并且会改变 agent 自身行为的扩展，按它们挂进 agent 循环的位置分成 9 类。订阅/Provider、纯 UI 主题、GUI 前端、IM 桥接和 fork 不在表里，统一列在页尾的剔除名单。</p>
+  <p class="note">检索方法：GitHub 仓库搜索 + README 全文搜索（关键词 <code>pi install</code>、<code>pi-coding-agent</code>、<code>pi extension</code>、<code>pi.dev</code>、<code>pi-mono</code>、<code>earendil-works/pi</code>、<code>.pi/agent/extensions</code>、<code>oh-my-pi</code>），合并去重后约 150 个 pi 相关仓库。“挂载方式”一栏根据 README 和 pi 官方 extension 文档的事件列表推断，没有逐个读源码。标 <span class="key" style="margin:0">关注</span> 的是和 pylon 设计方向关系较近的项目。</p>
+</header>
+
+<section>
+  <div class="sec-head">
+    <div class="eyebrow">agent 循环</div>
+    <h2>每一类插件挂在循环的哪一步</h2>
+  </div>
+  <div class="loop" id="loop"></div>
+</section>
+
+<div class="toolbar">
+  <div class="search-row">
+    <input id="q" type="search" placeholder="搜索仓库名或功能，例如 compaction、subagent、记忆" aria-label="搜索插件">
+    <span class="count" id="count"></span>
+  </div>
+  <div class="chips" id="chips" role="group" aria-label="按分类筛选"></div>
+</div>
+
+<div id="cats" style="display:flex;flex-direction:column;gap:40px"></div>
+<div class="empty" id="empty" hidden>没有匹配的插件。换个关键词，或者点“全部”清除分类筛选。</div>
+
+<section>
+  <div class="sec-head">
+    <div class="eyebrow">合集包</div>
+    <h2>多扩展合集</h2>
+    <p class="lede">这些仓库里的单个扩展已经按功能计入上面各类，这里只列出合集本身。</p>
+  </div>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>Star</th><th>仓库</th><th>包含的主要扩展</th></tr></thead>
+    <tbody id="bundles"></tbody>
+  </table></div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <div class="eyebrow">观察</div>
+    <h2>和 pylon 相关的趋势</h2>
+  </div>
+  <div class="obs">
+    <div><b>脚本编排是主流方向</b><span>子代理/编排有 18 个仓库，数量最多。其中 5 家让模型写脚本来编排：两个 dynamic-workflows、extensible-workflows、pi-workflows、pi-fabric。ypi 还把递归调用自己做成了工具。这和 PTC 的思路一致。</span></div>
+    <div><b>压缩分成两派</b><span>一派用确定性抽取，不调用 LLM（pi-vcc、posthorse）；另一派把上下文管理做成工具交给模型，由模型决定何时压缩、压缩什么（pi-context、billion-context）。</span></div>
+    <div><b>旁路审查者</b><span>shadow-mind 的影子 agent、rpiv 的 advisor、pi-lens 的编辑后反馈，都不打断主循环，而是从旁边注入意见。</span></div>
+    <div><b>从经验里学习</b><span>记忆插件不再只存事实。hermes-memory 每 10 轮复盘一次，保存失败教训和解决步骤。</span></div>
+  </div>
+</section>
+
+<section>
+  <div class="sec-head">
+    <div class="eyebrow">剔除名单</div>
+    <h2>不改变 agent 行为、没有计入的项目</h2>
+  </div>
+  <dl class="excl">
+    <dt>订阅 / Provider</dt><dd>hjanuschka/pi-multi-pass (589) · elidickinson/pi-claude-bridge (911) · earendil-works/pi-claude-code (493) · gotgenes/pi-anthropic-auth (455) · fitchmultz/pi-cursor-sdk (357) · Rahularya01/pi-antigravity (315) · patlux/pi-commandcode-provider (223) · paoloanzn/pi-black (207) · ShawTim/gemini-app2api (511)</dd>
+    <dt>纯 UI</dt><dd>ccch1mneyyy/working-activity (628) · nicobailon/pi-powerline-footer (492) · michaelmjhhhh/pi-atelier (391) · MasuRii/pi-tool-display (311) · johnlindquist/pi-emphasis (296) · beautifulrem/pi-sakura-cyberdeck (222) · omaclaren/pi-studio (218)</dd>
+    <dt>GUI / Web 前端</dt><dd>agegr/pi-web (8746) · vastsa/PI-Desktop (8629) · minghinmatthewlam/pi-gui (1551) · jmfederico/pi-web (995) · TannerMidd/pi-pocket (989) · rcarmo/piclaw (940) · Jaxton07/percho (579) · FaqFirebase/pi-desktop (488) · justhil/pi-app (434) · BlackBeltTechnology/pi-agent-dashboard (368) 等</dd>
+    <dt>远程 / IM 桥接</dt><dd>banteg/takopi (1071) · svkozak/pi-acp (826) · jacobaraujo7/remote_pi (523) · earendil-works/pi-chat (445) · Xpropel/Pi-Remote (342) · badlogic/pi-telegram (323)</dd>
+    <dt>fork / 移植 / 独立发行版</dt><dd>can1357/oh-my-pi (41367) · Dicklesworthstone/pi_agent_rust (2111) · open-gsd/gsd-pi (1440) · Pi-in-Go/PiG (976) · opensec-git/Pi-Bolt (973) · code-yeongyu/senpi (543) · jshachm/pi-rs (542) · wangmiaozero/pi-harness (384) · tmdgusya/roach-pi (274)</dd>
+    <dt>其他</dt><dd>badlogic/pi-share-hf (272，会话脱敏后上传 HF 数据集) · earendil-works/pi-voice (345，语音输入) · 各类个人配置仓库（HazAT/pi-config、amosblomqvist/pi-config 等）</dd>
+  </dl>
+</section>
+
+<section>
+  <div class="sec-head">
+    <div class="eyebrow">覆盖范围</div>
+    <h2>可能遗漏的部分</h2>
+  </div>
+  <ul class="plain">
+    <li>README 里没有出现上述任何关键词的仓库搜不到。</li>
+    <li>“oh-my-pi” 关键词只取到第 1 页（共 241 条），后面的页因为限流没有拿到。</li>
+    <li>Star 数是 2026-12-18 的快照。</li>
+    <li>npm 上带 <code>pi-package</code> 关键词的包约有 1.5 万个，没有逐个核对它们的 star 数。</li>
+  </ul>
+</section>
+
+</div>
+
+<script>
+const CATS = [
+  { id: "orch", name: "子代理 / 多 agent / 编排", color: "l1",
+    hook: "registerTool 派生子 session；后台任务完成后唤醒父 agent",
+    lede: "把任务拆给子 session 并行或串行执行，结果再收回主会话。",
+    items: [
+      [4375, "nicobailon/pi-subagents", "异步子代理，9 个小工具（启动、查状态、中途引导、恢复、停止、等待），后台完成后唤醒父 agent", "工具 + 后台唤醒"],
+      [1560, "tintinweb/pi-subagents", "仿 Claude Code 的 Agent 工具，支持并行、FleetView 视图、自定义 agent 类型", "工具"],
+      [1248, "Michaelliv/pi-dynamic-workflows", "workflow 工具：模型写一段 JS，把任务分发给多个隔离的子代理，最后汇总", "脚本编排", 1],
+      [758, "nicobailon/pi-messenger", "多个终端的 agent 进同一个聊天室，可以认领任务、预留文件", "跨会话协作"],
+      [739, "HazAT/pi-interactive-subagents", "子代理跑在独立终端窗格里，调用后立即返回，不阻塞主 agent", "非阻塞工具"],
+      [642, "nicobailon/pi-intercom", "同一台机器上的 pi 会话之间一对一传消息", "跨会话协作"],
+      [621, "QuintinShaw/pi-dynamic-workflows", "JS 编排脚本分发任务，可按任务选模型、用 worktree 隔离、中断后从记录恢复、统计成本", "脚本编排", 1],
+      [392, "AgwaB/pi-workflow", "命名的、可重复执行的多步流程（调研、审查、规范检查），运行过程可停止、可恢复", "流程定义"],
+      [392, "rawwerks/ypi", "注册 rlm_query 工具，让 pi 递归调用自己（Recursive LM 的思路）", "递归工具", 1],
+      [375, "osolmaz/pi-workflows", "用 TS 图定义流程，agent 步骤直接在当前会话里执行，保留已有上下文", "流程定义"],
+      [374, "fabric-runtime/pi-fabric", "code mode：只暴露一个 fabric_exec，在 QuickJS 里跑 TS，把核心工具、MCP 和 agent 组合起来", "脚本编排", 1],
+      [372, "liu-zhengdong/pi-shadow-mind", "主 agent 旁边并行跑若干影子 agent，各自负责架构、正确性、文档等一块，独立审查并介入", "旁路 agent", 1],
+      [278, "ruizrica/agent-pi", "43 个扩展的合集，提供 PLAN / SPEC / PIPELINE / TEAM / CHAIN 等模式", "模式切换"],
+      [275, "badlogic/pi-subagent", "pi 作者写的简单子代理", "工具"],
+      [259, "boadij/pi-herdsman", "后台 agent 编队，配合 git worktree 使用", "工具 + 后台"],
+      [256, "vekexasia/pi-extensible-workflows", "确定性、可恢复的多 agent 编排，加 codemode 脚本", "脚本编排"],
+      [236, "amosblomqvist/pi-subagents", "简单子代理", "工具"],
+      [234, "dbachelder/pi-btw", "/btw 旁路对话：主 agent 还在跑时，另开一个带完整工具的子会话并行处理", "并行子会话", 1],
+    ] },
+  { id: "ctx", name: "上下文管理 / 压缩", color: "l2",
+    hook: "context · tool_result · session_before_compact，或提供给模型的上下文工具",
+    lede: "控制每轮发给模型的内容：裁剪工具输出、替换压缩算法、换窗口，或者让模型自己管理。",
+    items: [
+      [781, "elpapi42/pi-observational-memory", "后台 observer 把会话提炼成观察记录，压缩、交接、跨天之后仍能接上", "后台 worker + 压缩 hook", 1],
+      [638, "sting8k/pi-vcc", "不调用 LLM，用抽取方式生成结构化摘要", "替换压缩算法"],
+      [522, "algal/pi-openai-server-compaction", "用 OpenAI 服务端压缩，做法和 Codex 一样", "替换压缩算法"],
+      [322, "k0valik/pi-blackhole", "vcc 式确定性压缩 + observational memory 二合一", "压缩 + 后台记忆"],
+      [320, "fitchmultz/pi-posthorse", "上下文满了就换新窗口，只带最近消息、任务笔记和历史索引", "换窗口"],
+      [310, "nicobailon/pi-boomerang", "任务完成后，整段过程在上下文里换成一份交接摘要", "回合结束时折叠"],
+      [306, "ttttmr/pi-context", "由模型主动管理上下文：checkpoint、timeline、压缩已完成的片段，在 session tree 上时间旅行（借鉴 kimi-cli 的 d-mail）", "提供给模型的工具", 1],
+      [301, "ranxianglei/billion-context-pi", "由模型决定何时压缩、压缩什么，分层增量压缩，附有论文", "提供给模型的工具", 1],
+      [299, "MasuRii/pi-rtk-optimizer", "把 bash 命令改写成 rtk 版本，压缩 bash / read / grep 的输出", "tool_call + tool_result"],
+      [258, "championswimmer/pi-context-prune", "已完成的工具调用批次换成摘要，需要时用 context_tree_query 查回原文", "剪枝 + 回查"],
+      [237, "pasky/pi-amplike", "仿 Amp：handoff 到新会话，新会话可以用 session_query 查询父会话", "交接"],
+      [237, "kunchenguid/compact-adviser", "判断工作告一段落时，提示执行 /compact", "提示时机"],
+    ] },
+  { id: "loop", name: "自主循环 / 目标驱动", color: "hl",
+    hook: "agent_end · agent_before_settle",
+    lede: "agent 本该停下时，由插件决定要不要继续往里送 prompt。",
+    items: [
+      [8568, "davebcn87/pi-autoresearch", "自动实验循环：改代码 → 跑基准 → 有提升就保留并 commit，否则回滚，一直循环", "实验循环"],
+      [3750, "NVlabs/SoL-Pi", "规模化的 auto-research 循环；v2 让前沿模型只做决策，具体执行交给便宜模型和并行 worker", "循环 + 模型分工", 1],
+      [240, "Michaelliv/pi-goal", "/goal 设定会话级目标，一直做到完成、暂停或 token 预算用完", "目标循环"],
+      [212, "fitchmultz/pi-codex-goal", "目标附带完成检查，跨回合持续推进", "目标循环"],
+    ] },
+  { id: "plan", name: "计划 / 任务 / 审查 / 验证反馈", color: "l3",
+    hook: "slash 命令 · context 注入 · tool_call 按阶段控制权限",
+    lede: "给 agent 加上流程：先计划再执行、跟踪任务、审查改动、编辑后自动验证。",
+    items: [
+      [997, "juicesharp/rpiv-mono", "整套流水线：skills + 子代理 + 待办 + advisor（升级给更强的模型审查）+ 向用户发问卷 + /wf 多阶段流程", "整个工作流程"],
+      [595, "earendil-works/pi-review", "/review 审查未提交改动、分支、commit 或 PR，输出分级问题，结束后可以排队修复", "审查子流程"],
+      [562, "apmantza/pi-lens", "agent 写代码时实时跑 LSP、linter、formatter，把发现的问题写进 prompt", "编辑后自动注入反馈", 1],
+      [319, "badlogic/pi-diff-review", "Monaco 窗口里看 diff、写评论，回传给 agent", "人工审查"],
+      [256, "tintinweb/pi-tasks", "7 个仿 Claude Code 的 Task 工具，用 context hook 注入 system-reminder 提醒", "工具 + 上下文注入"],
+      [229, "MaxInGaussian/pi-plans", "计划获批前禁止 edit / write，评审子代理收敛问题，执行时逐任务记录证据", "按阶段控制工具权限"],
+    ] },
+  { id: "hitl", name: "人在回路", color: "ext",
+    hook: "registerTool，调用时暂停 agent 等用户输入",
+    lede: "让 agent 在需要时向用户提问或请用户做选择。",
+    items: [
+      [324, "nicobailon/pi-annotate", "在浏览器里点选页面元素、写评论，作为视觉反馈交给 agent 改代码", "工具"],
+      [316, "nicobailon/pi-interview-tool", "表单式提问工具，支持键盘操作和图片附件", "工具"],
+      [295, "nicobailon/pi-design-deck", "把多个设计方案做成多页高保真预览，让用户挑选", "工具"],
+    ] },
+  { id: "guard", name: "安全护栏 / 权限", color: "hl",
+    hook: "tool_call（执行前拦截）",
+    lede: "在工具真正执行前检查，命中规则就阻止或要求确认。",
+    items: [
+      [323, "aliou/pi-guardrails", "拦截危险操作、保护 .env 文件、对破坏性命令做确认", "规则拦截"],
+      [320, "carderne/pi-sandbox", "系统级沙箱：限制 bash 的网络和文件访问，读写编辑按允许/禁止列表控制，越界时交互式授权", "OS 沙箱 + 询问"],
+      [292, "gotgenes/pi-packages", "其中的 pi-permission-system，加一个模型来判断路径类问题", "规则 + 模型判断"],
+      [241, "czottmann/pi-automode", "仿 Claude Code 的 auto mode：规则 + 分类器模型判断是否放行", "分类器"],
+      [208, "DevMortimer/pi-warden", "本地规则拦截危险命令和密钥外泄，可选再加一层语义判断", "规则 + 可选语义"],
+    ] },
+  { id: "tools", name: "新增工具", color: "l1",
+    hook: "registerTool",
+    lede: "扩展 agent 能执行的动作。",
+    items: [
+      [2188, "injaneity/pi-computer-use", "桌面 computer use：观察窗口、查找控件、点击和输入（macOS / Windows / Linux）", "工具"],
+      [1917, "nicobailon/pi-web-access", "网页搜索、抓取页面、理解视频，可对接多家搜索后端", "工具"],
+      [1677, "nicobailon/pi-mcp-adapter", "MCP 适配：只暴露一个约 200 token 的代理工具，服务器按需启动、闲置自动停止", "代理工具"],
+      [1189, "Michaelliv/pi-generative-ui", "show_widget 工具，拦截工具参数的流式输出，边生成边在原生窗口渲染 HTML", "工具 + 流式拦截", 1],
+      [1089, "agent-sh/computer-use-linux", "Linux 桌面控制，基于 AT-SPI 语义树（同时支持 MCP 和 Pi）", "工具"],
+      [613, "nicobailon/pi-interactive-shell", "在 PTY 浮层里操作 vim、psql、ssh 等交互式 CLI，用户可以随时接管", "工具"],
+      [355, "cortexkit/aft", "把 read / edit / bash 换成结构化工具：按符号读写、调用图、语义搜索、后台任务、撤销栈", "替换内置工具", 1],
+      [266, "fitchmultz/pi-agent-browser-native", "操作真实浏览器，可复用已登录的配置", "工具"],
+      [218, "tintinweb/pi-gitnexus", "接入 GitNexus 代码知识图谱", "工具"],
+    ] },
+  { id: "mem", name: "记忆 / 知识 / 自我学习", color: "l3",
+    hook: "before_agent_start 注入 · 后台 worker",
+    lede: "跨会话保留事实、决策和经验。",
+    items: [
+      [646, "zosmaai/pi-llm-wiki", "Karpathy 提出的 LLM Wiki 模式：把资料整理成相互链接、由 LLM 维护的知识库，兼容 Obsidian", "知识库工具"],
+      [554, "chandra447/pi-hermes-memory", "每 10 轮在后台复盘一次，保存失败教训、纠正和解决步骤，可搜索历史会话", "后台复盘", 1],
+      [465, "jonaslsaa/pi-optchat", "每个 profile 一个无限长的聊天，用摘要树代替压缩，每轮从新上下文开始", "摘要树"],
+      [380, "mikeyobrien/rho", "基于 pi 的常驻 agent：跨会话记忆，按计划主动找你汇报", "常驻 + 定时"],
+      [237, "jayzeng/pi-memory", "MEMORY.md + 每日日志 + scratchpad，可选语义搜索", "文件记忆"],
+    ] },
+  { id: "prompt", name: "System prompt / 运行模式", color: "ext",
+    hook: "before_agent_start · context_with_system · model_select",
+    lede: "改写 system prompt，或者把模型、思考强度、skill 打包成一种模式。",
+    items: [
+      [904, "ZiChuanLan/pi-purge", "/purge 替换、精简或追加 system prompt，用于提示词实验", "改写 system prompt"],
+      [323, "nicobailon/pi-prompt-template-model", "在 slash 命令里绑定 model / thinking / skill，相当于一种 agent 模式，执行完自动恢复", "模式切换"],
+    ] },
+];
+
+const LOOP = [
+  { st: "用户输入", hk: "input", cats: [] },
+  { st: "组装 prompt", hk: "before_agent_start · context_with_system", cats: ["prompt", "mem"] },
+  { st: "组装上下文", hk: "context", cats: ["ctx", "plan"] },
+  { st: "工具调用前", hk: "tool_call", cats: ["guard", "plan"] },
+  { st: "工具执行", hk: "registerTool", cats: ["tools", "orch", "hitl"] },
+  { st: "工具结果", hk: "tool_result", cats: ["ctx", "plan"] },
+  { st: "回合结束", hk: "agent_end · agent_before_settle", cats: ["loop"] },
+  { st: "压缩 / 跨会话", hk: "session_before_compact", cats: ["ctx", "mem"] },
+];
+
+const BUNDLES = [
+  [840, "narumiruna/pi-extensions", "pi-goal、pi-lsp、pi-statusline 等，可单独安装"],
+  [589, "ogulcancelik/pi-extensions", "auto-permissions、codex-subagents、codex-compaction、session-recall、按模型加载 AGENTS.md、per-model thinking"],
+  [514, "tmustier/pi-extensions", "ralph-wiggum 长任务循环、agent-guidance、session-recap、/usage"],
+  [292, "gotgenes/pi-packages", "permission-system、subagents + worktree 隔离、autoformat、colgrep 语义搜索、nocd"],
+];
+
+const byId = Object.fromEntries(CATS.map(c => [c.id, c]));
+const maxStars = Math.max(...CATS.flatMap(c => c.items.map(i => i[0])));
+const esc = s => s.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+const fmt = n => n.toLocaleString("en-US");
+const barW = n => Math.max(4, Math.round(Math.log10(n) / Math.log10(maxStars) * 100 * 1.6 - 60));
+
+function highlight(text, q) {
+  const safe = esc(text);
+  if (!q) return safe;
+  const i = text.toLowerCase().indexOf(q);
+  if (i < 0) return safe;
+  return esc(text.slice(0, i)) + "<mark>" + esc(text.slice(i, i + q.length)) + "</mark>" + esc(text.slice(i + q.length));
+}
+
+// loop strip
+document.getElementById("loop").innerHTML = LOOP.map(s => `
+  <div class="stage">
+    <span class="st">${esc(s.st)}</span>
+    <span class="hk">${esc(s.hk)}</span>
+    <span class="cats">${s.cats.length ? s.cats.map(id => `<a class="tag c-${byId[id].color}" href="#${id}">${esc(byId[id].name.split(" / ")[0])}</a>`).join("") : '<span class="tag c-mu">无</span>'}</span>
+  </div>`).join("");
+
+// bundles
+document.getElementById("bundles").innerHTML = BUNDLES.map(([s, r, d]) => `
+  <tr><td class="stars" style="--cat:var(--muted)">${fmt(s)}</td>
+  <td class="repo"><a href="https://github.com/${r}" target="_blank" rel="noopener"><span class="own">${esc(r.split("/")[0])}/</span>${esc(r.split("/")[1])}</a></td>
+  <td>${esc(d)}</td></tr>`).join("");
+
+// chips
+let active = "all";
+const chipsEl = document.getElementById("chips");
+function renderChips(counts) {
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  chipsEl.innerHTML = `<button class="chip" type="button" data-cat="all" aria-pressed="${active === "all"}">全部<span class="n">${total}</span></button>` +
+    CATS.map(c => `<button class="chip" type="button" data-cat="${c.id}" aria-pressed="${active === c.id}"><i class="dot c-${c.color}"></i>${esc(c.name)}<span class="n">${counts[c.id]}</span></button>`).join("");
+}
+chipsEl.addEventListener("click", e => {
+  const b = e.target.closest(".chip");
+  if (!b) return;
+  active = b.dataset.cat;
+  render();
+});
+
+const qEl = document.getElementById("q");
+qEl.addEventListener("input", render);
+
+function render() {
+  const q = qEl.value.trim().toLowerCase();
+  const counts = {};
+  let shown = 0;
+  const html = CATS.map(c => {
+    const rows = c.items.filter(([s, r, d, m]) => !q || (r + " " + d + " " + (m || "")).toLowerCase().includes(q));
+    counts[c.id] = rows.length;
+    if (!rows.length || (active !== "all" && active !== c.id)) return "";
+    shown += rows.length;
+    return `
+    <section class="cat" id="${c.id}" style="--cat:var(--${c.color})">
+      <div class="cat-head">
+        <h2>${esc(c.name)}</h2>
+        <p class="lede">${esc(c.lede)}</p>
+        <div class="meta"><span>挂载点：<code>${esc(c.hook)}</code></span><span>${c.items.length} 个仓库</span></div>
+      </div>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>Star</th><th>仓库</th><th>功能</th><th class="how">挂载方式</th></tr></thead>
+        <tbody>${rows.map(([s, r, d, m, k]) => `
+          <tr><td class="stars">${fmt(s)}<span class="bar" style="width:${barW(s)}%"></span></td>
+          <td class="repo"><a href="https://github.com/${r}" target="_blank" rel="noopener"><span class="own">${highlight(r.split("/")[0], q)}/</span>${highlight(r.split("/")[1], q)}</a>${k ? '<span class="key">关注</span>' : ""}</td>
+          <td>${highlight(d, q)}</td>
+          <td class="how">${highlight(m || "", q)}</td></tr>`).join("")}
+        </tbody>
+      </table></div>
+    </section>`;
+  }).join("");
+  document.getElementById("cats").innerHTML = html;
+  document.getElementById("empty").hidden = shown > 0;
+  const total = CATS.reduce((a, c) => a + c.items.length, 0);
+  document.getElementById("count").textContent = q || active !== "all" ? `显示 ${shown} / ${total} 个` : `共 ${total} 个插件，9 类`;
+  renderChips(counts);
+}
+render();
+</script>
+</html>

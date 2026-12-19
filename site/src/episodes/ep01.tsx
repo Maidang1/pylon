@@ -703,7 +703,6 @@ export const ep01: Episode = {
   minutes: 25,
   chapters: CHAPTERS,
   sources: [
-    "docs/persistence-design.md",
     "zig/engine/session/journal.zig",
     "zig/engine/session/session.zig",
     "zig/engine/session/rewind.zig",

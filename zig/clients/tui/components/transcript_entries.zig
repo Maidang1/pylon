@@ -382,12 +382,19 @@ pub const Content = struct {
                         var lines = std.mem.splitScalar(u8, body, '\n');
                         var line_idx: usize = 0;
                         while (lines.next()) |raw_line| : (line_idx += 1) {
+                            const prefix = if (line_idx == 0) "› " else "  ";
                             if (line_idx == 0) {
-                                try c.span("› ", t.colors.accent, null, Attr.BOLD);
+                                try c.span(prefix, t.colors.accent, t.colors.user_bg, Attr.BOLD);
                             } else {
-                                try c.span("  ", t.colors.muted, null, 0);
+                                try c.span(prefix, t.colors.muted, t.colors.user_bg, 0);
                             }
-                            try c.span(raw_line, t.colors.fg_bright, null, 0);
+                            try c.span(raw_line, t.colors.fg_bright, t.colors.user_bg, 0);
+                            const cells = try text_utils.countLineCells(prefix) + try text_utils.countLineCells(raw_line);
+                            if (cells < width) {
+                                const pad = try c.a.alloc(u8, width - cells);
+                                @memset(pad, ' ');
+                                try c.span(pad, t.colors.fg_bright, t.colors.user_bg, 0);
+                            }
                             try c.span("\n", t.colors.fg, null, 0);
                             try c.owners.append(c.a, .{ .entry = i });
                         }

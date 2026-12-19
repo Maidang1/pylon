@@ -28,12 +28,12 @@ zig/
 │   ├── runtime.zig          # 工作区、配置和共享服务
 │   ├── session/             # 树形日志、上下文、审批、轮次、快照与撤销
 │   ├── agent/               # 轮次循环、审查、压缩、长任务与 RLM
-│   ├── llm/                 # Responses API 与 Anthropic Messages
+│   ├── llm/                 # Responses、Anthropic、Chat Completions、Google、Bedrock 与 Mistral
 │   ├── kernel/              # Python 内核生命周期和宿主工具
 │   ├── mcp/                 # 配置、信任、stdio/HTTP 客户端、OAuth 与工具目录
 │   ├── policy/              # 权限判断和操作系统沙箱
 │   └── extensibility/       # Harness、Skills、Hooks、插件和离线管理
-├── daemon/                  # 进程锁、信号、socket、订阅和 RPC 分发
+├── daemon/                  # 进程锁、信号、socket、supervisor/worker、订阅和 RPC 分发
 ├── clients/
 │   ├── tui/                 # state/、components/ 和 renderer/
 │   ├── cli/                 # 命令解析、headless 与原始 RPC
@@ -87,7 +87,7 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 | `type` | 说明 |
 | :--- | :--- |
 | `session.create {title, session_id?}` / `session.attach {session_id\|"latest"}` / `session.list {query?, scope?}` | 会话管理；`session_id` 仅允许 `[A-Za-z0-9_-]{1,64}`；`/clear` 即 `session.create` |
-| `session.undo {turn_id?, restore_files?, include_unattributed?, kill_bg?}` / `session.redo` / `turn.list` | 撤销 / 重做（对话、内核快照、工作区文件一起回退），见 `docs/persistence-design.md` |
+| `session.undo {turn_id?, restore_files?, include_unattributed?, kill_bg?}` / `session.redo` / `turn.list` | 撤销 / 重做（对话、内核快照、工作区文件一起回退） |
 | `prompt.submit {text}` | 运行一个 turn（会话忙时拒绝） |
 | `stream.interrupt` | 中断当前 turn |
 | `approval.resolve {call_id, decision: allow\|always\|reject, feedback?}` | 审批；拒绝理由会作为 `HostCallError` 返回给模型 |
@@ -137,7 +137,7 @@ OpenTUI Client ──Unix socket (NDJSON)──▶ pylond ──stdin/stdout NDJ
 
 * `pylond.sock`（0600）、`pylond.sock.pid`；启动时若 socket 上已有存活的 daemon 则拒绝启动。
 * `config.json`（0600）：`base_url` / `api_key` / `model`、`skills`（如 `claude_compat`、`visibility`）、用户级 `mcpServers` 与项目级 `mcp_trust`。
-* `sessions/<id>.jsonl`：树形、只追加的会话文件（header + UI 事件、`skill.loaded`、`mcp.call_start/end`、`session_info.skill_visibility`、模型 items、turn、compaction、undo/redo 等 entry），详见 `docs/persistence-design.md`；撤销跨过非只读 MCP 调用时，`rewind` 在通知与 `restore_result.mcp_side_effects` 中明确列出未回滚的调用。
+* `sessions/<id>.jsonl`：树形、只追加的会话文件（header + UI 事件、`skill.loaded`、`mcp.call_start/end`、`session_info.skill_visibility`、模型 items、turn、compaction、undo/redo 等 entry）；撤销跨过非只读 MCP 调用时，`rewind` 在通知与 `restore_result.mcp_side_effects` 中明确列出未回滚的调用。
 * `sessions/index.json`：根会话索引，可由会话文件重建。
 * `session-artifacts/<id>/`：内核快照（`kernel-state.*`、`kernel/<entry>.*`）、`pending.json`、RLM 子会话文件（`rlm/<child>.jsonl`）、后台 shell 输出（`bg-N.log`）、MCP 二进制工具输出（`mcp/<n>.<ext>`）。
 * `shadow/<ws_hash>.git`：工作区文件快照。

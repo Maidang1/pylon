@@ -958,8 +958,11 @@ test "collapsed thoughts fit one line in dim, work steps tighten spacing, and fo
     const doc = (try ctx.raw().getTextBuffer(t.document)).buffer;
     var doc_buf: [4096]u8 = undefined;
     const plain = doc_buf[0..doc.getPlainTextIntoBuffer(&doc_buf)];
-    try std.testing.expect(std.mem.indexOf(u8, plain, "› inspect\n\n▸ Thought · checking (ctrl+t)\n\n  ✓ fs.list .") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "› inspect") != null and std.mem.indexOf(u8, plain, "\n\n▸ Thought · checking (ctrl+t)\n\n  ✓ fs.list .") != null);
     try std.testing.expect(std.mem.indexOf(u8, plain, "5ms\n\n▸ Thought · next (ctrl+t)\n\n  ") != null);
+
+    // User message rows use the user_bg band across the transcript width.
+    try std.testing.expectEqual(t.colors.user_bg, canvas.get(2, 0).?.bg);
 
     // Verify completed ptc uses fg for its tool label while running ptc uses fg_bright.
     const ptc_done_y: u32 = 4; // row 0: user, 1: blank, 2: thought, 3: blank, 4: done ptc

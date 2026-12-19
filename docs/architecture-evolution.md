@@ -24,7 +24,7 @@ Zig 的三个可执行文件共用同一套协议和本地 I/O 原语。daemon �
 | [ApprovalGate](../zig/engine/session/approval_gate.zig) | 根会话持有审批队列。子会话将审批交给根会话，决定写入会话日志。 |
 | [TurnController](../zig/engine/session/turn_controller.zig) | 轮次占用、steering 队列和取消信号。 |
 
-会话日志的 `parent_id` 用于选择对话分支和撤销、重做。调用关系使用事件 payload 中的 `span_id` 和 `parent_span_id`。开始调用时，EventLog 在同一把锁内从会话序列取一个 `u64` 作为 span ID，再取下一个序号写入 `trace.span_start`。结束事件引用开始时的 span ID。新建分支和 JSONL 导出在同一把锁内记录源会话已使用的最大序号。v2 归档的副本从该序号之后继续分配，并保留所选记录里的 span ID 及父子关系。导入 v1 时，保留的 span 引用提供序号下限。恢复旧版副本时，序号会越过已有日志编号及保留的 span 引用。TUI 可以实时显示正在运行的操作，Trace 可以在所选历史分支上重建调用关系。旧日志继续使用已有的 `exec_id` 等字段展示历史。
+会话日志的 `parent_id` 用于选择对话分支和撤销、重做。调用关系使用事件 payload 中的 `span_id` 和 `parent_span_id`。开始调用时，EventLog 在同一把锁内从会话序列取一个 `u64` 作为 span ID，再取下一个序号写入 `trace.span_start`。结束事件引用开始时的 span ID。新建分支和 JSONL 导出在同一把锁内记录源会话已使用的最大序号。v2 归档的副本从该序号之后继续分配，并保留所选记录里的 span ID 及父子关系。导入 v1 时，保留的 span 引用提供序号下限。恢复旧版副本时，序号会越过已有日志编号及保留的 span 引用。Trace 可以在所选历史分支上重建调用关系。旧日志继续使用已有的 `exec_id` 等字段展示历史。
 
 ### 模块与兼容边界
 
@@ -50,7 +50,7 @@ Zig 的三个可执行文件共用同一套协议和本地 I/O 原语。daemon �
 与其他文档的分工：
 
 - [DESIGN.md](DESIGN.md)：目录结构、进程与线程模型、Agent loop、NDJSON 协议和权限模型的现行说明。本文不重复这些内容。
-- [persistence-design.md](persistence-design.md)：会话文件、id/seq/leaf、撤销重做、内核快照、shadow git。本文涉及 journal 的部分以它为准，只补充“调用层级”和“持久/临时事件”的边界。
+- [session](../zig/engine/session/README.md)：会话文件、id/seq/leaf、撤销重做、内核快照和 shadow git 的现行实现说明。本文涉及 journal 的部分只补充“调用层级”和“持久/临时事件”的边界。
 
 全文遵守 [AGENTS.md](../AGENTS.md) 的“不要过度防御”：只处理本地单用户真实会遇到的失败（用户中断、命令卡住、服务端不响应、daemon 版本旧），不为高并发或恶意输入设计额外机制。
 
@@ -241,7 +241,7 @@ engine 内部的循环引用（session ↔ ptc/bridge、session ↔ agent）不�
 
 ### 5.1 `parent_id` 和调用父子关系分开
 
-`parent_id` 表示对话路径：常规追加挂到当前 leaf，分支操作也可显式指定父节点（`writeEntryLocked`，[persistence-design §5.3](persistence-design.md)）。`rebuildContext`、撤销重做和回放时的路径集合（`beginReplayLocked`）都依赖它。
+`parent_id` 表示对话路径：常规追加挂到当前 leaf，分支操作也可显式指定父节点（`writeEntryLocked`）。`rebuildContext`、撤销重做和回放时的路径集合（`beginReplayLocked`）都依赖它。
 
 调用层级一律放在 payload 里：
 
@@ -315,7 +315,7 @@ engine 内部的循环引用（session ↔ ptc/bridge、session ↔ agent）不�
 | OAuth 401 重放、缓存和刷新互斥 | [http](../zig/engine/mcp/http.zig)、[oauth](../zig/engine/mcp/oauth.zig) 和 [跨进程凭据锁](../zig/core/oauth.py)。 |
 | 内核的超时等待 | [PtcBridge](../zig/engine/kernel/bridge.zig) 按事件、内核代次和绝对截止时间等待。 |
 | 共享 I/O 与文本原语 | [process](../zig/core/process.zig)、[fs](../zig/core/fs.zig)、[sse](../zig/core/sse.zig)、[text](../zig/core/text.zig)。 |
-| 持久调用树 | [span 生产与完成](../zig/engine/session/spans.zig)、[实时状态](../zig/clients/tui/state/span_activity.zig)、[分支投影](../zig/clients/trace/trace_spans.zig)。 |
+| 持久调用树 | [span 生产与完成](../zig/engine/session/spans.zig)、[分支投影](../zig/clients/trace/trace_spans.zig)。 |
 | 共用工具执行流程 | [ToolPipeline](../zig/engine/extensibility/hooks/tool_use.zig) 处理 Hook，模型 cell 和宿主工具通过各自的执行器提供审批、执行和 trace。 |
 | 四层目录及终端拆分 | [Zig 模块索引](../zig/README.md)、[renderer](../zig/clients/tui/renderer)、[components](../zig/clients/tui/components)、[依赖方向测试](../tests/architecture.test.ts)。 |
 

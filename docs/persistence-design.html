@@ -144,7 +144,7 @@ footer { color: var(--muted); font-size: 13px; }
 </nav>
 
 <header>
-  <div class="eyebrow">PYLON 持久化系统设计图解 · 完整版设计文档见 <a href="persistence-design.md">persistence-design.md</a></div>
+  <div class="eyebrow">PYLON 持久化系统设计图解</div>
   <h1>pylon 持久化设计方案图解</h1>
   <p class="lede">结合双日志（<code>events.jsonl</code> + <code>history.jsonl</code>）、常驻 Python PTC 内核与统一权限门，设计“线性活跃真相 + 容错内核快照（Revive）+ 三态 Checkpoint（Rewind / Redo）+ 轻量索引”四位一体的持久化架构，且零新增必选外部依赖。</p>
   <div class="legend">
@@ -160,7 +160,7 @@ footer { color: var(--muted); font-size: 13px; }
     <div><b>按变量容错快照</b><span>优先 <code>dill</code>，默认回退标准库 <code>pickle</code> + <code>importlib</code> 模块重绑定。</span></div>
     <div><b>四路同步三态回退</b><span><code>Rewind</code> 同步还原对话、历史、内核与 SDK 修改文件，<code>seq</code> 单调不减。</span></div>
   </div>
-  <p class="note">本页展示架构与数据流图；完整 JSON Schema、RPC 字段定义、容量裁剪与测试用例请对照阅读 <a href="persistence-design.md">docs/persistence-design.md</a>。</p>
+  <p class="note">本页展示架构与数据流图。</p>
 </header>
 
 <section id="overview">
@@ -586,7 +586,7 @@ footer { color: var(--muted); font-size: 13px; }
 </section>
 
 <footer>
-  <p>对应详细技术规范：<a href="persistence-design.md">docs/persistence-design.md</a> · 横向对比参考：<a href="persistence-comparison.html">docs/persistence-comparison.html</a></p>
+  <p>横向对比参考：<a href="persistence-comparison.html">docs/persistence-comparison.html</a></p>
 </footer>
 </div>
 </html>

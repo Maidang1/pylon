@@ -229,7 +229,7 @@ pre.json { margin: 0; font: 12px/1.6 var(--font-mono); background: var(--panel-2
 <div class="wrap">
   <header class="top">
     <h1>pylon 持久化机制</h1>
-    <p class="sub">按步骤演示 <code>docs/persistence-design.md</code>：每个会话一个树形、只追加的 JSONL 文件，撤销与重做都只是追加一条 entry、移动 leaf；内核快照与 shadow git 文件快照跟着 turn 走。右侧上方是会话文件本身，下方的各个面板都从它（以及快照目录）推出来。本步发生变化的面板会高亮，新增项带描边。</p>
+    <p class="sub">按步骤演示：每个会话一个树形、只追加的 JSONL 文件，撤销与重做都只是追加一条 entry、移动 leaf；内核快照与 shadow git 文件快照跟着 turn 走。右侧上方是会话文件本身，下方的各个面板都从它（以及快照目录）推出来。本步发生变化的面板会高亮，新增项带描边。</p>
   </header>
 
   <div class="controls" role="toolbar" aria-label="步骤控制">
